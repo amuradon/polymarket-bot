@@ -5,6 +5,7 @@ import cz.polymarket.bot.connector.ws.TimestampedFrame;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -33,6 +34,7 @@ class PolymarketStreamParserTest {
         private final double[] upAsks = new double[10_001];
         private final double[] downBids = new double[10_001];
         private final double[] downAsks = new double[10_001];
+        private final List<String> lastTradeEvents = new ArrayList<>();
         private long lastUpServerTs = -1L;
         private long lastDownServerTs = -1L;
         private long lastLatencyMs = 0L;
@@ -118,6 +120,11 @@ class PolymarketStreamParserTest {
             if (bestAskTick >= 0) {
                 for (int t = 0; t < bestAskTick; t++) asks[t] = 0.0;
             }
+        }
+
+        @Override
+        public void onLastTrade(boolean isUp, boolean isBid, int tick, double size, long recvTimestampMs) {
+            lastTradeEvents.add(isUp + ":" + isBid + ":" + tick + ":" + size + ":" + recvTimestampMs);
         }
 
         double bestBid(boolean isUp) {
@@ -342,6 +349,66 @@ class PolymarketStreamParserTest {
         List<PolymarketUserTradeEvent> buyEvents = parser.parseUserTradeEvents(singleBuyTrade);
         assertThat(buyEvents).hasSize(1);
         assertThat(buyEvents.getFirst().orderId()).isEqualTo("0xorder-buy-1");
+        assertThat(buyEvents.getFirst().isMaker()).isFalse();
+
+        String makerTradeWithMakerOrders = """
+                {
+                  "event_type": "trade",
+                  "id": "trade-maker-1",
+                  "asset_id": "token_up_1",
+                  "taker_order_id": "0xtaker-other",
+                  "side": "SELL",
+                  "size": "15.0",
+                  "price": "0.55",
+                  "fee_rate_bps": "700",
+                  "status": "MATCHED",
+                  "trader_side": "MAKER",
+                  "timestamp": "1792741512000",
+                  "maker_orders": [
+                    {"order_id": "0xmy-maker-1", "asset_id": "token_up_1", "side": "BUY", "matched_amount": "15.0", "price": "0.48", "fee_rate_bps": "0"}
+                  ]
+                }
+                """;
+        List<PolymarketUserTradeEvent> makerEvents = parser.parseUserTradeEvents(makerTradeWithMakerOrders);
+        assertThat(makerEvents).hasSize(1);
+        assertThat(makerEvents.getFirst().orderId()).isEqualTo("0xmy-maker-1");
+        assertThat(makerEvents.getFirst().side()).isEqualTo("BUY");
+        assertThat(makerEvents.getFirst().price()).isCloseTo(0.48, within(1e-6));
+        assertThat(makerEvents.getFirst().size()).isCloseTo(15.0, within(1e-6));
+        assertThat(makerEvents.getFirst().isMaker()).isTrue();
+
+        String cancelOrderFrame = """
+                {
+                  "event_type": "order",
+                  "type": "CANCELLATION",
+                  "id": "0xmy-maker-1",
+                  "status": "CANCELED",
+                  "asset_id": "token_up_1",
+                  "side": "BUY",
+                  "price": "0.48",
+                  "original_size": "25.0",
+                  "size_matched": "15.0"
+                }
+                """;
+        List<PolymarketUserOrderEvent> orderEvents = parser.parseUserOrderEvents(cancelOrderFrame);
+        assertThat(orderEvents).hasSize(1);
+        assertThat(orderEvents.getFirst().orderId()).isEqualTo("0xmy-maker-1");
+        assertThat(orderEvents.getFirst().eventSubType()).isEqualTo("CANCELLATION");
+        assertThat(orderEvents.getFirst().sizeMatched()).isCloseTo(15.0, within(1e-6));
+
+        RecordingBookSink tradeSink = new RecordingBookSink("token_up_trade", "token_down_trade");
+        boolean quoteUpdated = parser.applyClobFrame("""
+                {
+                  "event_type": "last_trade_price",
+                  "asset_id": "token_up_trade",
+                  "side": "SELL",
+                  "price": "0.48",
+                  "size": "42.5",
+                  "timestamp": "1792741513000"
+                }
+                """, 1792741513010L, tradeSink);
+        assertThat(quoteUpdated).isFalse();
+        assertThat(tradeSink.lastTradeEvents).containsExactly("true:false:4800:42.5:1792741513010");
 
         String descendingSnapshotJson = """
                 {

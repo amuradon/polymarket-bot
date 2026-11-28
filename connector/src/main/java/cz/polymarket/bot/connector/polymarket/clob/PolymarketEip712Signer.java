@@ -120,6 +120,7 @@ public final class PolymarketEip712Signer {
      * @param priceMc      limit price in millicents ({@code 1..999}, where {@code 690 = $0.690})
      * @param shares       requested share quantity (automatically floored to 5 shares and $1.00 minimum notional)
      * @param orderType    order time-in-force ({@code "FAK"}, {@code "FOK"}, or {@code "GTC"})
+     * @param postOnly     {@code true} for post-only maker orders
      * @param salt         order salt
      * @param timestampMs  order timestamp in epoch milliseconds
      * @return signed {@link ClobOrderEnvelope}
@@ -131,6 +132,7 @@ public final class PolymarketEip712Signer {
             int priceMc,
             long shares,
             String orderType,
+            boolean postOnly,
             long salt,
             long timestampMs) {
         int clampedPriceMc = Math.max(1, Math.min(999, priceMc));
@@ -149,6 +151,7 @@ public final class PolymarketEip712Signer {
                 String.valueOf(takerAmountMicro),
                 "BUY",
                 orderType,
+                postOnly,
                 salt,
                 timestampMs
         );
@@ -164,6 +167,7 @@ public final class PolymarketEip712Signer {
      * @param priceMc      limit price in millicents ({@code 1..999})
      * @param shares       requested share quantity
      * @param orderType    order time-in-force ({@code "FAK"}, {@code "FOK"}, or {@code "GTC"})
+     * @param postOnly     {@code true} for post-only maker orders
      * @return signed {@link ClobOrderEnvelope}
      */
     public ClobOrderEnvelope buildSignedBuyOrder(
@@ -172,7 +176,8 @@ public final class PolymarketEip712Signer {
             String tokenId,
             int priceMc,
             long shares,
-            String orderType) {
+            String orderType,
+            boolean postOnly) {
         return buildSignedBuyOrder(
                 makerAddress,
                 ownerApiKey,
@@ -180,6 +185,7 @@ public final class PolymarketEip712Signer {
                 priceMc,
                 shares,
                 orderType,
+                postOnly,
                 generateOrderSalt(),
                 System.currentTimeMillis()
         );
@@ -194,6 +200,7 @@ public final class PolymarketEip712Signer {
      * @param limitPriceMc limit price in millicents ({@code 1..999})
      * @param microShares  share quantity in micro-shares ({@code 1 share = 1,000,000}), truncated to 2 decimals
      * @param orderType    order time-in-force ({@code "FAK"}, {@code "FOK"}, or {@code "GTC"})
+     * @param postOnly     {@code true} for post-only maker orders
      * @param salt         order salt
      * @param timestampMs  order timestamp in epoch milliseconds
      * @return signed {@link ClobOrderEnvelope}
@@ -205,6 +212,7 @@ public final class PolymarketEip712Signer {
             int limitPriceMc,
             long microShares,
             String orderType,
+            boolean postOnly,
             long salt,
             long timestampMs) {
         int clampedPriceMc = Math.max(1, Math.min(999, limitPriceMc));
@@ -220,6 +228,7 @@ public final class PolymarketEip712Signer {
                 String.valueOf(takerAmountMicro),
                 "SELL",
                 orderType,
+                postOnly,
                 salt,
                 timestampMs
         );
@@ -235,6 +244,7 @@ public final class PolymarketEip712Signer {
      * @param takerAmount  taker amount string in micro-units
      * @param side         {@code "BUY"} or {@code "SELL"}
      * @param orderType    {@code "FAK"}, {@code "FOK"}, or {@code "GTC"}
+     * @param postOnly     {@code true} for post-only maker orders
      * @param salt         order salt
      * @param timestampMs  order timestamp in epoch milliseconds
      * @return signed {@link ClobOrderEnvelope}
@@ -247,6 +257,7 @@ public final class PolymarketEip712Signer {
             String takerAmount,
             String side,
             String orderType,
+            boolean postOnly,
             long salt,
             long timestampMs) {
         String checksummedMaker = resolveChecksummedMaker(makerAddress);
@@ -281,7 +292,7 @@ public final class PolymarketEip712Signer {
                 unsignedOrder.signatureType(),
                 signatureHex
         );
-        return new ClobOrderEnvelope(signedOrder, ownerApiKey, orderType, false);
+        return new ClobOrderEnvelope(signedOrder, ownerApiKey, orderType, false, postOnly);
     }
 
     /**

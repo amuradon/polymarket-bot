@@ -580,6 +580,71 @@ public class PolymarketOrderBook {
     }
 
     /**
+     * Returns the effective best bid tick in {@code [0, 10_000]} for the specified outcome token,
+     * incorporating symmetric binary complementarity ({@code P_bid_up = 1 - P_ask_down}), or {@code -1} if empty.
+     *
+     * @param isUp {@code true} for UP token, {@code false} for DOWN token
+     * @return effective best bid 1-bps tick, or {@code -1} if no bid liquidity exists
+     */
+    public int getEffectiveBestBidTick(boolean isUp) {
+        int explicit = isUp ? bestUpBidTick : bestDownBidTick;
+        int oppAsk = isUp ? bestDownAskTick : bestUpAskTick;
+        int comp = oppAsk <= MAX_TICK ? Math.max(1, MAX_TICK - oppAsk) : -1;
+        return Math.max(explicit, comp);
+    }
+
+    /**
+     * Returns the effective best ask tick in {@code [0, 10_000]} for the specified outcome token,
+     * incorporating symmetric binary complementarity ({@code P_ask_up = 1 - P_bid_down}), or {@code MAX_TICK + 1} if empty.
+     *
+     * @param isUp {@code true} for UP token, {@code false} for DOWN token
+     * @return effective best ask 1-bps tick, or {@code MAX_TICK + 1} if no ask liquidity exists
+     */
+    public int getEffectiveBestAskTick(boolean isUp) {
+        int explicit = isUp ? bestUpAskTick : bestDownAskTick;
+        int oppBid = isUp ? bestDownBidTick : bestUpBidTick;
+        int comp = oppBid >= 0 ? Math.max(1, MAX_TICK - oppBid) : (MAX_TICK + 1);
+        return Math.min(explicit, comp);
+    }
+
+    /**
+     * Returns the effective resting share depth at {@code tick} on the specified side without double-counting
+     * mirrored complementary levels ({@code P_up + P_down = 1.0}).
+     *
+     * @param isUp  {@code true} for UP token, {@code false} for DOWN token
+     * @param isBid {@code true} for bid side, {@code false} for ask side
+     * @param tick  1-bps price tick in {@code [0, 10_000]}
+     * @return resting depth in shares ({@code >= 0.0})
+     */
+    public double getRestingDepthAtTick(boolean isUp, boolean isBid, int tick) {
+        if (tick < 0 || tick > MAX_TICK) {
+            return 0.0;
+        }
+        int compTick = MAX_TICK - tick;
+        if (isUp) {
+            if (isBid) {
+                double explicit = Math.max(0.0, upBids[tick] - upBidsConsumed[tick]);
+                double comp = Math.max(0.0, downAsks[compTick] - downAsksConsumed[compTick]);
+                return Math.max(explicit, comp);
+            } else {
+                double explicit = Math.max(0.0, upAsks[tick] - upAsksConsumed[tick]);
+                double comp = Math.max(0.0, downBids[compTick] - downBidsConsumed[compTick]);
+                return Math.max(explicit, comp);
+            }
+        } else {
+            if (isBid) {
+                double explicit = Math.max(0.0, downBids[tick] - downBidsConsumed[tick]);
+                double comp = Math.max(0.0, upAsks[compTick] - upAsksConsumed[compTick]);
+                return Math.max(explicit, comp);
+            } else {
+                double explicit = Math.max(0.0, downAsks[tick] - downAsksConsumed[tick]);
+                double comp = Math.max(0.0, upBids[compTick] - upBidsConsumed[compTick]);
+                return Math.max(explicit, comp);
+            }
+        }
+    }
+
+    /**
      * Calculates cumulative effective liquidity depth within 1 cent of best ask for UP
      * (falling back symmetrically to DOWN bids when explicit UP asks are empty).
      *
@@ -711,6 +776,40 @@ public class PolymarketOrderBook {
             if (bestUpBidTick >= 0) {
                 int minCompBidTick = Math.max(0, MAX_TICK - limitTick);
                 return sumBidDepthDownTo(bestUpBidTick, minCompBidTick, upBids, upBidMask, upBidsConsumed);
+            }
+            return 0.0;
+        }
+    }
+
+    /**
+     * Zero-allocation query returning the total effective share quantity fillable for a marketable
+     * {@code SELL} order at or above {@code limitPrice}.
+     *
+     * @param isUpToken  {@code true} for UP contract, {@code false} for DOWN contract
+     * @param limitPrice minimum acceptable execution price in {@code (0.0, 1.0]}
+     * @return fillable share quantity ({@code >= 0.0})
+     */
+    public double estimateSellFillableShares(boolean isUpToken, double limitPrice) {
+        if (!Double.isFinite(limitPrice) || limitPrice <= 0.0) {
+            return 0.0;
+        }
+        int limitTick = priceToTick(limitPrice);
+        if (isUpToken) {
+            if (bestUpBidTick >= 0) {
+                return sumBidDepthDownTo(bestUpBidTick, Math.max(0, limitTick), upBids, upBidMask, upBidsConsumed);
+            }
+            if (bestDownAskTick <= MAX_TICK) {
+                int maxCompAskTick = Math.min(MAX_TICK, MAX_TICK - limitTick);
+                return sumAskDepthUpTo(bestDownAskTick, maxCompAskTick, downAsks, downAskMask, downAsksConsumed);
+            }
+            return 0.0;
+        } else {
+            if (bestDownBidTick >= 0) {
+                return sumBidDepthDownTo(bestDownBidTick, Math.max(0, limitTick), downBids, downBidMask, downBidsConsumed);
+            }
+            if (bestUpAskTick <= MAX_TICK) {
+                int maxCompAskTick = Math.min(MAX_TICK, MAX_TICK - limitTick);
+                return sumAskDepthUpTo(bestUpAskTick, maxCompAskTick, upAsks, upAskMask, upAsksConsumed);
             }
             return 0.0;
         }

@@ -918,7 +918,8 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
                 config.timeframe(),
                 "BUY",
                 price,
-                size
+                size,
+                OrderType.FAK
         );
         context.getExecutionRouter().submitOrder(cmd);
     }

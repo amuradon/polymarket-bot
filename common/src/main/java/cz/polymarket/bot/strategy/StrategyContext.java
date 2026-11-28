@@ -1,11 +1,14 @@
 package cz.polymarket.bot.strategy;
 
+import cz.polymarket.bot.engine.OpenOrder;
+import java.util.List;
+
 /**
  * Execution context provided to a {@link TradingStrategy} instance across {@code LIVE}, {@code PAPER},
  * and {@code BACKTEST} runtimes.
  * <p>
- * Provides access to order routing, account collateral balance, and zero-allocation on-demand L2 orderbook
- * sweep queries for exact order-size and limit-price slippage evaluation.
+ * Provides access to order routing, account collateral balance, active resting maker orders,
+ * inventory queries, and zero-allocation on-demand L2 orderbook sweep queries.
  */
 public interface StrategyContext {
 
@@ -17,11 +20,50 @@ public interface StrategyContext {
     ExecutionRouter getExecutionRouter();
 
     /**
-     * Returns the currently available account collateral balance in USD.
+     * Returns the currently available (unreserved) account collateral balance in USD.
      *
      * @return available balance in USD
      */
     default double getAccountBalanceUsd() {
+        return 0.0;
+    }
+
+    /**
+     * Returns the USDC collateral currently reserved by active/in-flight {@code BUY} orders.
+     *
+     * @return reserved buy collateral in USD
+     */
+    default double getReservedBuyCollateralUsd() {
+        return 0.0;
+    }
+
+    /**
+     * Returns an immutable snapshot of currently active in-flight and resting orders.
+     *
+     * @return active {@link OpenOrder} list
+     */
+    default List<OpenOrder> getOpenOrders() {
+        return List.of();
+    }
+
+    /**
+     * Returns total held conditional token shares for the given outcome side across all open positions.
+     *
+     * @param side outcome direction ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
+     * @return total open shares ({@code >= 0.0})
+     */
+    default double getOpenShares(TradeDirection side) {
+        return 0.0;
+    }
+
+    /**
+     * Returns held conditional token shares for {@code side} available for new {@code SELL} orders
+     * (total open shares minus shares already reserved by open/in-flight {@code SELL} orders).
+     *
+     * @param side outcome direction ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
+     * @return unreserved sellable shares ({@code >= 0.0})
+     */
+    default double getAvailableSharesToSell(TradeDirection side) {
         return 0.0;
     }
 

@@ -32,6 +32,7 @@ import cz.polymarket.bot.service.RuntimeCoordinator;
 import cz.polymarket.bot.state.RuntimeStateStore;
 import cz.polymarket.bot.storage.PaperTradeRepository;
 import cz.polymarket.bot.strategy.OrderCommand;
+import cz.polymarket.bot.strategy.OrderType;
 import cz.polymarket.bot.strategy.StrategyRegistry;
 import cz.polymarket.bot.strategy.TradeDirection;
 import cz.polymarket.bot.strategy.TradingStrategy;
@@ -185,19 +186,35 @@ class StrategyTradingEngineTest {
             orderBodies.add(body);
             polyAddresses.add(ctx.request().getHeader("POLY_ADDRESS"));
             boolean isSell = body.contains("\"side\":\"SELL\"");
-            String taking = isSell ? "70" : "100";
-            String making = isSell ? "100" : "55";
-            String responseBody = """
-                    {
-                      "success": true,
-                      "errorMsg": "",
-                      "orderID": "0xorder-live-filled-1",
-                      "transactionsHashes": ["0xtx1"],
-                      "status": "matched",
-                      "takingAmount": "%s",
-                      "makingAmount": "%s"
-                    }
-                    """.formatted(taking, making);
+            boolean isPostOnly = body.contains("\"postOnly\":true");
+            String responseBody;
+            if (isPostOnly) {
+                responseBody = """
+                        {
+                          "success": true,
+                          "errorMsg": "",
+                          "orderID": "0xorder-live-maker-1",
+                          "transactionsHashes": [],
+                          "status": "live",
+                          "takingAmount": "0",
+                          "makingAmount": "0"
+                        }
+                        """;
+            } else {
+                String taking = isSell ? "70" : "100";
+                String making = isSell ? "100" : "55";
+                responseBody = """
+                        {
+                          "success": true,
+                          "errorMsg": "",
+                          "orderID": "0xorder-live-filled-1",
+                          "transactionsHashes": ["0xtx1"],
+                          "status": "matched",
+                          "takingAmount": "%s",
+                          "makingAmount": "%s"
+                        }
+                        """.formatted(taking, making);
+            }
             long delayMs = mockOrderResponseDelayMs.get();
             if (delayMs > 0L) {
                 vertx.setTimer(delayMs, id -> ctx.response()
@@ -216,7 +233,19 @@ class StrategyTradingEngineTest {
                     .putHeader("Content-Type", "application/json")
                     .end("""
                             {
-                              "canceled": ["0xorder-live-filled-1"],
+                              "canceled": ["0xorder-live-maker-1"],
+                              "not_canceled": {}
+                            }
+                            """);
+        });
+
+        router.delete("/cancel-all").handler(ctx -> {
+            cancelBodies.add("CANCEL_ALL");
+            ctx.response()
+                    .putHeader("Content-Type", "application/json")
+                    .end("""
+                            {
+                              "canceled": ["0xorder-live-maker-1"],
                               "not_canceled": {}
                             }
                             """);
@@ -409,7 +438,8 @@ class StrategyTradingEngineTest {
                     Timeframe.FIFTEEN_MINUTES,
                     "BUY",
                     BigDecimal.valueOf(0.55),
-                    BigDecimal.valueOf(100)
+                    BigDecimal.valueOf(100),
+                    OrderType.FAK
             ));
 
             assertThat(orderBodies).hasSize(1);
@@ -437,8 +467,35 @@ class StrategyTradingEngineTest {
                     .untilAsserted(() -> assertThat(engine.getCurrentBalance())
                             .isCloseTo(2328.0 - 56.7325, org.assertj.core.data.Offset.offset(0.01)));
 
-            engine.cancelOrder("client-order-live-1");
-            assertThat(cancelBodies).hasSize(1);
+            // Submit passive GTC_POST_ONLY maker order -> rests with status=live -> OPEN -> cancel via DELETE /order
+            engine.submitOrder(new OrderCommand(
+                    "client-maker-live-1",
+                    "pm-btc-15m",
+                    "BTC-UP",
+                    Timeframe.FIFTEEN_MINUTES,
+                    "BUY",
+                    BigDecimal.valueOf(0.45),
+                    BigDecimal.valueOf(10),
+                    OrderType.GTC_POST_ONLY
+            ));
+            Awaitility.await()
+                    .atMost(Duration.ofSeconds(5))
+                    .untilAsserted(() -> assertThat(engine.getOpenOrders())
+                            .hasSize(1)
+                            .first()
+                            .extracting(OpenOrder::status)
+                            .isEqualTo(OpenOrder.OrderStatus.OPEN));
+            JsonNode makerEnvelope = objectMapper.readTree(orderBodies.get(1));
+            assertThat(makerEnvelope.get("orderType").asText()).isEqualTo("GTC");
+            assertThat(makerEnvelope.get("postOnly").asBoolean()).isTrue();
+
+            engine.cancelOrder("client-maker-live-1");
+            Awaitility.await()
+                    .atMost(Duration.ofSeconds(5))
+                    .untilAsserted(() -> {
+                        assertThat(cancelBodies).hasSize(1);
+                        assertThat(engine.getOpenOrders()).isEmpty();
+                    });
 
             engine.submitOrder(new OrderCommand(
                     "client-order-exit-1",
@@ -447,9 +504,10 @@ class StrategyTradingEngineTest {
                     Timeframe.FIFTEEN_MINUTES,
                     "SELL",
                     BigDecimal.valueOf(0.70),
-                    BigDecimal.valueOf(100)
+                    BigDecimal.valueOf(100),
+                    OrderType.FAK
             ));
-            assertThat(orderBodies).hasSize(2);
+            assertThat(orderBodies).hasSize(3);
             assertThat(engine.getOpenPositions()).isEmpty();
         } finally {
             engine.stopStrategyStreams();
@@ -472,7 +530,7 @@ class StrategyTradingEngineTest {
         // 1. Price improvement: limit 0.70 fills at bestAskUp = 0.65 after 15ms latency without calling CLOB REST
         engine.submitOrder(new OrderCommand(
                 "paper-buy-1", "0xMarket15m", "BTC-UP",
-                Timeframe.FIFTEEN_MINUTES, "BUY", BigDecimal.valueOf(0.70), BigDecimal.valueOf(20.0)
+                Timeframe.FIFTEEN_MINUTES, "BUY", BigDecimal.valueOf(0.70), BigDecimal.valueOf(20.0), OrderType.FAK
         ));
         assertThat(engine.getActivePosition()).isNull();
 
@@ -485,7 +543,7 @@ class StrategyTradingEngineTest {
         // 2. Slippage rejection: limit 0.62 < bestAskUp 0.65
         engine.submitOrder(new OrderCommand(
                 "paper-buy-reject", "0xMarket15m", "BTC-UP",
-                Timeframe.FIFTEEN_MINUTES, "BUY", BigDecimal.valueOf(0.62), BigDecimal.valueOf(20.0)
+                Timeframe.FIFTEEN_MINUTES, "BUY", BigDecimal.valueOf(0.62), BigDecimal.valueOf(20.0), OrderType.FAK
         ));
         Thread.sleep(40L);
         assertThat(engine.getOpenPositions()).hasSize(1);
@@ -558,8 +616,10 @@ class StrategyTradingEngineTest {
                 "15m",
                 true,
                 "FAK",
+                0.0,
                 250L,
-                0L
+                0L,
+                40L
         );
         RuntimeCoordinator coordinator = new RuntimeCoordinator(collectorService, engine, paperRepository, stateStore);
 
@@ -760,8 +820,10 @@ class StrategyTradingEngineTest {
                 "15m",
                 false,
                 "FAK",
+                0.0,
                 250L,
-                0L
+                0L,
+                40L
         );
         assertThatThrownBy(() -> unconfiguredEngine.startConfiguredMode(1792741500L))
                 .isInstanceOf(IllegalStateException.class)
@@ -786,7 +848,7 @@ class StrategyTradingEngineTest {
         ));
         engine.submitOrder(new OrderCommand(
                 "client-c0-1", "mkt-c0", "BTC-UP", Timeframe.FIFTEEN_MINUTES, "BUY",
-                BigDecimal.valueOf(0.55), BigDecimal.valueOf(100.0)
+                BigDecimal.valueOf(0.55), BigDecimal.valueOf(100.0), OrderType.FAK
         ));
         assertThat(engine.getOpenPositions()).hasSize(1);
 
@@ -823,7 +885,7 @@ class StrategyTradingEngineTest {
         ));
         engine.submitOrder(new OrderCommand(
                 "client-c5-1", "mkt-c5", "BTC-UP", Timeframe.FIFTEEN_MINUTES, "BUY",
-                BigDecimal.valueOf(0.55), BigDecimal.valueOf(100.0)
+                BigDecimal.valueOf(0.55), BigDecimal.valueOf(100.0), OrderType.FAK
         ));
         assertThat(engine.getOpenPositions()).hasSize(1);
 
@@ -851,7 +913,7 @@ class StrategyTradingEngineTest {
 
         engine.submitOrder(new OrderCommand(
                 "paper-speedbump-reject", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
-                "BUY", BigDecimal.valueOf(0.50), BigDecimal.valueOf(40.0)
+                "BUY", BigDecimal.valueOf(0.50), BigDecimal.valueOf(40.0), OrderType.FAK
         ));
         Thread.sleep(25L);
         long cancelTs = System.currentTimeMillis();
@@ -879,7 +941,7 @@ class StrategyTradingEngineTest {
         // Clip 1 buys 40 shares up to 0.51 -> sweeps 30 @ 0.50 + 10 @ 0.51 (VWAP = 0.5025), leaving 20 @ 0.51
         syncPaperEngine.submitOrder(new OrderCommand(
                 "paper-clip-1", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
-                "BUY", BigDecimal.valueOf(0.51), BigDecimal.valueOf(40.0)
+                "BUY", BigDecimal.valueOf(0.51), BigDecimal.valueOf(40.0), OrderType.FAK
         ));
         assertThat(syncPaperEngine.getOpenPositions()).hasSize(1);
         assertThat(syncPaperEngine.getOpenPositions().getFirst().entryPrice()).isCloseTo(0.5025, org.assertj.core.data.Offset.offset(1e-6));
@@ -887,10 +949,48 @@ class StrategyTradingEngineTest {
         // Clip 2 buys 20 shares up to 0.51 -> 0.50 is already consumed, so fills strictly @ 0.5100
         syncPaperEngine.submitOrder(new OrderCommand(
                 "paper-clip-2", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
-                "BUY", BigDecimal.valueOf(0.51), BigDecimal.valueOf(20.0)
+                "BUY", BigDecimal.valueOf(0.51), BigDecimal.valueOf(20.0), OrderType.FAK
         ));
         assertThat(syncPaperEngine.getOpenPositions()).hasSize(2);
         assertThat(syncPaperEngine.getOpenPositions().get(1).entryPrice()).isCloseTo(0.5100, org.assertj.core.data.Offset.offset(1e-6));
+    }
+
+    @Test
+    void shouldSimulatePaperMakerOrdersLastTradeFillsAndCancelAll() {
+        long cycleSec = ((System.currentTimeMillis() / 1_000L) / 900L) * 900L;
+        StrategyTradingEngine makerPaper = createEngine("PAPER", false, 5_000L, 0L);
+        makerPaper.discoverAndRotateMarket(cycleSec + 1L);
+        long tBook = cycleSec * 1_000L + 2_000L;
+        makerPaper.onRawClobFrame("""
+                [
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.48","size":"10"}],"asks":[{"price":"0.52","size":"100"}]},
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.48","size":"10"}],"asks":[{"price":"0.53","size":"100"}]}
+                ]
+                """.formatted(TEST_TOKEN_UP, tBook, TEST_TOKEN_DOWN, tBook), tBook);
+
+        // Place resting BUY UP @ 0.48 (queueAhead=10 direct) and BUY DOWN @ 0.46 (empty queue)
+        makerPaper.submitOrder(new OrderCommand(
+                "paper-maker-up", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                "BUY", BigDecimal.valueOf(0.48), BigDecimal.valueOf(20.0), OrderType.GTC_POST_ONLY
+        ));
+        makerPaper.submitOrder(new OrderCommand(
+                "paper-maker-down", "mkt-1", "BTC-DOWN", Timeframe.FIFTEEN_MINUTES,
+                "BUY", BigDecimal.valueOf(0.46), BigDecimal.valueOf(15.0), OrderType.GTC_POST_ONLY
+        ));
+        assertThat(makerPaper.getOpenOrders()).hasSize(2);
+
+        // last_trade_price SELL @ 0.48 UP size 25 -> consumes 10 queueAhead and fills 15 of our 20 shares with zero maker fee
+        makerPaper.onRawClobFrame("""
+                {"event_type":"last_trade_price","asset_id":"%s","side":"SELL","price":"0.48","size":"25","timestamp":"%d"}
+                """.formatted(TEST_TOKEN_UP, tBook + 500L), tBook + 500L);
+        assertThat(makerPaper.getOpenPositions()).hasSize(1);
+        assertThat(makerPaper.getOpenPositions().getFirst().shares()).isCloseTo(15.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(makerPaper.getOpenPositions().getFirst().entryFee()).isCloseTo(0.0, org.assertj.core.data.Offset.offset(1e-9));
+        assertThat(makerPaper.getOpenOrders()).hasSize(2);
+
+        // Bulk cancel clears remaining resting orders in both UP & DOWN
+        makerPaper.cancelAllOrders();
+        assertThat(makerPaper.getOpenOrders()).isEmpty();
     }
 
     private PolymarketSecretsResolver defaultSecretsResolver() {
@@ -944,8 +1044,10 @@ class StrategyTradingEngineTest {
                 "15m",
                 streamsEnabled,
                 "FAK",
+                0.0,
                 maxQuoteAgeMs,
-                orderLatencyMs
+                orderLatencyMs,
+                0L
         );
     }
 }

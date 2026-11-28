@@ -36,6 +36,7 @@ public class PolymarketClobRestClient {
     private static final byte[] METHOD_DELETE_BYTES = "DELETE".getBytes(StandardCharsets.UTF_8);
     private static final byte[] METHOD_GET_BYTES = "GET".getBytes(StandardCharsets.UTF_8);
     private static final byte[] PATH_ORDER_BYTES = "/order".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] PATH_CANCEL_ALL_BYTES = "/cancel-all".getBytes(StandardCharsets.UTF_8);
     private static final byte[] PATH_BALANCE_ALLOWANCE_BYTES = "/balance-allowance".getBytes(StandardCharsets.UTF_8);
     private static final byte[] EMPTY_BODY_BYTES = new byte[0];
 
@@ -49,6 +50,7 @@ public class PolymarketClobRestClient {
 
     private final String baseUrl;
     private final URI orderUri;
+    private final URI cancelAllUri;
     private final URI timeUri;
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
@@ -73,6 +75,7 @@ public class PolymarketClobRestClient {
             PolymarketSecretsResolver secretsResolver) {
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         this.orderUri = URI.create(this.baseUrl + "/order");
+        this.cancelAllUri = URI.create(this.baseUrl + "/cancel-all");
         this.timeUri = URI.create(this.baseUrl + "/time");
         this.httpClient = httpClient;
         this.objectMapper = objectMapper;
@@ -137,9 +140,12 @@ public class PolymarketClobRestClient {
             }
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 String respBody = response.body() != null ? response.body() : "";
-                if (response.statusCode() == 400 && respBody.contains("no orders found to match with FAK order")) {
+                if (response.statusCode() == 400
+                        && (respBody.contains("no orders found to match with FAK order")
+                        || respBody.contains("post-only")
+                        || respBody.contains("post only"))) {
                     if (Log.isDebugEnabled()) {
-                        Log.debugf("CLOB POST /order FAK liquidity miss (HTTP 400): %s", respBody);
+                        Log.debugf("CLOB POST /order expected microstructure rejection (HTTP 400): %s", respBody);
                     }
                 } else {
                     Log.errorf("CLOB POST /order returned HTTP %d: %s", response.statusCode(), respBody);
@@ -213,6 +219,55 @@ public class PolymarketClobRestClient {
         } catch (Exception e) {
             Log.errorf("Failed to cancel CLOB order %s: %s", orderId, e.getMessage());
             throw new IllegalStateException("Failed to cancel CLOB order " + orderId + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Cancels all open orders for the authenticated account on the Polymarket CLOB via {@code DELETE /cancel-all}.
+     *
+     * @return parsed {@link ClobCancelResponse}
+     */
+    public ClobCancelResponse cancelAllOrders() {
+        PolymarketCredentials creds = requireL2Credentials();
+        String timestampStr = String.valueOf(Instant.now().getEpochSecond());
+        String signature = computeL2HmacSignatureFast(
+                requireHmacKeySpec(creds),
+                timestampStr,
+                METHOD_DELETE_BYTES,
+                PATH_CANCEL_ALL_BYTES,
+                EMPTY_BODY_BYTES
+        );
+
+        try {
+            if (Log.isTraceEnabled()) {
+                Log.trace("CLOB DELETE /cancel-all");
+            }
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(cancelAllUri)
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
+                    .header("POLY_ADDRESS", creds.signerAddress())
+                    .header("POLY_API_KEY", creds.apiKey())
+                    .header("POLY_PASSPHRASE", creds.passphrase())
+                    .header("POLY_TIMESTAMP", timestampStr)
+                    .header("POLY_SIGNATURE", signature)
+                    .method("DELETE", HttpRequest.BodyPublishers.noBody())
+                    .build();
+
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            if (Log.isTraceEnabled()) {
+                Log.tracef("CLOB DELETE /cancel-all response (HTTP %d): %s", response.statusCode(), response.body());
+            }
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                Log.errorf("CLOB DELETE /cancel-all returned HTTP %d: %s",
+                        response.statusCode(), response.body());
+                throw new IllegalStateException("CLOB DELETE /cancel-all HTTP " + response.statusCode() + ": " + response.body());
+            }
+            return objectMapper.readValue(response.body(), ClobCancelResponse.class);
+        } catch (Exception e) {
+            Log.errorf("Failed to cancel all CLOB orders: %s", e.getMessage());
+            throw new IllegalStateException("Failed to cancel all CLOB orders: " + e.getMessage(), e);
         }
     }
 

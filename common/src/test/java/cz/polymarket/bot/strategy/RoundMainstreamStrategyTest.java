@@ -235,7 +235,7 @@ class RoundMainstreamStrategyTest {
         // Fill the order and verify sameSideCooldownMs prevents sub-second spam
         strategy.onExecutionReport(new ExecutionReport(
                 firstOrder.clientOrderId(), "fill-1", "FILLED",
-                BigDecimal.valueOf(0.56), firstOrder.size(), tSweep + 20L, "Filled"
+                BigDecimal.valueOf(0.56), firstOrder.size(), tSweep + 20L, "Filled", false
         ));
         strategy.onOrderBookQuote(new OrderBookQuote(0.58, 0.57, 0.43, 0.42, 200.0, 2_500.0, tSweep + 400L));
         assertThat(submittedOrders).hasSize(1);
@@ -290,7 +290,7 @@ class RoundMainstreamStrategyTest {
         OrderCommand openCmd = submittedOrders.getFirst();
         strategy.onExecutionReport(new ExecutionReport(
                 openCmd.clientOrderId(), "fill-open", "FILLED",
-                BigDecimal.valueOf(0.54), BigDecimal.valueOf(120), tOpen + 20L, "Filled"
+                BigDecimal.valueOf(0.54), BigDecimal.valueOf(120), tOpen + 20L, "Filled", false
         ));
         assertThat(strategy.getNetSharesUp()).isEqualTo(120);
 
@@ -321,7 +321,7 @@ class RoundMainstreamStrategyTest {
         OrderCommand openCmd = submittedOrders.getFirst();
         strategy.onExecutionReport(new ExecutionReport(
                 openCmd.clientOrderId(), "fill-open-up", "FILLED",
-                BigDecimal.valueOf(0.55), BigDecimal.valueOf(80), tOpen + 25L, "Filled"
+                BigDecimal.valueOf(0.55), BigDecimal.valueOf(80), tOpen + 25L, "Filled", false
         ));
         assertThat(strategy.getNetSharesUp()).isEqualTo(80);
 
@@ -340,7 +340,7 @@ class RoundMainstreamStrategyTest {
         assertThat(slCmd.side()).isEqualTo("BUY");
         strategy.onExecutionReport(new ExecutionReport(
                 slCmd.clientOrderId(), "fill-sl-down", "FILLED",
-                BigDecimal.valueOf(0.59), slCmd.size(), tSl + 20L, "Filled"
+                BigDecimal.valueOf(0.59), slCmd.size(), tSl + 20L, "Filled", false
         ));
 
         // Subsequent whipsaw back UP must NOT trigger endless ping-pong churn

@@ -252,7 +252,7 @@ class UtterParameciumStrategyTest {
             if (submittedOrders.size() > before) {
                 OrderCommand cmd = submittedOrders.getLast();
                 strategy.onExecutionReport(new ExecutionReport(
-                        cmd.clientOrderId(), "fill-p-" + i, "FILLED", cmd.price(), cmd.size(), ts + 5L, "Filled"
+                        cmd.clientOrderId(), "fill-p-" + i, "FILLED", cmd.price(), cmd.size(), ts + 5L, "Filled", false
                 ));
                 before = submittedOrders.size();
             }
@@ -260,7 +260,7 @@ class UtterParameciumStrategyTest {
             if (submittedOrders.size() > before) {
                 OrderCommand cmd = submittedOrders.getLast();
                 strategy.onExecutionReport(new ExecutionReport(
-                        cmd.clientOrderId(), "fill-" + i, "FILLED", cmd.price(), cmd.size(), ts + 15L, "Filled"
+                        cmd.clientOrderId(), "fill-" + i, "FILLED", cmd.price(), cmd.size(), ts + 15L, "Filled", false
                 ));
             }
         }
@@ -279,7 +279,7 @@ class UtterParameciumStrategyTest {
             if (submittedOrders.size() > before) {
                 OrderCommand cmd = submittedOrders.getLast();
                 strategy.onExecutionReport(new ExecutionReport(
-                        cmd.clientOrderId(), "fill-deep-p-" + i, "FILLED", cmd.price(), cmd.size(), ts + 5L, "Filled"
+                        cmd.clientOrderId(), "fill-deep-p-" + i, "FILLED", cmd.price(), cmd.size(), ts + 5L, "Filled", false
                 ));
                 before = submittedOrders.size();
             }
@@ -287,7 +287,7 @@ class UtterParameciumStrategyTest {
             if (submittedOrders.size() > before) {
                 OrderCommand cmd = submittedOrders.getLast();
                 strategy.onExecutionReport(new ExecutionReport(
-                        cmd.clientOrderId(), "fill-deep-" + i, "FILLED", cmd.price(), cmd.size(), ts + 15L, "Filled"
+                        cmd.clientOrderId(), "fill-deep-" + i, "FILLED", cmd.price(), cmd.size(), ts + 15L, "Filled", false
                 ));
             }
             if (i == 16) {
@@ -310,7 +310,7 @@ class UtterParameciumStrategyTest {
         assertThat(submittedOrders).hasSize(1);
         OrderCommand upCmd = submittedOrders.getFirst();
         strategy.onExecutionReport(new ExecutionReport(
-                upCmd.clientOrderId(), "f1", "FILLED", BigDecimal.valueOf(0.54), BigDecimal.valueOf(40), t1 + 10L, "Filled"
+                upCmd.clientOrderId(), "f1", "FILLED", BigDecimal.valueOf(0.54), BigDecimal.valueOf(40), t1 + 10L, "Filled", false
         ));
         assertThat(strategy.getNetSharesUp()).isEqualTo(40);
 
@@ -350,7 +350,7 @@ class UtterParameciumStrategyTest {
             if (submittedOrders.size() > before) {
                 OrderCommand cmd = submittedOrders.getLast();
                 strategy.onExecutionReport(new ExecutionReport(
-                        cmd.clientOrderId(), "dc-p-" + tauSec, "FILLED", cmd.price(), cmd.size(), ts + 5L, "Filled"
+                        cmd.clientOrderId(), "dc-p-" + tauSec, "FILLED", cmd.price(), cmd.size(), ts + 5L, "Filled", false
                 ));
                 before = submittedOrders.size();
             }
@@ -360,7 +360,7 @@ class UtterParameciumStrategyTest {
                 if (submittedOrders.size() > before) {
                     OrderCommand cmd = submittedOrders.getLast();
                     strategy.onExecutionReport(new ExecutionReport(
-                            cmd.clientOrderId(), "dc-q-" + tauSec + "-" + q, "FILLED", cmd.price(), cmd.size(), qTs + 5L, "Filled"
+                            cmd.clientOrderId(), "dc-q-" + tauSec + "-" + q, "FILLED", cmd.price(), cmd.size(), qTs + 5L, "Filled", false
                     ));
                     before = submittedOrders.size();
                 }
@@ -391,7 +391,7 @@ class UtterParameciumStrategyTest {
         assertThat(submittedOrders).hasSize(1);
         OrderCommand firstCmd = submittedOrders.getFirst();
         strategy.onExecutionReport(new ExecutionReport(
-                firstCmd.clientOrderId(), "f-init-up", "FILLED", BigDecimal.valueOf(0.62), BigDecimal.valueOf(25), t1 + 10L, "Filled"
+                firstCmd.clientOrderId(), "f-init-up", "FILLED", BigDecimal.valueOf(0.62), BigDecimal.valueOf(25), t1 + 10L, "Filled", false
         ));
 
         // 2. Sustained BTC crash (-$35 below target) from tau = 57s to tau = 30s builds positive banked TWAP for DOWN
@@ -435,7 +435,7 @@ class UtterParameciumStrategyTest {
         // Below minTauMs (tau = 500ms < 1000ms) must be skipped
         OrderCommand cmd = submittedOrders.getFirst();
         strategy.onExecutionReport(new ExecutionReport(
-                cmd.clientOrderId(), "f-late", "FILLED", cmd.price(), cmd.size(), tau2500Ms + 20L, "Filled"
+                cmd.clientOrderId(), "f-late", "FILLED", cmd.price(), cmd.size(), tau2500Ms + 20L, "Filled", false
         ));
         long tau500Ms = CANDLE_END_MS - 500L;
         strategy.onOrderBookQuote(new OrderBookQuote(0.85, 0.83, 0.17, 0.15, 500.0, 500.0, tau500Ms));
@@ -511,7 +511,7 @@ class UtterParameciumStrategyTest {
         assertThat(submittedOrders).hasSize(1);
         OrderCommand firstCmd = submittedOrders.getFirst();
         strategy.onExecutionReport(new ExecutionReport(
-                firstCmd.clientOrderId(), "fill-leg1", "FILLED", BigDecimal.valueOf(0.62), BigDecimal.valueOf(40), t1 + 10L, "Filled"
+                firstCmd.clientOrderId(), "fill-leg1", "FILLED", BigDecimal.valueOf(0.62), BigDecimal.valueOf(40), t1 + 10L, "Filled", false
         ));
 
         // Weak noise wiggle across target (-$1.50 -> z < 1.35 sigma) at DOWN ask = $0.58: must NOT whipsaw flip!
@@ -539,7 +539,7 @@ class UtterParameciumStrategyTest {
         assertThat(submittedOrders).hasSize(1);
         OrderCommand firstCmd = submittedOrders.getFirst();
         strategy.onExecutionReport(new ExecutionReport(
-                firstCmd.clientOrderId(), "fill-peak", "FILLED", BigDecimal.valueOf(0.88), BigDecimal.valueOf(25), t1 + 10L, "Filled"
+                firstCmd.clientOrderId(), "fill-peak", "FILLED", BigDecimal.valueOf(0.88), BigDecimal.valueOf(25), t1 + 10L, "Filled", false
         ));
 
         // 4 seconds later, BTC plunges -$16 toward target ($90,030 -> $90,014) and CLOB slashes UP ask from $0.88 to $0.58:
@@ -568,7 +568,7 @@ class UtterParameciumStrategyTest {
         assertThat(submittedOrders).hasSize(1);
         OrderCommand firstUp = submittedOrders.getFirst();
         strategy.onExecutionReport(new ExecutionReport(
-                firstUp.clientOrderId(), "fill-up-200", "FILLED", BigDecimal.valueOf(0.56), BigDecimal.valueOf(200), tUp + 20L, "Filled"
+                firstUp.clientOrderId(), "fill-up-200", "FILLED", BigDecimal.valueOf(0.56), BigDecimal.valueOf(200), tUp + 20L, "Filled", false
         ));
         assertThat(strategy.getNetSharesUp()).isEqualTo(200);
 
@@ -582,7 +582,7 @@ class UtterParameciumStrategyTest {
             if (submittedOrders.size() > before) {
                 OrderCommand cmd = submittedOrders.getLast();
                 strategy.onExecutionReport(new ExecutionReport(
-                        cmd.clientOrderId(), "f-rev-p-" + tauSec, "FILLED", cmd.price(), cmd.size(), ts + 5L, "Filled"
+                        cmd.clientOrderId(), "f-rev-p-" + tauSec, "FILLED", cmd.price(), cmd.size(), ts + 5L, "Filled", false
                 ));
                 before = submittedOrders.size();
             }
@@ -593,7 +593,7 @@ class UtterParameciumStrategyTest {
                     if (submittedOrders.size() > before) {
                         OrderCommand cmd = submittedOrders.getLast();
                         strategy.onExecutionReport(new ExecutionReport(
-                                cmd.clientOrderId(), "f-rev-q-" + tauSec + "-" + q, "FILLED", cmd.price(), cmd.size(), qTs + 5L, "Filled"
+                                cmd.clientOrderId(), "f-rev-q-" + tauSec + "-" + q, "FILLED", cmd.price(), cmd.size(), qTs + 5L, "Filled", false
                         ));
                         before = submittedOrders.size();
                     }

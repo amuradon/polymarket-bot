@@ -371,14 +371,15 @@ trade_rows AS (
         COALESCE(TRY_CAST(u.obj->>'timestamp' AS UBIGINT), 0::UBIGINT) AS server_ts,
         (u.frame_id * 8 + u.sub_idx * 2)::UINTEGER AS frame_id,
         3::UTINYINT AS event_code,
-        NULL::BOOLEAN AS is_up,
-        NULL::BOOLEAN AS is_bid,
-        NULL::USMALLINT AS tick,
-        NULL::DOUBLE AS size,
+        (u.obj->>'asset_id' = t.up_tok) AS is_up,
+        (u.obj->>'side' IN ('BUY', 'buy', 'BID', 'bid')) AS is_bid,
+        CAST(LEAST(10000, GREATEST(0, ROUND(CAST(u.obj->>'price' AS DOUBLE) * 10000.0))) AS USMALLINT) AS tick,
+        TRY_CAST(u.obj->>'size' AS DOUBLE) AS size,
         NULL::VARCHAR AS up_token_id,
         NULL::VARCHAR AS down_token_id
-    FROM unwrapped_objects u
+    FROM unwrapped_objects u CROSS JOIN tokens t
     WHERE u.obj_event_type = 'last_trade_price'
+      AND TRY_CAST(u.obj->>'price' AS DOUBLE) > 0.0
 )
 SELECT * FROM (
     SELECT * FROM discovered_rows

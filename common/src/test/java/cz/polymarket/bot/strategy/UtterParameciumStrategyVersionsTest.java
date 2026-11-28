@@ -232,7 +232,7 @@ class UtterParameciumStrategyVersionsTest {
         ));
         for (OrderCommand cmd : orders) {
             strategy.onExecutionReport(new ExecutionReport(
-                    cmd.clientOrderId(), "ex-1", "FILLED", cmd.price(), cmd.size(), evalTs, null
+                    cmd.clientOrderId(), "ex-1", "FILLED", cmd.price(), cmd.size(), evalTs, null, false
             ));
         }
         return orders;

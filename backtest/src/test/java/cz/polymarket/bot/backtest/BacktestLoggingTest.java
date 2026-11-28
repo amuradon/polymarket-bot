@@ -18,6 +18,7 @@ import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.OrderCommand;
+import cz.polymarket.bot.strategy.OrderType;
 import cz.polymarket.bot.strategy.StrategyContext;
 import cz.polymarket.bot.strategy.StrategyRegistry;
 import cz.polymarket.bot.strategy.TradeDirection;
@@ -356,7 +357,7 @@ class BacktestLoggingTest {
                     ordered = true;
                     ctx.getExecutionRouter().submitOrder(new OrderCommand(
                             "test-ord-1", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
-                            "BUY", BigDecimal.valueOf(quote.bestAskUp()), BigDecimal.valueOf(20.0)
+                            "BUY", BigDecimal.valueOf(quote.bestAskUp()), BigDecimal.valueOf(20.0), OrderType.FAK
                     ));
                 }
             }
@@ -385,6 +386,8 @@ class BacktestLoggingTest {
                 "2026-08-01",
                 10000.0,
                 220L,
+                40L,
+                0.0,
                 100L,
                 50L,
                 50L
@@ -394,7 +397,7 @@ class BacktestLoggingTest {
     private static BacktestRunRequest runRequest(String strategyName, String symbol) {
         return new BacktestRunRequest(
                 null, strategyName, symbol, "2026-08-01", "2026-08-01",
-                false, 10000.0, 220L, null, null, null, null, false, false
+                false, 10000.0, 220L, 40L, 0.0, null, null, null, null, false, false
         );
     }
 

@@ -10,6 +10,7 @@ import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.ExecutionRouter;
 import cz.polymarket.bot.strategy.OrderCommand;
+import cz.polymarket.bot.strategy.OrderType;
 import cz.polymarket.bot.strategy.StrategyContext;
 import cz.polymarket.bot.strategy.TradeDirection;
 import cz.polymarket.bot.strategy.TradingStrategy;
@@ -101,18 +102,65 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         }
     }
 
-    private record PendingOrder(
-            OrderCommand command,
-            TradeDirection side,
-            boolean isBuy,
-            int limitPriceMc,
-            double requestedShares,
-            double reservedCollateralUsd,
-            double modelProbSide,
-            double marketAskAtSubmit,
-            long candleStartSec,
-            long submitTimestampMs
-    ) {}
+    private static final class TrackedOrder {
+        final OrderCommand command;
+        final TradeDirection side;
+        final boolean isBuy;
+        final int limitPriceMc;
+        final double originalShares;
+        final double modelProbSide;
+        final double marketAskAtSubmit;
+        final long candleStartSec;
+        final long submitTimestampMs;
+        String clobOrderId = "";
+        OpenOrder.OrderStatus status = OpenOrder.OrderStatus.PENDING_NEW;
+        double filledShares = 0.0;
+        double remainingShares;
+        double reservedCollateralUsd;
+        double reservedShares;
+
+        TrackedOrder(
+                OrderCommand command,
+                TradeDirection side,
+                boolean isBuy,
+                int limitPriceMc,
+                double originalShares,
+                double reservedCollateralUsd,
+                double reservedShares,
+                double modelProbSide,
+                double marketAskAtSubmit,
+                long candleStartSec,
+                long submitTimestampMs) {
+            this.command = command;
+            this.side = side;
+            this.isBuy = isBuy;
+            this.limitPriceMc = limitPriceMc;
+            this.originalShares = originalShares;
+            this.remainingShares = originalShares;
+            this.reservedCollateralUsd = reservedCollateralUsd;
+            this.reservedShares = reservedShares;
+            this.modelProbSide = modelProbSide;
+            this.marketAskAtSubmit = marketAskAtSubmit;
+            this.candleStartSec = candleStartSec;
+            this.submitTimestampMs = submitTimestampMs;
+        }
+
+        OpenOrder toOpenOrder() {
+            return new OpenOrder(
+                    command.clientOrderId(),
+                    clobOrderId,
+                    side,
+                    isBuy,
+                    command.orderType(),
+                    limitPriceMc * 1e-3,
+                    originalShares,
+                    filledShares,
+                    remainingShares,
+                    status,
+                    submitTimestampMs
+            );
+        }
+    }
 
     private final PolymarketOrderBook orderBook;
     private final SpotTwapIndicator spotTwapIndicator;
@@ -125,6 +173,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     private String polyBoltSymbol;
     private long maxQuoteAgeMs = DEFAULT_MAX_QUOTE_AGE_MS;
     private double takerFeeRate = PolymarketOrderBook.DEFAULT_TAKER_FEE_RATE;
+    private double makerFeeRate = 0.0;
     private boolean enforceClobMinimums = true;
     private boolean tradingEnabled = true;
     private boolean warmupMode = false;
@@ -144,9 +193,11 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     private double cashBalanceUsd;
     private double realizedEquityUsd;
     private double reservedBuyUsd = 0.0;
+    private double reservedSellSharesUp = 0.0;
+    private double reservedSellSharesDown = 0.0;
 
     private final List<Position> openPositions = new ArrayList<>(8);
-    private final Map<String, PendingOrder> pendingOrders = new LinkedHashMap<>(4);
+    private final Map<String, TrackedOrder> activeOrders = new LinkedHashMap<>(8);
     private final List<TradeRecord> completedTradesHistory = new ArrayList<>();
 
     // Diagnostics counters updated lazily or on rare order/stale events
@@ -297,6 +348,19 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         this.takerFeeRate = takerFeeRate;
     }
 
+    /** Configures the maker fee rate (default {@code 0.0}; negative values model maker rebates). */
+    public void setMakerFeeRate(double makerFeeRate) {
+        if (!Double.isFinite(makerFeeRate)) {
+            throw new IllegalArgumentException("makerFeeRate must be finite");
+        }
+        this.makerFeeRate = makerFeeRate;
+    }
+
+    /** Returns the configured maker fee rate. */
+    public double getMakerFeeRate() {
+        return makerFeeRate;
+    }
+
     /** Configures whether Polymarket CLOB minimum order constraints ({@code 5} shares and {@code $1.00}) are enforced. */
     public void setEnforceClobMinimums(boolean enforceClobMinimums) {
         this.enforceClobMinimums = enforceClobMinimums;
@@ -359,8 +423,10 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         this.cashBalanceUsd = balanceUsd;
         this.realizedEquityUsd = balanceUsd;
         this.reservedBuyUsd = 0.0;
+        this.reservedSellSharesUp = 0.0;
+        this.reservedSellSharesDown = 0.0;
         this.openPositions.clear();
-        this.pendingOrders.clear();
+        this.activeOrders.clear();
         this.completedTradesHistory.clear();
         this.latestDispatchedQuote = null;
         if (resetIndicators) {
@@ -449,8 +515,10 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         setActiveMarketTokens(upTokenId, downTokenId, true);
 
         this.openPositions.clear();
-        this.pendingOrders.clear();
+        this.activeOrders.clear();
         this.reservedBuyUsd = 0.0;
+        this.reservedSellSharesUp = 0.0;
+        this.reservedSellSharesDown = 0.0;
         double openCost = 0.0;
         if (restoredOpen != null) {
             for (Position pos : restoredOpen) {
@@ -537,6 +605,39 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     @Override
     public double getAccountBalanceUsd() {
         return Math.max(0.0, cashBalanceUsd - reservedBuyUsd);
+    }
+
+    @Override
+    public double getReservedBuyCollateralUsd() {
+        return reservedBuyUsd;
+    }
+
+    @Override
+    public List<OpenOrder> getOpenOrders() {
+        if (activeOrders.isEmpty()) {
+            return List.of();
+        }
+        List<OpenOrder> snapshot = new ArrayList<>(activeOrders.size());
+        for (TrackedOrder order : activeOrders.values()) {
+            snapshot.add(order.toOpenOrder());
+        }
+        return Collections.unmodifiableList(snapshot);
+    }
+
+    @Override
+    public double getOpenShares(TradeDirection side) {
+        if (side == null || side == TradeDirection.NO_TRADE) {
+            return 0.0;
+        }
+        return getOpenSharesForSide(side);
+    }
+
+    @Override
+    public double getAvailableSharesToSell(TradeDirection side) {
+        if (side == null || side == TradeDirection.NO_TRADE) {
+            return 0.0;
+        }
+        return Math.max(0.0, getOpenSharesForSide(side) - getReservedSellShares(side));
     }
 
     /** Returns cumulative realized account equity ({@code initialBalance + sum(realizedNetPnl)}). */
@@ -956,6 +1057,21 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             return;
         }
         long submitTs = currentClockMs > 0L ? currentClockMs : System.currentTimeMillis();
+        if (activeOrders.containsKey(command.clientOrderId())) {
+            ordersRejected++;
+            activeStrategy.onExecutionReport(new ExecutionReport(
+                    command.clientOrderId(),
+                    "",
+                    "REJECTED",
+                    BigDecimal.ZERO,
+                    BigDecimal.ZERO,
+                    submitTs,
+                    "Duplicate clientOrderId",
+                    false
+            ));
+            return;
+        }
+
         boolean isBuy = "BUY".equalsIgnoreCase(command.side());
         boolean isUp = orderBook.isUpToken(command.token());
         TradeDirection side = isUp ? TradeDirection.UP : TradeDirection.DOWN;
@@ -974,14 +1090,18 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                         BigDecimal.ZERO,
                         BigDecimal.ZERO,
                         submitTs,
-                        "Order below Polymarket minimum (5 shares and $1.00 notional)"
+                        "Order below Polymarket minimum (5 shares and $1.00 notional)",
+                        false
                 );
                 activeStrategy.onExecutionReport(reject);
                 return;
             }
 
             double limitPrice = limitPriceMc * 1e-3;
-            double worstFee = wholeShares * takerFeeRate * limitPrice * Math.max(0.0, 1.0 - limitPrice);
+            double worstFeeRate = command.orderType() == OrderType.GTC_POST_ONLY
+                    ? Math.max(0.0, makerFeeRate)
+                    : Math.max(takerFeeRate, Math.max(0.0, makerFeeRate));
+            double worstFee = wholeShares * worstFeeRate * limitPrice * Math.max(0.0, 1.0 - limitPrice);
             double requiredCollateralUsd = wholeShares * limitPrice + worstFee;
             double availableUsd = cashBalanceUsd - reservedBuyUsd;
             if (availableUsd + 1e-6 < requiredCollateralUsd) {
@@ -997,7 +1117,8 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                         BigDecimal.ZERO,
                         BigDecimal.ZERO,
                         submitTs,
-                        "Insufficient balance"
+                        "Insufficient balance",
+                        false
                 );
                 activeStrategy.onExecutionReport(reject);
                 return;
@@ -1017,45 +1138,59 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                     : ((submitTs / 1_000L) / activeStrategy.getTimeframe().getDurationSeconds())
                     * activeStrategy.getTimeframe().getDurationSeconds();
 
-            PendingOrder pending = new PendingOrder(
+            TrackedOrder tracked = new TrackedOrder(
                     command,
                     side,
                     true,
                     limitPriceMc,
                     wholeShares,
                     requiredCollateralUsd,
+                    0.0,
                     modelProbSide,
                     marketAsk,
                     candleSec,
                     submitTs
             );
             reservedBuyUsd += requiredCollateralUsd;
-            pendingOrders.put(command.clientOrderId(), pending);
+            activeOrders.put(command.clientOrderId(), tracked);
             ordersSubmitted++;
 
             if (executionGateway != null) {
                 executionGateway.executeOrder(command, side, true, limitPriceMc, wholeShares, submitTs);
             }
         } else {
-            double openSideShares = getOpenSharesForSide(side);
-            if (openSideShares <= EPS) {
+            double availableSellShares = getAvailableSharesToSell(side);
+            if (availableSellShares <= EPS) {
+                ordersRejected++;
+                activeStrategy.onExecutionReport(new ExecutionReport(
+                        command.clientOrderId(),
+                        "",
+                        "REJECTED",
+                        BigDecimal.ZERO,
+                        BigDecimal.ZERO,
+                        submitTs,
+                        "Insufficient available shares",
+                        false
+                ));
                 return;
             }
-            double sellShares = Math.min(openSideShares, command.size().doubleValue());
+            double sellShares = Math.min(availableSellShares, command.size().doubleValue());
             long candleSec = activeCandleStartSec;
-            PendingOrder pending = new PendingOrder(
+            TrackedOrder tracked = new TrackedOrder(
                     command,
                     side,
                     false,
                     limitPriceMc,
                     sellShares,
                     0.0,
+                    sellShares,
                     0.50,
                     limitPriceMc * 1e-3,
                     candleSec,
                     submitTs
             );
-            pendingOrders.put(command.clientOrderId(), pending);
+            addReservedSellShares(side, sellShares);
+            activeOrders.put(command.clientOrderId(), tracked);
             ordersSubmitted++;
 
             if (executionGateway != null) {
@@ -1069,15 +1204,34 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         if (clientOrderId == null || clientOrderId.isBlank()) {
             return;
         }
+        TrackedOrder tracked = activeOrders.get(clientOrderId);
+        if (tracked == null || tracked.status == OpenOrder.OrderStatus.PENDING_CANCEL) {
+            return;
+        }
+        tracked.status = OpenOrder.OrderStatus.PENDING_CANCEL;
         long ts = currentClockMs > 0L ? currentClockMs : System.currentTimeMillis();
         if (executionGateway != null) {
-            executionGateway.cancelOrder(clientOrderId, ts);
+            executionGateway.cancelOrder(clientOrderId, tracked.clobOrderId, ts);
+        }
+    }
+
+    @Override
+    public void cancelAllOrders() {
+        if (activeOrders.isEmpty()) {
+            return;
+        }
+        for (TrackedOrder tracked : activeOrders.values()) {
+            tracked.status = OpenOrder.OrderStatus.PENDING_CANCEL;
+        }
+        long ts = currentClockMs > 0L ? currentClockMs : System.currentTimeMillis();
+        if (executionGateway != null) {
+            executionGateway.cancelAllOrders(ts);
         }
     }
 
     /**
      * Processes an execution report arriving from {@link OrderExecutionGateway} (either simulated or live CLOB),
-     * updating collateral reservations, positions, realized equity, and notifying the active strategy.
+     * updating collateral/share reservations, positions, realized equity, and notifying the active strategy.
      *
      * @param report            execution report
      * @param reportTimestampMs arrival timestamp of the report in epoch milliseconds UTC
@@ -1095,63 +1249,108 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             }
         }
 
-        PendingOrder pending = pendingOrders.remove(report.clientOrderId());
-        if (pending != null && pending.reservedCollateralUsd > 0.0) {
-            reservedBuyUsd = Math.max(0.0, reservedBuyUsd - pending.reservedCollateralUsd);
+        String status = report.status();
+        TrackedOrder tracked = activeOrders.get(report.clientOrderId());
+        if (tracked != null && report.exchangeOrderId() != null && !report.exchangeOrderId().isBlank()) {
+            tracked.clobOrderId = report.exchangeOrderId();
         }
 
-        String status = report.status();
+        if ("NEW".equalsIgnoreCase(status)) {
+            if (tracked != null && tracked.status == OpenOrder.OrderStatus.PENDING_NEW) {
+                tracked.status = OpenOrder.OrderStatus.OPEN;
+            }
+            activeStrategy.onExecutionReport(report);
+            return;
+        }
+
         boolean isFill = "FILLED".equalsIgnoreCase(status) || "PARTIALLY_FILLED".equalsIgnoreCase(status);
         double executedShares = report.executedSize() != null ? report.executedSize().doubleValue() : 0.0;
         double executedPrice = report.executedPrice() != null ? report.executedPrice().doubleValue() : 0.0;
 
-        if (isFill && executedShares > EPS && executedPrice > 0.0 && pending != null) {
-            ordersFilled++;
-            if (pending.isBuy) {
-                double sizeUsd = executedShares * executedPrice;
-                double entryFee = (executedPrice > 0.0 && executedPrice < 1.0)
-                        ? (executedShares * takerFeeRate * executedPrice * (1.0 - executedPrice))
-                        : 0.0;
-                cashBalanceUsd = Math.max(0.0, cashBalanceUsd - (sizeUsd + entryFee));
-                double edge = Math.max(0.0, pending.modelProbSide - executedPrice);
-                String clobTokenId = pending.side == TradeDirection.UP
-                        ? orderBook.getUpTokenId()
-                        : orderBook.getDownTokenId();
+        if (isFill && executedShares > EPS && executedPrice > 0.0 && tracked != null) {
+            double prevRemaining = tracked.remainingShares;
+            double fillShares = Math.min(executedShares, prevRemaining);
+            if (fillShares > EPS) {
+                ordersFilled++;
+                tracked.filledShares += fillShares;
+                tracked.remainingShares = Math.max(0.0, prevRemaining - fillShares);
+                boolean terminal = "FILLED".equalsIgnoreCase(status) || tracked.remainingShares <= EPS;
+                double appliedFeeRate = report.makerFill() ? makerFeeRate : takerFeeRate;
 
-                Position pos = new Position(
-                        pending.command.clientOrderId(),
-                        report.exchangeOrderId() != null ? report.exchangeOrderId() : "",
-                        pending.side,
-                        executedPrice,
-                        executedShares,
-                        sizeUsd,
-                        entryFee,
-                        reportTimestampMs > 0L ? reportTimestampMs : currentClockMs,
-                        pending.candleStartSec,
-                        pending.command.token(),
-                        clobTokenId,
-                        pending.modelProbSide,
-                        pending.marketAskAtSubmit > 0.0 ? pending.marketAskAtSubmit : executedPrice,
-                        edge,
-                        executedPrice,
-                        false
-                );
-                openPositions.add(pos);
-                if (tradeLifecycleListener != null && !warmupMode) {
-                    tradeLifecycleListener.onPositionOpened(pos, rttMs);
+                if (tracked.isBuy) {
+                    double releaseUsd = terminal
+                            ? tracked.reservedCollateralUsd
+                            : (prevRemaining > EPS ? tracked.reservedCollateralUsd * (fillShares / prevRemaining) : tracked.reservedCollateralUsd);
+                    releaseUsd = Math.min(tracked.reservedCollateralUsd, Math.max(0.0, releaseUsd));
+                    reservedBuyUsd = Math.max(0.0, reservedBuyUsd - releaseUsd);
+                    tracked.reservedCollateralUsd = Math.max(0.0, tracked.reservedCollateralUsd - releaseUsd);
+
+                    double sizeUsd = fillShares * executedPrice;
+                    double entryFee = (executedPrice > 0.0 && executedPrice < 1.0)
+                            ? (fillShares * appliedFeeRate * executedPrice * (1.0 - executedPrice))
+                            : 0.0;
+                    cashBalanceUsd = Math.max(0.0, cashBalanceUsd - (sizeUsd + entryFee));
+                    double edge = Math.max(0.0, tracked.modelProbSide - executedPrice);
+                    String clobTokenId = tracked.side == TradeDirection.UP
+                            ? orderBook.getUpTokenId()
+                            : orderBook.getDownTokenId();
+
+                    Position pos = new Position(
+                            tracked.command.clientOrderId(),
+                            !tracked.clobOrderId.isEmpty() ? tracked.clobOrderId : "",
+                            tracked.side,
+                            executedPrice,
+                            fillShares,
+                            sizeUsd,
+                            entryFee,
+                            reportTimestampMs > 0L ? reportTimestampMs : currentClockMs,
+                            tracked.candleStartSec,
+                            tracked.command.token(),
+                            clobTokenId,
+                            tracked.modelProbSide,
+                            tracked.marketAskAtSubmit > 0.0 ? tracked.marketAskAtSubmit : executedPrice,
+                            edge,
+                            executedPrice,
+                            false
+                    );
+                    openPositions.add(pos);
+                    if (tradeLifecycleListener != null && !warmupMode) {
+                        tradeLifecycleListener.onPositionOpened(pos, rttMs);
+                    }
+                } else {
+                    double releaseShares = terminal
+                            ? tracked.reservedShares
+                            : Math.min(tracked.reservedShares, fillShares);
+                    releaseReservedSellShares(tracked.side, releaseShares);
+                    tracked.reservedShares = Math.max(0.0, tracked.reservedShares - releaseShares);
+                    closeOpenPositionsFifo(tracked.side, fillShares, executedPrice, appliedFeeRate);
                 }
-            } else {
-                closeOpenPositionsFifo(pending.side, executedShares, executedPrice);
+
+                if (terminal) {
+                    activeOrders.remove(report.clientOrderId());
+                } else if (tracked.status != OpenOrder.OrderStatus.PENDING_CANCEL) {
+                    tracked.status = OpenOrder.OrderStatus.PARTIALLY_FILLED;
+                }
+            } else if ("FILLED".equalsIgnoreCase(status)) {
+                releaseTrackedOrderReservations(tracked);
+                activeOrders.remove(report.clientOrderId());
             }
-        } else if ("REJECTED".equalsIgnoreCase(status)
+        } else if ("CANCELLED".equalsIgnoreCase(status)
+                || "REJECTED".equalsIgnoreCase(status)
                 || "EXPIRED".equalsIgnoreCase(status)) {
-            ordersRejected++;
+            if (tracked != null) {
+                releaseTrackedOrderReservations(tracked);
+                activeOrders.remove(report.clientOrderId());
+            }
+            if ("REJECTED".equalsIgnoreCase(status) || "EXPIRED".equalsIgnoreCase(status)) {
+                ordersRejected++;
+            }
         }
 
         activeStrategy.onExecutionReport(report);
 
-        // When simulated execution consumed L2 book depth, refresh strategy's view of the book if valid
-        if (isFill && orderBook.hasValidTwoSidedQuote()) {
+        // When simulated taker execution consumed L2 book depth, refresh strategy's view of the book if valid
+        if (isFill && !report.makerFill() && orderBook.hasValidTwoSidedQuote()) {
             onOrderBookUpdated(reportTimestampMs > 0L ? reportTimestampMs : currentClockMs);
         }
     }
@@ -1175,11 +1374,8 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                 : actualOutcome;
 
         double modelProbUpBeforeReset = estimateCurrentModelProbUp();
-        // Cancel/clear any stranded pending reservations at expiry
-        if (!pendingOrders.isEmpty()) {
-            pendingOrders.clear();
-            reservedBuyUsd = 0.0;
-        }
+        // Cancel/clear any stranded active orders & reservations at expiry
+        clearAndCancelActiveOrdersAtBoundary(settlementTimeMs);
 
         activeStrategy.onCandleResolution(resolvedOutcome);
 
@@ -1363,9 +1559,14 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         return maxOrderRttMs;
     }
 
-    /** Returns {@code true} if there is currently any pending in-flight order. */
+    /** Returns {@code true} if there is currently any active in-flight or resting order. */
     public boolean hasPendingOrders() {
-        return !pendingOrders.isEmpty();
+        return !activeOrders.isEmpty();
+    }
+
+    /** Returns {@code true} if there is currently any active in-flight or resting order. */
+    public boolean hasOpenOrders() {
+        return !activeOrders.isEmpty();
     }
 
     private void advanceClock(long timestampMs) {
@@ -1374,11 +1575,20 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         }
     }
 
-    private void abandonOpenPositionsWithoutSettlement() {
-        if (!pendingOrders.isEmpty()) {
-            pendingOrders.clear();
-            reservedBuyUsd = 0.0;
+    private void clearAndCancelActiveOrdersAtBoundary(long boundaryTimestampMs) {
+        if (!activeOrders.isEmpty()) {
+            if (executionGateway != null) {
+                executionGateway.cancelAllOrders(boundaryTimestampMs);
+            }
+            activeOrders.clear();
         }
+        reservedBuyUsd = 0.0;
+        reservedSellSharesUp = 0.0;
+        reservedSellSharesDown = 0.0;
+    }
+
+    private void abandonOpenPositionsWithoutSettlement() {
+        clearAndCancelActiveOrdersAtBoundary(currentClockMs);
         if (!openPositions.isEmpty()) {
             // Refund reserved cost basis to cashBalanceUsd since trade was neither settled nor recorded
             for (Position pos : openPositions) {
@@ -1387,6 +1597,37 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             openPositions.clear();
         }
         activeStrategy.onCandleResolution(TradeDirection.NO_TRADE);
+    }
+
+    private double getReservedSellShares(TradeDirection side) {
+        return side == TradeDirection.UP ? reservedSellSharesUp : reservedSellSharesDown;
+    }
+
+    private void addReservedSellShares(TradeDirection side, double shares) {
+        if (side == TradeDirection.UP) {
+            reservedSellSharesUp += shares;
+        } else if (side == TradeDirection.DOWN) {
+            reservedSellSharesDown += shares;
+        }
+    }
+
+    private void releaseReservedSellShares(TradeDirection side, double shares) {
+        if (side == TradeDirection.UP) {
+            reservedSellSharesUp = Math.max(0.0, reservedSellSharesUp - shares);
+        } else if (side == TradeDirection.DOWN) {
+            reservedSellSharesDown = Math.max(0.0, reservedSellSharesDown - shares);
+        }
+    }
+
+    private void releaseTrackedOrderReservations(TrackedOrder tracked) {
+        if (tracked.reservedCollateralUsd > 0.0) {
+            reservedBuyUsd = Math.max(0.0, reservedBuyUsd - tracked.reservedCollateralUsd);
+            tracked.reservedCollateralUsd = 0.0;
+        }
+        if (tracked.reservedShares > 0.0) {
+            releaseReservedSellShares(tracked.side, tracked.reservedShares);
+            tracked.reservedShares = 0.0;
+        }
     }
 
     private double resolveCurrentMarketAsk(TradeDirection side, double fallbackLimitPrice) {
@@ -1424,10 +1665,14 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         }
     }
 
-    private void closeOpenPositionsFifo(TradeDirection side, double totalSoldShares, double exitPrice) {
+    private void closeOpenPositionsFifo(
+            TradeDirection side,
+            double totalSoldShares,
+            double exitPrice,
+            double appliedFeeRate) {
         double sharesToClose = totalSoldShares;
         double totalExitFee = (exitPrice > 0.0 && exitPrice < 1.0)
-                ? (totalSoldShares * takerFeeRate * exitPrice * (1.0 - exitPrice))
+                ? (totalSoldShares * appliedFeeRate * exitPrice * (1.0 - exitPrice))
                 : 0.0;
         String exitReason = String.format(Locale.ROOT, "Early Exit (%.2f)", exitPrice);
 

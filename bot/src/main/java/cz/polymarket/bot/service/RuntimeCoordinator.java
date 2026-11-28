@@ -163,6 +163,8 @@ public class RuntimeCoordinator {
                 tradingEngine.getActiveStrategyName(),
                 tradingEngine.getOrderType(),
                 tradingEngine.getOrderLatencyMs(),
+                tradingEngine.getMakerOrderLatencyMs(),
+                tradingEngine.getMakerFeeRate(),
                 market != null ? market.slug() : "",
                 market != null ? market.yesTokenId() : "",
                 market != null ? market.noTokenId() : "",
@@ -174,6 +176,7 @@ public class RuntimeCoordinator {
                 tradingEngine.getCurrentBalance(),
                 tradingEngine.getActivePosition(),
                 tradingEngine.getOpenPositions(),
+                tradingEngine.getOpenOrders(),
                 paperRepository.getMetrics(),
                 collector,
                 tradingEngine.getTelemetry()

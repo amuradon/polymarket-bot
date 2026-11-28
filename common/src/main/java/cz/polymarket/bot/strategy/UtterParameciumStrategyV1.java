@@ -847,7 +847,8 @@ public class UtterParameciumStrategyV1 implements TradingStrategy, SpotTwapListe
                 Timeframe.FIFTEEN_MINUTES,
                 "BUY",
                 price,
-                size
+                size,
+                OrderType.FAK
         );
         context.getExecutionRouter().submitOrder(command);
     }

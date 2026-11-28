@@ -19,7 +19,8 @@ class OrderCommandTest {
                 Timeframe.FIFTEEN_MINUTES,
                 "BUY",
                 new BigDecimal("0.55"),
-                new BigDecimal("100.0")
+                new BigDecimal("100.0"),
+                OrderType.GTC_POST_ONLY
         );
 
         assertThat(cmd.clientOrderId()).isEqualTo("order-1");
@@ -29,6 +30,7 @@ class OrderCommandTest {
         assertThat(cmd.side()).isEqualTo("BUY");
         assertThat(cmd.price()).isEqualByComparingTo("0.55");
         assertThat(cmd.size()).isEqualByComparingTo("100.0");
+        assertThat(cmd.orderType()).isEqualTo(OrderType.GTC_POST_ONLY);
     }
 
     @Test
@@ -40,7 +42,8 @@ class OrderCommandTest {
                 Timeframe.FIFTEEN_MINUTES,
                 "BUY",
                 new BigDecimal("0.55"),
-                new BigDecimal("100.0")
+                new BigDecimal("100.0"),
+                OrderType.FAK
         )).isInstanceOf(IllegalArgumentException.class);
 
         assertThatThrownBy(() -> new OrderCommand(
@@ -50,7 +53,19 @@ class OrderCommandTest {
                 Timeframe.FIFTEEN_MINUTES,
                 "BUY",
                 BigDecimal.ZERO,
-                new BigDecimal("100.0")
+                new BigDecimal("100.0"),
+                OrderType.FAK
+        )).isInstanceOf(IllegalArgumentException.class);
+
+        assertThatThrownBy(() -> new OrderCommand(
+                "order-1",
+                "market-btc-15m",
+                "BTC",
+                Timeframe.FIFTEEN_MINUTES,
+                "BUY",
+                new BigDecimal("0.55"),
+                new BigDecimal("100.0"),
+                null
         )).isInstanceOf(IllegalArgumentException.class);
     }
 }

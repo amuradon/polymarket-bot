@@ -527,6 +527,8 @@ function renderRunsList() {
                 fullRange: true,
                 initialCapital: cfg.initialCapital,
                 orderGatewayDelayMs: cfg.orderGatewayDelayMs,
+                makerOrderLatencyMs: cfg.makerOrderLatencyMs,
+                makerFeeRate: cfg.makerFeeRate,
                 binanceDelayMs: cfg.binanceDelayMs,
                 krakenDelayMs: cfg.krakenDelayMs,
                 coinbaseDelayMs: cfg.coinbaseDelayMs,

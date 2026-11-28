@@ -397,6 +397,9 @@ public class PolymarketStreamParser {
         long serverTimestampMs = 0L;
         int bestBidTick = -1;
         int bestAskTick = -1;
+        double tradePrice = 0.0;
+        double tradeSize = 0.0;
+        boolean tradeIsBuy = false;
         boolean hasBookArrays = false;
         boolean hasPriceChanges = false;
 
@@ -410,6 +413,12 @@ public class PolymarketStreamParser {
                 case "event_type" -> eventType = parser.getValueAsString("");
                 case "asset_id" -> assetId = parser.getValueAsString("");
                 case "timestamp" -> serverTimestampMs = parseCurrentLongOrText(parser, 0L);
+                case "price" -> tradePrice = parseCurrentNumberOrText(parser);
+                case "size" -> tradeSize = parseCurrentNumberOrText(parser);
+                case "side" -> {
+                    String s = parser.getValueAsString("");
+                    tradeIsBuy = "BUY".equalsIgnoreCase(s) || "BID".equalsIgnoreCase(s);
+                }
                 case "bids" -> {
                     if (valueToken == JsonToken.START_ARRAY) {
                         hasBookArrays = true;
@@ -540,6 +549,17 @@ public class PolymarketStreamParser {
             }
             sink.onBboHint(isUp, bestBidTick, bestAskTick, recvTimestampMs);
             return true;
+        }
+
+        if ("last_trade_price".equals(eventType) && tradePrice > 0.0 && tradeSize > 0.0) {
+            int side = sink.resolveTokenSide(assetId);
+            if (side >= 0) {
+                int tick = priceToValidTick(tradePrice);
+                if (tick > 0) {
+                    sink.onLastTrade(side == 1, tradeIsBuy, tick, tradeSize, recvTimestampMs);
+                }
+            }
+            return false;
         }
 
         return false;
@@ -716,8 +736,7 @@ public class PolymarketStreamParser {
     private static boolean containsRelevantClobEvent(byte[] rawBytes) {
         int len = rawBytes.length;
         int tailStart = Math.max(0, len - 64);
-        if (indexOfBytes(rawBytes, BYTES_LAST_TRADE_PRICE, tailStart) >= 0
-                || indexOfBytes(rawBytes, BYTES_TICK_SIZE_CHANGE, tailStart) >= 0) {
+        if (indexOfBytes(rawBytes, BYTES_TICK_SIZE_CHANGE, tailStart) >= 0) {
             return false;
         }
         return indexOfBytes(rawBytes, BYTES_PRICE_CHANGES, 0) >= 0
@@ -725,7 +744,8 @@ public class PolymarketStreamParser {
                 || indexOfBytes(rawBytes, BYTES_ASKS, 0) >= 0
                 || indexOfBytes(rawBytes, BYTES_BEST_BID_ASK, 0) >= 0
                 || indexOfBytes(rawBytes, BYTES_PRICE_CHANGE, 0) >= 0
-                || indexOfBytes(rawBytes, BYTES_BOOK, 0) >= 0;
+                || indexOfBytes(rawBytes, BYTES_BOOK, 0) >= 0
+                || indexOfBytes(rawBytes, BYTES_LAST_TRADE_PRICE, 0) >= 0;
     }
 
     private static int indexOfBytes(byte[] haystack, byte[] needle, int fromIndex) {
@@ -891,7 +911,8 @@ public class PolymarketStreamParser {
 
     /**
      * Parses a raw JSON frame from the authenticated Polymarket CLOB User WebSocket channel ({@code /ws/user})
-     * into zero, one, or more {@link PolymarketUserTradeEvent} records using streaming {@link JsonParser}.
+     * into zero, one, or more {@link PolymarketUserTradeEvent} records (including {@code maker_orders} fills)
+     * using streaming {@link JsonParser}.
      *
      * @param rawJson raw User channel WebSocket text frame (single object or array of objects)
      * @return list of parsed trade events (empty for {@code PONG}, {@code order} events, or malformed frames)
@@ -909,15 +930,60 @@ public class PolymarketStreamParser {
             if (firstToken == null) {
                 return Collections.emptyList();
             }
+            List<PolymarketUserTradeEvent> events = null;
             if (firstToken == JsonToken.START_OBJECT) {
-                PolymarketUserTradeEvent single = streamSingleUserEvent(parser);
+                events = new ArrayList<>(2);
+                streamSingleUserTradeEvents(parser, events);
+                return events.isEmpty() ? Collections.emptyList() : events;
+            }
+            if (firstToken == JsonToken.START_ARRAY) {
+                events = new ArrayList<>(2);
+                while (parser.nextToken() != JsonToken.END_ARRAY) {
+                    if (parser.currentToken() == JsonToken.START_OBJECT) {
+                        streamSingleUserTradeEvents(parser, events);
+                    } else {
+                        parser.skipChildren();
+                    }
+                }
+                return events.isEmpty() ? Collections.emptyList() : events;
+            }
+            return Collections.emptyList();
+        } catch (Exception e) {
+            Log.warnf("Failed to parse CLOB User WS frame: %s", e.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    /**
+     * Parses a raw JSON frame from the authenticated Polymarket CLOB User WebSocket channel ({@code /ws/user})
+     * into zero, one, or more {@link PolymarketUserOrderEvent} lifecycle notifications ({@code PLACEMENT},
+     * {@code UPDATE}, {@code CANCELLATION}).
+     *
+     * @param rawJson raw User channel WebSocket text frame (single object or array of objects)
+     * @return list of parsed order events
+     */
+    public List<PolymarketUserOrderEvent> parseUserOrderEvents(String rawJson) {
+        if (rawJson == null || rawJson.isBlank()) {
+            return Collections.emptyList();
+        }
+        if (!rawJson.contains("\"order\"") && !rawJson.contains("\"ORDER\"")) {
+            return Collections.emptyList();
+        }
+
+        try (JsonParser parser = objectMapper.createParser(rawJson)) {
+            JsonToken firstToken = parser.nextToken();
+            if (firstToken == null) {
+                return Collections.emptyList();
+            }
+            if (firstToken == JsonToken.START_OBJECT) {
+                PolymarketUserOrderEvent single = streamSingleUserOrderEvent(parser);
                 return single != null ? List.of(single) : Collections.emptyList();
             }
             if (firstToken == JsonToken.START_ARRAY) {
-                List<PolymarketUserTradeEvent> events = null;
+                List<PolymarketUserOrderEvent> events = null;
                 while (parser.nextToken() != JsonToken.END_ARRAY) {
                     if (parser.currentToken() == JsonToken.START_OBJECT) {
-                        PolymarketUserTradeEvent item = streamSingleUserEvent(parser);
+                        PolymarketUserOrderEvent item = streamSingleUserOrderEvent(parser);
                         if (item != null) {
                             if (events == null) {
                                 events = new ArrayList<>(2);
@@ -932,21 +998,25 @@ public class PolymarketStreamParser {
             }
             return Collections.emptyList();
         } catch (Exception e) {
-            Log.warnf("Failed to parse CLOB User WS frame: %s", e.getMessage());
+            Log.warnf("Failed to parse CLOB User order WS frame: %s", e.getMessage());
             return Collections.emptyList();
         }
     }
 
-    private static PolymarketUserTradeEvent streamSingleUserEvent(JsonParser parser) throws IOException {
+    private static void streamSingleUserTradeEvents(
+            JsonParser parser,
+            List<PolymarketUserTradeEvent> out) throws IOException {
         String eventType = "";
         String tradeId = "";
         String status = "";
         String side = "";
+        String traderSide = "";
         double size = 0.0;
         double price = 0.0;
         int feeRateBps = -1;
         String assetId = "";
         String orderId = "";
+        List<PolymarketUserTradeEvent> makerEvents = null;
 
         while (parser.nextToken() != JsonToken.END_OBJECT) {
             String field = parser.currentName();
@@ -959,6 +1029,7 @@ public class PolymarketStreamParser {
                 case "id" -> tradeId = parser.getValueAsString("");
                 case "status" -> status = parser.getValueAsString("");
                 case "side" -> side = parser.getValueAsString("");
+                case "trader_side" -> traderSide = parser.getValueAsString("");
                 case "size", "matched_amount" -> size = parseCurrentNumberOrText(parser);
                 case "price" -> price = parseCurrentNumberOrText(parser);
                 case "fee_rate_bps" -> feeRateBps = (int) Math.round(parseCurrentNumberOrText(parser));
@@ -975,14 +1046,39 @@ public class PolymarketStreamParser {
                         orderId = val;
                     }
                 }
+                case "maker_orders" -> {
+                    if (token == JsonToken.START_ARRAY) {
+                        makerEvents = readMakerOrdersArray(parser);
+                    } else {
+                        parser.skipChildren();
+                    }
+                }
                 default -> parser.skipChildren();
             }
         }
 
         if (!"trade".equalsIgnoreCase(eventType)) {
-            return null;
+            return;
         }
-        return new PolymarketUserTradeEvent(
+        boolean isMakerTrader = "MAKER".equalsIgnoreCase(traderSide);
+        if (isMakerTrader && makerEvents != null && !makerEvents.isEmpty()) {
+            for (PolymarketUserTradeEvent rawMaker : makerEvents) {
+                out.add(new PolymarketUserTradeEvent(
+                        tradeId,
+                        status,
+                        !rawMaker.side().isBlank() ? rawMaker.side() : side,
+                        rawMaker.size() > 0.0 ? rawMaker.size() : size,
+                        rawMaker.price() > 0.0 ? rawMaker.price() : price,
+                        rawMaker.feeRateBps() >= 0 ? rawMaker.feeRateBps() : feeRateBps,
+                        !rawMaker.assetId().isBlank() ? rawMaker.assetId() : assetId,
+                        rawMaker.orderId(),
+                        true
+                ));
+            }
+            return;
+        }
+
+        out.add(new PolymarketUserTradeEvent(
                 tradeId,
                 status,
                 side,
@@ -990,7 +1086,105 @@ public class PolymarketStreamParser {
                 price,
                 feeRateBps,
                 assetId,
-                orderId
+                orderId,
+                isMakerTrader
+        ));
+    }
+
+    private static List<PolymarketUserTradeEvent> readMakerOrdersArray(JsonParser parser) throws IOException {
+        List<PolymarketUserTradeEvent> items = new ArrayList<>(2);
+        while (parser.nextToken() != JsonToken.END_ARRAY) {
+            if (parser.currentToken() == JsonToken.START_OBJECT) {
+                String makerOrderId = "";
+                String makerSide = "";
+                String makerAssetId = "";
+                double matchedAmount = 0.0;
+                double makerPrice = 0.0;
+                int makerFeeBps = -1;
+                while (parser.nextToken() != JsonToken.END_OBJECT) {
+                    String mField = parser.currentName();
+                    JsonToken mToken = parser.nextToken();
+                    if (mField == null || mToken == null) {
+                        break;
+                    }
+                    switch (mField) {
+                        case "order_id", "id" -> makerOrderId = parser.getValueAsString("");
+                        case "side" -> makerSide = parser.getValueAsString("");
+                        case "asset_id" -> makerAssetId = parser.getValueAsString("");
+                        case "matched_amount", "size" -> matchedAmount = parseCurrentNumberOrText(parser);
+                        case "price" -> makerPrice = parseCurrentNumberOrText(parser);
+                        case "fee_rate_bps" -> makerFeeBps = (int) Math.round(parseCurrentNumberOrText(parser));
+                        default -> parser.skipChildren();
+                    }
+                }
+                if (!makerOrderId.isBlank()) {
+                    items.add(new PolymarketUserTradeEvent(
+                            "",
+                            "",
+                            makerSide,
+                            matchedAmount,
+                            makerPrice,
+                            makerFeeBps,
+                            makerAssetId,
+                            makerOrderId,
+                            true
+                    ));
+                }
+            } else {
+                parser.skipChildren();
+            }
+        }
+        return items;
+    }
+
+    private static PolymarketUserOrderEvent streamSingleUserOrderEvent(JsonParser parser) throws IOException {
+        String eventType = "";
+        String orderId = "";
+        String eventSubType = "";
+        String status = "";
+        String assetId = "";
+        String side = "";
+        double price = 0.0;
+        double originalSize = 0.0;
+        double sizeMatched = 0.0;
+
+        while (parser.nextToken() != JsonToken.END_OBJECT) {
+            String field = parser.currentName();
+            JsonToken token = parser.nextToken();
+            if (field == null || token == null) {
+                break;
+            }
+            switch (field) {
+                case "event_type" -> eventType = parser.getValueAsString("");
+                case "type" -> eventSubType = parser.getValueAsString("");
+                case "id", "order_id" -> {
+                    String val = parser.getValueAsString("");
+                    if (!val.isBlank()) {
+                        orderId = val;
+                    }
+                }
+                case "status" -> status = parser.getValueAsString("");
+                case "asset_id" -> assetId = parser.getValueAsString("");
+                case "side" -> side = parser.getValueAsString("");
+                case "price" -> price = parseCurrentNumberOrText(parser);
+                case "original_size" -> originalSize = parseCurrentNumberOrText(parser);
+                case "size_matched" -> sizeMatched = parseCurrentNumberOrText(parser);
+                default -> parser.skipChildren();
+            }
+        }
+
+        if (!"order".equalsIgnoreCase(eventType) || orderId.isBlank()) {
+            return null;
+        }
+        return new PolymarketUserOrderEvent(
+                orderId,
+                eventSubType,
+                status,
+                assetId,
+                side,
+                price,
+                originalSize,
+                sizeMatched
         );
     }
 

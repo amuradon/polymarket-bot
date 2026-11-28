@@ -13,8 +13,8 @@ public interface OrderExecutionGateway {
 
     /**
      * Submits a normalized, balance-validated order command to the execution venue.
-     * Implementations must asynchronously or synchronously deliver a terminal
-     * {@link cz.polymarket.bot.strategy.ExecutionReport} back to {@link CoreTradingEngine}.
+     * Implementations must asynchronously or synchronously deliver lifecycle
+     * {@link cz.polymarket.bot.strategy.ExecutionReport}s back to {@link CoreTradingEngine}.
      *
      * @param command           original strategy order command
      * @param side              resolved binary token direction ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
@@ -35,8 +35,17 @@ public interface OrderExecutionGateway {
      * Requests cancellation of an in-flight or resting order if supported by the execution venue.
      *
      * @param clientOrderId client order identifier
+     * @param clobOrderId   exchange-assigned CLOB order identifier (may be empty if not yet acknowledged)
      * @param timestampMs   cancellation request timestamp in epoch milliseconds UTC
      */
-    default void cancelOrder(String clientOrderId, long timestampMs) {
+    default void cancelOrder(String clientOrderId, String clobOrderId, long timestampMs) {
+    }
+
+    /**
+     * Requests bulk cancellation of all active in-flight and resting orders on the execution venue.
+     *
+     * @param timestampMs cancellation request timestamp in epoch milliseconds UTC
+     */
+    default void cancelAllOrders(long timestampMs) {
     }
 }

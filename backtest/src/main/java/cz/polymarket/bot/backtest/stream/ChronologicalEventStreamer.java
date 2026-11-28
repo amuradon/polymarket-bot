@@ -802,13 +802,15 @@ public class ChronologicalEventStreamer implements AutoCloseable {
                     && laFrameId == frameId
                     && laTs == frameTs
                     && laEventCode == eventCode) {
-                if ((eventCode == BacktestEvent.PolymarketClobFrameEvent.EVENT_BOOK
+                boolean isLevelEvent = (eventCode == BacktestEvent.PolymarketClobFrameEvent.EVENT_BOOK
                         || eventCode == BacktestEvent.PolymarketClobFrameEvent.EVENT_PRICE_CHANGE
-                        || eventCode == BacktestEvent.PolymarketClobFrameEvent.EVENT_BBO_HINT)
-                        && !laIsUpNull && !laIsBidNull && !laTickNull && !laSizeNull) {
+                        || eventCode == BacktestEvent.PolymarketClobFrameEvent.EVENT_BBO_HINT);
+                boolean isTradeEvent = (eventCode == BacktestEvent.PolymarketClobFrameEvent.EVENT_LAST_TRADE);
+                if ((isLevelEvent && !laIsUpNull && !laIsBidNull && !laTickNull && !laSizeNull)
+                        || (isTradeEvent && !laIsUpNull && !laTickNull && !laSizeNull)) {
                     ensureScratchCapacity(levelCount + 1);
                     scratchUpFlags[levelCount] = laIsUp;
-                    scratchBidFlags[levelCount] = laIsBid;
+                    scratchBidFlags[levelCount] = !laIsBidNull && laIsBid;
                     scratchTicks[levelCount] = laTick;
                     scratchSizes[levelCount] = laSize;
                     levelCount++;

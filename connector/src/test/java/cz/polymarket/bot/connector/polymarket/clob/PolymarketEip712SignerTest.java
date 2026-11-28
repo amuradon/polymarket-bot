@@ -70,12 +70,14 @@ class PolymarketEip712SignerTest {
                 690, // 0.690 price in millicents
                 5L,  // 5 shares
                 "FAK",
+                false,
                 FIXED_SALT,
                 FIXED_TIMESTAMP_MS
         );
 
         assertThat(envelope.owner()).isEqualTo(TEST_API_KEY);
         assertThat(envelope.orderType()).isEqualTo("FAK");
+        assertThat(envelope.postOnly()).isFalse();
         assertThat(envelope.deferExec()).isFalse();
 
         ClobOrderPayload order = envelope.order();
@@ -98,6 +100,7 @@ class PolymarketEip712SignerTest {
         assertThat(root.path("order").path("salt").asLong()).isEqualTo(FIXED_SALT);
         assertThat(root.path("order").path("signatureType").asInt()).isEqualTo(3);
         assertThat(root.path("deferExec").asBoolean()).isFalse();
+        assertThat(root.has("postOnly")).isFalse();
     }
 
     @Test
@@ -110,6 +113,7 @@ class PolymarketEip712SignerTest {
                 650,       // 0.650 limit price in millicents
                 5_000_000L, // 5.00 shares in micro-shares
                 "FAK",
+                false,
                 FIXED_SALT,
                 FIXED_TIMESTAMP_MS
         );
@@ -133,11 +137,37 @@ class PolymarketEip712SignerTest {
                 100,
                 5L,
                 "FAK",
+                false,
                 FIXED_SALT,
                 FIXED_TIMESTAMP_MS
         );
 
         assertThat(envelope.order().takerAmount()).isEqualTo("10000000"); // 10 shares
         assertThat(envelope.order().makerAmount()).isEqualTo("1000000");  // $1.00
+    }
+
+    @Test
+    void shouldSerializeGtcPostOnlyEnvelopeWhenPostOnlyEnabled() throws Exception {
+        PolymarketEip712Signer signer = new PolymarketEip712Signer(TEST_PRIVATE_KEY_HEX);
+        ClobOrderEnvelope envelope = signer.buildSignedBuyOrder(
+                TEST_MAKER,
+                TEST_API_KEY,
+                TEST_TOKEN_ID_NO,
+                480,
+                25L,
+                "GTC",
+                true,
+                FIXED_SALT,
+                FIXED_TIMESTAMP_MS
+        );
+
+        assertThat(envelope.orderType()).isEqualTo("GTC");
+        assertThat(envelope.postOnly()).isTrue();
+        assertThat(envelope.order().signature()).hasSize(636);
+
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode root = mapper.readTree(mapper.writeValueAsString(envelope));
+        assertThat(root.path("orderType").asText()).isEqualTo("GTC");
+        assertThat(root.path("postOnly").asBoolean()).isTrue();
     }
 }

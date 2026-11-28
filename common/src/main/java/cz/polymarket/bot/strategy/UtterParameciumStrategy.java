@@ -1238,7 +1238,8 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
                 Timeframe.FIFTEEN_MINUTES,
                 "BUY",
                 price,
-                size
+                size,
+                OrderType.FAK
         );
         context.getExecutionRouter().submitOrder(command);
     }

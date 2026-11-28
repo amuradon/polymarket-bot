@@ -89,11 +89,14 @@ class DashboardResourceTest {
                 .then()
                 .statusCode(200)
                 .body("depth1cUp", equalTo(250.0f))
-                .body("depth1cDown", equalTo(250.0f));
+                .body("depth1cDown", equalTo(250.0f))
+                .body("makerOrderLatencyMs", equalTo(40))
+                .body("makerFeeRate", equalTo(0.0f));
 
         engine.submitOrder(new OrderCommand(
                 "dash-paper-1", "0xMarket15m", "BTC-UP",
-                Timeframe.FIFTEEN_MINUTES, "BUY", BigDecimal.valueOf(0.50), BigDecimal.valueOf(100.0)
+                Timeframe.FIFTEEN_MINUTES, "BUY", BigDecimal.valueOf(0.50), BigDecimal.valueOf(100.0),
+                cz.polymarket.bot.strategy.OrderType.FAK
         ));
 
         // Wait briefly for configured paper latency if > 0
@@ -112,8 +115,33 @@ class DashboardResourceTest {
         ));
         engine.submitOrder(new OrderCommand(
                 "dash-paper-exit-1", "0xMarket15m", "BTC-UP",
-                Timeframe.FIFTEEN_MINUTES, "SELL", BigDecimal.valueOf(0.70), BigDecimal.valueOf(100.0)
+                Timeframe.FIFTEEN_MINUTES, "SELL", BigDecimal.valueOf(0.70), BigDecimal.valueOf(100.0),
+                cz.polymarket.bot.strategy.OrderType.FAK
         ));
+
+        // Rest a maker order and verify Open Maker Orders section & /api/status.openOrders
+        engine.submitOrder(new OrderCommand(
+                "dash-maker-1", "0xMarket15m", "BTC-UP",
+                Timeframe.FIFTEEN_MINUTES, "BUY", BigDecimal.valueOf(0.45), BigDecimal.valueOf(15.0),
+                cz.polymarket.bot.strategy.OrderType.GTC_POST_ONLY
+        ));
+        org.awaitility.Awaitility.await()
+                .atMost(java.time.Duration.ofSeconds(2))
+                .untilAsserted(() -> given()
+                        .when().get("/api/status")
+                        .then()
+                        .statusCode(200)
+                        .body("openOrders", hasSize(1))
+                        .body("openOrders[0].clientOrderId", equalTo("dash-maker-1")));
+
+        given()
+                .when().get("/")
+                .then()
+                .statusCode(200)
+                .body(containsString("Open Maker Orders"))
+                .body(containsString("dash-maker-1"));
+
+        engine.cancelAllOrders();
 
         org.awaitility.Awaitility.await()
                 .atMost(java.time.Duration.ofSeconds(2))

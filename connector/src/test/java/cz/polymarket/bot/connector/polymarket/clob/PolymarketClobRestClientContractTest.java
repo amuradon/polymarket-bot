@@ -123,7 +123,7 @@ class PolymarketClobRestClientContractTest {
         PolymarketEip712Signer signer = new PolymarketEip712Signer(TEST_PRIVATE_KEY_HEX);
 
         ClobOrderEnvelope buyEnvelope = signer.buildSignedBuyOrder(
-                TEST_MAKER_ADDR, TEST_API_KEY, TEST_TOKEN_ID_NO, 690, 5L, "FAK", 5423363231144297L, 1792741778193L
+                TEST_MAKER_ADDR, TEST_API_KEY, TEST_TOKEN_ID_NO, 690, 5L, "FAK", false, 5423363231144297L, 1792741778193L
         );
         ClobOrderResponse buyResp = client.submitOrder(buyEnvelope);
         assertThat(lastMethod.get()).isEqualTo("POST");
@@ -135,7 +135,7 @@ class PolymarketClobRestClientContractTest {
         assertThat(buyResp.avgPriceMc("BUY")).isEqualTo(690);
 
         ClobOrderEnvelope sellEnvelope = signer.buildSignedSellOrder(
-                TEST_MAKER_ADDR, TEST_API_KEY, TEST_TOKEN_ID_NO, 650, 5_000_000L, "FAK", 5423363231144297L, 1792741778193L
+                TEST_MAKER_ADDR, TEST_API_KEY, TEST_TOKEN_ID_NO, 650, 5_000_000L, "FAK", false, 5423363231144297L, 1792741778193L
         );
         ClobOrderResponse sellResp = client.submitOrder(sellEnvelope);
         assertThat(sellResp.success()).isTrue();
@@ -166,6 +166,19 @@ class PolymarketClobRestClientContractTest {
                                 .end("""
                                         {
                                           "canceled": ["0x53c759df593d3fe70f949985f373e3a561952baafe87d14096f165fa390de9ce"],
+                                          "not_canceled": {}
+                                        }
+                                        """);
+                    } else if ("DELETE".equals(method) && "/cancel-all".equals(path)) {
+                        String ts = req.getHeader("POLY_TIMESTAMP");
+                        String sig = req.getHeader("POLY_SIGNATURE");
+                        assertThat(verifyL2Hmac("DELETE", "/cancel-all", ts, sig, new byte[0])).isTrue();
+                        assertThat(bodyBytes).isEmpty();
+                        req.response()
+                                .putHeader("Content-Type", "application/json")
+                                .end("""
+                                        {
+                                          "canceled": ["0xorder-a", "0xorder-b"],
                                           "not_canceled": {}
                                         }
                                         """);
@@ -213,6 +226,9 @@ class PolymarketClobRestClientContractTest {
         ClobCancelResponse cancelResp = client.cancelOrder(targetOrderId);
         assertThat(cancelResp.isCanceled(targetOrderId)).isTrue();
         assertThat(cancelResp.canceled()).containsExactly(targetOrderId);
+
+        ClobCancelResponse cancelAllResp = client.cancelAllOrders();
+        assertThat(cancelAllResp.canceled()).containsExactly("0xorder-a", "0xorder-b");
 
         long microShares = client.getConditionalTokenBalanceMicroShares(TEST_TOKEN_ID_NO);
         assertThat(microShares).isEqualTo(5_000_000L);
@@ -262,12 +278,23 @@ class PolymarketClobRestClientContractTest {
             PolymarketClobRestClient client = createClient(port);
             PolymarketEip712Signer signer = new PolymarketEip712Signer(TEST_PRIVATE_KEY_HEX);
             ClobOrderEnvelope buyEnvelope = signer.buildSignedBuyOrder(
-                    TEST_MAKER_ADDR, TEST_API_KEY, TEST_TOKEN_ID_NO, 690, 5L, "FAK", 5423363231144297L, 1792741778193L
+                    TEST_MAKER_ADDR, TEST_API_KEY, TEST_TOKEN_ID_NO, 690, 5L, "FAK", false, 5423363231144297L, 1792741778193L
             );
 
             ClobOrderResponse fakMissResp = client.submitOrder(buyEnvelope);
             assertThat(fakMissResp.success()).isFalse();
             assertThat(fakMissResp.errorMsg()).contains("no orders found to match with FAK order");
+            assertThat(captured)
+                    .noneMatch(r -> r.getLevel().intValue() >= java.util.logging.Level.SEVERE.intValue());
+
+            captured.clear();
+            bodyToReturn.set("{\"error\":\"invalid post-only order: order crosses book\"}");
+            ClobOrderEnvelope postOnlyEnvelope = signer.buildSignedBuyOrder(
+                    TEST_MAKER_ADDR, TEST_API_KEY, TEST_TOKEN_ID_NO, 690, 5L, "GTC", true, 5423363231144297L, 1792741778193L
+            );
+            ClobOrderResponse postOnlyErrResp = client.submitOrder(postOnlyEnvelope);
+            assertThat(postOnlyErrResp.success()).isFalse();
+            assertThat(postOnlyErrResp.errorMsg()).contains("post-only");
             assertThat(captured)
                     .noneMatch(r -> r.getLevel().intValue() >= java.util.logging.Level.SEVERE.intValue());
 

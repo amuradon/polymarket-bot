@@ -343,9 +343,9 @@
                 ● {#if status.healthy}HEALTHY{#else}DEGRADED{/if}
             </span>
             {#if isLive}
-                <span class="badge badge-armed">{status.orderType}</span>
+                <span class="badge badge-armed">{status.orderType} | Maker Fee {status.makerFeeRate}</span>
             {#else if isPaper}
-                <span class="badge badge-armed">SIM {status.orderLatencyMs}ms</span>
+                <span class="badge badge-armed">SIM {status.orderLatencyMs}ms / Maker {status.makerOrderLatencyMs}ms | Fee {status.makerFeeRate}</span>
             {#else}
                 <span class="badge badge-muted">COLLECTOR ONLY</span>
             {/if}
@@ -493,6 +493,52 @@
             {#else}
                 <div class="no-data">
                     No active position. Strategy '{status.strategyName}' is monitoring 15m Polymarket opportunities in {status.strategyMode} mode.
+                </div>
+            {/if}
+        </div>
+
+        <!-- Open Maker / Resting Orders -->
+        <div class="section-card">
+            <div class="section-header">
+                <span class="section-title">Open Maker Orders ({status.openOrders.size})</span>
+                <span class="badge {#if status.openOrders.isEmpty}badge-muted{#else}badge-strategy{/if}">
+                    {#if status.openOrders.isEmpty}NONE{#else}ACTIVE{/if}
+                </span>
+            </div>
+            {#if status.openOrders.isEmpty}
+                <div class="no-data">
+                    No resting or in-flight maker orders.
+                </div>
+            {#else}
+                <div style="overflow-x: auto; max-height: 260px; overflow-y: auto;">
+                    <table>
+                        <thead>
+                        <tr>
+                            <th>Client Order ID</th>
+                            <th>Side</th>
+                            <th>Action</th>
+                            <th>Type</th>
+                            <th>Limit Price</th>
+                            <th>Filled / Original</th>
+                            <th>Remaining</th>
+                            <th>Status</th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        {#for ord in status.openOrders}
+                            <tr>
+                                <td>{ord.clientOrderId}</td>
+                                <td><span class="badge {#if ord.side == 'UP'}badge-up{#else}badge-down{/if}">{ord.side}</span></td>
+                                <td>{#if ord.isBuy}BUY{#else}SELL{/if}</td>
+                                <td>{ord.orderType}</td>
+                                <td>${ord.limitPrice}</td>
+                                <td>{ord.filledShares} / {ord.originalShares}</td>
+                                <td>{ord.remainingShares}</td>
+                                <td><span class="badge badge-armed">{ord.status}</span></td>
+                            </tr>
+                        {/for}
+                        </tbody>
+                    </table>
                 </div>
             {/if}
         </div>

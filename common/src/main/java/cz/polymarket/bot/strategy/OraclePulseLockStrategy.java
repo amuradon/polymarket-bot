@@ -912,7 +912,8 @@ public class OraclePulseLockStrategy implements TradingStrategy, FastSpotMicroLi
                 config.timeframe(),
                 "BUY",
                 price,
-                size
+                size,
+                OrderType.FAK
         );
         context.getExecutionRouter().submitOrder(cmd);
     }

@@ -73,10 +73,18 @@ public final class TypedClobParquetTestHelper {
         }
 
         /**
-         * Creates a {@code last_trade_price} ({@code event_code = 3}) row.
+         * Creates a {@code last_trade_price} ({@code event_code = 3}) marker row without trade details.
          */
         public static ClobRow lastTrade(long ts, long serverTs, int frameId) {
             return new ClobRow(ts, serverTs, frameId, 3, null, null, null, null, null, null);
+        }
+
+        /**
+         * Creates a {@code last_trade_price} ({@code event_code = 3}) trade print row with side, tick, and size.
+         */
+        public static ClobRow lastTrade(
+                long ts, long serverTs, int frameId, boolean isUp, boolean isBid, int tick, double size) {
+            return new ClobRow(ts, serverTs, frameId, 3, isUp, isBid, tick, size, null, null);
         }
 
         /**

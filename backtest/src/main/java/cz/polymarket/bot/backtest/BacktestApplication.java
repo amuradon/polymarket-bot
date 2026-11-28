@@ -40,6 +40,8 @@ public class BacktestApplication implements QuarkusApplication {
     private final Optional<String> endDate;
     private final double initialCapital;
     private final long orderGatewayDelayMs;
+    private final long makerOrderLatencyMs;
+    private final double makerFeeRate;
 
     /**
      * Constructs a new {@link BacktestApplication} with injected engine and native Quarkus configuration properties.
@@ -51,7 +53,9 @@ public class BacktestApplication implements QuarkusApplication {
      * @param startDate           inclusive start date in {@code yyyy-MM-dd} format (default {@code 2026-10-12})
      * @param endDate             optional inclusive end date in {@code yyyy-MM-dd} format (defaults to current UTC date if omitted)
      * @param initialCapital      initial account balance in USD (default {@code 10000.0})
-     * @param orderGatewayDelayMs simulated Polymarket CLOB order gateway round-trip delay in milliseconds (default {@code 220})
+     * @param orderGatewayDelayMs simulated Polymarket CLOB taker order gateway round-trip delay in milliseconds (default {@code 220})
+     * @param makerOrderLatencyMs simulated Polymarket CLOB maker placement &amp; cancel delay in milliseconds (default {@code 40})
+     * @param makerFeeRate        simulated maker fee rate (default {@code 0.0})
      */
     @Inject
     public BacktestApplication(
@@ -69,7 +73,11 @@ public class BacktestApplication implements QuarkusApplication {
             @ConfigProperty(name = "polymarket.backtest.initial-capital", defaultValue = "10000.0")
             double initialCapital,
             @ConfigProperty(name = "polymarket.backtest.order-gateway-delay-ms", defaultValue = "220")
-            long orderGatewayDelayMs) {
+            long orderGatewayDelayMs,
+            @ConfigProperty(name = "polymarket.backtest.maker-order-latency-ms", defaultValue = "40")
+            long makerOrderLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
+            double makerFeeRate) {
         if (backtestEngine == null) {
             Log.fatal("Fatal initialization error in BacktestApplication: backtestEngine must not be null");
             throw new IllegalArgumentException("backtestEngine must not be null");
@@ -82,6 +90,8 @@ public class BacktestApplication implements QuarkusApplication {
         this.endDate = endDate != null ? endDate : Optional.empty();
         this.initialCapital = initialCapital;
         this.orderGatewayDelayMs = orderGatewayDelayMs;
+        this.makerOrderLatencyMs = makerOrderLatencyMs;
+        this.makerFeeRate = makerFeeRate;
     }
 
     void onStart(@Observes StartupEvent event) {
@@ -126,6 +136,8 @@ public class BacktestApplication implements QuarkusApplication {
                     false,
                     initialCapital,
                     orderGatewayDelayMs,
+                    makerOrderLatencyMs,
+                    makerFeeRate,
                     null,
                     null,
                     null,

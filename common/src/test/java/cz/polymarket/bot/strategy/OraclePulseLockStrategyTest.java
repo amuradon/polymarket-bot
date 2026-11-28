@@ -93,7 +93,7 @@ class OraclePulseLockStrategyTest {
         // Deliver fill report -> locks primary side to UP; opposing DOWN surge must be ignored (One-Side Hold-to-Settlement)
         strategy.onExecutionReport(new ExecutionReport(
                 buyCmd.clientOrderId(), "ex-1", "FILLED",
-                new BigDecimal("0.50"), buyCmd.size(), surgeTs + 15L, "Filled"));
+                new BigDecimal("0.50"), buyCmd.size(), surgeTs + 15L, "Filled", false));
 
         long reverseTs = surgeTs + 2_500L;
         strategy.onOrderBookQuote(new OrderBookQuote(0.65, 0.64, 0.48, 0.47, 200.0, 200.0, reverseTs));

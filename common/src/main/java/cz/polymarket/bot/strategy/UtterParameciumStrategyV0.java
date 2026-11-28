@@ -673,7 +673,8 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
                 Timeframe.FIFTEEN_MINUTES,
                 "BUY",
                 price,
-                size
+                size,
+                OrderType.FAK
         );
         context.getExecutionRouter().submitOrder(command);
     }

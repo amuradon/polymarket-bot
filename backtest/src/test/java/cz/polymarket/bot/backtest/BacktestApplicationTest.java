@@ -85,7 +85,7 @@ class BacktestApplicationTest {
                 100L,
                 42,
                 new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "2026-10-12", todayUtc,
-                        10000.0, 220L, 100L, 50L, 50L, Map.of(), Map.of()),
+                        10000.0, 220L, 40L, 0.0, 100L, 50L, 50L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(10000.0),
                 List.of(),
                 List.of(),
@@ -103,7 +103,9 @@ class BacktestApplicationTest {
                 "2026-10-12",
                 Optional.empty(),
                 10000.0,
-                220L
+                220L,
+                40L,
+                0.0
         );
 
         int exitCode = batchApp.run();
@@ -118,6 +120,8 @@ class BacktestApplicationTest {
         assertThat(req.endDate()).isEqualTo(todayUtc);
         assertThat(req.initialCapital()).isEqualTo(10000.0);
         assertThat(req.orderGatewayDelayMs()).isEqualTo(220L);
+        assertThat(req.makerOrderLatencyMs()).isEqualTo(40L);
+        assertThat(req.makerFeeRate()).isEqualTo(0.0);
     }
 
     @Test
@@ -133,7 +137,7 @@ class BacktestApplicationTest {
                 80L,
                 10,
                 new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "2026-10-15", "2026-10-20",
-                        25000.0, 250L, 100L, 50L, 50L, Map.of(), Map.of()),
+                        25000.0, 250L, 25L, -0.01, 100L, 50L, 50L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(25000.0),
                 List.of(),
                 List.of(),
@@ -151,7 +155,9 @@ class BacktestApplicationTest {
                 "2026-10-15",
                 Optional.of("2026-10-20"),
                 25000.0,
-                250L
+                250L,
+                25L,
+                -0.01
         );
 
         int exitCode = batchApp.run();
@@ -164,6 +170,8 @@ class BacktestApplicationTest {
         assertThat(req.endDate()).isEqualTo("2026-10-20");
         assertThat(req.initialCapital()).isEqualTo(25000.0);
         assertThat(req.orderGatewayDelayMs()).isEqualTo(250L);
+        assertThat(req.makerOrderLatencyMs()).isEqualTo(25L);
+        assertThat(req.makerFeeRate()).isEqualTo(-0.01);
     }
 
     @Test
@@ -181,7 +189,9 @@ class BacktestApplicationTest {
                 "2026-10-12",
                 Optional.of("2026-10-15"),
                 10000.0,
-                220L
+                220L,
+                40L,
+                0.0
         );
 
         int exitCode = batchApp.run();

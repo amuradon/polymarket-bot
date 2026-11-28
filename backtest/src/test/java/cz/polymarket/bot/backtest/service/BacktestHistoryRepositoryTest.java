@@ -56,7 +56,7 @@ class BacktestHistoryRepositoryTest {
         );
         BacktestRunConfig cfg1 = new BacktestRunConfig(
                 "OraclePulseLockStrategy", "BTCUSDT", "2026-08-01", "2026-08-03",
-                10000.0, 220L, 100L, 50L, 50L,
+                10000.0, 220L, 40L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000L, "maxSpread", 0.026),
                 Map.of()
         );
@@ -76,7 +76,7 @@ class BacktestHistoryRepositoryTest {
         );
         BacktestRunConfig cfg2 = new BacktestRunConfig(
                 "OraclePulseLockStrategy", "BTCUSDT", "2026-08-01", "2026-08-03",
-                10000.0, 250L, 100L, 50L, 50L,
+                10000.0, 250L, 40L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 5000L, "maxSpread", 0.026),
                 Map.of("minTauMs", 5000L)
         );
@@ -157,12 +157,16 @@ class BacktestHistoryRepositoryTest {
     @DisplayName("Should match configHash across Integer/Long param types and merge appended/backfilled/overwritten days chronologically")
     void shouldMatchConfigHashAndMergeDaysChronologically(@TempDir Path tempDir) {
         String hashWithInt = BacktestRunConfig.computeConfigHash(
-                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 220L, 100L, 50L, 50L,
+                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 220L, 40L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000, "maxSpread", 0.026));
         String hashWithLong = BacktestRunConfig.computeConfigHash(
-                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 220L, 100L, 50L, 50L,
+                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 220L, 40L, 0.0, 100L, 50L, 50L,
+                Map.of("maxSpread", 0.026, "minTauMs", 2000L));
+        String hashDifferentMaker = BacktestRunConfig.computeConfigHash(
+                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 220L, 25L, -0.01, 100L, 50L, 50L,
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         assertThat(hashWithInt).isEqualTo(hashWithLong);
+        assertThat(hashDifferentMaker).isNotEqualTo(hashWithLong);
 
         Path dbFile = tempDir.resolve("merge-history.duckdb");
         long day2T1 = 1785628800L; // 2026-08-02
@@ -172,7 +176,7 @@ class BacktestHistoryRepositoryTest {
         TradeRecord day2Trade = new TradeRecord("2026-08-02T00:10:00Z", day2T1, TradeDirection.UP, 0.50, 1.00, 100.0, 200.0, 2.0, 100.0, "Resolution", 0.70, 0.50, 0.20, true, 10100.0);
         BacktestRunConfig initialCfg = new BacktestRunConfig(
                 "OraclePulseLockStrategy", "BTCUSDT", "2026-08-02", "2026-08-02",
-                10000.0, 220L, 100L, 50L, 50L,
+                10000.0, 220L, 40L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000, "maxSpread", 0.026), Map.of()
         );
         BacktestResult initialRes = new BacktestResult(
@@ -288,7 +292,7 @@ class BacktestHistoryRepositoryTest {
 
         BacktestRunConfig cfg = new BacktestRunConfig(
                 "OraclePulseLockStrategy", "BTCUSDT", "2026-08-01", "2026-08-03",
-                10000.0, 220L, 100L, 50L, 50L,
+                10000.0, 220L, 40L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000L), Map.of()
         );
         BacktestResult largeRun1 = new BacktestResult(

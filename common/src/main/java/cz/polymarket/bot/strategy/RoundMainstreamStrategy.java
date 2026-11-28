@@ -915,7 +915,8 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
                 Timeframe.FIFTEEN_MINUTES,
                 "BUY",
                 price,
-                size
+                size,
+                OrderType.FAK
         );
         context.getExecutionRouter().submitOrder(command);
     }

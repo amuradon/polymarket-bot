@@ -106,7 +106,7 @@ public record Position(
                 entryPrice,
                 remainingShares,
                 remainingShares * entryPrice,
-                Math.max(0.0, remainingFee),
+                Double.isFinite(remainingFee) ? remainingFee : 0.0,
                 entryTimestampMs,
                 intervalStartSec,
                 token,

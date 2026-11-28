@@ -10,6 +10,7 @@ import cz.polymarket.bot.indicators.SpotTwapIndicatorConfig;
 import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.OrderCommand;
+import cz.polymarket.bot.strategy.OrderType;
 import cz.polymarket.bot.strategy.StrategyContext;
 import cz.polymarket.bot.strategy.TradeDirection;
 import cz.polymarket.bot.strategy.TradingStrategy;
@@ -72,7 +73,7 @@ class CoreTradingEngineTest {
                 1_000.0
         );
 
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 220L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 220L, 40L);
         assertThat(simClob.computeOutboundMatchDelayMs()).isEqualTo(196L);
         assertThat(simClob.computeReturnReportDelayMs()).isEqualTo(24L);
 
@@ -85,7 +86,7 @@ class CoreTradingEngineTest {
         engine.setCurrentClockMs(1_000L);
         engine.submitOrder(new OrderCommand(
                 "fak-1", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
-                "BUY", new BigDecimal("0.510"), new BigDecimal("25")
+                "BUY", new BigDecimal("0.510"), new BigDecimal("25"), OrderType.FAK
         ));
 
         // At t = 1_120ms (before tMatch = 1_196ms), maker cancels 0.50 ask and moves to 0.58!
@@ -147,7 +148,7 @@ class CoreTradingEngineTest {
                 "BTC",
                 60.0 // Tight $60 initial capital!
         );
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 0L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 0L, 0L);
         simClob.bind(null, engine::onExecutionReport);
         engine.setExecutionGateway(simClob);
         engine.beginCandleCycle(1_800_000L, 1_800_900L, 70_000.0, "UP-1", "DOWN-1", false);
@@ -156,19 +157,19 @@ class CoreTradingEngineTest {
         engine.setCurrentClockMs(1_800_100_000L);
         engine.submitOrder(new OrderCommand(
                 "buy-1", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
-                "BUY", new BigDecimal("0.550"), new BigDecimal("40")
+                "BUY", new BigDecimal("0.550"), new BigDecimal("40"), OrderType.FAK
         ));
         // Clip 2: BUY 40 shares @ 0.52 ($20.80 + $0.6989 fee = $21.50) -> succeeds (cash remaining ~$17.80)
         engine.setCurrentClockMs(1_800_200_000L);
         engine.submitOrder(new OrderCommand(
                 "buy-2", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
-                "BUY", new BigDecimal("0.550"), new BigDecimal("40")
+                "BUY", new BigDecimal("0.550"), new BigDecimal("40"), OrderType.FAK
         ));
         // Clip 3: BUY 40 shares ($22+ required > ~$17.80 free cash) -> MUST reject for insufficient balance!
         engine.setCurrentClockMs(1_800_300_000L);
         engine.submitOrder(new OrderCommand(
                 "buy-3", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
-                "BUY", new BigDecimal("0.550"), new BigDecimal("40")
+                "BUY", new BigDecimal("0.550"), new BigDecimal("40"), OrderType.FAK
         ));
 
         assertThat(engine.getOrdersFilled()).isEqualTo(2L);
@@ -183,7 +184,7 @@ class CoreTradingEngineTest {
         engine.setCurrentClockMs(1_800_400_000L);
         engine.submitOrder(new OrderCommand(
                 "sell-1", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
-                "SELL", new BigDecimal("0.700"), new BigDecimal("50")
+                "SELL", new BigDecimal("0.700"), new BigDecimal("50"), OrderType.FAK
         ));
 
         assertThat(engine.getOpenPositions()).hasSize(1);

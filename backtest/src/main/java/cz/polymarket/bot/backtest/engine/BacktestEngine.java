@@ -81,6 +81,8 @@ public class BacktestEngine {
     private final String defaultStartDate;
     private final double defaultCapital;
     private final long defaultOrderGatewayDelayMs;
+    private final long defaultMakerOrderLatencyMs;
+    private final double defaultMakerFeeRate;
     private final ExchangeDelays defaultExchangeDelays;
 
     /**
@@ -93,7 +95,9 @@ public class BacktestEngine {
      * @param defaultStrategy            default trading strategy name configured in application properties
      * @param defaultStartDate           default inclusive start date ({@code yyyy-MM-dd}) configured in application properties
      * @param defaultCapital             default initial trading balance in USD
-     * @param defaultOrderGatewayDelayMs default Polymarket CLOB order gateway round-trip delay in ms (default {@code 220})
+     * @param defaultOrderGatewayDelayMs default Polymarket CLOB taker order gateway round-trip delay in ms (default {@code 220})
+     * @param defaultMakerOrderLatencyMs default Polymarket CLOB maker placement &amp; cancel delay in ms (default {@code 40})
+     * @param defaultMakerFeeRate        default maker fee rate (default {@code 0.0})
      * @param binanceDelayMs             default simulated one-way feed delay for Binance in ms (default {@code 100})
      * @param krakenDelayMs              default simulated one-way feed delay for Kraken in ms (default {@code 50})
      * @param coinbaseDelayMs            default simulated one-way feed delay for Coinbase in ms (default {@code 50})
@@ -112,6 +116,10 @@ public class BacktestEngine {
             double defaultCapital,
             @ConfigProperty(name = "polymarket.backtest.order-gateway-delay-ms", defaultValue = "220")
             long defaultOrderGatewayDelayMs,
+            @ConfigProperty(name = "polymarket.backtest.maker-order-latency-ms", defaultValue = "40")
+            long defaultMakerOrderLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
+            double defaultMakerFeeRate,
             @ConfigProperty(name = "backtest.binance.delay-ms", defaultValue = "100")
             long binanceDelayMs,
             @ConfigProperty(name = "backtest.kraken.delay-ms", defaultValue = "50")
@@ -138,6 +146,14 @@ public class BacktestEngine {
             Log.fatal("Fatal initialization error in BacktestEngine: defaultOrderGatewayDelayMs must be non-negative");
             throw new IllegalArgumentException("defaultOrderGatewayDelayMs must be non-negative");
         }
+        if (defaultMakerOrderLatencyMs < 0L) {
+            Log.fatal("Fatal initialization error in BacktestEngine: defaultMakerOrderLatencyMs must be non-negative");
+            throw new IllegalArgumentException("defaultMakerOrderLatencyMs must be non-negative");
+        }
+        if (!Double.isFinite(defaultMakerFeeRate)) {
+            Log.fatal("Fatal initialization error in BacktestEngine: defaultMakerFeeRate must be finite");
+            throw new IllegalArgumentException("defaultMakerFeeRate must be finite");
+        }
         this.defaultExchangeDelays = new ExchangeDelays(binanceDelayMs, krakenDelayMs, coinbaseDelayMs);
         this.datasetService = datasetService;
         this.strategyParameterService = strategyParameterService;
@@ -151,6 +167,8 @@ public class BacktestEngine {
                 : "2026-10-12";
         this.defaultCapital = defaultCapital;
         this.defaultOrderGatewayDelayMs = defaultOrderGatewayDelayMs;
+        this.defaultMakerOrderLatencyMs = defaultMakerOrderLatencyMs;
+        this.defaultMakerFeeRate = defaultMakerFeeRate;
     }
 
     /**
@@ -160,6 +178,24 @@ public class BacktestEngine {
      */
     public long getDefaultOrderGatewayDelayMs() {
         return defaultOrderGatewayDelayMs;
+    }
+
+    /**
+     * Returns the configured default Polymarket CLOB maker placement and cancellation delay in milliseconds.
+     *
+     * @return default maker order latency in milliseconds
+     */
+    public long getDefaultMakerOrderLatencyMs() {
+        return defaultMakerOrderLatencyMs;
+    }
+
+    /**
+     * Returns the configured default maker fee rate.
+     *
+     * @return default maker fee rate
+     */
+    public double getDefaultMakerFeeRate() {
+        return defaultMakerFeeRate;
     }
 
     /**
@@ -227,6 +263,23 @@ public class BacktestEngine {
             throw new IllegalArgumentException("orderGatewayDelayMs must be non-negative");
         }
 
+        long resolvedMakerOrderLatencyMs = (request.makerOrderLatencyMs() != null)
+                ? request.makerOrderLatencyMs()
+                : defaultMakerOrderLatencyMs;
+        if (resolvedMakerOrderLatencyMs < 0L) {
+            Log.errorf("Cannot start backtest: makerOrderLatencyMs must be non-negative (received %d)",
+                    resolvedMakerOrderLatencyMs);
+            throw new IllegalArgumentException("makerOrderLatencyMs must be non-negative");
+        }
+
+        double resolvedMakerFeeRate = (request.makerFeeRate() != null)
+                ? request.makerFeeRate()
+                : defaultMakerFeeRate;
+        if (!Double.isFinite(resolvedMakerFeeRate)) {
+            Log.errorf("Cannot start backtest: makerFeeRate must be finite (received %s)", resolvedMakerFeeRate);
+            throw new IllegalArgumentException("makerFeeRate must be finite");
+        }
+
         ExchangeDelays effectiveDelays = new ExchangeDelays(
                 request.binanceDelayMs() != null ? request.binanceDelayMs() : defaultExchangeDelays.binanceDelayMs(),
                 request.krakenDelayMs() != null ? request.krakenDelayMs() : defaultExchangeDelays.krakenDelayMs(),
@@ -283,6 +336,8 @@ public class BacktestEngine {
                 sym,
                 capital,
                 resolvedOrderGatewayDelayMs,
+                resolvedMakerOrderLatencyMs,
+                resolvedMakerFeeRate,
                 effectiveDelays.binanceDelayMs(),
                 effectiveDelays.krakenDelayMs(),
                 effectiveDelays.coinbaseDelayMs(),
@@ -402,9 +457,11 @@ public class BacktestEngine {
                 sym,
                 startingBalance
         );
+        coreEngine.setMakerFeeRate(resolvedMakerFeeRate);
         SimulatedClobExecutionEngine executionEngine = new SimulatedClobExecutionEngine(
                 orderBook,
-                resolvedOrderGatewayDelayMs
+                resolvedOrderGatewayDelayMs,
+                resolvedMakerOrderLatencyMs
         );
         coreEngine.setExecutionGateway(executionEngine);
 
@@ -549,6 +606,7 @@ public class BacktestEngine {
                                 } else if (e.type() == BacktestEvent.CandleLifecycleType.CANDLE_CLOSE) {
                                     double pModelUp = coreEngine.estimateCurrentModelProbUp();
                                     coreEngine.resolveCandle(actualOutcome, market.twapClose(), evTs);
+                                    executionEngine.clearAllRestingOrders();
                                     double actualUp = (actualOutcome == TradeDirection.UP) ? 1.0 : 0.0;
                                     double diff = pModelUp - actualUp;
                                     brierDiffSq = diff * diff;
@@ -561,13 +619,24 @@ public class BacktestEngine {
                             }
                             case BacktestEvent.PolymarketClobFrameEvent e -> {
                                 coreEngine.setCurrentClockMs(evTs);
-                                boolean mutated = applyClobFrameBatch(streamer, orderBook, e);
-                                if (mutated) {
-                                    if (evTs >= quoteStartMs) {
-                                        lastSeededClobTs = -1L;
-                                        coreEngine.onOrderBookUpdated(evTs);
-                                    } else {
-                                        lastSeededClobTs = evTs;
+                                if (e.eventCode() == BacktestEvent.PolymarketClobFrameEvent.EVENT_LAST_TRADE) {
+                                    boolean[] isUpFlags = e.isUpFlags();
+                                    boolean[] isBidFlags = e.isBidFlags();
+                                    int[] ticks = e.ticks();
+                                    double[] sizes = e.sizes();
+                                    for (int idx = 0, n = e.levelCount(); idx < n; idx++) {
+                                        executionEngine.onLastTrade(isUpFlags[idx], isBidFlags[idx], ticks[idx], sizes[idx], evTs);
+                                    }
+                                } else {
+                                    boolean mutated = applyClobFrameBatch(streamer, orderBook, e);
+                                    if (mutated) {
+                                        if (evTs >= quoteStartMs) {
+                                            executionEngine.onOrderBookMutated(evTs);
+                                            lastSeededClobTs = -1L;
+                                            coreEngine.onOrderBookUpdated(evTs);
+                                        } else {
+                                            lastSeededClobTs = evTs;
+                                        }
                                     }
                                 }
                             }
@@ -652,6 +721,8 @@ public class BacktestEngine {
                 resolvedEndDate,
                 capital,
                 resolvedOrderGatewayDelayMs,
+                resolvedMakerOrderLatencyMs,
+                resolvedMakerFeeRate,
                 effectiveDelays.binanceDelayMs(),
                 effectiveDelays.krakenDelayMs(),
                 effectiveDelays.coinbaseDelayMs(),

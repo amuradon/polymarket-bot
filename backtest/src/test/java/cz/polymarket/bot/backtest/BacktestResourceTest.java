@@ -78,6 +78,8 @@ class BacktestResourceTest {
                 .body("defaultStrategy", equalTo("OraclePulseLockStrategy"))
                 .body("defaultInitialCapital", equalTo(10000.0f))
                 .body("defaultOrderGatewayDelayMs", equalTo(220))
+                .body("defaultMakerOrderLatencyMs", equalTo(40))
+                .body("defaultMakerFeeRate", equalTo(0.0f))
                 .body("strategies.size()", greaterThanOrEqualTo(9));
     }
 
@@ -119,6 +121,16 @@ class BacktestResourceTest {
                 .then()
                 .statusCode(400)
                 .body("error", containsString("orderGatewayDelayMs must be non-negative"));
+
+        given()
+                .contentType(ContentType.JSON)
+                .body(Map.of(
+                        "strategyName", "UtterParameciumStrategy",
+                        "makerOrderLatencyMs", -5))
+                .when().post("/api/backtest/run")
+                .then()
+                .statusCode(400)
+                .body("error", containsString("makerOrderLatencyMs must be non-negative"));
 
         given()
                 .contentType(ContentType.JSON)
@@ -323,7 +335,7 @@ class BacktestResourceTest {
     void shouldReturnNullTotalMarketsWithoutNpeForQueuedJob() {
         BacktestJob queuedJob = new BacktestJob(new BacktestRunRequest(
                 null, "OraclePulseLockStrategy", "BTCUSDT", "2026-10-12", "2026-11-21",
-                false, 10000.0, 220L, 100L, 50L, 50L, Map.of(), false, false
+                false, 10000.0, 220L, 40L, 0.0, 100L, 50L, 50L, Map.of(), false, false
         ));
 
         BacktestJobManager mockJobManager = Mockito.mock(BacktestJobManager.class);
@@ -338,6 +350,8 @@ class BacktestResourceTest {
                 "2026-10-12",
                 10000.0,
                 220L,
+                40L,
+                0.0,
                 100L,
                 50L,
                 50L

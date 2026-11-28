@@ -163,7 +163,7 @@ class PricingModelStrategyTest {
         assertThat(c1.price()).isEqualByComparingTo(new BigDecimal("0.530"));
         assertThat(balanceRefreshCount).isEqualTo(1);
         strategy.onExecutionReport(new ExecutionReport(
-                c1.clientOrderId(), "ex-1", "FILLED", new BigDecimal("0.520"), new BigDecimal("50"), jump1Ts + 16L, "Filled"));
+                c1.clientOrderId(), "ex-1", "FILLED", new BigDecimal("0.520"), new BigDecimal("50"), jump1Ts + 16L, "Filled", false));
 
         // 3. Averaging-down attempt at lower ask = 0.44 (< 0.52 - 0.01) must be REJECTED
         long avgDownTs = jump1Ts + 4_000L;
@@ -181,7 +181,7 @@ class PricingModelStrategyTest {
         assertThat(submittedOrders).hasSize(2);
         OrderCommand c2 = submittedOrders.get(1);
         strategy.onExecutionReport(new ExecutionReport(
-                c2.clientOrderId(), "ex-2", "FILLED", new BigDecimal("0.580"), new BigDecimal("50"), jump2Ts + 16L, "Filled"));
+                c2.clientOrderId(), "ex-2", "FILLED", new BigDecimal("0.580"), new BigDecimal("50"), jump2Ts + 16L, "Filled", false));
 
         // 5. Clip #3 must be BLOCKED by maxOrdersPerMarket = 2 even when inventory remains
         long jump3Ts = jump2Ts + 4_000L;
