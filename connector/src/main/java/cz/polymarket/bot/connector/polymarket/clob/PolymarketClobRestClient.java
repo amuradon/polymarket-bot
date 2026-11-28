@@ -45,6 +45,7 @@ public class PolymarketClobRestClient {
     private static final byte[] PATH_CANCEL_ALL_BYTES = "/cancel-all".getBytes(StandardCharsets.UTF_8);
     private static final byte[] PATH_DATA_ORDERS_BYTES = "/data/orders".getBytes(StandardCharsets.UTF_8);
     private static final byte[] PATH_BALANCE_ALLOWANCE_BYTES = "/balance-allowance".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] PATH_HEARTBEATS_BYTES = "/v1/heartbeats".getBytes(StandardCharsets.UTF_8);
     private static final byte[] EMPTY_BODY_BYTES = new byte[0];
     private static final int MAX_BATCH_CANCEL_IDS = 1_000;
 
@@ -61,6 +62,7 @@ public class PolymarketClobRestClient {
     private final URI ordersUri;
     private final URI cancelAllUri;
     private final URI dataOrdersUri;
+    private final URI heartbeatsUri;
     private final URI timeUri;
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
@@ -88,6 +90,7 @@ public class PolymarketClobRestClient {
         this.ordersUri = URI.create(this.baseUrl + "/orders");
         this.cancelAllUri = URI.create(this.baseUrl + "/cancel-all");
         this.dataOrdersUri = URI.create(this.baseUrl + "/data/orders");
+        this.heartbeatsUri = URI.create(this.baseUrl + "/v1/heartbeats");
         this.timeUri = URI.create(this.baseUrl + "/time");
         this.httpClient = httpClient;
         this.objectMapper = objectMapper;
@@ -528,6 +531,50 @@ public class PolymarketClobRestClient {
         } catch (Exception e) {
             Log.errorf("Failed to query balance for %s: %s", description, e.getMessage());
             throw new IllegalStateException("Failed to query balance for " + description, e);
+        }
+    }
+
+    /**
+     * Sends an authenticated CLOB dead-man's-switch order heartbeat ({@code POST /v1/heartbeats}).
+     * If Polymarket CLOB returns HTTP 400 {@code "Invalid Heartbeat ID"} carrying the expected {@code heartbeat_id},
+     * automatically retries once with the server's expected {@code heartbeat_id}.
+     *
+     * @param heartbeatId previous {@code heartbeat_id} (or {@code ""} / {@code null} on first send)
+     * @return next {@code heartbeat_id} returned by CLOB, or {@code ""} if the request failed
+     */
+    public String sendOrderHeartbeat(String heartbeatId) {
+        String cleanId = heartbeatId != null ? heartbeatId : "";
+        return sendOrderHeartbeatAttempt(cleanId, true);
+    }
+
+    private String sendOrderHeartbeatAttempt(String heartbeatId, boolean retryOnMismatch) {
+        PolymarketCredentials creds = requireL2Credentials();
+        try {
+            byte[] bodyBytes = objectMapper.writeValueAsBytes(Map.of("heartbeat_id", heartbeatId));
+            HttpRequest request = signedRequestBuilder(
+                    heartbeatsUri, creds, METHOD_POST_BYTES, PATH_HEARTBEATS_BYTES, bodyBytes)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes))
+                    .build();
+
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            int status = response.statusCode();
+            String body = response.body() != null ? response.body() : "";
+            if (status == 200 && !body.isBlank()) {
+                JsonNode root = objectMapper.readTree(body);
+                return root.path("heartbeat_id").asText("");
+            }
+            if (status == 400 && retryOnMismatch && body.contains("Invalid Heartbeat ID")) {
+                JsonNode errNode = objectMapper.readTree(body);
+                String expectedId = errNode.path("heartbeat_id").asText("");
+                Log.debugf("CLOB POST /v1/heartbeats mismatch, resynchronizing with server heartbeat_id=%s", expectedId);
+                return sendOrderHeartbeatAttempt(expectedId, false);
+            }
+            Log.warnf("CLOB POST /v1/heartbeats returned HTTP %d: %s", status, body);
+            return "";
+        } catch (Exception e) {
+            Log.warnf("CLOB POST /v1/heartbeats failed: %s", e.getMessage());
+            return "";
         }
     }
 

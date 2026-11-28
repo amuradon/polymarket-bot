@@ -15,9 +15,12 @@ import cz.polymarket.bot.backtest.stream.BacktestEvent;
 import cz.polymarket.bot.backtest.stream.ChronologicalEventStreamer;
 import cz.polymarket.bot.calculator.PerformanceMetrics;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.engine.CoreTradingEngine;
 import cz.polymarket.bot.engine.SimulatedClobExecutionEngine;
+import cz.polymarket.bot.engine.SimulatedClobExecutionEngine.HistoricalMakerFillMode;
+import org.eclipse.microprofile.config.ConfigProvider;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
@@ -84,6 +87,7 @@ public class BacktestEngine {
     private final long defaultMakerOrderLatencyMs;
     private final double defaultMakerFeeRate;
     private final ExchangeDelays defaultExchangeDelays;
+    private HistoricalMakerFillMode defaultHistoricalMakerFillMode;
 
     /**
      * Primary constructor injecting all backtest engine dependencies and default simulation configuration.
@@ -169,6 +173,20 @@ public class BacktestEngine {
         this.defaultOrderGatewayDelayMs = defaultOrderGatewayDelayMs;
         this.defaultMakerOrderLatencyMs = defaultMakerOrderLatencyMs;
         this.defaultMakerFeeRate = defaultMakerFeeRate;
+        this.defaultHistoricalMakerFillMode = resolveConfiguredHistoricalMakerFillMode();
+    }
+
+    /** Configures the historical maker fill mode applied to untyped {@code event_code = 3} rows. */
+    public void setDefaultHistoricalMakerFillMode(HistoricalMakerFillMode mode) {
+        if (mode == null) {
+            throw new IllegalArgumentException("historicalMakerFillMode cannot be null");
+        }
+        this.defaultHistoricalMakerFillMode = mode;
+    }
+
+    /** Returns the configured historical maker fill mode for untyped {@code event_code = 3} rows. */
+    public HistoricalMakerFillMode getDefaultHistoricalMakerFillMode() {
+        return defaultHistoricalMakerFillMode;
     }
 
     /**
@@ -458,11 +476,16 @@ public class BacktestEngine {
                 startingBalance
         );
         coreEngine.setMakerFeeRate(resolvedMakerFeeRate);
+        Double explicitTakerFeeRate = resolveExplicitTakerFeeRate(request.strategyParams());
+        if (explicitTakerFeeRate != null) {
+            coreEngine.setTakerFeeRate(explicitTakerFeeRate);
+        }
         SimulatedClobExecutionEngine executionEngine = new SimulatedClobExecutionEngine(
                 orderBook,
                 resolvedOrderGatewayDelayMs,
                 resolvedMakerOrderLatencyMs
         );
+        executionEngine.setHistoricalMakerFillMode(defaultHistoricalMakerFillMode);
         coreEngine.setExecutionGateway(executionEngine);
 
         List<TradeRecord> currentMarketTrades = new ArrayList<>(8);
@@ -620,12 +643,17 @@ public class BacktestEngine {
                             case BacktestEvent.PolymarketClobFrameEvent e -> {
                                 coreEngine.setCurrentClockMs(evTs);
                                 if (e.eventCode() == BacktestEvent.PolymarketClobFrameEvent.EVENT_LAST_TRADE) {
-                                    boolean[] isUpFlags = e.isUpFlags();
-                                    boolean[] isBidFlags = e.isBidFlags();
-                                    int[] ticks = e.ticks();
-                                    double[] sizes = e.sizes();
-                                    for (int idx = 0, n = e.levelCount(); idx < n; idx++) {
-                                        executionEngine.onLastTrade(isUpFlags[idx], isBidFlags[idx], ticks[idx], sizes[idx], evTs);
+                                    int n = e.levelCount();
+                                    if (n > 0) {
+                                        boolean[] isUpFlags = e.isUpFlags();
+                                        boolean[] isBidFlags = e.isBidFlags();
+                                        int[] ticks = e.ticks();
+                                        double[] sizes = e.sizes();
+                                        for (int idx = 0; idx < n; idx++) {
+                                            executionEngine.onLastTrade(isUpFlags[idx], isBidFlags[idx], ticks[idx], sizes[idx], evTs);
+                                        }
+                                    } else if (evTs >= quoteStartMs) {
+                                        executionEngine.onUntypedLastTradeTimestamp(e.serverTimestampMs(), evTs);
                                     }
                                 } else {
                                     boolean mutated = applyClobFrameBatch(streamer, orderBook, e);
@@ -974,6 +1002,54 @@ public class BacktestEngine {
             applied = true;
         }
         return applied;
+    }
+
+    private static HistoricalMakerFillMode resolveConfiguredHistoricalMakerFillMode() {
+        try {
+            String raw = ConfigProvider.getConfig()
+                    .getOptionalValue("polymarket.backtest.historical-maker-fill-mode", String.class)
+                    .orElse("");
+            if (!raw.isBlank()) {
+                return HistoricalMakerFillMode.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+            }
+        } catch (RuntimeException ignored) {
+            // Fall back to TRADE_CORRELATED_FIFO when MicroProfile config is unavailable in plain unit tests
+        }
+        return HistoricalMakerFillMode.TRADE_CORRELATED_FIFO;
+    }
+
+    private static Double resolveExplicitTakerFeeRate(Map<String, Object> strategyParams) {
+        if (strategyParams == null || strategyParams.isEmpty()) {
+            return null;
+        }
+        Object rawRate = strategyParams.get("takerFeeRate");
+        if (rawRate != null) {
+            double parsed = parseFiniteDoubleParam(rawRate);
+            return (!Double.isNaN(parsed) && parsed >= 0.0) ? parsed : null;
+        }
+        Object rawBps = strategyParams.get("takerFeeRateBps");
+        if (rawBps != null) {
+            double parsedBps = parseFiniteDoubleParam(rawBps);
+            return (!Double.isNaN(parsedBps) && parsedBps >= 0.0) ? (parsedBps / 10_000.0) : null;
+        }
+        return null;
+    }
+
+    private static double parseFiniteDoubleParam(Object value) {
+        if (value instanceof Number n) {
+            double d = n.doubleValue();
+            return Double.isFinite(d) ? d : Double.NaN;
+        }
+        String text = value.toString().trim();
+        if (text.isEmpty()) {
+            return Double.NaN;
+        }
+        try {
+            double d = Double.parseDouble(text);
+            return Double.isFinite(d) ? d : Double.NaN;
+        } catch (NumberFormatException e) {
+            return Double.NaN;
+        }
     }
 
     private static TradingStrategy resolveFreshStrategyInstance(TradingStrategy strategy) {

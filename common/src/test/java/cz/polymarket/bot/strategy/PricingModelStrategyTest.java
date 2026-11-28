@@ -1,6 +1,7 @@
 package cz.polymarket.bot.strategy;
 
 import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -129,8 +130,10 @@ class PricingModelStrategyTest {
         assertThat(shrunkUp).isEqualTo(870);
         assertThat(shrunkUp + shrunkDown).isEqualTo(1_000);
 
-        assertThat(PricingModelStrategy.takerFeeMc(500, 0.07)).isEqualTo(18);
-        assertThat(PricingModelStrategy.takerFeeMc(900, 0.07)).isEqualTo(7);
+        assertThat(PolymarketFeeSchedule.computeFeeMcCeil(500, 0.05)).isEqualTo(13);
+        assertThat(PolymarketFeeSchedule.computeFeeMcCeil(900, 0.05)).isEqualTo(5);
+        assertThat(PolymarketFeeSchedule.computeFeeMcCeil(500, 0.07)).isEqualTo(18);
+        assertThat(PolymarketFeeSchedule.computeFeeMcCeil(900, 0.07)).isEqualTo(7);
     }
 
     @Test

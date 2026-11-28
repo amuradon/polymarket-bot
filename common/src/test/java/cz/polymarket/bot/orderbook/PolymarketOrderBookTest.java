@@ -146,4 +146,23 @@ class PolymarketOrderBookTest {
         assertThat(book.getBestAskUp()).isCloseTo(0.52, within(1e-6));
         assertThat(book.getDepth1cUp()).isCloseTo(80.0, within(1e-6));
     }
+
+    @Test
+    @DisplayName("Should increment monotonic mutationVersion on non-BBO queue depth updates and resets")
+    void shouldTrackMonotonicMutationVersionOnOffBboDepthChanges() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        long v0 = book.getMutationVersion();
+        book.applyTickDelta(true, true, 4900, 200.0, 1_000L);
+        long v1 = book.getMutationVersion();
+        assertThat(v1).isGreaterThan(v0);
+
+        // Changing queue depth at bestBid - 1c (0.48) leaves top-of-book BBO unchanged yet increments mutationVersion
+        book.applyTickDelta(true, true, 4800, 150.0, 1_005L);
+        long v2 = book.getMutationVersion();
+        assertThat(v2).isGreaterThan(v1);
+        assertThat(book.getRestingDepthAtTick(true, true, 4800)).isCloseTo(150.0, within(1e-9));
+
+        book.clear();
+        assertThat(book.getMutationVersion()).isGreaterThan(v2);
+    }
 }

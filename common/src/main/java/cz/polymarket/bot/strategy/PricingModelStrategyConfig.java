@@ -1,5 +1,6 @@
 package cz.polymarket.bot.strategy;
 
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -88,7 +89,7 @@ public class PricingModelStrategyConfig {
      * @param modelJumpWindowMs lookback window in ms for measuring fresh fair-probability jump (default {@code 1250})
      * @param minModelJumpMc minimum fresh fair-probability increase in millicents (default {@code 25})
      * @param maxSlippageMc maximum limit price buffer above best ask in millicents (default {@code 10})
-     * @param takerFeeRateBps Polymarket quadratic taker fee rate in basis points (default {@code 700})
+     * @param takerFeeRateBps Polymarket quadratic taker fee rate in basis points (default {@code 500})
      * @param minOrderShares minimum single-order size in shares (default {@code 25})
      * @param maxOrderShares maximum single-order size in shares (default {@code 150})
      * @param maxOrdersPerMarket maximum number of filled entry/scaling clips per market (default {@code 2})
@@ -126,7 +127,7 @@ public class PricingModelStrategyConfig {
             @ConfigProperty(name = "polymarket.strategy.pricing-model.model-jump-window-ms", defaultValue = "1250") long modelJumpWindowMs,
             @ConfigProperty(name = "polymarket.strategy.pricing-model.min-model-jump-mc", defaultValue = "25") int minModelJumpMc,
             @ConfigProperty(name = "polymarket.strategy.pricing-model.max-slippage-mc", defaultValue = "10") int maxSlippageMc,
-            @ConfigProperty(name = "polymarket.strategy.pricing-model.taker-fee-rate-bps", defaultValue = "700") int takerFeeRateBps,
+            @ConfigProperty(name = "polymarket.strategy.pricing-model.taker-fee-rate-bps", defaultValue = "500") int takerFeeRateBps,
             @ConfigProperty(name = "polymarket.strategy.pricing-model.min-order-shares", defaultValue = "25") int minOrderShares,
             @ConfigProperty(name = "polymarket.strategy.pricing-model.max-order-shares", defaultValue = "150") int maxOrderShares,
             @ConfigProperty(name = "polymarket.strategy.pricing-model.max-orders-per-market", defaultValue = "2") int maxOrdersPerMarket,
@@ -252,7 +253,7 @@ public class PricingModelStrategyConfig {
                 1_250L,
                 25,
                 10,
-                700,
+                PolymarketFeeSchedule.CURRENT_TAKER_FEE_RATE_BPS,
                 25,
                 150,
                 2,

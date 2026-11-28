@@ -4,7 +4,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
+import java.util.HexFormat;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Unit tests for {@link PolymarketEip712Signer}, {@link ClobOrderPayload}, and {@link ClobOrderEnvelope}
@@ -127,23 +130,48 @@ class PolymarketEip712SignerTest {
     }
 
     @Test
-    void shouldEnforcePolymarketMinSharesAndOneDollarBuyFloor() {
+    void shouldFailFastOnInvalidMinimumsAndNeverSilentlyInflatePostOnlyShares() {
         PolymarketEip712Signer signer = new PolymarketEip712Signer(TEST_PRIVATE_KEY_HEX);
-        // At 0.10 (100 mc), 5 shares would only be $0.50 -> must scale up to 10 shares ($1.00)
-        ClobOrderEnvelope envelope = signer.buildSignedBuyOrder(
-                TEST_MAKER,
-                TEST_API_KEY,
-                TEST_TOKEN_ID_NO,
-                100,
-                5L,
-                "FAK",
-                false,
-                FIXED_SALT,
-                FIXED_TIMESTAMP_MS
-        );
 
-        assertThat(envelope.order().takerAmount()).isEqualTo("10000000"); // 10 shares
-        assertThat(envelope.order().makerAmount()).isEqualTo("1000000");  // $1.00
+        // Marketable / non-postOnly order below $1.00 notional (5 sh @ $0.15 = $0.75) -> fail-fast
+        assertThatThrownBy(() -> signer.buildSignedBuyOrder(
+                TEST_MAKER, TEST_API_KEY, TEST_TOKEN_ID_NO, 150, 5L, "FAK", false, FIXED_SALT, FIXED_TIMESTAMP_MS))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("$1.00");
+
+        // Any BUY order below 5 shares -> fail-fast even for postOnly
+        assertThatThrownBy(() -> signer.buildSignedBuyOrder(
+                TEST_MAKER, TEST_API_KEY, TEST_TOKEN_ID_NO, 500, 4L, "GTC", true, FIXED_SALT, FIXED_TIMESTAMP_MS))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("5 shares");
+
+        // Post-only GTC 5 shares @ $0.15 ($0.75) -> signs exact 5 shares and $0.75 without silent inflation!
+        ClobOrderEnvelope postOnlySubDollar = signer.buildSignedBuyOrder(
+                TEST_MAKER, TEST_API_KEY, TEST_TOKEN_ID_NO, 150, 5L, "GTC", true, FIXED_SALT, FIXED_TIMESTAMP_MS);
+        assertThat(postOnlySubDollar.order().takerAmount()).isEqualTo("5000000");
+        assertThat(postOnlySubDollar.order().makerAmount()).isEqualTo("750000");
+        assertThat(postOnlySubDollar.postOnly()).isTrue();
+    }
+
+    @Test
+    void shouldComputeDeterministicCtfExchangeOrderId() {
+        PolymarketEip712Signer signer = new PolymarketEip712Signer(TEST_PRIVATE_KEY_HEX);
+        ClobOrderEnvelope envelope = signer.buildSignedBuyOrder(
+                TEST_MAKER, TEST_API_KEY, TEST_TOKEN_ID_NO, 690, 5L, "FAK", false, FIXED_SALT, FIXED_TIMESTAMP_MS);
+
+        String orderId = signer.computeOrderId(envelope.order());
+        assertThat(orderId).startsWith("0x").hasSize(66);
+        assertThat(orderId).isEqualTo(signer.computeOrderId(envelope.order()));
+
+        // Cross-check against the DOMAIN_SEPARATOR + contentsHash embedded in the verified EIP-1271 trailer!
+        byte[] sigBytes = HexFormat.of().parseHex(EXPECTED_BUY_FAK_SIGNATURE.substring(2));
+        byte[] eip712Input = new byte[2 + 64];
+        eip712Input[0] = 0x19;
+        eip712Input[1] = 0x01;
+        System.arraycopy(sigBytes, 65, eip712Input, 2, 64);
+        String expectedOrderId = "0x" + HexFormat.of().formatHex(
+                new org.bouncycastle.jcajce.provider.digest.Keccak.Digest256().digest(eip712Input));
+        assertThat(orderId).isEqualTo(expectedOrderId);
     }
 
     @Test

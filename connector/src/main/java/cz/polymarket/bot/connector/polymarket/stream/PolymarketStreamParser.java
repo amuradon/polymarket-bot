@@ -535,6 +535,9 @@ public class PolymarketStreamParser {
             if (acceptDown && (finalDownBidHint >= 0 || finalDownAskHint >= 0)) {
                 sink.onBboHint(false, finalDownBidHint, finalDownAskHint, recvTimestampMs);
             }
+            if (mutated) {
+                sink.onPriceChangeFrameEnd(recvTimestampMs);
+            }
             return mutated;
         }
 
@@ -548,6 +551,7 @@ public class PolymarketStreamParser {
                 return false;
             }
             sink.onBboHint(isUp, bestBidTick, bestAskTick, recvTimestampMs);
+            sink.onPriceChangeFrameEnd(recvTimestampMs);
             return true;
         }
 
@@ -911,19 +915,26 @@ public class PolymarketStreamParser {
 
     /**
      * Parses a raw JSON frame from the authenticated Polymarket CLOB User WebSocket channel ({@code /ws/user})
-     * into zero, one, or more {@link PolymarketUserTradeEvent} records (including {@code maker_orders} fills)
-     * using streaming {@link JsonParser}.
+     * into zero, one, or more {@link PolymarketUserTradeEvent} records, filtering {@code maker_orders[]}
+     * strictly to entries belonging to {@code ownMakerAddress} or {@code ownApiKey} (case-insensitive).
      *
-     * @param rawJson raw User channel WebSocket text frame (single object or array of objects)
-     * @return list of parsed trade events (empty for {@code PONG}, {@code order} events, or malformed frames)
+     * @param rawJson         raw User channel WebSocket text frame (single object or array of objects)
+     * @param ownMakerAddress account Deposit/Maker wallet address (may be null/blank when unconfigured)
+     * @param ownApiKey       account CLOB API key UUID (may be null/blank when unconfigured)
+     * @return list of parsed trade events belonging to this account
      */
-    public List<PolymarketUserTradeEvent> parseUserTradeEvents(String rawJson) {
+    public List<PolymarketUserTradeEvent> parseUserTradeEvents(
+            String rawJson,
+            String ownMakerAddress,
+            String ownApiKey) {
         if (rawJson == null || rawJson.isBlank()) {
             return Collections.emptyList();
         }
         if (!rawJson.contains("trade") && !rawJson.contains("TRADE")) {
             return Collections.emptyList();
         }
+        String normMaker = ownMakerAddress != null ? ownMakerAddress.trim() : "";
+        String normApiKey = ownApiKey != null ? ownApiKey.trim() : "";
 
         try (JsonParser parser = objectMapper.createParser(rawJson)) {
             JsonToken firstToken = parser.nextToken();
@@ -933,14 +944,14 @@ public class PolymarketStreamParser {
             List<PolymarketUserTradeEvent> events = null;
             if (firstToken == JsonToken.START_OBJECT) {
                 events = new ArrayList<>(2);
-                streamSingleUserTradeEvents(parser, events);
+                streamSingleUserTradeEvents(parser, normMaker, normApiKey, events);
                 return events.isEmpty() ? Collections.emptyList() : events;
             }
             if (firstToken == JsonToken.START_ARRAY) {
                 events = new ArrayList<>(2);
                 while (parser.nextToken() != JsonToken.END_ARRAY) {
                     if (parser.currentToken() == JsonToken.START_OBJECT) {
-                        streamSingleUserTradeEvents(parser, events);
+                        streamSingleUserTradeEvents(parser, normMaker, normApiKey, events);
                     } else {
                         parser.skipChildren();
                     }
@@ -1005,6 +1016,8 @@ public class PolymarketStreamParser {
 
     private static void streamSingleUserTradeEvents(
             JsonParser parser,
+            String ownMakerAddress,
+            String ownApiKey,
             List<PolymarketUserTradeEvent> out) throws IOException {
         String eventType = "";
         String tradeId = "";
@@ -1016,6 +1029,9 @@ public class PolymarketStreamParser {
         int feeRateBps = -1;
         String assetId = "";
         String orderId = "";
+        String topLevelOwner = "";
+        String topLevelMakerAddress = "";
+        boolean hadMakerOrdersArray = false;
         List<PolymarketUserTradeEvent> makerEvents = null;
 
         while (parser.nextToken() != JsonToken.END_OBJECT) {
@@ -1030,6 +1046,13 @@ public class PolymarketStreamParser {
                 case "status" -> status = parser.getValueAsString("");
                 case "side" -> side = parser.getValueAsString("");
                 case "trader_side" -> traderSide = parser.getValueAsString("");
+                case "owner", "trade_owner" -> {
+                    String val = parser.getValueAsString("");
+                    if (topLevelOwner.isEmpty() && !val.isBlank()) {
+                        topLevelOwner = val;
+                    }
+                }
+                case "maker_address" -> topLevelMakerAddress = parser.getValueAsString("");
                 case "size", "matched_amount" -> size = parseCurrentNumberOrText(parser);
                 case "price" -> price = parseCurrentNumberOrText(parser);
                 case "fee_rate_bps" -> feeRateBps = (int) Math.round(parseCurrentNumberOrText(parser));
@@ -1048,7 +1071,8 @@ public class PolymarketStreamParser {
                 }
                 case "maker_orders" -> {
                     if (token == JsonToken.START_ARRAY) {
-                        makerEvents = readMakerOrdersArray(parser);
+                        hadMakerOrdersArray = true;
+                        makerEvents = readMakerOrdersArray(parser, ownMakerAddress, ownApiKey);
                     } else {
                         parser.skipChildren();
                     }
@@ -1060,22 +1084,55 @@ public class PolymarketStreamParser {
         if (!"trade".equalsIgnoreCase(eventType)) {
             return;
         }
-        boolean isMakerTrader = "MAKER".equalsIgnoreCase(traderSide);
-        if (isMakerTrader && makerEvents != null && !makerEvents.isEmpty()) {
-            for (PolymarketUserTradeEvent rawMaker : makerEvents) {
+        boolean explicitMaker = "MAKER".equalsIgnoreCase(traderSide);
+        boolean explicitTaker = "TAKER".equalsIgnoreCase(traderSide);
+        if (explicitMaker) {
+            if (makerEvents != null && !makerEvents.isEmpty()) {
+                for (PolymarketUserTradeEvent rawMaker : makerEvents) {
+                    out.add(new PolymarketUserTradeEvent(
+                            tradeId,
+                            status,
+                            rawMaker.side(),
+                            rawMaker.size() > 0.0 ? rawMaker.size() : size,
+                            rawMaker.price() > 0.0 ? rawMaker.price() : price,
+                            rawMaker.feeRateBps() >= 0 ? rawMaker.feeRateBps() : (feeRateBps >= 0 ? feeRateBps : 0),
+                            !rawMaker.assetId().isBlank() ? rawMaker.assetId() : assetId,
+                            rawMaker.orderId(),
+                            true
+                    ));
+                }
+            } else if (!hadMakerOrdersArray) {
                 out.add(new PolymarketUserTradeEvent(
-                        tradeId,
-                        status,
-                        !rawMaker.side().isBlank() ? rawMaker.side() : side,
-                        rawMaker.size() > 0.0 ? rawMaker.size() : size,
-                        rawMaker.price() > 0.0 ? rawMaker.price() : price,
-                        rawMaker.feeRateBps() >= 0 ? rawMaker.feeRateBps() : feeRateBps,
-                        !rawMaker.assetId().isBlank() ? rawMaker.assetId() : assetId,
-                        rawMaker.orderId(),
-                        true
-                ));
+                        tradeId, status, side, size, price, feeRateBps, assetId, orderId, true));
             }
             return;
+        }
+
+        if (!explicitTaker && hadMakerOrdersArray) {
+            if (makerEvents != null && !makerEvents.isEmpty()) {
+                for (PolymarketUserTradeEvent rawMaker : makerEvents) {
+                    out.add(new PolymarketUserTradeEvent(
+                            tradeId,
+                            status,
+                            rawMaker.side(),
+                            rawMaker.size() > 0.0 ? rawMaker.size() : size,
+                            rawMaker.price() > 0.0 ? rawMaker.price() : price,
+                            rawMaker.feeRateBps() >= 0 ? rawMaker.feeRateBps() : (feeRateBps >= 0 ? feeRateBps : 0),
+                            !rawMaker.assetId().isBlank() ? rawMaker.assetId() : assetId,
+                            rawMaker.orderId(),
+                            true
+                    ));
+                }
+                return;
+            }
+            // All maker_orders were foreign; only emit top-level Taker if top-level belongs to our account
+            boolean enforceOwner = !ownMakerAddress.isEmpty() || !ownApiKey.isEmpty();
+            boolean topMatchesOwn = !enforceOwner
+                    || (!ownApiKey.isEmpty() && ownApiKey.equalsIgnoreCase(topLevelOwner.trim()))
+                    || (!ownMakerAddress.isEmpty() && ownMakerAddress.equalsIgnoreCase(topLevelMakerAddress.trim()));
+            if (!topMatchesOwn || orderId.isBlank()) {
+                return;
+            }
         }
 
         out.add(new PolymarketUserTradeEvent(
@@ -1087,17 +1144,23 @@ public class PolymarketStreamParser {
                 feeRateBps,
                 assetId,
                 orderId,
-                isMakerTrader
+                false
         ));
     }
 
-    private static List<PolymarketUserTradeEvent> readMakerOrdersArray(JsonParser parser) throws IOException {
+    private static List<PolymarketUserTradeEvent> readMakerOrdersArray(
+            JsonParser parser,
+            String ownMakerAddress,
+            String ownApiKey) throws IOException {
+        boolean enforceOwnerFilter = !ownMakerAddress.isEmpty() || !ownApiKey.isEmpty();
         List<PolymarketUserTradeEvent> items = new ArrayList<>(2);
         while (parser.nextToken() != JsonToken.END_ARRAY) {
             if (parser.currentToken() == JsonToken.START_OBJECT) {
                 String makerOrderId = "";
                 String makerSide = "";
                 String makerAssetId = "";
+                String makerAddress = "";
+                String makerOwner = "";
                 double matchedAmount = 0.0;
                 double makerPrice = 0.0;
                 int makerFeeBps = -1;
@@ -1111,6 +1174,8 @@ public class PolymarketStreamParser {
                         case "order_id", "id" -> makerOrderId = parser.getValueAsString("");
                         case "side" -> makerSide = parser.getValueAsString("");
                         case "asset_id" -> makerAssetId = parser.getValueAsString("");
+                        case "maker_address" -> makerAddress = parser.getValueAsString("");
+                        case "owner" -> makerOwner = parser.getValueAsString("");
                         case "matched_amount", "size" -> matchedAmount = parseCurrentNumberOrText(parser);
                         case "price" -> makerPrice = parseCurrentNumberOrText(parser);
                         case "fee_rate_bps" -> makerFeeBps = (int) Math.round(parseCurrentNumberOrText(parser));
@@ -1118,17 +1183,22 @@ public class PolymarketStreamParser {
                     }
                 }
                 if (!makerOrderId.isBlank()) {
-                    items.add(new PolymarketUserTradeEvent(
-                            "",
-                            "",
-                            makerSide,
-                            matchedAmount,
-                            makerPrice,
-                            makerFeeBps,
-                            makerAssetId,
-                            makerOrderId,
-                            true
-                    ));
+                    boolean matchesOwnAccount = !enforceOwnerFilter
+                            || (!ownMakerAddress.isEmpty() && ownMakerAddress.equalsIgnoreCase(makerAddress.trim()))
+                            || (!ownApiKey.isEmpty() && ownApiKey.equalsIgnoreCase(makerOwner.trim()));
+                    if (matchesOwnAccount) {
+                        items.add(new PolymarketUserTradeEvent(
+                                "",
+                                "",
+                                makerSide,
+                                matchedAmount,
+                                makerPrice,
+                                makerFeeBps,
+                                makerAssetId,
+                                makerOrderId,
+                                true
+                        ));
+                    }
                 }
             } else {
                 parser.skipChildren();

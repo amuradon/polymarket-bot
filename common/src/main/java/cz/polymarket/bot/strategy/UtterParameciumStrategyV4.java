@@ -3,6 +3,7 @@ package cz.polymarket.bot.strategy;
 import cz.polymarket.bot.indicators.SpotTwapListener;
 
 import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -328,21 +329,6 @@ public class UtterParameciumStrategyV4 implements TradingStrategy, SpotTwapListe
             throw new IllegalArgumentException("Rounded option price exceeds 1000 mc: " + rounded);
         }
         return rounded;
-    }
-
-    /**
-     * Computes the parabolic Polymarket taker fee per share in millicents:
-     * {@code fee_mc = round(feeRate * ask * (1 - ask))}.
-     *
-     * @param askMc ask price in millicents ({@code 0..1000})
-     * @param feeRateBps taker fee rate in basis points (e.g. {@code 700 = 7.00%})
-     * @return taker fee per share in millicents
-     */
-    public static int takerFeeMc(int askMc, int feeRateBps) {
-        if (askMc <= 0 || askMc >= MAX_MC || feeRateBps <= 0) {
-            return 0;
-        }
-        return (int) (((long) feeRateBps * askMc * (MAX_MC - askMc) + 5_000_000L) / 10_000_000L);
     }
 
     @Override
@@ -1344,7 +1330,7 @@ public class UtterParameciumStrategyV4 implements TradingStrategy, SpotTwapListe
         if (pModelMc < config.minModelProbMc()) {
             return Integer.MIN_VALUE;
         }
-        int feeMc = takerFeeMc(askMc, config.takerFeeRateBps());
+        int feeMc = PolymarketFeeSchedule.computeFeeMcRound(askMc, config.takerFeeRateBps());
         return pModelMc - askMc - feeMc;
     }
 
@@ -1579,7 +1565,7 @@ public class UtterParameciumStrategyV4 implements TradingStrategy, SpotTwapListe
          * @param minSigma1sCents lower clamp for 1-second BTC volatility in USD cents (default {@code 105} = $1.05)
          * @param maxSigma1sCents upper clamp for 1-second BTC volatility in USD cents (default {@code 3500} = $35.00)
          * @param warmupSecsBeforeExpiry warm-up window before expiry in seconds (default {@code 120})
-         * @param takerFeeRateBps Polymarket parabolic taker fee multiplier in basis points (default {@code 700} = 7.00%)
+         * @param takerFeeRateBps Polymarket parabolic taker fee multiplier in basis points (default {@code 500} = 5.00%)
          * @param defaultMarketId default market identifier for order commands
          * @param upToken token identifier for the UP contract
          * @param downToken token identifier for the DOWN contract
@@ -1613,7 +1599,7 @@ public class UtterParameciumStrategyV4 implements TradingStrategy, SpotTwapListe
                 @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v4.min-sigma-1s-cents", defaultValue = "105") long minSigma1sCents,
                 @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v4.max-sigma-1s-cents", defaultValue = "3500") long maxSigma1sCents,
                 @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v4.warmup-secs-before-expiry", defaultValue = "120") long warmupSecsBeforeExpiry,
-                @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v4.taker-fee-rate-bps", defaultValue = "700") int takerFeeRateBps,
+                @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v4.taker-fee-rate-bps", defaultValue = "500") int takerFeeRateBps,
                 @ConfigProperty(name = "polymarket.strategy.default-market-id", defaultValue = "pm-btc-15m") String defaultMarketId,
                 @ConfigProperty(name = "polymarket.strategy.up-token", defaultValue = "BTC-UP") String upToken,
                 @ConfigProperty(name = "polymarket.strategy.down-token", defaultValue = "BTC-DOWN") String downToken) {
@@ -1730,7 +1716,7 @@ public class UtterParameciumStrategyV4 implements TradingStrategy, SpotTwapListe
                     105L,
                     3_500L,
                     120L,
-                    700,
+                    PolymarketFeeSchedule.CURRENT_TAKER_FEE_RATE_BPS,
                     "pm-btc-15m",
                     "BTC-UP",
                     "BTC-DOWN"
@@ -1927,7 +1913,7 @@ public class UtterParameciumStrategyV4 implements TradingStrategy, SpotTwapListe
         }
 
         /**
-         * Polymarket parabolic taker fee multiplier in basis points (default 700 = 7.00%).
+         * Polymarket parabolic taker fee multiplier in basis points (default 500 = 5.00%).
          */
         public int takerFeeRateBps() {
             return takerFeeRateBps;

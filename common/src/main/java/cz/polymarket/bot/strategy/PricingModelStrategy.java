@@ -1,6 +1,7 @@
 package cz.polymarket.bot.strategy;
 
 import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.indicators.SpotTwapListener;
 import io.quarkus.logging.Log;
@@ -541,21 +542,6 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
         return Math.clamp(mixed, 1, MAX_MC - 1);
     }
 
-    /**
-     * Computes Polymarket's parabolic taker fee in millicents for a given execution price in millicents.
-     *
-     * @param priceMc contract execution price in millicents {@code [1..999]}
-     * @param feeRate decimal fee rate (e.g. {@code 0.07})
-     * @return fee per share in millicents (rounded up conservatively)
-     */
-    public static int takerFeeMc(int priceMc, double feeRate) {
-        if (priceMc <= 0 || priceMc >= MAX_MC || feeRate <= 0.0) {
-            return 0;
-        }
-        double p = priceMc * 1e-3;
-        return (int) Math.ceil(feeRate * p * (1.0 - p) * 1_000.0);
-    }
-
     private double currentAnchoredSpotUsd() {
         if (!Double.isNaN(lastCalcSpotUsd) && lastCalcSpotUsd > 0.0) {
             return hasBasisSample ? lastCalcSpotUsd * (1.0 + relBasisEma) : lastCalcSpotUsd;
@@ -842,7 +828,7 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
         int effFillMc = estVwap > 0.0
                 ? Math.clamp((int) Math.round(estVwap * 1_000.0), chosenAskMc, MAX_MC - 1)
                 : chosenAskMc;
-        int feeFillMc = takerFeeMc(effFillMc, takerFeeRate);
+        int feeFillMc = PolymarketFeeSchedule.computeFeeMcCeil(effFillMc, takerFeeRate);
         if ((chosenModelProbMc - effFillMc - feeFillMc) < config.minFillNetEdgeMc()) {
             return;
         }
@@ -875,7 +861,7 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
             return -1;
         }
 
-        int feeAskMc = takerFeeMc(askMc, takerFeeRate);
+        int feeAskMc = PolymarketFeeSchedule.computeFeeMcCeil(askMc, takerFeeRate);
         int netEdgeMc = modelProbMc - askMc - feeAskMc;
         if (netEdgeMc < config.minNetEdgeMc()) {
             return -1;
@@ -887,7 +873,7 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
         int extraEdgeMc = Math.max(0, netEdgeMc - config.minNetEdgeMc());
         int baseShares = config.minOrderShares()
                 + ((extraEdgeMc * (config.maxOrderShares() - config.minOrderShares())) / KELLY_EDGE_SLOPE_MC);
-        int costMc = Math.clamp(askMc + takerFeeMc(askMc, takerFeeRate), 10, MAX_MC - 10);
+        int costMc = Math.clamp(askMc + PolymarketFeeSchedule.computeFeeMcCeil(askMc, takerFeeRate), 10, MAX_MC - 10);
         int varianceDenom = costMc * (MAX_MC - costMc);
         int kellyShares = (int) (((long) baseShares * NEUTRAL_VARIANCE_MC_SQ) / Math.max(1, varianceDenom));
         int clampedTarget = Math.clamp(kellyShares, config.minOrderShares(), config.maxOrderShares());

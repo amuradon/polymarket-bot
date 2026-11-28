@@ -1,6 +1,7 @@
 package cz.polymarket.bot.strategy;
 
 import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
 import io.quarkus.logging.Log;
@@ -472,7 +473,7 @@ public class OraclePulseLockStrategy implements TradingStrategy, FastSpotMicroLi
                     primaryDirection = pendingDirection;
                 }
                 clipsFilledInMarket++;
-                double feeUsd = execSh * config.takerFeeRate() * avgPx * Math.max(0.0, 1.0 - avgPx);
+                double feeUsd = PolymarketFeeSchedule.computeFeeUsd(execSh, avgPx, config.takerFeeRate());
                 riskUsdCommitted += execSh * avgPx + feeUsd;
             }
             pendingDirection = TradeDirection.NO_TRADE;
@@ -779,7 +780,7 @@ public class OraclePulseLockStrategy implements TradingStrategy, FastSpotMicroLi
                 }
             }
 
-            double feePerSh = config.takerFeeRate() * askP * (1.0 - askP);
+            double feePerSh = PolymarketFeeSchedule.computeFeePerShareUsd(askP, config.takerFeeRate());
             double effCost = askP + feePerSh;
             if (effCost >= 0.965 || (pSide - effCost) < 0.025) {
                 continue;
@@ -845,7 +846,7 @@ public class OraclePulseLockStrategy implements TradingStrategy, FastSpotMicroLi
             }
             double effFillP = estVwap > 0.0 ? estVwap : askP;
             if (effFillP > askP) {
-                double sweepFee = config.takerFeeRate() * effFillP * (1.0 - effFillP);
+                double sweepFee = PolymarketFeeSchedule.computeFeePerShareUsd(effFillP, config.takerFeeRate());
                 if ((pSide - effFillP - sweepFee) < 0.015) {
                     continue;
                 }

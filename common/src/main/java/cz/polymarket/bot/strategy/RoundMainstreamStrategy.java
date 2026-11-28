@@ -3,6 +3,7 @@ package cz.polymarket.bot.strategy;
 import cz.polymarket.bot.indicators.SpotTwapListener;
 
 import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -621,7 +622,7 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
                             && askOppMc <= config.maxOpenPriceMc()
                             && (askOppMc - bidOppMc) <= config.maxSpreadMc()) {
                         int pCompOppMc = oppSide == TradeDirection.UP ? pCompUpMc : pCompDownMc;
-                        int feeOppMc = UtterParameciumStrategy.takerFeeMc(askOppMc, config.takerFeeRateBps());
+                        int feeOppMc = PolymarketFeeSchedule.computeFeeMcRound(askOppMc, config.takerFeeRateBps());
                         long spotDelta4sCbps = computeRecentSpotDeltaCentiBps(nowMs, refSpotPips);
                         long favOppSpotCbps = oppSide == TradeDirection.UP ? spotDelta4sCbps : -spotDelta4sCbps;
 
@@ -766,7 +767,7 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
             return 0;
         }
 
-        int feeMc = UtterParameciumStrategy.takerFeeMc(askMc, config.takerFeeRateBps());
+        int feeMc = PolymarketFeeSchedule.computeFeeMcRound(askMc, config.takerFeeRateBps());
         int netCompEdgeMc = pCompSideMc - askMc - feeMc;
 
         int sweepSh = sweepBook.evaluateSweepShares(

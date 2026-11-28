@@ -394,6 +394,50 @@ class PolymarketClobRestClientContractTest {
         assertThat(observedRequests).contains("DELETE /orders", "DELETE /cancel-all", "GET /data/orders");
     }
 
+    @Test
+    void shouldSendOrderHeartbeatAndResynchronizeOnInvalidHeartbeatId() throws Exception {
+        List<String> heartbeatBodies = new CopyOnWriteArrayList<>();
+        server = vertx.createHttpServer()
+                .requestHandler(req -> req.bodyHandler(buf -> {
+                    byte[] bodyBytes = buf.getBytes();
+                    assertThat(verifyL2Hmac(
+                            req.method().name(),
+                            req.path(),
+                            req.getHeader("POLY_TIMESTAMP"),
+                            req.getHeader("POLY_SIGNATURE"),
+                            bodyBytes)).isTrue();
+                    String body = new String(bodyBytes, StandardCharsets.UTF_8);
+                    heartbeatBodies.add(body);
+                    if (body.contains("\"stale-hb\"")) {
+                        req.response()
+                                .setStatusCode(400)
+                                .putHeader("Content-Type", "application/json")
+                                .end("""
+                                        {"error_msg":"Invalid Heartbeat ID","heartbeat_id":"expected-hb-42"}
+                                        """);
+                    } else if (body.contains("\"expected-hb-42\"")) {
+                        req.response()
+                                .putHeader("Content-Type", "application/json")
+                                .end("""
+                                        {"heartbeat_id":"next-hb-43"}
+                                        """);
+                    } else {
+                        req.response()
+                                .putHeader("Content-Type", "application/json")
+                                .end("""
+                                        {"heartbeat_id":"initial-hb-1"}
+                                        """);
+                    }
+                }));
+
+        int port = server.listen(0).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS).actualPort();
+        PolymarketClobRestClient client = createClient(port);
+
+        assertThat(client.sendOrderHeartbeat("")).isEqualTo("initial-hb-1");
+        assertThat(client.sendOrderHeartbeat("stale-hb")).isEqualTo("next-hb-43");
+        assertThat(heartbeatBodies).hasSize(3);
+    }
+
     private PolymarketClobRestClient createClient(int port) {
         PolymarketSecretsResolver resolver = new PolymarketSecretsResolver(
                 Optional.of(TEST_PRIVATE_KEY_HEX),

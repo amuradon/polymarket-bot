@@ -1,5 +1,6 @@
 package cz.polymarket.bot.strategy;
 
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -76,7 +77,7 @@ public class OraclePulseLockStrategyConfig {
      * @param minBankedCushionSigma  minimum irreversible banked TWAP integral cushion in sigma units (default {@code 1.15})
      * @param minFreshUnrepricedEdge minimum fresh unrepriced probability jump in (0, 1) (default {@code 0.036})
      * @param minSpotImpulseSigma    minimum favorable Direct-USD spot impulse in sigma units (default {@code 1.95})
-     * @param takerFeeRate           Polymarket parabolic crypto taker fee coefficient (default {@code 0.07})
+     * @param takerFeeRate           Polymarket parabolic crypto taker fee coefficient (default {@code 0.05})
      * @param epistemicVariance      Bayesian epistemic model variance floor in Kelly denominator (default {@code 0.018})
      * @param maxRiskPerMarketUsd    maximum total USD capital risked per 15m market (default {@code 330.0})
      * @param kellyBankrollUsd       reference bankroll scaling epistemic Kelly allocation in USD (default {@code 4620.0})
@@ -137,7 +138,7 @@ public class OraclePulseLockStrategyConfig {
             double minFreshUnrepricedEdge,
             @ConfigProperty(name = "polymarket.strategy.oracle-pulse-lock.min-spot-impulse-sigma", defaultValue = "1.95")
             double minSpotImpulseSigma,
-            @ConfigProperty(name = "polymarket.strategy.oracle-pulse-lock.taker-fee-rate", defaultValue = "0.07")
+            @ConfigProperty(name = "polymarket.strategy.oracle-pulse-lock.taker-fee-rate", defaultValue = "0.05")
             double takerFeeRate,
             @ConfigProperty(name = "polymarket.strategy.oracle-pulse-lock.epistemic-variance", defaultValue = "0.018")
             double epistemicVariance,
@@ -267,7 +268,7 @@ public class OraclePulseLockStrategyConfig {
                 1.15,
                 0.036,
                 1.95,
-                0.07,
+                PolymarketFeeSchedule.CURRENT_TAKER_FEE_RATE,
                 0.018,
                 330.0,
                 4_620.0,

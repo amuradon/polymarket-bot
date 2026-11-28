@@ -33,6 +33,17 @@ public interface TradingStrategy {
     }
 
     /**
+     * Indicates whether this strategy requires {@link #onOrderBookQuote(OrderBookQuote)} callbacks on every
+     * L2 order book level mutation (including off-BBO queue depth updates at {@code bestBid - 1c}), rather
+     * than deduplicating strictly on top-of-book BBO and 1-cent ask depth.
+     *
+     * @return {@code true} for passive maker strategies tracking L2 queue depth; {@code false} by default
+     */
+    default boolean requiresAllBookMutations() {
+        return false;
+    }
+
+    /**
      * Resets the internal state of the strategy for a new run or test.
      */
     default void reset() {}

@@ -101,6 +101,15 @@ public interface ClobBookSink {
     void onBboHint(boolean isUp, int bestBidTick, int bestAskTick, long recvTimestampMs);
 
     /**
+     * Notifies the sink once at the end of a {@code price_change} or {@code best_bid_ask} frame
+     * after all level deltas and crossed-level BBO pruning hints in that frame have been applied.
+     *
+     * @param recvTimestampMs local receipt timestamp in epoch milliseconds UTC
+     */
+    default void onPriceChangeFrameEnd(long recvTimestampMs) {
+    }
+
+    /**
      * Notifies the consumer of a Polymarket CLOB {@code last_trade_price} execution print.
      *
      * @param isUp            {@code true} for UP token trade, {@code false} for DOWN token trade

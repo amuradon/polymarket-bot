@@ -1,6 +1,7 @@
 package cz.polymarket.bot.strategy;
 
 import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -184,20 +185,6 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
             throw new IllegalArgumentException("Rounded option price exceeds 1000 mc: " + rounded);
         }
         return rounded;
-    }
-
-    /**
-     * Computes the parabolic Polymarket taker fee per share in millicents.
-     *
-     * @param askMc ask price in millicents ({@code 0..1000})
-     * @param feeRateBps taker fee rate in basis points (e.g. {@code 700 = 7.00%})
-     * @return taker fee per share in millicents
-     */
-    public static int takerFeeMc(int askMc, int feeRateBps) {
-        if (askMc <= 0 || askMc >= MAX_MC || feeRateBps <= 0) {
-            return 0;
-        }
-        return (int) (((long) feeRateBps * askMc * (MAX_MC - askMc) + 5_000_000L) / 10_000_000L);
     }
 
     @Override
@@ -629,7 +616,7 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
         if (pModelMc < config.minModelProbMc()) {
             return Integer.MIN_VALUE;
         }
-        int feeMc = takerFeeMc(askMc, config.takerFeeRateBps());
+        int feeMc = PolymarketFeeSchedule.computeFeeMcRound(askMc, config.takerFeeRateBps());
         return pModelMc - askMc - feeMc;
     }
 
@@ -804,7 +791,7 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
                 @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v0.min-sigma-1s-cents", defaultValue = "80") long minSigma1sCents,
                 @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v0.max-sigma-1s-cents", defaultValue = "3500") long maxSigma1sCents,
                 @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v0.warmup-secs-before-expiry", defaultValue = "120") long warmupSecsBeforeExpiry,
-                @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v0.taker-fee-rate-bps", defaultValue = "700") int takerFeeRateBps,
+                @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v0.taker-fee-rate-bps", defaultValue = "500") int takerFeeRateBps,
                 @ConfigProperty(name = "polymarket.strategy.default-market-id", defaultValue = "pm-btc-15m") String defaultMarketId,
                 @ConfigProperty(name = "polymarket.strategy.up-token", defaultValue = "BTC-UP") String upToken,
                 @ConfigProperty(name = "polymarket.strategy.down-token", defaultValue = "BTC-DOWN") String downToken) {
@@ -879,7 +866,7 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
                     80L,
                     3_500L,
                     120L,
-                    700,
+                    PolymarketFeeSchedule.CURRENT_TAKER_FEE_RATE_BPS,
                     "pm-btc-15m",
                     "BTC-UP",
                     "BTC-DOWN"

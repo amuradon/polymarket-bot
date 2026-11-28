@@ -1,6 +1,7 @@
 package cz.polymarket.bot.config;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import cz.polymarket.bot.connector.os.LinuxCpuAffinity;
 import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Produces;
@@ -33,7 +34,10 @@ public class AppConfig {
                         .daemon(true)
                         .priority(Thread.NORM_PRIORITY)
                         .name("polymarket-http-io-" + idx.getAndIncrement())
-                        .unstarted(runnable));
+                        .unstarted(() -> {
+                            LinuxCpuAffinity.pinCurrentThreadIfSupported(3, "vCPU #3: Order Execution HTTP I/O");
+                            runnable.run();
+                        }));
     }
 
     @PreDestroy

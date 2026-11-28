@@ -1,5 +1,7 @@
 package cz.polymarket.bot.engine;
 
+import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
@@ -240,7 +242,8 @@ class CoreTradingEngineMakerTest {
         assertThat(strategy.ctx.getOpenOrders()).hasSize(1);
         assertThat(strategy.ctx.getOpenOrders().getFirst().remainingShares()).isCloseTo(20.0, within(1e-6));
         assertThat(strategy.ctx.getReservedBuyCollateralUsd())
-                .isCloseTo(0.52 * 20.0 + 20.0 * 0.07 * 0.52 * 0.48, within(1e-5));
+                .isCloseTo(0.52 * 20.0 + PolymarketFeeSchedule.computeFeeUsd(20.0, 0.52, PolymarketFeeSchedule.CURRENT_TAKER_FEE_RATE),
+                        within(1e-5));
     }
 
     @Test
@@ -388,5 +391,150 @@ class CoreTradingEngineMakerTest {
         assertThat(strategy.ctx.getOpenOrders()).isEmpty();
         assertThat(strategy.ctx.getReservedBuyCollateralUsd()).isCloseTo(0.0, within(1e-9));
         assertThat(simClob.getRestingOrderCount()).isZero();
+    }
+
+    @Test
+    @DisplayName("Should allow 5-share GTC_POST_ONLY below $1.00 while enforcing $1.00 floor on FAK and non-post-only GTC")
+    void shouldDistinguishPostOnlyMinimumFromTakerDollarNotionalMinimum() {
+        PolymarketOrderBook book = createBalancedBook(1_000L);
+        RecordingStrategy strategy = new RecordingStrategy();
+        CoreTradingEngine engine = new CoreTradingEngine(
+                book,
+                new SpotTwapIndicator(),
+                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                strategy,
+                "BTC",
+                100.0
+        );
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        simClob.bind((ts, action) -> action.run(), engine::onExecutionReport);
+        engine.setExecutionGateway(simClob);
+        engine.beginCandleCycle(900L, 1_800L, 70_000.0, "UP-1", "DOWN-1", false);
+        engine.setCurrentClockMs(901_000L);
+
+        // 1. FAK 5 shares @ $0.15 ($0.75 < $1.00) -> REJECTED
+        strategy.ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "fak-sub-dollar", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.150"), new BigDecimal("5"), OrderType.FAK
+        ));
+        assertThat(strategy.reports).hasSize(1);
+        assertThat(strategy.reports.getLast().status()).isEqualTo("REJECTED");
+
+        // 2. Non-post-only GTC 5 shares @ $0.15 ($0.75 < $1.00) -> REJECTED
+        strategy.ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "gtc-sub-dollar", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.150"), new BigDecimal("5"), OrderType.GTC
+        ));
+        assertThat(strategy.reports).hasSize(2);
+        assertThat(strategy.reports.getLast().status()).isEqualTo("REJECTED");
+
+        // 3. GTC_POST_ONLY 4 shares @ $0.50 (< 5 shares) -> REJECTED
+        strategy.ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "po-below-5sh", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.500"), new BigDecimal("4"), OrderType.GTC_POST_ONLY
+        ));
+        assertThat(strategy.reports).hasSize(3);
+        assertThat(strategy.reports.getLast().status()).isEqualTo("REJECTED");
+
+        // 4. GTC_POST_ONLY 5 shares @ $0.15 ($0.75 notional, >= 5 shares) -> ACCEPTED as OPEN with exact $0.75 reserved!
+        strategy.ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "po-5sh-15c", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.150"), new BigDecimal("5"), OrderType.GTC_POST_ONLY
+        ));
+        assertThat(strategy.reports).hasSize(4);
+        assertThat(strategy.reports.getLast().status()).isEqualTo("NEW");
+        assertThat(strategy.ctx.getOpenOrders()).hasSize(1);
+        assertThat(strategy.ctx.getOpenOrders().getFirst().originalShares()).isEqualTo(5.0);
+        assertThat(strategy.ctx.getReservedBuyCollateralUsd()).isCloseTo(0.75, within(1e-9));
+    }
+
+    @Test
+    @DisplayName("Should expose zero-GC resting depth, O(1) position VWAP, cached OpenOrders snapshot, and maker book mutations")
+    void shouldProvideZeroGcStrategyContextQueriesAndMakerBookMutations() {
+        PolymarketOrderBook book = createBalancedBook(901_000L);
+        List<OrderBookQuote> makerQuotes = new ArrayList<>();
+        TradingStrategy makerStrategy = new TradingStrategy() {
+            StrategyContext ctx;
+
+            @Override
+            public void init(StrategyContext context) {
+                this.ctx = context;
+            }
+
+            @Override
+            public boolean requiresAllBookMutations() {
+                return true;
+            }
+
+            @Override
+            public void onExecutionReport(ExecutionReport report) {
+            }
+
+            @Override
+            public void onOrderBookQuote(OrderBookQuote quote) {
+                makerQuotes.add(quote);
+            }
+        };
+
+        CoreTradingEngine engine = new CoreTradingEngine(
+                book,
+                new SpotTwapIndicator(),
+                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                makerStrategy,
+                "BTC",
+                500.0
+        );
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        simClob.bind((ts, action) -> action.run(), engine::onExecutionReport);
+        engine.setExecutionGateway(simClob);
+        engine.beginCandleCycle(900L, 1_800L, 70_000.0, "UP-1", "DOWN-1", false);
+        engine.setCurrentClockMs(901_000L);
+
+        StrategyContext ctx = engine;
+        assertThat(ctx.getRestingDepthAtTick(TradeDirection.UP, true, 4800)).isCloseTo(100.0, within(1e-9));
+        assertThat(ctx.getOpenOrderCount()).isZero();
+        assertThat(ctx.getOpenPositionVwap(TradeDirection.UP)).isZero();
+
+        // Dispatch initial quote, then mutate bestBid - 1c (4700) without touching BBO or ask depth1c
+        engine.onOrderBookUpdated(901_010L);
+        assertThat(makerQuotes).hasSize(1);
+        book.applyTickDelta(true, true, 4700, 85.0, 901_020L);
+        engine.onOrderBookUpdated(901_020L);
+        assertThat(makerQuotes).hasSize(2);
+        assertThat(ctx.getRestingDepthAtTick(TradeDirection.UP, true, 4700)).isCloseTo(85.0, within(1e-9));
+
+        // Submit resting order and verify cached OpenOrders snapshot identity on repeated reads
+        ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "mk-cache-1", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.470"), new BigDecimal("10"), OrderType.GTC_POST_ONLY
+        ));
+        assertThat(ctx.getOpenOrderCount()).isEqualTo(1);
+        List<OpenOrder> snap1 = ctx.getOpenOrders();
+        List<OpenOrder> snap2 = ctx.getOpenOrders();
+        assertThat(snap2).isSameAs(snap1);
+
+        // Partial fill of 4 sh @ 0.47 updates snapshot + O(1) VWAP
+        simClob.onLastTrade(true, false, 4700, 89.0, 901_030L);
+        List<OpenOrder> snapAfterPartial = ctx.getOpenOrders();
+        assertThat(snapAfterPartial).isNotSameAs(snap1);
+        assertThat(snapAfterPartial.getFirst().remainingShares()).isCloseTo(6.0, within(1e-9));
+        assertThat(ctx.getOpenShares(TradeDirection.UP)).isCloseTo(4.0, within(1e-9));
+        assertThat(ctx.getOpenPositionVwap(TradeDirection.UP)).isCloseTo(0.47, within(1e-9));
+
+        // Add second position via taker buy of 6 sh @ 0.52 -> VWAP = (4*0.47 + 6*0.52)/10 = 0.500
+        ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "tk-add-2", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.520"), new BigDecimal("6"), OrderType.FAK
+        ));
+        assertThat(ctx.getOpenShares(TradeDirection.UP)).isCloseTo(10.0, within(1e-9));
+        assertThat(ctx.getOpenPositionVwap(TradeDirection.UP)).isCloseTo(0.50, within(1e-9));
+
+        // Partial FIFO SELL of 4 sh closes the 0.47 position -> remaining 6 sh @ 0.52 VWAP!
+        ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "sell-fifo", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                "SELL", new BigDecimal("0.480"), new BigDecimal("4"), OrderType.FAK
+        ));
+        assertThat(ctx.getOpenShares(TradeDirection.UP)).isCloseTo(6.0, within(1e-9));
+        assertThat(ctx.getOpenPositionVwap(TradeDirection.UP)).isCloseTo(0.52, within(1e-9));
     }
 }

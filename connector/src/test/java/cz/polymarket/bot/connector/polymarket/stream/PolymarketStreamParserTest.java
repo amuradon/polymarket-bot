@@ -35,6 +35,7 @@ class PolymarketStreamParserTest {
         private final double[] downBids = new double[10_001];
         private final double[] downAsks = new double[10_001];
         private final List<String> lastTradeEvents = new ArrayList<>();
+        private final List<String> callbackOrder = new ArrayList<>();
         private long lastUpServerTs = -1L;
         private long lastDownServerTs = -1L;
         private long lastLatencyMs = 0L;
@@ -106,12 +107,14 @@ class PolymarketStreamParserTest {
 
         @Override
         public void onPriceChangeLevel(boolean isUp, boolean isBid, int tick, double size, long recvTimestampMs) {
+            callbackOrder.add("LEVEL:" + isUp + ":" + isBid + ":" + tick);
             double[] arr = isUp ? (isBid ? upBids : upAsks) : (isBid ? downBids : downAsks);
             arr[tick] = size > 0.0 ? size : 0.0;
         }
 
         @Override
         public void onBboHint(boolean isUp, int bestBidTick, int bestAskTick, long recvTimestampMs) {
+            callbackOrder.add("BBO:" + isUp + ":" + bestBidTick + ":" + bestAskTick);
             double[] bids = isUp ? upBids : downBids;
             double[] asks = isUp ? upAsks : downAsks;
             if (bestBidTick >= 0) {
@@ -120,6 +123,11 @@ class PolymarketStreamParserTest {
             if (bestAskTick >= 0) {
                 for (int t = 0; t < bestAskTick; t++) asks[t] = 0.0;
             }
+        }
+
+        @Override
+        public void onPriceChangeFrameEnd(long recvTimestampMs) {
+            callbackOrder.add("FRAME_END:" + recvTimestampMs);
         }
 
         @Override
@@ -346,36 +354,66 @@ class PolymarketStreamParserTest {
                   "timestamp": "1792741510000"
                 }
                 """;
-        List<PolymarketUserTradeEvent> buyEvents = parser.parseUserTradeEvents(singleBuyTrade);
+        List<PolymarketUserTradeEvent> buyEvents = parser.parseUserTradeEvents(
+                singleBuyTrade, "0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1", "api-key-1");
         assertThat(buyEvents).hasSize(1);
         assertThat(buyEvents.getFirst().orderId()).isEqualTo("0xorder-buy-1");
         assertThat(buyEvents.getFirst().isMaker()).isFalse();
 
-        String makerTradeWithMakerOrders = """
+        String makerTradeWithForeignAndOwnMakerOrders = """
                 {
                   "event_type": "trade",
                   "id": "trade-maker-1",
                   "asset_id": "token_up_1",
                   "taker_order_id": "0xtaker-other",
                   "side": "SELL",
-                  "size": "15.0",
-                  "price": "0.55",
-                  "fee_rate_bps": "700",
+                  "size": "40.0",
+                  "price": "0.48",
+                  "fee_rate_bps": "500",
                   "status": "MATCHED",
                   "trader_side": "MAKER",
                   "timestamp": "1792741512000",
                   "maker_orders": [
-                    {"order_id": "0xmy-maker-1", "asset_id": "token_up_1", "side": "BUY", "matched_amount": "15.0", "price": "0.48", "fee_rate_bps": "0"}
+                    {"order_id": "0xforeign-maker-9", "maker_address": "0x1111111111111111111111111111111111111111", "owner": "foreign-key", "asset_id": "token_up_1", "side": "BUY", "matched_amount": "25.0", "price": "0.48", "fee_rate_bps": "0"},
+                    {"order_id": "0xmy-maker-1", "maker_address": "0x90f8bf6a479f320ead074411a4b0e7944ea8c9c1", "owner": "other-key", "asset_id": "token_up_1", "side": "BUY", "matched_amount": "15.0", "price": "0.48", "fee_rate_bps": "0"},
+                    {"order_id": "0xmy-maker-no-side", "maker_address": "0x0000000000000000000000000000000000000000", "owner": "API-KEY-1", "asset_id": "token_up_1", "matched_amount": "5.0", "price": "0.48", "fee_rate_bps": "0"}
                   ]
                 }
                 """;
-        List<PolymarketUserTradeEvent> makerEvents = parser.parseUserTradeEvents(makerTradeWithMakerOrders);
-        assertThat(makerEvents).hasSize(1);
+        List<PolymarketUserTradeEvent> makerEvents = parser.parseUserTradeEvents(
+                makerTradeWithForeignAndOwnMakerOrders,
+                "0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1",
+                "api-key-1");
+        assertThat(makerEvents).hasSize(2);
         assertThat(makerEvents.getFirst().orderId()).isEqualTo("0xmy-maker-1");
         assertThat(makerEvents.getFirst().side()).isEqualTo("BUY");
         assertThat(makerEvents.getFirst().price()).isCloseTo(0.48, within(1e-6));
         assertThat(makerEvents.getFirst().size()).isCloseTo(15.0, within(1e-6));
         assertThat(makerEvents.getFirst().isMaker()).isTrue();
+        // Bug 3f: missing side in maker_orders[] must NEVER copy the opposite taker top-level "SELL" side!
+        assertThat(makerEvents.get(1).orderId()).isEqualTo("0xmy-maker-no-side");
+        assertThat(makerEvents.get(1).side()).isEmpty();
+
+        // Frame end callback fires once AFTER all levels and BBO hints in price_change
+        RecordingBookSink pcSink = new RecordingBookSink("token_up_pc", "token_down_pc");
+        boolean pcMutated = parser.applyClobFrame("""
+                {
+                  "event_type": "price_change",
+                  "timestamp": "1792741512500",
+                  "price_changes": [
+                    {"asset_id": "token_up_pc", "price": "0.48", "size": "50", "side": "BUY", "best_bid": "0.48", "best_ask": "0.52"},
+                    {"asset_id": "token_down_pc", "price": "0.52", "size": "50", "side": "SELL", "best_bid": "0.48", "best_ask": "0.52"}
+                  ]
+                }
+                """, 1792741512512L, pcSink);
+        assertThat(pcMutated).isTrue();
+        assertThat(pcSink.callbackOrder).containsExactly(
+                "LEVEL:true:true:4800",
+                "LEVEL:false:false:5200",
+                "BBO:true:4800:5200",
+                "BBO:false:4800:5200",
+                "FRAME_END:1792741512512"
+        );
 
         String cancelOrderFrame = """
                 {

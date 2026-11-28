@@ -30,6 +30,7 @@ import cz.polymarket.bot.connector.ws.StreamRedundancyStatus;
 import cz.polymarket.bot.connector.ws.TimestampedFrame;
 import cz.polymarket.bot.connector.ws.WebSocketStreamTelemetry;
 import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.engine.LiveOrderExecutionManager.CompletedExecution;
@@ -106,7 +107,6 @@ import java.util.concurrent.locks.LockSupport;
 @ApplicationScoped
 public class StrategyTradingEngine {
 
-    private static final double TAKER_FEE_RATE = PolymarketOrderBook.DEFAULT_TAKER_FEE_RATE;
     private static final long DEBUG_MESSAGE_LOG_INTERVAL = 100L;
     private static final int MAX_TRACKED_USER_TRADES = 1024;
     private static final int MAX_LOCAL_REST_FILLS = 64;
@@ -160,6 +160,7 @@ public class StrategyTradingEngine {
     private volatile boolean polyBoltStartedByEngine = false;
     private volatile PolymarketCredentials credentials;
     private volatile PolymarketEip712Signer eip712Signer;
+    private volatile String activeClobHeartbeatId = "";
 
     private volatile Thread clobUserWorkerThread;
     private volatile Thread marketStrategyThread;
@@ -167,9 +168,18 @@ public class StrategyTradingEngine {
     private final AtomicLong userWorkerBusyNs = new AtomicLong(0L);
     private final AtomicLong marketStrategyWorkerBusyNs = new AtomicLong(0L);
 
-    private final Map<String, Boolean> processedMakerTradeOrderKeys = new LinkedHashMap<>(256, 0.75f, true) {
+    private record AppliedMakerFillRecord(
+            String instanceId,
+            String clientOrderId,
+            String clobOrderId,
+            double shares,
+            double price
+    ) {
+    }
+
+    private final Map<String, AppliedMakerFillRecord> appliedMakerFills = new LinkedHashMap<>(256, 0.75f, true) {
         @Override
-        protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+        protected boolean removeEldestEntry(Map.Entry<String, AppliedMakerFillRecord> eldest) {
             return size() > MAX_TRACKED_USER_TRADES;
         }
     };
@@ -370,6 +380,14 @@ public class StrategyTradingEngine {
                                 inst.config.mode() == StrategyMode.LIVE,
                                 savedInst.openPositions()
                         );
+                        if (inst.config.mode() == StrategyMode.LIVE && savedInst.realizedEquityUsd() > 0.0) {
+                            inst.coreEngine.restoreAccountBalances(restoredBalance, savedInst.realizedEquityUsd());
+                        }
+                    } else if (inst.config.mode() == StrategyMode.LIVE) {
+                        double betweenCandleEquity = savedInst.realizedEquityUsd() > 0.0
+                                ? savedInst.realizedEquityUsd()
+                                : (savedInst.cashBalanceUsd() > 0.0 ? savedInst.cashBalanceUsd() : inst.config.allocatedCapitalUsd());
+                        inst.coreEngine.restoreAccountBalances(betweenCandleEquity, betweenCandleEquity);
                     }
                     instances.put(inst.config.instanceId(), inst);
                     registerInstanceIntoContext(inst);
@@ -785,7 +803,7 @@ public class StrategyTradingEngine {
     public synchronized StrategyInstanceStatusDto resetInstance(String instanceId, boolean resetPaperHistory) {
         ManagedStrategyInstance inst = requireInstance(instanceId);
         cancelInstanceOrdersInternal(inst, "instance reset");
-        if (resetPaperHistory && inst.config.mode() == StrategyMode.PAPER) {
+        if (resetPaperHistory && (inst.config.mode() == StrategyMode.PAPER || inst.config.mode() == StrategyMode.LIVE)) {
             paperRepository.reset(inst.config.instanceId(), inst.config.allocatedCapitalUsd());
         }
         synchronized (strategyLock) {
@@ -918,6 +936,11 @@ public class StrategyTradingEngine {
                     }
                     inst.coreEngine.setTradingEnabled(true);
                     inst.runtimeState = StrategyRuntimeState.RUNNING;
+                    TimeframeMarketContext tfCtx = timeframeContexts.get(inst.config.timeframe());
+                    if (inst.coreEngine.getActiveCandleStartSec() != tfCtx.lastBoundaryTwapStartSec
+                            || inst.coreEngine.getTwapOpenPrice() <= 0.0) {
+                        seedInstanceFromActiveContextLocked(inst);
+                    }
                 }
             }
         }
@@ -1074,10 +1097,17 @@ public class StrategyTradingEngine {
      * {@code DataCollectorService} continuous streams untouched.
      */
     public synchronized void stopStrategyStreams() {
+        boolean queuedLiveCancels = false;
         for (ManagedStrategyInstance inst : instances.values()) {
             if (inst.config.mode() != StrategyMode.OFF && inst.coreEngine.hasOpenOrders()) {
-                cancelInstanceOrdersInternal(inst, "strategy stream stop / shutdown");
+                int cancelled = cancelInstanceOrdersInternal(inst, "strategy stream stop / shutdown");
+                if (cancelled > 0 && inst.config.mode() == StrategyMode.LIVE) {
+                    queuedLiveCancels = true;
+                }
             }
+        }
+        if (queuedLiveCancels) {
+            liveOrderExecutionManager.awaitDrain(2_000L);
         }
         workersRunning.set(false);
         liveOrderExecutionManager.stop();
@@ -1282,6 +1312,7 @@ public class StrategyTradingEngine {
         LinuxCpuAffinity.pinCurrentThreadIfSupported(0, "vCPU #0: Telemetry Maintenance");
         long lastTelemetrySampleNs = 0L;
         long lastHistoryRecordNs = 0L;
+        long lastOrderHeartbeatNs = 0L;
 
         while (workersRunning.get()) {
             if (balanceSyncRequested.compareAndSet(true, false)) {
@@ -1305,6 +1336,10 @@ public class StrategyTradingEngine {
             }
 
             long nowNs = System.nanoTime();
+            if (nowNs - lastOrderHeartbeatNs >= 5_000_000_000L) {
+                lastOrderHeartbeatNs = nowNs;
+                sendLiveOrderHeartbeatIfNeeded();
+            }
             if (nowNs - lastTelemetrySampleNs >= 1_000_000_000L) {
                 lastTelemetrySampleNs = nowNs;
                 SystemTelemetrySnapshot sysSnap = telemetryMonitor.sample(buildMonitoredThreadSpecs());
@@ -1336,13 +1371,45 @@ public class StrategyTradingEngine {
         if (rawJson == null || rawJson.isBlank() || "PONG".equalsIgnoreCase(rawJson)) {
             return;
         }
-        List<PolymarketUserTradeEvent> tradeEvents = streamParser.parseUserTradeEvents(rawJson);
+        PolymarketCredentials creds = this.credentials;
+        String ownMaker = creds != null ? creds.makerAddress() : "";
+        String ownApiKey = creds != null ? creds.apiKey() : "";
+        List<PolymarketUserTradeEvent> tradeEvents =
+                streamParser.parseUserTradeEvents(rawJson, ownMaker, ownApiKey);
         for (PolymarketUserTradeEvent event : tradeEvents) {
-            String orderId = event.orderId() != null ? event.orderId().trim() : "";
-            OrderOwner owner = !orderId.isEmpty() ? liveOrderExecutionManager.resolveOwner(orderId) : null;
-            if (owner != null) {
-                applyTrackedMakerUserTradeEvent(owner, orderId, event, recvTimestampMs);
+            String rawOrderId = event.orderId() != null ? event.orderId().trim() : "";
+            String normOrderId = rawOrderId.toLowerCase(Locale.ROOT);
+            if (event.isMaker()) {
+                String status = event.status() != null ? event.status().trim() : "";
+                if ("FAILED".equalsIgnoreCase(status)) {
+                    String tradeId = event.tradeId() != null ? event.tradeId().trim() : "";
+                    String dedupKey = (!tradeId.isEmpty() ? tradeId : (event.size() + "@" + event.price())) + ":" + normOrderId;
+                    AppliedMakerFillRecord reverted = removeAppliedMakerFill(dedupKey);
+                    if (reverted != null) {
+                        long ts = recvTimestampMs > 0L ? recvTimestampMs : System.currentTimeMillis();
+                        deliverLiveExecutionReport(reverted.instanceId(), new ExecutionReport(
+                                reverted.clientOrderId(),
+                                reverted.clobOrderId(),
+                                "MAKER_FILL_REVERTED",
+                                BigDecimal.valueOf(reverted.price()),
+                                BigDecimal.valueOf(reverted.shares()),
+                                ts,
+                                "Maker fill reverted on-chain via /ws/user (FAILED)",
+                                true
+                        ), 0L);
+                    } else {
+                        applyUserTradeEvent(event);
+                    }
+                    continue;
+                }
+                OrderOwner owner = !normOrderId.isEmpty() ? liveOrderExecutionManager.resolveOwner(normOrderId) : null;
+                if (owner != null) {
+                    applyTrackedMakerUserTradeEvent(owner, rawOrderId, normOrderId, event, recvTimestampMs);
+                } else {
+                    applyUserTradeEvent(event);
+                }
             } else {
+                // Taker trade event: deduplicate against local REST fill without double-counting in CoreTradingEngine (Bug 3e)
                 applyUserTradeEvent(event);
             }
         }
@@ -1350,10 +1417,11 @@ public class StrategyTradingEngine {
         for (PolymarketUserOrderEvent orderEv : orderEvents) {
             if ("CANCELLATION".equalsIgnoreCase(orderEv.eventSubType())
                     || "CANCELED".equalsIgnoreCase(orderEv.status())
-                    || "CANCELLED".equalsIgnoreCase(orderEv.status())) {
+                    || "CANCELLED".equalsIgnoreCase(orderEv.status())
+                    || (orderEv.status() != null && orderEv.status().toUpperCase(Locale.ROOT).startsWith("CANCELED_"))) {
                 OrderOwner owner = liveOrderExecutionManager.resolveOwner(orderEv.orderId());
                 if (owner != null) {
-                    liveOrderExecutionManager.clearOrderMapping(owner.clientOrderId(), orderEv.orderId());
+                    liveOrderExecutionManager.markOrderTerminatedViaWs(owner.clientOrderId(), orderEv.orderId());
                     deliverLiveExecutionReport(owner.instanceId(), new ExecutionReport(
                             owner.clientOrderId(),
                             orderEv.orderId(),
@@ -1371,7 +1439,8 @@ public class StrategyTradingEngine {
 
     private void applyTrackedMakerUserTradeEvent(
             OrderOwner owner,
-            String clobOrderId,
+            String rawClobOrderId,
+            String normClobOrderId,
             PolymarketUserTradeEvent event,
             long recvTimestampMs) {
         String status = event.status() != null ? event.status().trim() : "";
@@ -1384,14 +1453,16 @@ public class StrategyTradingEngine {
         if (size <= 0.0 || price <= 0.0) {
             return;
         }
-        String dedupKey = (!tradeId.isEmpty() ? tradeId : (size + "@" + price)) + ":" + clobOrderId;
-        if (!markMakerTradeOrderProcessedIfAbsent(dedupKey)) {
+        String dedupKey = (!tradeId.isEmpty() ? tradeId : (size + "@" + price)) + ":" + normClobOrderId;
+        AppliedMakerFillRecord record = new AppliedMakerFillRecord(
+                owner.instanceId(), owner.clientOrderId(), rawClobOrderId, size, price);
+        if (!recordAppliedMakerFillIfAbsent(dedupKey, record)) {
             return;
         }
         long ts = recvTimestampMs > 0L ? recvTimestampMs : System.currentTimeMillis();
         deliverLiveExecutionReport(owner.instanceId(), new ExecutionReport(
                 owner.clientOrderId(),
-                clobOrderId,
+                rawClobOrderId,
                 "PARTIALLY_FILLED",
                 BigDecimal.valueOf(price),
                 BigDecimal.valueOf(size),
@@ -1401,12 +1472,41 @@ public class StrategyTradingEngine {
         ), 0L);
     }
 
-    private synchronized boolean markMakerTradeOrderProcessedIfAbsent(String key) {
-        if (processedMakerTradeOrderKeys.containsKey(key)) {
+    private synchronized boolean recordAppliedMakerFillIfAbsent(String key, AppliedMakerFillRecord record) {
+        if (appliedMakerFills.containsKey(key)) {
             return false;
         }
-        processedMakerTradeOrderKeys.put(key, Boolean.TRUE);
+        appliedMakerFills.put(key, record);
         return true;
+    }
+
+    private synchronized AppliedMakerFillRecord removeAppliedMakerFill(String key) {
+        return appliedMakerFills.remove(key);
+    }
+
+    private void sendLiveOrderHeartbeatIfNeeded() {
+        if (!hasAnyLiveOpenOrders()) {
+            return;
+        }
+        PolymarketCredentials creds = this.credentials;
+        if (creds == null || !creds.hasL2Credentials()) {
+            return;
+        }
+        String nextId = clobRestClient.sendOrderHeartbeat(this.activeClobHeartbeatId);
+        if (nextId != null && !nextId.isEmpty()) {
+            this.activeClobHeartbeatId = nextId;
+        }
+    }
+
+    private boolean hasAnyLiveOpenOrders() {
+        synchronized (strategyLock) {
+            for (ManagedStrategyInstance inst : instances.values()) {
+                if (inst.config.mode() == StrategyMode.LIVE && inst.coreEngine.hasOpenOrders()) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     private void applyUserTradeEvent(PolymarketUserTradeEvent event) {
@@ -1433,8 +1533,12 @@ public class StrategyTradingEngine {
         if (size <= 0.0 || price <= 0.0 || (!isBuy && !isSell)) {
             return;
         }
-        double feeRate = event.feeRateBps() >= 0 ? (event.feeRateBps() / 10_000.0) : TAKER_FEE_RATE;
-        double feeUsd = (price > 0.0 && price < 1.0) ? (size * feeRate * price * (1.0 - price)) : 0.0;
+        double feeRate = event.feeRateBps() >= 0
+                ? (event.feeRateBps() / 10_000.0)
+                : (event.isMaker()
+                ? PolymarketFeeSchedule.DEFAULT_MAKER_FEE_RATE
+                : PolymarketFeeSchedule.CURRENT_TAKER_FEE_RATE);
+        double feeUsd = PolymarketFeeSchedule.computeFeeUsd(size, price, feeRate);
         double signedDeltaUsd = isBuy ? -(size * price + feeUsd) : (size * price - feeUsd);
 
         if (!tradeId.isEmpty() && !recordAppliedTradeDeltaIfAbsent(tradeId, signedDeltaUsd)) {
@@ -1466,7 +1570,7 @@ public class StrategyTradingEngine {
         while (it.hasNext()) {
             LocalRestFill candidate = it.next();
             if (!cleanOrderId.isEmpty() && !candidate.clobOrderId().isEmpty()) {
-                if (cleanOrderId.equals(candidate.clobOrderId())) {
+                if (cleanOrderId.equalsIgnoreCase(candidate.clobOrderId())) {
                     it.remove();
                     return candidate;
                 }
@@ -1628,10 +1732,18 @@ public class StrategyTradingEngine {
 
             tfCtx.activeMarketInfo.set(nextMarket);
             synchronized (strategyLock) {
+                boolean tokensChanged = !Objects.equals(nextMarket.yesTokenId(), tfCtx.liveOrderBook.getUpTokenId())
+                        || !Objects.equals(nextMarket.noTokenId(), tfCtx.liveOrderBook.getDownTokenId());
+                if (tokensChanged) {
+                    tfCtx.liveOrderBook.clear();
+                }
                 tfCtx.liveOrderBook.setMarketTokenIds(nextMarket.yesTokenId(), nextMarket.noTokenId());
                 tfCtx.clobBookSink.updateTokens(nextMarket.yesTokenId(), nextMarket.noTokenId());
                 for (ManagedStrategyInstance inst : tfCtx.activeInstances) {
                     try {
+                        if (tokensChanged) {
+                            inst.coreEngine.invalidateLatestDispatchedQuote();
+                        }
                         if (inst.coreEngine.getActiveCandleStartSec() == 0L) {
                             inst.coreEngine.beginCandleCycle(
                                     nextMarket.startSec(),
@@ -1645,6 +1757,9 @@ public class StrategyTradingEngine {
                             inst.coreEngine.setActiveMarketTokens(nextMarket.yesTokenId(), nextMarket.noTokenId(), true);
                         }
                         if (inst.privatePaperBook != null) {
+                            if (tokensChanged) {
+                                inst.privatePaperBook.clear();
+                            }
                             inst.privatePaperBook.setMarketTokenIds(nextMarket.yesTokenId(), nextMarket.noTokenId());
                         }
                     } catch (Throwable t) {
@@ -1721,9 +1836,17 @@ public class StrategyTradingEngine {
         TimeframeMarketContext tfCtx = timeframeContexts.get(timeframe);
         tfCtx.activeMarketInfo.set(marketInfo);
         synchronized (strategyLock) {
+            boolean tokensChanged = !Objects.equals(marketInfo.yesTokenId(), tfCtx.liveOrderBook.getUpTokenId())
+                    || !Objects.equals(marketInfo.noTokenId(), tfCtx.liveOrderBook.getDownTokenId());
+            if (tokensChanged) {
+                tfCtx.liveOrderBook.clear();
+            }
             tfCtx.liveOrderBook.setMarketTokenIds(marketInfo.yesTokenId(), marketInfo.noTokenId());
             tfCtx.clobBookSink.updateTokens(marketInfo.yesTokenId(), marketInfo.noTokenId());
             for (ManagedStrategyInstance inst : tfCtx.activeInstances) {
+                if (tokensChanged) {
+                    inst.coreEngine.invalidateLatestDispatchedQuote();
+                }
                 inst.coreEngine.beginCandleCycle(
                         marketInfo.startSec(),
                         marketInfo.endSec(),
@@ -1733,6 +1856,9 @@ public class StrategyTradingEngine {
                         true
                 );
                 if (inst.privatePaperBook != null) {
+                    if (tokensChanged) {
+                        inst.privatePaperBook.clear();
+                    }
                     inst.privatePaperBook.setMarketTokenIds(marketInfo.yesTokenId(), marketInfo.noTokenId());
                 }
             }
@@ -1785,8 +1911,14 @@ public class StrategyTradingEngine {
                         continue;
                     }
                     try {
+                        long prevCandleStartSec = inst.coreEngine.getActiveCandleStartSec();
                         inst.coreEngine.onPolyBoltCryptoTwap60s(
                                 timestampMs, sym, source, twapPrice, windowSeconds, twapTimestampMs);
+                        if (inst.paperExecutionEngine != null
+                                && prevCandleStartSec > 0L
+                                && inst.coreEngine.getActiveCandleStartSec() > prevCandleStartSec) {
+                            inst.paperExecutionEngine.clearAllRestingOrders();
+                        }
                     } catch (Throwable t) {
                         inst.lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
                         Log.errorf("Isolated error in instance %s on TWAP: %s", inst.config.instanceId(), t.getMessage());
@@ -2475,7 +2607,6 @@ public class StrategyTradingEngine {
                 startingBalance
         );
         core.setMaxQuoteAgeMs(config.maxQuoteAgeMs());
-        core.setTakerFeeRate(TAKER_FEE_RATE);
         core.setMakerFeeRate(config.makerFeeRate());
         core.setEnforceClobMinimums(true);
         core.setTradingEnabled(config.mode() != StrategyMode.OFF);
@@ -2700,7 +2831,13 @@ public class StrategyTradingEngine {
                 return;
             }
             try {
-                inst.coreEngine.onExecutionReport(completed.report(), completed.timestampMs(), completed.rttMs());
+                ExecutionReport report = completed.report();
+                String clientId = report != null ? report.clientOrderId() : null;
+                boolean wasActive = clientId != null && inst.coreEngine.hasActiveOrder(clientId);
+                inst.coreEngine.onExecutionReport(report, completed.timestampMs(), completed.rttMs());
+                if (wasActive && !inst.coreEngine.hasActiveOrder(clientId)) {
+                    liveOrderExecutionManager.markOrderTerminatedViaWs(clientId, report.exchangeOrderId());
+                }
             } catch (Throwable t) {
                 inst.lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
                 Log.errorf("Isolated error delivering execution report to %s: %s",
@@ -2716,7 +2853,7 @@ public class StrategyTradingEngine {
     }
 
     private StrategyInstanceStatusDto toInstanceStatusDtoLocked(ManagedStrategyInstance inst) {
-        PerformanceMetrics metrics = inst.config.mode() == StrategyMode.PAPER
+        PerformanceMetrics metrics = (inst.config.mode() == StrategyMode.PAPER || inst.config.mode() == StrategyMode.LIVE)
                 ? paperRepository.getMetrics(inst.config.instanceId(), inst.config.allocatedCapitalUsd())
                 : null;
         return new StrategyInstanceStatusDto(
@@ -2927,12 +3064,23 @@ public class StrategyTradingEngine {
 
         @Override
         public void onTradeClosed(TradeRecord tradeRecord) {
-            if (inst.config.mode() == StrategyMode.PAPER) {
+            if (inst.config.mode() == StrategyMode.PAPER || inst.config.mode() == StrategyMode.LIVE) {
                 paperRepository.recordTrade(inst.config.instanceId(), tradeRecord);
             }
             Log.infof("[%s][%s] Closed %s trade: %s @ %.4f -> Net PnL $%.2f (%s)",
                     inst.config.instanceId(), inst.config.timeframe().getCode(), inst.config.mode(),
                     tradeRecord.side(), tradeRecord.exitPrice(), tradeRecord.netPnl(), tradeRecord.exitReason());
+        }
+
+        @Override
+        public void onCandleSettled(
+                long candleStartSec,
+                TradeDirection outcome,
+                List<TradeRecord> settledTrades,
+                double modelProbUpBeforeReset) {
+            if (inst.paperExecutionEngine != null) {
+                inst.paperExecutionEngine.clearAllRestingOrders();
+            }
         }
 
         @Override
@@ -3050,16 +3198,9 @@ public class StrategyTradingEngine {
         public void onPriceChangeLevel(boolean isUp, boolean isBid, int tick, double size, long recvTimestampMs) {
             tfCtx.liveOrderBook.applyTickDelta(isUp, isBid, tick, size, recvTimestampMs);
             for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
-                ManagedStrategyInstance paperInst = tfCtx.activePaperInstances.get(i);
-                if (paperInst.privatePaperBook != null) {
-                    paperInst.privatePaperBook.applyTickDelta(isUp, isBid, tick, size, recvTimestampMs);
-                    if (paperInst.paperExecutionEngine != null) {
-                        try {
-                            paperInst.paperExecutionEngine.onOrderBookMutated(recvTimestampMs);
-                        } catch (Throwable t) {
-                            paperInst.lastError = t.getMessage();
-                        }
-                    }
+                PolymarketOrderBook paperBook = tfCtx.activePaperInstances.get(i).privatePaperBook;
+                if (paperBook != null) {
+                    paperBook.applyTickDelta(isUp, isBid, tick, size, recvTimestampMs);
                 }
             }
         }
@@ -3068,15 +3209,22 @@ public class StrategyTradingEngine {
         public void onBboHint(boolean isUp, int bestBidTick, int bestAskTick, long recvTimestampMs) {
             tfCtx.liveOrderBook.applyBboHint(isUp, bestBidTick, bestAskTick, recvTimestampMs);
             for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
+                PolymarketOrderBook paperBook = tfCtx.activePaperInstances.get(i).privatePaperBook;
+                if (paperBook != null) {
+                    paperBook.applyBboHint(isUp, bestBidTick, bestAskTick, recvTimestampMs);
+                }
+            }
+        }
+
+        @Override
+        public void onPriceChangeFrameEnd(long recvTimestampMs) {
+            for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
                 ManagedStrategyInstance paperInst = tfCtx.activePaperInstances.get(i);
-                if (paperInst.privatePaperBook != null) {
-                    paperInst.privatePaperBook.applyBboHint(isUp, bestBidTick, bestAskTick, recvTimestampMs);
-                    if (paperInst.paperExecutionEngine != null) {
-                        try {
-                            paperInst.paperExecutionEngine.onOrderBookMutated(recvTimestampMs);
-                        } catch (Throwable t) {
-                            paperInst.lastError = t.getMessage();
-                        }
+                if (paperInst.privatePaperBook != null && paperInst.paperExecutionEngine != null) {
+                    try {
+                        paperInst.paperExecutionEngine.onOrderBookMutated(recvTimestampMs);
+                    } catch (Throwable t) {
+                        paperInst.lastError = t.getMessage();
                     }
                 }
             }

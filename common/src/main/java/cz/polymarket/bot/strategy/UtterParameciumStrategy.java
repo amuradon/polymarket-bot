@@ -3,6 +3,7 @@ package cz.polymarket.bot.strategy;
 import cz.polymarket.bot.indicators.SpotTwapListener;
 
 import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -298,21 +299,6 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
         return rounded;
     }
 
-    /**
-     * Computes the parabolic Polymarket taker fee per share in millicents:
-     * {@code fee_mc = round(feeRate * ask * (1 - ask))}.
-     *
-     * @param askMc ask price in millicents ({@code 0..1000})
-     * @param feeRateBps taker fee rate in basis points (e.g. {@code 700 = 7.00%})
-     * @return taker fee per share in millicents
-     */
-    public static int takerFeeMc(int askMc, int feeRateBps) {
-        if (askMc <= 0 || askMc >= MAX_MC || feeRateBps <= 0) {
-            return 0;
-        }
-        return (int) (((long) feeRateBps * askMc * (MAX_MC - askMc) + 5_000_000L) / 10_000_000L);
-    }
-
     @Override
     public String getName() {
         return "UtterParameciumStrategy";
@@ -595,7 +581,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
                         ? (int) Math.round(report.executedPrice().doubleValue() * 1000.0)
                         : pendingLimitPriceMc;
                 fillPriceMc = Math.clamp(fillPriceMc, 1, MAX_MC - 1);
-                long unitCostMc = (long) fillPriceMc + takerFeeMc(fillPriceMc, config.takerFeeRateBps());
+                long unitCostMc = (long) fillPriceMc + PolymarketFeeSchedule.computeFeeMcRound(fillPriceMc, config.takerFeeRateBps());
                 if (pendingDirection == TradeDirection.UP) {
                     netSharesUp += filledShares;
                     maxFilledAskUpMc = Math.max(maxFilledAskUpMc, fillPriceMc);
@@ -849,7 +835,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
 
         // 5. Tau-paced Binary Fractional-Kelly budget with multi-step Kelly tail-drag inventory accounting
         int askCents = Math.max(1, (chosenAskMc + 5) / 10);
-        int feeMc = takerFeeMc(chosenAskMc, config.takerFeeRateBps());
+        int feeMc = PolymarketFeeSchedule.computeFeeMcRound(chosenAskMc, config.takerFeeRateBps());
         int unitCostMc = Math.min(MAX_MC - 10, chosenAskMc + feeMc);
         int pSideMc = Math.min(999, unitCostMc + chosenEdgeMc);
 
@@ -1115,7 +1101,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
         if (pModelMc < config.minModelProbMc()) {
             return Integer.MIN_VALUE;
         }
-        int feeMc = takerFeeMc(askMc, config.takerFeeRateBps());
+        int feeMc = PolymarketFeeSchedule.computeFeeMcRound(askMc, config.takerFeeRateBps());
         int netEdgeMc = pModelMc - askMc - feeMc;
         if (askMc >= 850 && askMc <= 910 && tauMs > 25_000L && netEdgeMc < config.minEdgeMc() + 8) {
             return Integer.MIN_VALUE;

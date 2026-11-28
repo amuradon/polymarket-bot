@@ -118,7 +118,7 @@ public final class PolymarketEip712Signer {
      * @param ownerApiKey  Polymarket CLOB API key UUID
      * @param tokenId      256-bit decimal token ID string
      * @param priceMc      limit price in millicents ({@code 1..999}, where {@code 690 = $0.690})
-     * @param shares       requested share quantity (automatically floored to 5 shares and $1.00 minimum notional)
+     * @param shares       exact share quantity ({@code >= 5}, and {@code >= $1.00} notional when {@code !postOnly})
      * @param orderType    order time-in-force ({@code "FAK"}, {@code "FOK"}, or {@code "GTC"})
      * @param postOnly     {@code true} for post-only maker orders
      * @param salt         order salt
@@ -135,13 +135,19 @@ public final class PolymarketEip712Signer {
             boolean postOnly,
             long salt,
             long timestampMs) {
+        if (shares < MIN_BUY_SHARES) {
+            throw new IllegalArgumentException("BUY order requires at least 5 shares, got " + shares);
+        }
         int clampedPriceMc = Math.max(1, Math.min(999, priceMc));
         long pricePerShareMicroUsdc = clampedPriceMc * 1_000L;
-        long minSharesForDollar = (MIN_BUY_USDC_MICRO + pricePerShareMicroUsdc - 1L) / pricePerShareMicroUsdc;
-        long effectiveShares = Math.max(shares, Math.max(MIN_BUY_SHARES, minSharesForDollar));
-
-        long takerAmountMicro = effectiveShares * 1_000_000L;
-        long makerAmountMicro = effectiveShares * pricePerShareMicroUsdc;
+        long makerAmountMicro = shares * pricePerShareMicroUsdc;
+        if (!postOnly && makerAmountMicro < MIN_BUY_USDC_MICRO) {
+            throw new IllegalArgumentException(
+                    "Taker-capable BUY order requires at least $1.00 notional (1,000,000 micro-USDC), got "
+                            + makerAmountMicro
+            );
+        }
+        long takerAmountMicro = shares * 1_000_000L;
 
         return buildAndSignOrderEnvelope(
                 makerAddress,
@@ -293,6 +299,27 @@ public final class PolymarketEip712Signer {
                 signatureHex
         );
         return new ClobOrderEnvelope(signedOrder, ownerApiKey, orderType, false, postOnly);
+    }
+
+    /**
+     * Deterministically computes the Polymarket CTF Exchange EIP-712 {@code orderID} hash
+     * ({@code keccak256(0x1901 || DOMAIN_SEPARATOR || structHash(order))}) before HTTP submission,
+     * allowing {@code /ws/user} fills arriving ahead of the HTTP response to be matched without races.
+     *
+     * @param order signed or unsigned order payload
+     * @return {@code 0x}-prefixed 64-character lowercase hex order ID
+     */
+    public String computeOrderId(ClobOrderPayload order) {
+        if (order == null) {
+            throw new IllegalArgumentException("order must not be null");
+        }
+        byte[] contentsHash = computeOrderStructHash(order);
+        byte[] eip712Input = new byte[2 + 32 + 32];
+        eip712Input[0] = 0x19;
+        eip712Input[1] = 0x01;
+        System.arraycopy(DOMAIN_SEPARATOR, 0, eip712Input, 2, 32);
+        System.arraycopy(contentsHash, 0, eip712Input, 34, 32);
+        return "0x" + HexFormat.of().formatHex(keccak256(eip712Input));
     }
 
     /**

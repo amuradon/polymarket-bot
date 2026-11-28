@@ -47,6 +47,15 @@ public interface StrategyContext {
     }
 
     /**
+     * Returns the count of currently active in-flight and resting orders without allocating a snapshot list.
+     *
+     * @return active open order count ({@code >= 0})
+     */
+    default int getOpenOrderCount() {
+        return getOpenOrders().size();
+    }
+
+    /**
      * Returns an immutable snapshot of currently active in-flight and resting orders.
      *
      * @return active {@link OpenOrder} list
@@ -63,6 +72,38 @@ public interface StrategyContext {
      */
     default double getOpenShares(TradeDirection side) {
         return 0.0;
+    }
+
+    /**
+     * Returns the share-weighted average entry price (VWAP, excluding fees) across all open positions on {@code side}.
+     *
+     * @param side outcome direction ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
+     * @return open position VWAP in {@code (0.0, 1.0)}, or {@code 0.0} when no shares are held on {@code side}
+     */
+    default double getOpenPositionVwap(TradeDirection side) {
+        return 0.0;
+    }
+
+    /**
+     * Returns the effective resting share depth at {@code tick} ({@code 0..10_000}) on the specified side
+     * with zero heap allocations.
+     *
+     * @param side  outcome direction ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
+     * @param isBid {@code true} for bid levels, {@code false} for ask levels
+     * @param tick  1-bps price tick in {@code [0, 10_000]}
+     * @return resting depth in shares ({@code >= 0.0})
+     */
+    default double getRestingDepthAtTick(TradeDirection side, boolean isBid, int tick) {
+        return 0.0;
+    }
+
+    /**
+     * Returns the monotonic mutation version of the underlying canonical L2 order book.
+     *
+     * @return order book mutation counter
+     */
+    default long getOrderBookMutationVersion() {
+        return 0L;
     }
 
     /**

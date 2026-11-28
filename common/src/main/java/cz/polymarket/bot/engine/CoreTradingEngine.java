@@ -1,6 +1,7 @@
 package cz.polymarket.bot.engine;
 
 import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
@@ -174,8 +175,9 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     private String symbol;
     private String polyBoltSymbol;
     private long maxQuoteAgeMs = DEFAULT_MAX_QUOTE_AGE_MS;
-    private double takerFeeRate = PolymarketOrderBook.DEFAULT_TAKER_FEE_RATE;
-    private double makerFeeRate = 0.0;
+    private double takerFeeRate = PolymarketFeeSchedule.CURRENT_TAKER_FEE_RATE;
+    private boolean explicitTakerFeeRate = false;
+    private double makerFeeRate = PolymarketFeeSchedule.DEFAULT_MAKER_FEE_RATE;
     private boolean enforceClobMinimums = true;
     private boolean tradingEnabled = true;
     private boolean warmupMode = false;
@@ -192,6 +194,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     private long lastPolyBoltTwapOracleTsMs = -1L;
 
     private OrderBookQuote latestDispatchedQuote = null;
+    private long lastDispatchedMutationVersion = -1L;
     private double cashBalanceUsd;
     private double realizedEquityUsd;
     private double reservedBuyUsd = 0.0;
@@ -199,7 +202,13 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     private double reservedSellSharesDown = 0.0;
 
     private final List<Position> openPositions = new ArrayList<>(8);
+    private double openUpShares = 0.0;
+    private double openUpCostUsd = 0.0;
+    private double openDownShares = 0.0;
+    private double openDownCostUsd = 0.0;
     private final Map<String, TrackedOrder> activeOrders = new LinkedHashMap<>(8);
+    private List<OpenOrder> cachedOpenOrdersSnapshot = List.of();
+    private boolean openOrdersSnapshotDirty = false;
     private final List<TradeRecord> completedTradesHistory = new ArrayList<>();
 
     // Diagnostics counters updated lazily or on rare order/stale events
@@ -360,12 +369,18 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         return maxQuoteAgeMs;
     }
 
-    /** Configures the parabolic taker fee rate (default {@code 0.07}). */
+    /** Configures an explicit parabolic taker fee rate override (disabling automatic epoch resolution). */
     public void setTakerFeeRate(double takerFeeRate) {
         if (!Double.isFinite(takerFeeRate) || takerFeeRate < 0.0) {
             throw new IllegalArgumentException("takerFeeRate must be finite and non-negative");
         }
         this.takerFeeRate = takerFeeRate;
+        this.explicitTakerFeeRate = true;
+    }
+
+    /** Returns the configured parabolic taker fee rate. */
+    public double getTakerFeeRate() {
+        return takerFeeRate;
     }
 
     /** Configures the maker fee rate (default {@code 0.0}; negative values model maker rebates). */
@@ -448,10 +463,10 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         }
         this.reservedSellSharesUp = 0.0;
         this.reservedSellSharesDown = 0.0;
-        this.openPositions.clear();
-        this.activeOrders.clear();
+        clearOpenPositions();
+        clearActiveOrdersMap();
         this.completedTradesHistory.clear();
-        this.latestDispatchedQuote = null;
+        invalidateLatestDispatchedQuote();
         if (resetIndicators) {
             this.orderBook.clear();
             this.spotTwapIndicator.reset();
@@ -500,6 +515,22 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     }
 
     /**
+     * Restores persisted cash balance and cumulative realized equity (e.g., when resuming a {@code LIVE} instance
+     * across restarts between candles or mid-candle).
+     *
+     * @param restoredCashUsd   free cash balance in USD
+     * @param restoredEquityUsd cumulative realized equity in USD
+     */
+    public void restoreAccountBalances(double restoredCashUsd, double restoredEquityUsd) {
+        if (Double.isFinite(restoredCashUsd) && restoredCashUsd >= 0.0) {
+            this.cashBalanceUsd = restoredCashUsd;
+        }
+        if (Double.isFinite(restoredEquityUsd) && restoredEquityUsd >= 0.0) {
+            this.realizedEquityUsd = restoredEquityUsd;
+        }
+    }
+
+    /**
      * Restores active candle state, PolyBolt oracle watermarks, balance, and open positions from a persisted
      * runtime snapshot without clearing warm spot indicators.
      *
@@ -528,8 +559,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             double balanceUsd,
             boolean balanceIsFreeCollateral,
             List<Position> restoredOpen) {
-        this.activeCandleStartSec = candleStartSec;
-        this.activeCandleEndSec = candleEndSec;
+        updateActiveCandleWindow(candleStartSec, candleEndSec);
         this.twapOpenPrice = (Double.isFinite(restoredTwapOpen) && restoredTwapOpen > 0.0) ? restoredTwapOpen : 0.0;
         if (Double.isFinite(restoredSpotPrice) && restoredSpotPrice > 0.0) {
             this.currentSpotPrice = restoredSpotPrice;
@@ -537,8 +567,8 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         }
         setActiveMarketTokens(upTokenId, downTokenId, true);
 
-        this.openPositions.clear();
-        this.activeOrders.clear();
+        clearOpenPositions();
+        clearActiveOrdersMap();
         this.reservedBuyUsd = 0.0;
         if (collateralReservationGuard != null && collateralInstanceId != null) {
             collateralReservationGuard.releaseAllForInstance(collateralInstanceId);
@@ -549,7 +579,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         if (restoredOpen != null) {
             for (Position pos : restoredOpen) {
                 if (pos != null) {
-                    this.openPositions.add(pos);
+                    addOpenPosition(pos);
                     openCost += pos.sizeUsd() + pos.entryFee();
                 }
             }
@@ -618,9 +648,17 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                 || (downTokenId != null && !downTokenId.equals(orderBook.getDownTokenId()));
         if (clearBook && changed) {
             orderBook.clear();
-            latestDispatchedQuote = null;
+            invalidateLatestDispatchedQuote();
         }
         orderBook.setMarketTokenIds(upTokenId, downTokenId);
+    }
+
+    /**
+     * Invalidates the cached top-of-book quote deduplication state (used when a shared external order book rotates).
+     */
+    public void invalidateLatestDispatchedQuote() {
+        this.latestDispatchedQuote = null;
+        this.lastDispatchedMutationVersion = -1L;
     }
 
     @Override
@@ -648,23 +686,61 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     }
 
     @Override
+    public int getOpenOrderCount() {
+        return activeOrders.size();
+    }
+
+    @Override
     public List<OpenOrder> getOpenOrders() {
         if (activeOrders.isEmpty()) {
-            return List.of();
+            cachedOpenOrdersSnapshot = List.of();
+            openOrdersSnapshotDirty = false;
+            return cachedOpenOrdersSnapshot;
         }
-        List<OpenOrder> snapshot = new ArrayList<>(activeOrders.size());
-        for (TrackedOrder order : activeOrders.values()) {
-            snapshot.add(order.toOpenOrder());
+        if (openOrdersSnapshotDirty) {
+            List<OpenOrder> snapshot = new ArrayList<>(activeOrders.size());
+            for (TrackedOrder order : activeOrders.values()) {
+                snapshot.add(order.toOpenOrder());
+            }
+            cachedOpenOrdersSnapshot = Collections.unmodifiableList(snapshot);
+            openOrdersSnapshotDirty = false;
         }
-        return Collections.unmodifiableList(snapshot);
+        return cachedOpenOrdersSnapshot;
     }
 
     @Override
     public double getOpenShares(TradeDirection side) {
+        if (side == TradeDirection.UP) {
+            return openUpShares;
+        }
+        if (side == TradeDirection.DOWN) {
+            return openDownShares;
+        }
+        return 0.0;
+    }
+
+    @Override
+    public double getOpenPositionVwap(TradeDirection side) {
+        if (side == TradeDirection.UP) {
+            return openUpShares > EPS ? (openUpCostUsd / openUpShares) : 0.0;
+        }
+        if (side == TradeDirection.DOWN) {
+            return openDownShares > EPS ? (openDownCostUsd / openDownShares) : 0.0;
+        }
+        return 0.0;
+    }
+
+    @Override
+    public double getRestingDepthAtTick(TradeDirection side, boolean isBid, int tick) {
         if (side == null || side == TradeDirection.NO_TRADE) {
             return 0.0;
         }
-        return getOpenSharesForSide(side);
+        return orderBook.getRestingDepthAtTick(side == TradeDirection.UP, isBid, tick);
+    }
+
+    @Override
+    public long getOrderBookMutationVersion() {
+        return orderBook.getMutationVersion();
     }
 
     @Override
@@ -672,7 +748,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         if (side == null || side == TradeDirection.NO_TRADE) {
             return 0.0;
         }
-        return Math.max(0.0, getOpenSharesForSide(side) - getReservedSellShares(side));
+        return Math.max(0.0, getOpenShares(side) - getReservedSellShares(side));
     }
 
     /** Returns cumulative realized account equity ({@code initialBalance + sum(realizedNetPnl)}). */
@@ -843,8 +919,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         if (!warmupMode && activeCandleStartSec == 0L && receiptTimestampMs > 0L) {
             long durationSeconds = activeStrategy.getTimeframe().getDurationSeconds();
             long candleSec = ((receiptTimestampMs / 1_000L) / durationSeconds) * durationSeconds;
-            this.activeCandleStartSec = candleSec;
-            this.activeCandleEndSec = candleSec + durationSeconds;
+            updateActiveCandleWindow(candleSec, candleSec + durationSeconds);
         }
         activeStrategy.onPolymarketCryptoPrice(
                 receiptTimestampMs,
@@ -922,12 +997,10 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                         tradeLifecycleListener.onBalanceRefreshRequested();
                     }
                 }
-                activeCandleStartSec = candleStartSec;
-                activeCandleEndSec = candleStartSec + durationSeconds;
+                updateActiveCandleWindow(candleStartSec, candleStartSec + durationSeconds);
                 twapOpenPrice = offsetFromBoundaryMs <= MAX_BOUNDARY_TWAP_OFFSET_MS ? twapPrice : 0.0;
             } else if (activeCandleStartSec == 0L) {
-                activeCandleStartSec = candleStartSec;
-                activeCandleEndSec = candleStartSec + durationSeconds;
+                updateActiveCandleWindow(candleStartSec, candleStartSec + durationSeconds);
                 twapOpenPrice = offsetFromBoundaryMs <= MAX_BOUNDARY_TWAP_OFFSET_MS ? twapPrice : 0.0;
             } else if (twapOpenPrice <= 0.0 && offsetFromBoundaryMs <= MAX_BOUNDARY_TWAP_OFFSET_MS) {
                 twapOpenPrice = twapPrice;
@@ -963,14 +1036,21 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             String upTokenId,
             String downTokenId,
             boolean clearBook) {
-        this.activeCandleStartSec = candleStartSec;
-        this.activeCandleEndSec = candleEndSec;
+        updateActiveCandleWindow(candleStartSec, candleEndSec);
         if (targetTwapOpen > 0.0 && Double.isFinite(targetTwapOpen)) {
             this.twapOpenPrice = targetTwapOpen;
         } else if (clearBook) {
             this.twapOpenPrice = 0.0;
         }
         setActiveMarketTokens(upTokenId, downTokenId, clearBook);
+    }
+
+    private void updateActiveCandleWindow(long candleStartSec, long candleEndSec) {
+        this.activeCandleStartSec = candleStartSec;
+        this.activeCandleEndSec = candleEndSec;
+        if (!this.explicitTakerFeeRate) {
+            this.takerFeeRate = PolymarketFeeSchedule.resolveDefaultTakerFeeRate(candleStartSec);
+        }
     }
 
     /**
@@ -1000,10 +1080,16 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         if (nextQuote == null) {
             return;
         }
-        if (nextQuote.hasSameExecutableState(latestDispatchedQuote)) {
+        long currentMutationVersion = orderBook.getMutationVersion();
+        if (activeStrategy.requiresAllBookMutations()) {
+            if (latestDispatchedQuote != null && currentMutationVersion == lastDispatchedMutationVersion) {
+                return;
+            }
+        } else if (nextQuote.hasSameExecutableState(latestDispatchedQuote)) {
             return;
         }
         this.latestDispatchedQuote = nextQuote;
+        this.lastDispatchedMutationVersion = currentMutationVersion;
         updatePositionPriceObservations(nextQuote);
         activeStrategy.onOrderBookQuote(nextQuote);
     }
@@ -1017,10 +1103,19 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     public void publishSeededOrderBook(long seededTimestampMs) {
         OrderBookQuote nextQuote = orderBook.toOrderBookQuoteOrNull(
                 seededTimestampMs > 0L ? seededTimestampMs : orderBook.getLastUpdateTimeMs());
-        if (nextQuote == null || nextQuote.hasSameExecutableState(latestDispatchedQuote)) {
+        if (nextQuote == null) {
+            return;
+        }
+        long currentMutationVersion = orderBook.getMutationVersion();
+        if (activeStrategy.requiresAllBookMutations()) {
+            if (latestDispatchedQuote != null && currentMutationVersion == lastDispatchedMutationVersion) {
+                return;
+            }
+        } else if (nextQuote.hasSameExecutableState(latestDispatchedQuote)) {
             return;
         }
         this.latestDispatchedQuote = nextQuote;
+        this.lastDispatchedMutationVersion = currentMutationVersion;
         updatePositionPriceObservations(nextQuote);
         activeStrategy.onOrderBookQuote(nextQuote);
     }
@@ -1114,10 +1209,14 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
 
         if (isBuy) {
             long wholeShares = Math.max(0L, Math.round(command.size().doubleValue()));
+            boolean requiresDollarNotional = command.orderType() != OrderType.GTC_POST_ONLY;
             if (wholeShares <= 0L
                     || (enforceClobMinimums && (wholeShares < MIN_CLOB_BUY_SHARES
-                    || (wholeShares * limitPriceMc) < MIN_CLOB_BUY_MC_SHARES))) {
+                    || (requiresDollarNotional && (wholeShares * limitPriceMc) < MIN_CLOB_BUY_MC_SHARES)))) {
                 ordersRejected++;
+                String reason = requiresDollarNotional
+                        ? "Order below Polymarket minimum (5 shares and $1.00 notional)"
+                        : "Order below Polymarket minimum (5 shares)";
                 ExecutionReport reject = new ExecutionReport(
                         command.clientOrderId(),
                         "",
@@ -1125,7 +1224,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                         BigDecimal.ZERO,
                         BigDecimal.ZERO,
                         submitTs,
-                        "Order below Polymarket minimum (5 shares and $1.00 notional)",
+                        reason,
                         false
                 );
                 activeStrategy.onExecutionReport(reject);
@@ -1136,7 +1235,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             double worstFeeRate = command.orderType() == OrderType.GTC_POST_ONLY
                     ? Math.max(0.0, makerFeeRate)
                     : Math.max(takerFeeRate, Math.max(0.0, makerFeeRate));
-            double worstFee = wholeShares * worstFeeRate * limitPrice * Math.max(0.0, 1.0 - limitPrice);
+            double worstFee = PolymarketFeeSchedule.computeFeeUsd(wholeShares, limitPrice, worstFeeRate);
             double requiredCollateralUsd = wholeShares * limitPrice + worstFee;
             double availableUsd = cashBalanceUsd - reservedBuyUsd;
             if (availableUsd + 1e-6 < requiredCollateralUsd) {
@@ -1208,6 +1307,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             );
             reservedBuyUsd += requiredCollateralUsd;
             activeOrders.put(command.clientOrderId(), tracked);
+            openOrdersSnapshotDirty = true;
             ordersSubmitted++;
 
             if (executionGateway != null) {
@@ -1246,6 +1346,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             );
             addReservedSellShares(side, sellShares);
             activeOrders.put(command.clientOrderId(), tracked);
+            openOrdersSnapshotDirty = true;
             ordersSubmitted++;
 
             if (executionGateway != null) {
@@ -1264,6 +1365,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             return;
         }
         tracked.status = OpenOrder.OrderStatus.PENDING_CANCEL;
+        openOrdersSnapshotDirty = true;
         long ts = currentClockMs > 0L ? currentClockMs : System.currentTimeMillis();
         if (executionGateway != null) {
             executionGateway.cancelOrder(clientOrderId, tracked.clobOrderId, ts);
@@ -1284,6 +1386,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                 clobOrderIds.add(tracked.clobOrderId);
             }
         }
+        openOrdersSnapshotDirty = true;
         long ts = currentClockMs > 0L ? currentClockMs : System.currentTimeMillis();
         if (executionGateway != null) {
             executionGateway.cancelAllOrders(
@@ -1314,14 +1417,40 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         }
 
         String status = report.status();
-        TrackedOrder tracked = activeOrders.get(report.clientOrderId());
-        if (tracked != null && report.exchangeOrderId() != null && !report.exchangeOrderId().isBlank()) {
+        TrackedOrder tracked = report.clientOrderId() != null ? activeOrders.get(report.clientOrderId()) : null;
+        if (tracked != null && report.exchangeOrderId() != null && !report.exchangeOrderId().isBlank()
+                && !report.exchangeOrderId().equals(tracked.clobOrderId)) {
             tracked.clobOrderId = report.exchangeOrderId();
+            openOrdersSnapshotDirty = true;
         }
 
         if ("NEW".equalsIgnoreCase(status)) {
-            if (tracked != null && tracked.status == OpenOrder.OrderStatus.PENDING_NEW) {
+            if (tracked == null || tracked.filledShares > EPS) {
+                return;
+            }
+            if (tracked.status == OpenOrder.OrderStatus.PENDING_NEW) {
                 tracked.status = OpenOrder.OrderStatus.OPEN;
+                openOrdersSnapshotDirty = true;
+            }
+            activeStrategy.onExecutionReport(report);
+            return;
+        }
+
+        if ("CANCEL_REJECTED".equalsIgnoreCase(status)) {
+            if (tracked != null && tracked.status == OpenOrder.OrderStatus.PENDING_CANCEL) {
+                tracked.status = tracked.filledShares > EPS
+                        ? OpenOrder.OrderStatus.PARTIALLY_FILLED
+                        : OpenOrder.OrderStatus.OPEN;
+                openOrdersSnapshotDirty = true;
+            }
+            activeStrategy.onExecutionReport(report);
+            return;
+        }
+
+        if ("MAKER_FILL_REVERTED".equalsIgnoreCase(status)) {
+            double revShares = report.executedSize() != null ? report.executedSize().doubleValue() : 0.0;
+            if (revShares > EPS) {
+                revertMakerBuyPositions(report.clientOrderId(), report.exchangeOrderId(), revShares);
             }
             activeStrategy.onExecutionReport(report);
             return;
@@ -1330,6 +1459,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         boolean isFill = "FILLED".equalsIgnoreCase(status) || "PARTIALLY_FILLED".equalsIgnoreCase(status);
         double executedShares = report.executedSize() != null ? report.executedSize().doubleValue() : 0.0;
         double executedPrice = report.executedPrice() != null ? report.executedPrice().doubleValue() : 0.0;
+        ExecutionReport effectiveReport = report;
 
         if (isFill && executedShares > EPS && executedPrice > 0.0 && tracked != null) {
             double prevRemaining = tracked.remainingShares;
@@ -1339,6 +1469,18 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                 tracked.filledShares += fillShares;
                 tracked.remainingShares = Math.max(0.0, prevRemaining - fillShares);
                 boolean terminal = "FILLED".equalsIgnoreCase(status) || tracked.remainingShares <= EPS;
+                if (terminal && !"FILLED".equalsIgnoreCase(status)) {
+                    effectiveReport = new ExecutionReport(
+                            report.clientOrderId(),
+                            !tracked.clobOrderId.isEmpty() ? tracked.clobOrderId : report.exchangeOrderId(),
+                            "FILLED",
+                            report.executedPrice(),
+                            BigDecimal.valueOf(fillShares),
+                            report.timestampMs(),
+                            report.message(),
+                            report.makerFill()
+                    );
+                }
                 double appliedFeeRate = report.makerFill() ? makerFeeRate : takerFeeRate;
 
                 if (tracked.isBuy) {
@@ -1353,9 +1495,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                     tracked.reservedCollateralUsd = Math.max(0.0, tracked.reservedCollateralUsd - releaseUsd);
 
                     double sizeUsd = fillShares * executedPrice;
-                    double entryFee = (executedPrice > 0.0 && executedPrice < 1.0)
-                            ? (fillShares * appliedFeeRate * executedPrice * (1.0 - executedPrice))
-                            : 0.0;
+                    double entryFee = PolymarketFeeSchedule.computeFeeUsd(fillShares, executedPrice, appliedFeeRate);
                     double totalCostUsd = sizeUsd + entryFee;
                     cashBalanceUsd = Math.max(0.0, cashBalanceUsd - totalCostUsd);
                     if (collateralReservationGuard != null && collateralInstanceId != null) {
@@ -1384,7 +1524,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                             executedPrice,
                             false
                     );
-                    openPositions.add(pos);
+                    addOpenPosition(pos);
                     if (tradeLifecycleListener != null && !warmupMode) {
                         tradeLifecycleListener.onPositionOpened(pos, rttMs);
                     }
@@ -1402,9 +1542,11 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                 } else if (tracked.status != OpenOrder.OrderStatus.PENDING_CANCEL) {
                     tracked.status = OpenOrder.OrderStatus.PARTIALLY_FILLED;
                 }
+                openOrdersSnapshotDirty = true;
             } else if ("FILLED".equalsIgnoreCase(status)) {
                 releaseTrackedOrderReservations(tracked);
                 activeOrders.remove(report.clientOrderId());
+                openOrdersSnapshotDirty = true;
             }
         } else if ("CANCELLED".equalsIgnoreCase(status)
                 || "REJECTED".equalsIgnoreCase(status)
@@ -1412,16 +1554,17 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             if (tracked != null) {
                 releaseTrackedOrderReservations(tracked);
                 activeOrders.remove(report.clientOrderId());
+                openOrdersSnapshotDirty = true;
             }
             if ("REJECTED".equalsIgnoreCase(status) || "EXPIRED".equalsIgnoreCase(status)) {
                 ordersRejected++;
             }
         }
 
-        activeStrategy.onExecutionReport(report);
+        activeStrategy.onExecutionReport(effectiveReport);
 
         // When simulated taker execution consumed L2 book depth, refresh strategy's view of the book if valid
-        if (isFill && !report.makerFill() && orderBook.hasValidTwoSidedQuote()) {
+        if (isFill && !effectiveReport.makerFill() && orderBook.hasValidTwoSidedQuote()) {
             onOrderBookUpdated(reportTimestampMs > 0L ? reportTimestampMs : currentClockMs);
         }
     }
@@ -1490,7 +1633,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                 tradeLifecycleListener.onTradeClosed(record);
             }
         }
-        openPositions.clear();
+        clearOpenPositions();
 
         List<TradeRecord> immutableSettled = Collections.unmodifiableList(settledRecords);
         if (tradeLifecycleListener != null && !warmupMode) {
@@ -1640,6 +1783,44 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         return !activeOrders.isEmpty();
     }
 
+    /** Returns {@code true} if {@code clientOrderId} is currently tracked in {@code activeOrders}. */
+    public boolean hasActiveOrder(String clientOrderId) {
+        return clientOrderId != null && activeOrders.containsKey(clientOrderId);
+    }
+
+    private void revertMakerBuyPositions(String clientOrderId, String clobOrderId, double sharesToRevert) {
+        double remainingToRevert = sharesToRevert;
+        for (int i = openPositions.size() - 1; i >= 0 && remainingToRevert > EPS; i--) {
+            Position pos = openPositions.get(i);
+            boolean idMatch = (clientOrderId != null && !clientOrderId.isBlank() && clientOrderId.equals(pos.clientOrderId()))
+                    || (clobOrderId != null && !clobOrderId.isBlank() && clobOrderId.equalsIgnoreCase(pos.clobOrderId()));
+            if (!idMatch) {
+                continue;
+            }
+            double reverted = Math.min(remainingToRevert, pos.shares());
+            double frac = reverted / pos.shares();
+            double refundedSizeUsd = reverted * pos.entryPrice();
+            double refundedFeeUsd = pos.entryFee() * frac;
+            double refundTotalUsd = refundedSizeUsd + refundedFeeUsd;
+
+            cashBalanceUsd += refundTotalUsd;
+            if (collateralReservationGuard != null && collateralInstanceId != null && refundTotalUsd > 0.0) {
+                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, refundTotalUsd);
+            }
+            deductOpenPositionTotals(pos.side(), reverted, refundedSizeUsd);
+            remainingToRevert -= reverted;
+            double leftShares = pos.shares() - reverted;
+            if (leftShares <= EPS) {
+                openPositions.remove(i);
+            } else {
+                openPositions.set(i, pos.withRemainingShares(leftShares, Math.max(0.0, pos.entryFee() - refundedFeeUsd)));
+            }
+        }
+        if (remainingToRevert < sharesToRevert - EPS && ordersFilled > 0L) {
+            ordersFilled--;
+        }
+    }
+
     private void advanceClock(long timestampMs) {
         if (timestampMs > this.currentClockMs) {
             this.currentClockMs = timestampMs;
@@ -1662,7 +1843,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                         Collections.unmodifiableList(clobOrderIds),
                         boundaryTimestampMs);
             }
-            activeOrders.clear();
+            clearActiveOrdersMap();
         }
         reservedBuyUsd = 0.0;
         if (collateralReservationGuard != null && collateralInstanceId != null) {
@@ -1679,9 +1860,52 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             for (Position pos : openPositions) {
                 cashBalanceUsd += pos.sizeUsd() + pos.entryFee();
             }
-            openPositions.clear();
+            clearOpenPositions();
         }
         activeStrategy.onCandleResolution(TradeDirection.NO_TRADE);
+    }
+
+    private void clearActiveOrdersMap() {
+        activeOrders.clear();
+        cachedOpenOrdersSnapshot = List.of();
+        openOrdersSnapshotDirty = false;
+    }
+
+    private void addOpenPosition(Position pos) {
+        openPositions.add(pos);
+        if (pos.side() == TradeDirection.UP) {
+            openUpShares += pos.shares();
+            openUpCostUsd += pos.sizeUsd();
+        } else if (pos.side() == TradeDirection.DOWN) {
+            openDownShares += pos.shares();
+            openDownCostUsd += pos.sizeUsd();
+        }
+    }
+
+    private void clearOpenPositions() {
+        openPositions.clear();
+        openUpShares = 0.0;
+        openUpCostUsd = 0.0;
+        openDownShares = 0.0;
+        openDownCostUsd = 0.0;
+    }
+
+    private void deductOpenPositionTotals(TradeDirection side, double closedShares, double closedSizeUsd) {
+        if (side == TradeDirection.UP) {
+            openUpShares = Math.max(0.0, openUpShares - closedShares);
+            openUpCostUsd = Math.max(0.0, openUpCostUsd - closedSizeUsd);
+            if (openUpShares <= EPS) {
+                openUpShares = 0.0;
+                openUpCostUsd = 0.0;
+            }
+        } else if (side == TradeDirection.DOWN) {
+            openDownShares = Math.max(0.0, openDownShares - closedShares);
+            openDownCostUsd = Math.max(0.0, openDownCostUsd - closedSizeUsd);
+            if (openDownShares <= EPS) {
+                openDownShares = 0.0;
+                openDownCostUsd = 0.0;
+            }
+        }
     }
 
     private double getReservedSellShares(TradeDirection side) {
@@ -1730,17 +1954,6 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         return fallbackLimitPrice;
     }
 
-    private double getOpenSharesForSide(TradeDirection side) {
-        double sum = 0.0;
-        for (int i = 0, n = openPositions.size(); i < n; i++) {
-            Position p = openPositions.get(i);
-            if (p.side() == side) {
-                sum += p.shares();
-            }
-        }
-        return sum;
-    }
-
     private void updatePositionPriceObservations(OrderBookQuote quote) {
         if (openPositions.isEmpty()) {
             return;
@@ -1760,9 +1973,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             double exitPrice,
             double appliedFeeRate) {
         double sharesToClose = totalSoldShares;
-        double totalExitFee = (exitPrice > 0.0 && exitPrice < 1.0)
-                ? (totalSoldShares * appliedFeeRate * exitPrice * (1.0 - exitPrice))
-                : 0.0;
+        double totalExitFee = PolymarketFeeSchedule.computeFeeUsd(totalSoldShares, exitPrice, appliedFeeRate);
         String exitReason = String.format(Locale.ROOT, "Early Exit (%.2f)", exitPrice);
 
         for (int i = 0; i < openPositions.size() && sharesToClose > EPS; ) {
@@ -1811,6 +2022,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
 
             double remainingShares = pos.shares() - closedShares;
             sharesToClose -= closedShares;
+            deductOpenPositionTotals(side, closedShares, closedSizeUsd);
             if (remainingShares <= EPS) {
                 openPositions.remove(i);
             } else {

@@ -1,6 +1,7 @@
 package cz.polymarket.bot.orderbook;
 
 import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import io.quarkus.logging.Log;
 
 import java.util.Locale;
@@ -18,9 +19,6 @@ public class PolymarketOrderBook {
 
     /** Maximum 1-bps price tick ({@code 10_000 = $1.0000}). */
     public static final int MAX_TICK = 10_000;
-
-    /** Default Polymarket crypto parabolic taker fee rate ({@code 0.07}, i.e. {@code 1.75%} max at {@code p = 0.50}). */
-    public static final double DEFAULT_TAKER_FEE_RATE = 0.07;
 
     private static final int MASK_WORDS = (MAX_TICK >>> 6) + 1;
     private static final double TICK_SCALE = 10_000.0;
@@ -71,6 +69,7 @@ public class PolymarketOrderBook {
     private long lastUpServerTimestampMs = -1L;
     private long lastDownServerTimestampMs = -1L;
     private long lastObservedOneWayLatencyMs = DEFAULT_INITIAL_ONE_WAY_LATENCY_MS;
+    private long mutationVersion = 0L;
 
     /**
      * Clears all bids, asks, consumed liquidity memory, and per-side server timestamp watermarks.
@@ -210,6 +209,26 @@ public class PolymarketOrderBook {
     }
 
     /**
+     * Returns the last accepted exchange server timestamp in epoch milliseconds for the specified token side,
+     * or {@code -1} when no server-timestamped frame has been accepted yet.
+     *
+     * @param isUp {@code true} for UP token side, {@code false} for DOWN token side
+     * @return last accepted exchange server timestamp in ms, or {@code -1}
+     */
+    public long getLastServerTimestampMs(boolean isUp) {
+        return isUp ? lastUpServerTimestampMs : lastDownServerTimestampMs;
+    }
+
+    /**
+     * Returns the monotonic mutation counter incremented on every L2 level, snapshot, BBO hint, or fill mutation.
+     *
+     * @return monotonic book mutation version
+     */
+    public long getMutationVersion() {
+        return mutationVersion;
+    }
+
+    /**
      * Returns the timestamp of the most recent book mutation in epoch milliseconds UTC.
      *
      * @return last book update timestamp in ms
@@ -276,6 +295,7 @@ public class PolymarketOrderBook {
      * @param isUp {@code true} for UP book, {@code false} for DOWN book
      */
     public void clearSideForSnapshot(boolean isUp) {
+        mutationVersion++;
         clearSideInternal(isUp, false);
         if (isUp) {
             upCacheDirty = true;
@@ -304,6 +324,7 @@ public class PolymarketOrderBook {
             Log.errorf("Invalid order book level: tick=%d, size=%s", tick, size);
             return;
         }
+        mutationVersion++;
         int w = tick >>> 6;
         long bitMask = 1L << (tick & 63);
         if (isUp) {
@@ -363,6 +384,7 @@ public class PolymarketOrderBook {
      * @param timestampMs snapshot receipt timestamp in epoch milliseconds UTC ({@code > 0} updates {@code lastUpdateTimeMs})
      */
     public void finishBookSnapshot(boolean isUp, long timestampMs) {
+        mutationVersion++;
         if (timestampMs > 0L) {
             this.lastUpdateTimeMs = timestampMs;
         }
@@ -406,6 +428,7 @@ public class PolymarketOrderBook {
             Log.errorf("Invalid order book level: tick=%d, size=%s", tick, size);
             return;
         }
+        mutationVersion++;
         if (timestampMs > 0L) {
             this.lastUpdateTimeMs = timestampMs;
         }
@@ -468,6 +491,7 @@ public class PolymarketOrderBook {
      * @param timestampMs event receipt timestamp in epoch milliseconds UTC
      */
     public void applyBboHint(boolean isUp, int bestBidTick, int bestAskTick, long timestampMs) {
+        mutationVersion++;
         if (timestampMs > 0L) {
             this.lastUpdateTimeMs = timestampMs;
         }
@@ -1282,7 +1306,8 @@ public class PolymarketOrderBook {
         }
 
         double avgPrice = executedShares > 0.0 ? (cost / executedShares) : 0.0;
-        double fee = executedShares * DEFAULT_TAKER_FEE_RATE * avgPrice * Math.max(0.0, 1.0 - avgPrice);
+        double fee = PolymarketFeeSchedule.computeFeeUsd(
+                executedShares, avgPrice, PolymarketFeeSchedule.CURRENT_TAKER_FEE_RATE);
         return new FillResult(avgPrice, executedShares, fee);
     }
 
@@ -1493,6 +1518,7 @@ public class PolymarketOrderBook {
     }
 
     private void invalidateQuoteCache() {
+        mutationVersion++;
         upCacheDirty = true;
         downCacheDirty = true;
     }

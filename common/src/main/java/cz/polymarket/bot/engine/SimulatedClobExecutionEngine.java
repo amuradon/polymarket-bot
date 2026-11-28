@@ -7,8 +7,7 @@ import cz.polymarket.bot.strategy.OrderType;
 import cz.polymarket.bot.strategy.TradeDirection;
 
 import java.math.BigDecimal;
-import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -26,8 +25,10 @@ import java.util.Set;
  *       L2 sweep on {@link PolymarketOrderBook}, plus ~11% HTTP/2 return transit.</li>
  *   <li><b>Maker Orders ({@code GTC_POST_ONLY} or passive {@code GTC}) &amp; Cancellations</b>:
  *       Separate {@code makerOrderLatencyMs} (default {@code 40 ms}: 50% outbound + 50% inbound) without
- *       the taker speed bump, FIFO {@code queueAhead} tracking driven by {@code last_trade_price} prints
- *       and L2 book cancellations, strict cross-through safety net, and realistic cancel-in-flight race.</li>
+ *       the taker speed bump, zero-GC FIFO {@code queueAhead} tracking with {@code recentClampCredit}
+ *       deduplication across {@code price_change} vs. {@code last_trade_price} frame orderings,
+ *       47-day historical untyped {@code event_code = 3} support ({@link HistoricalMakerFillMode}),
+ *       strict cross-through safety net, and realistic cancel-in-flight race.</li>
  * </ul>
  */
 public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
@@ -47,6 +48,14 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     /** Baseline healthy WebSocket one-way latency in milliseconds from Polymarket CLOB to {@code eu-west-1}. */
     private static final long BASELINE_WS_ONE_WAY_MS = 15L;
 
+    /** Maximum arrival skew in ms between {@code price_change} clamp and {@code last_trade_price} print. */
+    private static final long CLAMP_CREDIT_WINDOW_MS = 50L;
+
+    /** Server-timestamp correlation window in ms for historical untyped {@code event_code = 3} prints. */
+    private static final long UNTYPED_TRADE_SERVER_TS_WINDOW_MS = 25L;
+
+    private static final int UNTYPED_TRADE_RING_CAP = 8;
+    private static final int UNTYPED_TRADE_RING_MASK = UNTYPED_TRADE_RING_CAP - 1;
     private static final double EPS = 1e-9;
 
     private static final String FAK_NO_MATCH_ERROR =
@@ -55,6 +64,25 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             "HTTP 400: {\"error\":\"order couldn't be fully filled. FOK orders are fully filled or killed.\"}";
     private static final String POST_ONLY_CROSS_ERROR =
             "HTTP 400: {\"error\":\"invalid post-only order: order crosses book\"}";
+
+    /**
+     * Historical maker fill model applied when archived {@code event_code = 3} ({@code last_trade_price})
+     * rows lack {@code tick} and {@code size} columns ({@code 2026-10-12 .. 2026-11-27}).
+     */
+    public enum HistoricalMakerFillMode {
+        /**
+         * Advances FIFO {@code queueAhead} and fills resting maker orders only when an L2 depth depletion
+         * at {@code order.limitTick >= prevBestBid} (or {@code <= prevBestAsk}) occurs within {@code +-25 ms}
+         * of an observed {@code event_code = 3} exchange {@code server_ts}.
+         */
+        TRADE_CORRELATED_FIFO,
+
+        /**
+         * Conservative lower-bound fill model requiring the opposite BBO to touch or cross {@code order.limitTick}
+         * ({@code bestAsk <= order.limitTick} for {@code BUY}, {@code bestBid >= order.limitTick} for {@code SELL}).
+         */
+        CONSERVATIVE_LOWER_BOUND
+    }
 
     /**
      * Scheduler callback used to defer matching and report delivery onto either the backtest chronological
@@ -95,6 +123,16 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         final double limitPrice;
         double remainingShares;
         double queueAhead;
+        double recentClampCredit = 0.0;
+        double lastClampDelta = 0.0;
+        long lastClampTsMs = -1_000_000L;
+
+        double lastObservedTickDepth;
+        long pendingUntypedServerTsMs = Long.MIN_VALUE;
+        double pendingUntypedPrevQueue = 0.0;
+        double pendingUntypedDepthDrop = 0.0;
+        boolean pendingUntypedLevelCleared = false;
+        boolean pendingUntypedWasClamped = false;
 
         RestingOrder(
                 OrderCommand command,
@@ -112,7 +150,17 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             this.limitTick = limitTick;
             this.limitPrice = limitPrice;
             this.remainingShares = remainingShares;
-            this.queueAhead = Math.max(0.0, queueAhead);
+            double cleanQueue = Math.max(0.0, queueAhead);
+            this.queueAhead = cleanQueue;
+            this.lastObservedTickDepth = cleanQueue;
+        }
+
+        void clearPendingUntyped() {
+            this.pendingUntypedServerTsMs = Long.MIN_VALUE;
+            this.pendingUntypedPrevQueue = 0.0;
+            this.pendingUntypedDepthDrop = 0.0;
+            this.pendingUntypedLevelCleared = false;
+            this.pendingUntypedWasClamped = false;
         }
     }
 
@@ -122,6 +170,24 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     private final Map<String, RestingOrder> restingOrders = new LinkedHashMap<>(8);
     private final Set<String> inFlightOrderIds = new HashSet<>(8);
     private final Set<String> pendingCancelIds = new HashSet<>(4);
+    private RestingOrder[] scratchOrders = new RestingOrder[16];
+
+    private HistoricalMakerFillMode historicalMakerFillMode = HistoricalMakerFillMode.TRADE_CORRELATED_FIFO;
+    private boolean untypedHistoricalMode = false;
+    private long epochGeneration = 0L;
+    private final long[] recentUntypedTradeServerTs = new long[UNTYPED_TRADE_RING_CAP];
+    private int recentUntypedTradeHead = 0;
+    private int recentUntypedTradeLen = 0;
+
+    private int prevUpBidTick = -1;
+    private int prevUpAskTick = PolymarketOrderBook.MAX_TICK + 1;
+    private double prevUpBidDepth = 0.0;
+    private double prevUpAskDepth = 0.0;
+    private int prevDownBidTick = -1;
+    private int prevDownAskTick = PolymarketOrderBook.MAX_TICK + 1;
+    private double prevDownBidDepth = 0.0;
+    private double prevDownAskDepth = 0.0;
+
     private DelayedActionScheduler scheduler;
     private SimulatedReportSink reportSink;
 
@@ -161,6 +227,19 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         this.reportSink = reportSink;
     }
 
+    /** Configures the historical maker fill mode for untyped {@code event_code = 3} rows. */
+    public void setHistoricalMakerFillMode(HistoricalMakerFillMode mode) {
+        if (mode == null) {
+            throw new IllegalArgumentException("historicalMakerFillMode cannot be null");
+        }
+        this.historicalMakerFillMode = mode;
+    }
+
+    /** Returns the configured historical maker fill mode. */
+    public HistoricalMakerFillMode getHistoricalMakerFillMode() {
+        return historicalMakerFillMode;
+    }
+
     /** Returns the configured base taker order gateway round-trip delay in milliseconds. */
     public long getOrderGatewayDelayMs() {
         return orderGatewayDelayMs;
@@ -178,9 +257,21 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
 
     /** Clears all resting and in-flight simulator tracking (used on candle rollover/reset). */
     public void clearAllRestingOrders() {
+        epochGeneration++;
         restingOrders.clear();
         inFlightOrderIds.clear();
         pendingCancelIds.clear();
+        recentUntypedTradeHead = 0;
+        recentUntypedTradeLen = 0;
+        untypedHistoricalMode = false;
+        prevUpBidTick = -1;
+        prevUpAskTick = PolymarketOrderBook.MAX_TICK + 1;
+        prevUpBidDepth = 0.0;
+        prevUpAskDepth = 0.0;
+        prevDownBidTick = -1;
+        prevDownAskTick = PolymarketOrderBook.MAX_TICK + 1;
+        prevDownBidDepth = 0.0;
+        prevDownAskDepth = 0.0;
     }
 
     /**
@@ -332,10 +423,12 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             if (restingOrders.isEmpty()) {
                 return;
             }
-            List<RestingOrder> toCancel = new ArrayList<>(restingOrders.values());
+            int count = copyRestingOrdersToScratch();
             restingOrders.clear();
             long reportTs = arriveTs + returnDelayMs;
-            for (RestingOrder order : toCancel) {
+            for (int i = 0; i < count; i++) {
+                RestingOrder order = scratchOrders[i];
+                scratchOrders[i] = null;
                 ExecutionReport cancelled = new ExecutionReport(
                         order.command.clientOrderId(),
                         order.simOrderId,
@@ -352,133 +445,388 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     }
 
     /**
-     * Processes a Polymarket CLOB {@code last_trade_price} print against resting maker orders,
-     * advancing FIFO {@code queueAhead} and generating incremental partial or full maker fills
-     * (including binary complementary matches via {@code P_up + P_down = 1.0}).
+     * Processes a typed Polymarket CLOB {@code last_trade_price} print against resting maker orders,
+     * absorbing any recent {@link #onOrderBookMutated(long)} clamp credit within {@code 50 ms} so the same
+     * trade never subtracts {@code queueAhead} twice.
      *
-     * @param isUp        {@code true} if the trade printed on the UP token, {@code false} for DOWN
-     * @param isBuyTaker  {@code true} if the aggressor was {@code BUY}, {@code false} for {@code SELL}
-     * @param tradeTick   1-bps trade tick in {@code [1, 10_000]}
-     * @param tradeSize   traded share quantity
-     * @param eventTsMs   trade event timestamp in epoch milliseconds UTC
+     * @param isUp       {@code true} if the trade printed on the UP token, {@code false} for DOWN
+     * @param isBuyTaker {@code true} if the aggressor was {@code BUY}, {@code false} for {@code SELL}
+     * @param tradeTick  1-bps trade tick in {@code [1, 10_000]}
+     * @param tradeSize  traded share quantity
+     * @param eventTsMs  trade event timestamp in epoch milliseconds UTC
      */
     public void onLastTrade(boolean isUp, boolean isBuyTaker, int tradeTick, double tradeSize, long eventTsMs) {
+        untypedHistoricalMode = false;
         if (restingOrders.isEmpty() || reportSink == null || tradeTick <= 0 || tradeSize <= EPS) {
             return;
         }
-        List<RestingOrder> candidates = new ArrayList<>(restingOrders.size());
+        ensureScratchCapacity(restingOrders.size());
+        int candidateCount = 0;
         for (RestingOrder order : restingOrders.values()) {
             int effTick = resolveEffectiveTradeTick(order, isUp, isBuyTaker, tradeTick);
             if (effTick > 0 && isPriceMatched(order, effTick)) {
-                candidates.add(order);
+                scratchOrders[candidateCount++] = order;
             }
         }
-        if (candidates.isEmpty()) {
+        if (candidateCount == 0) {
             return;
         }
-        if (candidates.size() > 1) {
-            candidates.sort(Comparator.comparingInt((RestingOrder o) -> o.isBuy ? -o.limitTick : o.limitTick));
+        // Zero-GC in-place insertion sort by price priority (highest bid first / lowest ask first)
+        for (int i = 1; i < candidateCount; i++) {
+            RestingOrder cur = scratchOrders[i];
+            int curKey = cur.isBuy ? -cur.limitTick : cur.limitTick;
+            int j = i - 1;
+            while (j >= 0) {
+                RestingOrder prev = scratchOrders[j];
+                int prevKey = prev.isBuy ? -prev.limitTick : prev.limitTick;
+                if (prevKey <= curKey) {
+                    break;
+                }
+                scratchOrders[j + 1] = prev;
+                j--;
+            }
+            scratchOrders[j + 1] = cur;
         }
 
         double remainingTradeSize = tradeSize;
         long returnDelayMs = computeMakerReturnDelayMs();
         long reportTs = eventTsMs + returnDelayMs;
 
-        for (int i = 0, n = candidates.size(); i < n && remainingTradeSize > EPS; i++) {
-            RestingOrder order = candidates.get(i);
+        for (int i = 0; i < candidateCount && remainingTradeSize > EPS; i++) {
+            RestingOrder order = scratchOrders[i];
             if (order.remainingShares <= EPS) {
                 continue;
             }
+            order.clearPendingUntyped();
             int effTick = resolveEffectiveTradeTick(order, isUp, isBuyTaker, tradeTick);
             boolean strictThrough = order.isBuy ? effTick < order.limitTick : effTick > order.limitTick;
             double fill;
             if (strictThrough) {
                 order.queueAhead = 0.0;
+                order.recentClampCredit = 0.0;
                 fill = Math.min(order.remainingShares, remainingTradeSize);
                 remainingTradeSize -= fill;
             } else {
-                double queueConsumed = Math.min(order.queueAhead, remainingTradeSize);
+                boolean canAbsorbClamp = ((eventTsMs - order.lastClampTsMs) <= CLAMP_CREDIT_WINDOW_MS)
+                        && (remainingTradeSize + 1e-4 >= order.lastClampDelta);
+                double credit = canAbsorbClamp ? order.recentClampCredit : 0.0;
+                double alreadyClamped = Math.min(credit, remainingTradeSize);
+                if (canAbsorbClamp) {
+                    order.recentClampCredit = credit - alreadyClamped;
+                }
+
+                double unabsorbedTrade = remainingTradeSize - alreadyClamped;
+                double queueConsumed = Math.min(order.queueAhead, unabsorbedTrade);
                 order.queueAhead -= queueConsumed;
-                double surplus = remainingTradeSize - queueConsumed;
+                double surplus = unabsorbedTrade - queueConsumed;
                 fill = surplus > EPS ? Math.min(order.remainingShares, surplus) : 0.0;
-                remainingTradeSize -= (queueConsumed + fill);
+                remainingTradeSize -= (alreadyClamped + queueConsumed + fill);
             }
 
             if (fill > EPS) {
-                order.remainingShares = Math.max(0.0, order.remainingShares - fill);
-                boolean isDone = order.remainingShares <= EPS;
-                if (isDone) {
-                    restingOrders.remove(order.command.clientOrderId());
+                emitMakerFill(order, fill, reportTs, returnDelayMs,
+                        "Simulated CLOB maker fill (tradeTick=" + effTick + ")");
+            }
+        }
+        clearScratchSlots(candidateCount);
+    }
+
+    /**
+     * Records an untyped historical {@code event_code = 3} ({@code last_trade_price}) timestamp from the
+     * 47-day archive ({@code 2026-10-12 .. 2026-11-27}) where {@code tick/size/is_up} are {@code NULL},
+     * reconciling any {@code price_change} depletion that arrived up to {@code 25 ms} ahead of this print.
+     *
+     * @param serverTsMs  Polymarket matching-engine server timestamp in epoch milliseconds UTC
+     * @param receiptTsMs local collector receipt timestamp in epoch milliseconds UTC
+     */
+    public void onUntypedLastTradeTimestamp(long serverTsMs, long receiptTsMs) {
+        untypedHistoricalMode = true;
+        long effectiveServerTs = serverTsMs > 0L ? serverTsMs : receiptTsMs;
+        pushUntypedTradeServerTs(effectiveServerTs);
+
+        if (historicalMakerFillMode == HistoricalMakerFillMode.CONSERVATIVE_LOWER_BOUND
+                || restingOrders.isEmpty()
+                || reportSink == null) {
+            return;
+        }
+
+        long returnDelayMs = computeMakerReturnDelayMs();
+        long reportTs = receiptTsMs + returnDelayMs;
+        int count = copyRestingOrdersToScratch();
+        for (int i = 0; i < count; i++) {
+            RestingOrder order = scratchOrders[i];
+            scratchOrders[i] = null;
+            if (order.remainingShares <= EPS || order.pendingUntypedServerTsMs == Long.MIN_VALUE) {
+                continue;
+            }
+            if (Math.abs(effectiveServerTs - order.pendingUntypedServerTsMs) <= UNTYPED_TRADE_SERVER_TS_WINDOW_MS) {
+                if (order.pendingUntypedWasClamped) {
+                    order.queueAhead = order.pendingUntypedPrevQueue;
+                    order.recentClampCredit = 0.0;
                 }
-                ExecutionReport fillReport = new ExecutionReport(
-                        order.command.clientOrderId(),
-                        order.simOrderId,
-                        isDone ? "FILLED" : "PARTIALLY_FILLED",
-                        BigDecimal.valueOf(order.limitPrice),
-                        BigDecimal.valueOf(fill),
-                        reportTs,
-                        "Simulated CLOB maker fill (tradeTick=" + effTick + ")",
-                        true
-                );
-                deliverAt(reportTs, returnDelayMs, fillReport, returnDelayMs);
+                double drop = order.pendingUntypedDepthDrop;
+                boolean cleared = order.pendingUntypedLevelCleared;
+                order.clearPendingUntyped();
+                applyUntypedTradeCorrelatedDepletion(order, drop, cleared, reportTs, returnDelayMs);
             }
         }
     }
 
     /**
-     * Updates resting maker {@code queueAhead} when book cancellations reduce depth at the resting tick,
-     * and applies a strict L2 cross-through safety net when the opposite BBO crosses strictly past a resting limit.
+     * Updates resting maker {@code queueAhead} when book mutations change depth at the resting tick,
+     * correlates untyped historical {@code event_code = 3} prints when active, and applies L2 cross-through fills.
      *
      * @param eventTsMs book mutation timestamp in epoch milliseconds UTC
      */
     public void onOrderBookMutated(long eventTsMs) {
-        if (restingOrders.isEmpty() || reportSink == null) {
-            return;
-        }
         int upBid = orderBook.getEffectiveBestBidTick(true);
         int upAsk = orderBook.getEffectiveBestAskTick(true);
         int downBid = orderBook.getEffectiveBestBidTick(false);
         int downAsk = orderBook.getEffectiveBestAskTick(false);
+        double curUpBidDepth = (upBid >= 0 && upBid <= PolymarketOrderBook.MAX_TICK)
+                ? orderBook.getRestingDepthAtTick(true, true, upBid)
+                : 0.0;
+        double curUpAskDepth = (upAsk >= 1 && upAsk <= PolymarketOrderBook.MAX_TICK)
+                ? orderBook.getRestingDepthAtTick(true, false, upAsk)
+                : 0.0;
+        double curDownBidDepth = (downBid >= 0 && downBid <= PolymarketOrderBook.MAX_TICK)
+                ? orderBook.getRestingDepthAtTick(false, true, downBid)
+                : 0.0;
+        double curDownAskDepth = (downAsk >= 1 && downAsk <= PolymarketOrderBook.MAX_TICK)
+                ? orderBook.getRestingDepthAtTick(false, false, downAsk)
+                : 0.0;
 
-        long returnDelayMs = computeMakerReturnDelayMs();
-        long reportTs = eventTsMs + returnDelayMs;
-        List<RestingOrder> snapshot = new ArrayList<>(restingOrders.values());
+        if (!restingOrders.isEmpty() && reportSink != null) {
+            long returnDelayMs = computeMakerReturnDelayMs();
+            long reportTs = eventTsMs + returnDelayMs;
+            boolean conservativeLb = historicalMakerFillMode == HistoricalMakerFillMode.CONSERVATIVE_LOWER_BOUND;
+            int count = copyRestingOrdersToScratch();
 
-        for (int i = 0, n = snapshot.size(); i < n; i++) {
-            RestingOrder order = snapshot.get(i);
-            if (order.remainingShares <= EPS) {
-                continue;
-            }
-            double currentTickDepth = orderBook.getRestingDepthAtTick(order.isUp, order.isBuy, order.limitTick);
-            if (currentTickDepth < order.queueAhead) {
-                order.queueAhead = currentTickDepth;
-            }
+            for (int i = 0; i < count; i++) {
+                RestingOrder order = scratchOrders[i];
+                scratchOrders[i] = null;
+                if (order.remainingShares <= EPS) {
+                    continue;
+                }
 
-            boolean crossedThrough;
-            if (order.isBuy) {
-                int bestAsk = order.isUp ? upAsk : downAsk;
-                crossedThrough = bestAsk >= 1 && bestAsk <= PolymarketOrderBook.MAX_TICK && bestAsk < order.limitTick;
-            } else {
-                int bestBid = order.isUp ? upBid : downBid;
-                crossedThrough = bestBid >= 1 && bestBid <= PolymarketOrderBook.MAX_TICK && bestBid > order.limitTick;
-            }
+                double prevTickDepth = order.lastObservedTickDepth;
+                double currentTickDepth = orderBook.getRestingDepthAtTick(order.isUp, order.isBuy, order.limitTick);
+                order.lastObservedTickDepth = currentTickDepth;
 
-            if (crossedThrough) {
-                double fill = order.remainingShares;
-                order.remainingShares = 0.0;
-                restingOrders.remove(order.command.clientOrderId());
-                ExecutionReport fillReport = new ExecutionReport(
-                        order.command.clientOrderId(),
-                        order.simOrderId,
-                        "FILLED",
-                        BigDecimal.valueOf(order.limitPrice),
-                        BigDecimal.valueOf(fill),
-                        reportTs,
-                        "Simulated CLOB maker fill (L2 cross-through)",
-                        true
-                );
-                deliverAt(reportTs, returnDelayMs, fillReport, returnDelayMs);
+                boolean crossedThrough;
+                if (order.isBuy) {
+                    int bestAsk = order.isUp ? upAsk : downAsk;
+                    crossedThrough = bestAsk >= 1 && bestAsk <= PolymarketOrderBook.MAX_TICK
+                            && (conservativeLb ? bestAsk <= order.limitTick : bestAsk < order.limitTick);
+                } else {
+                    int bestBid = order.isUp ? upBid : downBid;
+                    crossedThrough = bestBid >= 1 && bestBid <= PolymarketOrderBook.MAX_TICK
+                            && (conservativeLb ? bestBid >= order.limitTick : bestBid > order.limitTick);
+                }
+
+                if (crossedThrough) {
+                    emitMakerFill(order, order.remainingShares, reportTs, returnDelayMs,
+                            "Simulated CLOB maker fill (L2 cross-through)");
+                    continue;
+                }
+
+                if (conservativeLb) {
+                    continue;
+                }
+
+                long bookServerTs = resolveBookServerTimestampMs(eventTsMs);
+                boolean atOrInsidePrevBbo = isAtOrBetterThanPrevBbo(order);
+                double depthDrop = 0.0;
+                boolean levelCleared = false;
+
+                if (atOrInsidePrevBbo && prevTickDepth > currentTickDepth + EPS) {
+                    depthDrop = prevTickDepth - currentTickDepth;
+                    levelCleared = currentTickDepth <= EPS;
+                } else if (isStrictlyBetterThanPrevBbo(order)) {
+                    double prevBboDepletion = computePrevBboDepletion(order);
+                    if (prevBboDepletion > EPS) {
+                        depthDrop = prevBboDepletion;
+                        levelCleared = false;
+                    }
+                }
+
+                if (untypedHistoricalMode) {
+                    if (depthDrop > EPS) {
+                        if (hasRecentUntypedTradeWithinWindow(bookServerTs)) {
+                            order.clearPendingUntyped();
+                            applyUntypedTradeCorrelatedDepletion(order, depthDrop, levelCleared, reportTs, returnDelayMs);
+                        } else {
+                            order.pendingUntypedServerTsMs = bookServerTs;
+                            order.pendingUntypedPrevQueue = order.queueAhead;
+                            order.pendingUntypedDepthDrop = depthDrop;
+                            order.pendingUntypedLevelCleared = levelCleared;
+                            order.pendingUntypedWasClamped = false;
+                        }
+                    }
+                } else {
+                    double prevQueue = order.queueAhead;
+                    boolean clamped = false;
+                    if (currentTickDepth < prevQueue) {
+                        double clampedDelta = prevQueue - currentTickDepth;
+                        order.recentClampCredit = ((eventTsMs - order.lastClampTsMs) <= CLAMP_CREDIT_WINDOW_MS
+                                ? order.recentClampCredit
+                                : 0.0) + clampedDelta;
+                        order.lastClampDelta = clampedDelta;
+                        order.lastClampTsMs = eventTsMs;
+                        order.queueAhead = currentTickDepth;
+                        clamped = true;
+                    }
+                    if (depthDrop > EPS) {
+                        order.pendingUntypedServerTsMs = bookServerTs;
+                        order.pendingUntypedPrevQueue = prevQueue;
+                        order.pendingUntypedDepthDrop = depthDrop;
+                        order.pendingUntypedLevelCleared = levelCleared;
+                        order.pendingUntypedWasClamped = clamped;
+                    }
+                }
             }
+        }
+
+        prevUpBidTick = upBid;
+        prevUpAskTick = upAsk;
+        prevUpBidDepth = curUpBidDepth;
+        prevUpAskDepth = curUpAskDepth;
+        prevDownBidTick = downBid;
+        prevDownAskTick = downAsk;
+        prevDownBidDepth = curDownBidDepth;
+        prevDownAskDepth = curDownAskDepth;
+    }
+
+    private void applyUntypedTradeCorrelatedDepletion(
+            RestingOrder order,
+            double depthDrop,
+            boolean levelCleared,
+            long reportTs,
+            long returnDelayMs) {
+        double fill;
+        if (levelCleared) {
+            order.queueAhead = 0.0;
+            fill = order.remainingShares;
+        } else {
+            double queueConsumed = Math.min(order.queueAhead, depthDrop);
+            order.queueAhead -= queueConsumed;
+            double surplus = depthDrop - queueConsumed;
+            fill = surplus > EPS ? Math.min(order.remainingShares, surplus) : 0.0;
+        }
+        if (fill > EPS) {
+            emitMakerFill(order, fill, reportTs, returnDelayMs,
+                    "Simulated CLOB maker fill (historical trade-correlated FIFO)");
+        }
+    }
+
+    private void emitMakerFill(
+            RestingOrder order,
+            double fill,
+            long reportTs,
+            long returnDelayMs,
+            String message) {
+        order.remainingShares = Math.max(0.0, order.remainingShares - fill);
+        boolean isDone = order.remainingShares <= EPS;
+        if (isDone) {
+            restingOrders.remove(order.command.clientOrderId());
+        }
+        ExecutionReport fillReport = new ExecutionReport(
+                order.command.clientOrderId(),
+                order.simOrderId,
+                isDone ? "FILLED" : "PARTIALLY_FILLED",
+                BigDecimal.valueOf(order.limitPrice),
+                BigDecimal.valueOf(fill),
+                reportTs,
+                message,
+                true
+        );
+        deliverAt(reportTs, returnDelayMs, fillReport, returnDelayMs);
+    }
+
+    private boolean isAtOrBetterThanPrevBbo(RestingOrder order) {
+        if (order.isBuy) {
+            int prevBestBid = order.isUp ? prevUpBidTick : prevDownBidTick;
+            return prevBestBid < 0 || order.limitTick >= prevBestBid;
+        } else {
+            int prevBestAsk = order.isUp ? prevUpAskTick : prevDownAskTick;
+            return prevBestAsk > PolymarketOrderBook.MAX_TICK || order.limitTick <= prevBestAsk;
+        }
+    }
+
+    private boolean isStrictlyBetterThanPrevBbo(RestingOrder order) {
+        if (order.isBuy) {
+            int prevBestBid = order.isUp ? prevUpBidTick : prevDownBidTick;
+            return prevBestBid >= 1 && order.limitTick > prevBestBid;
+        } else {
+            int prevBestAsk = order.isUp ? prevUpAskTick : prevDownAskTick;
+            return prevBestAsk <= PolymarketOrderBook.MAX_TICK && order.limitTick < prevBestAsk;
+        }
+    }
+
+    private double computePrevBboDepletion(RestingOrder order) {
+        if (order.isBuy) {
+            int prevBestBid = order.isUp ? prevUpBidTick : prevDownBidTick;
+            double prevDepth = order.isUp ? prevUpBidDepth : prevDownBidDepth;
+            double nowDepth = orderBook.getRestingDepthAtTick(order.isUp, true, prevBestBid);
+            return Math.max(0.0, prevDepth - nowDepth);
+        } else {
+            int prevBestAsk = order.isUp ? prevUpAskTick : prevDownAskTick;
+            double prevDepth = order.isUp ? prevUpAskDepth : prevDownAskDepth;
+            double nowDepth = orderBook.getRestingDepthAtTick(order.isUp, false, prevBestAsk);
+            return Math.max(0.0, prevDepth - nowDepth);
+        }
+    }
+
+    private long resolveBookServerTimestampMs(long fallbackEventTsMs) {
+        long sUp = orderBook.getLastServerTimestampMs(true);
+        long sDown = orderBook.getLastServerTimestampMs(false);
+        long best = Math.max(sUp, sDown);
+        return best > 0L ? best : fallbackEventTsMs;
+    }
+
+    private void pushUntypedTradeServerTs(long serverTsMs) {
+        if (recentUntypedTradeLen == UNTYPED_TRADE_RING_CAP) {
+            recentUntypedTradeHead = (recentUntypedTradeHead + 1) & UNTYPED_TRADE_RING_MASK;
+            recentUntypedTradeLen--;
+        }
+        int slot = (recentUntypedTradeHead + recentUntypedTradeLen) & UNTYPED_TRADE_RING_MASK;
+        recentUntypedTradeServerTs[slot] = serverTsMs;
+        recentUntypedTradeLen++;
+    }
+
+    private boolean hasRecentUntypedTradeWithinWindow(long bookServerTsMs) {
+        for (int i = recentUntypedTradeLen - 1; i >= 0; i--) {
+            long tradeServerTs = recentUntypedTradeServerTs[(recentUntypedTradeHead + i) & UNTYPED_TRADE_RING_MASK];
+            if (Math.abs(bookServerTsMs - tradeServerTs) <= UNTYPED_TRADE_SERVER_TS_WINDOW_MS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int copyRestingOrdersToScratch() {
+        int n = restingOrders.size();
+        ensureScratchCapacity(n);
+        int idx = 0;
+        for (RestingOrder order : restingOrders.values()) {
+            scratchOrders[idx++] = order;
+        }
+        return idx;
+    }
+
+    private void ensureScratchCapacity(int required) {
+        if (required > scratchOrders.length) {
+            int nextCap = scratchOrders.length;
+            while (nextCap < required) {
+                nextCap <<= 1;
+            }
+            scratchOrders = Arrays.copyOf(scratchOrders, nextCap);
+        }
+    }
+
+    private void clearScratchSlots(int count) {
+        for (int i = 0; i < count; i++) {
+            scratchOrders[i] = null;
         }
     }
 
@@ -559,6 +907,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 return;
             }
             if (executed > EPS) {
+                syncPrevBookSnapshotIfUninitialized();
                 String simId = "sim-maker-" + clientOrderId;
                 restingOrders.put(clientOrderId, new RestingOrder(
                         command, simId, isUp, isBuy, limitTick, limitPrice, remaining, 0.0));
@@ -583,6 +932,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             long reportTs,
             long returnDelayMs,
             long totalRttMs) {
+        syncPrevBookSnapshotIfUninitialized();
         String clientOrderId = command.clientOrderId();
         String simId = "sim-maker-" + clientOrderId;
         double queueAhead = orderBook.getRestingDepthAtTick(isUp, isBuy, limitTick);
@@ -593,6 +943,29 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 BigDecimal.ZERO, BigDecimal.ZERO, reportTs,
                 "Simulated CLOB maker order resting (queueAhead=" + queueAhead + ")", false
         ), totalRttMs);
+    }
+
+    private void syncPrevBookSnapshotIfUninitialized() {
+        if (prevUpBidTick < 0 && prevDownBidTick < 0
+                && prevUpAskTick > PolymarketOrderBook.MAX_TICK
+                && prevDownAskTick > PolymarketOrderBook.MAX_TICK) {
+            prevUpBidTick = orderBook.getEffectiveBestBidTick(true);
+            prevUpAskTick = orderBook.getEffectiveBestAskTick(true);
+            prevUpBidDepth = (prevUpBidTick >= 0 && prevUpBidTick <= PolymarketOrderBook.MAX_TICK)
+                    ? orderBook.getRestingDepthAtTick(true, true, prevUpBidTick)
+                    : 0.0;
+            prevUpAskDepth = (prevUpAskTick >= 1 && prevUpAskTick <= PolymarketOrderBook.MAX_TICK)
+                    ? orderBook.getRestingDepthAtTick(true, false, prevUpAskTick)
+                    : 0.0;
+            prevDownBidTick = orderBook.getEffectiveBestBidTick(false);
+            prevDownAskTick = orderBook.getEffectiveBestAskTick(false);
+            prevDownBidDepth = (prevDownBidTick >= 0 && prevDownBidTick <= PolymarketOrderBook.MAX_TICK)
+                    ? orderBook.getRestingDepthAtTick(false, true, prevDownBidTick)
+                    : 0.0;
+            prevDownAskDepth = (prevDownAskTick >= 1 && prevDownAskTick <= PolymarketOrderBook.MAX_TICK)
+                    ? orderBook.getRestingDepthAtTick(false, false, prevDownAskTick)
+                    : 0.0;
+        }
     }
 
     private boolean isMarketableNow(boolean isUp, boolean isBuy, int limitTick) {
@@ -624,7 +997,12 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         if (activeScheduler == null || delayMs <= 0L) {
             action.run();
         } else {
-            activeScheduler.scheduleAt(targetTs, action);
+            final long scheduledGen = this.epochGeneration;
+            activeScheduler.scheduleAt(targetTs, () -> {
+                if (this.epochGeneration == scheduledGen) {
+                    action.run();
+                }
+            });
         }
     }
 

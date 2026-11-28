@@ -1,5 +1,6 @@
 package cz.polymarket.bot.strategy;
 
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -85,7 +86,7 @@ public class RoundMainstreamStrategyConfig {
      * @param maxOffsetTpPairCostMc maximum combined {@code avgMainPriceMc + askOppMc} for synthetic take-profit in millicents (default {@code 840})
      * @param minOffsetSlPairCostMc minimum combined {@code avgMainPriceMc + askOppMc} for synthetic stop-loss hedge in millicents (default {@code 1080})
      * @param maxSlippageMc maximum limit-order price buffer above best ask in millicents (default {@code 20})
-     * @param takerFeeRateBps Polymarket parabolic taker fee rate in basis points (default {@code 700})
+     * @param takerFeeRateBps Polymarket parabolic taker fee rate in basis points (default {@code 500})
      * @param minOrderShares minimum single-order size in integer shares (default {@code 5})
      * @param maxOrderShares maximum single-order size in integer shares (default {@code 650})
      * @param sweepShareScaleBps marginal copy-sizing slope above {@code minEffectiveSweepShares} in basis points (default {@code 180})
@@ -123,7 +124,7 @@ public class RoundMainstreamStrategyConfig {
             @ConfigProperty(name = "polymarket.strategy.round-mainstream.max-offset-tp-pair-cost-mc", defaultValue = "840") int maxOffsetTpPairCostMc,
             @ConfigProperty(name = "polymarket.strategy.round-mainstream.min-offset-sl-pair-cost-mc", defaultValue = "1080") int minOffsetSlPairCostMc,
             @ConfigProperty(name = "polymarket.strategy.round-mainstream.max-slippage-mc", defaultValue = "20") int maxSlippageMc,
-            @ConfigProperty(name = "polymarket.strategy.round-mainstream.taker-fee-rate-bps", defaultValue = "700") int takerFeeRateBps,
+            @ConfigProperty(name = "polymarket.strategy.round-mainstream.taker-fee-rate-bps", defaultValue = "500") int takerFeeRateBps,
             @ConfigProperty(name = "polymarket.strategy.round-mainstream.min-order-shares", defaultValue = "5") int minOrderShares,
             @ConfigProperty(name = "polymarket.strategy.round-mainstream.max-order-shares", defaultValue = "650") int maxOrderShares,
             @ConfigProperty(name = "polymarket.strategy.round-mainstream.sweep-share-scale-bps", defaultValue = "220") int sweepShareScaleBps,
@@ -246,7 +247,7 @@ public class RoundMainstreamStrategyConfig {
                 840,
                 1_080,
                 20,
-                700,
+                PolymarketFeeSchedule.CURRENT_TAKER_FEE_RATE_BPS,
                 5,
                 650,
                 220,
