@@ -94,6 +94,7 @@ public final class LiveOrderExecutionManager {
      */
     public sealed interface LiveExecutionTask permits
             LiveExecutionTask.SubmitOrderTask,
+            LiveExecutionTask.SubmitOrdersBatchTask,
             LiveExecutionTask.CancelOrderTask,
             LiveExecutionTask.CancelStrategyOrdersTask,
             LiveExecutionTask.CancelAllGlobalOrdersTask {
@@ -107,6 +108,13 @@ public final class LiveOrderExecutionManager {
                 double normalizedShares,
                 long submitTimestampMs,
                 String clobTokenId
+        ) implements LiveExecutionTask {
+        }
+
+        record SubmitOrdersBatchTask(
+                String instanceId,
+                List<SubmitOrderTask> items,
+                long submitTimestampMs
         ) implements LiveExecutionTask {
         }
 
@@ -229,6 +237,27 @@ public final class LiveOrderExecutionManager {
                 task.command().clientOrderId(),
                 new PendingOrderState(task.instanceId(), task.command().clientOrderId()));
         dispatchOrRunInline(task);
+    }
+
+    /**
+     * Submits a batch of orders atomically via {@code POST /orders} (chunking at 15 orders per request).
+     *
+     * @param batchTask batch submission task
+     */
+    public void enqueueSubmitBatch(LiveExecutionTask.SubmitOrdersBatchTask batchTask) {
+        if (batchTask == null || batchTask.items() == null || batchTask.items().isEmpty()) {
+            return;
+        }
+        if (batchTask.items().size() == 1) {
+            enqueueSubmit(batchTask.items().getFirst());
+            return;
+        }
+        for (LiveExecutionTask.SubmitOrderTask item : batchTask.items()) {
+            pendingByClientId.put(
+                    item.command().clientOrderId(),
+                    new PendingOrderState(item.instanceId(), item.command().clientOrderId()));
+        }
+        dispatchOrRunInline(batchTask);
     }
 
     /**
@@ -439,9 +468,114 @@ public final class LiveOrderExecutionManager {
     private void processTask(LiveExecutionTask task) {
         switch (task) {
             case LiveExecutionTask.SubmitOrderTask submit -> handleSubmit(submit);
+            case LiveExecutionTask.SubmitOrdersBatchTask batch -> handleSubmitBatch(batch);
             case LiveExecutionTask.CancelOrderTask cancel -> handleCancel(cancel);
             case LiveExecutionTask.CancelStrategyOrdersTask cancelStrat -> handleCancelStrategy(cancelStrat);
             case LiveExecutionTask.CancelAllGlobalOrdersTask cancelAll -> handleCancelAllGlobal(cancelAll);
+        }
+    }
+
+    private void handleSubmitBatch(LiveExecutionTask.SubmitOrdersBatchTask batchTask) {
+        List<LiveExecutionTask.SubmitOrderTask> all = batchTask.items();
+        int maxChunk = PolymarketClobRestClient.MAX_BATCH_POST_ORDERS;
+        for (int offset = 0; offset < all.size(); offset += maxChunk) {
+            List<LiveExecutionTask.SubmitOrderTask> chunk = all.subList(offset, Math.min(all.size(), offset + maxChunk));
+            if (chunk.size() == 1) {
+                handleSubmit(chunk.getFirst());
+                continue;
+            }
+            long startMs = System.currentTimeMillis();
+            List<LiveExecutionTask.SubmitOrderTask> signedTasks = new ArrayList<>(chunk.size());
+            List<PendingOrderState> signedPendings = new ArrayList<>(chunk.size());
+            List<String> precomputedIds = new ArrayList<>(chunk.size());
+            List<ClobOrderEnvelope> envelopes = new ArrayList<>(chunk.size());
+
+            PolymarketCredentials creds;
+            PolymarketEip712Signer signer;
+            try {
+                creds = credentialsSupplier.get();
+                signer = signerSupplier.get();
+                if (creds == null || !creds.isCompleteForTrading() || signer == null) {
+                    throw new IllegalStateException("Live Polymarket credentials or signer not initialized");
+                }
+            } catch (Exception e) {
+                long finishMs = System.currentTimeMillis();
+                for (LiveExecutionTask.SubmitOrderTask t : chunk) {
+                    PendingOrderState p = pendingByClientId.remove(t.command().clientOrderId());
+                    if (p != null) {
+                        p.resolved.set(true);
+                    }
+                    emitReport(t.instanceId(), new ExecutionReport(
+                            t.command().clientOrderId(), "", "REJECTED", BigDecimal.ZERO, BigDecimal.ZERO,
+                            finishMs, e.getMessage() != null ? e.getMessage() : "Signing error", false), 0L);
+                }
+                continue;
+            }
+
+            for (LiveExecutionTask.SubmitOrderTask t : chunk) {
+                OrderCommand cmd = t.command();
+                PendingOrderState pending = pendingByClientId.computeIfAbsent(
+                        cmd.clientOrderId(), id -> new PendingOrderState(t.instanceId(), id));
+                if (t.clobTokenId() == null || t.clobTokenId().isBlank()) {
+                    pending.resolved.set(true);
+                    pendingByClientId.remove(cmd.clientOrderId());
+                    emitReport(t.instanceId(), new ExecutionReport(
+                            cmd.clientOrderId(), "", "REJECTED", BigDecimal.ZERO, BigDecimal.ZERO,
+                            System.currentTimeMillis(), "Active market token ID not resolved", false), 0L);
+                    continue;
+                }
+                try {
+                    String wireType = cmd.orderType().clobWireOrderType();
+                    boolean postOnly = cmd.orderType().isPostOnly();
+                    ClobOrderEnvelope env;
+                    if (t.isBuy()) {
+                        long wholeShares = Math.max(1L, Math.round(t.normalizedShares()));
+                        env = signer.buildSignedBuyOrder(
+                                creds.makerAddress(), creds.apiKey(), t.clobTokenId(),
+                                t.limitPriceMc(), wholeShares, wireType, postOnly);
+                    } else {
+                        long microShares = Math.max(1L, Math.round(t.normalizedShares() * 1_000_000.0));
+                        env = signer.buildSignedSellOrder(
+                                creds.makerAddress(), creds.apiKey(), t.clobTokenId(),
+                                t.limitPriceMc(), microShares, wireType, postOnly,
+                                PolymarketEip712Signer.generateOrderSalt(), startMs);
+                    }
+                    String preId = signer.computeOrderId(env.order());
+                    pending.precomputedClobOrderId.set(preId);
+                    if (cmd.orderType().isRestingCapable()) {
+                        clobToOwner.put(normalizeClobId(preId), new OrderOwner(t.instanceId(), cmd.clientOrderId()));
+                    }
+                    signedTasks.add(t);
+                    signedPendings.add(pending);
+                    precomputedIds.add(preId);
+                    envelopes.add(env);
+                } catch (Exception signEx) {
+                    long finishMs = System.currentTimeMillis();
+                    pending.resolved.set(true);
+                    pendingByClientId.remove(cmd.clientOrderId());
+                    emitReport(t.instanceId(), new ExecutionReport(
+                            cmd.clientOrderId(), "", "REJECTED", BigDecimal.ZERO, BigDecimal.ZERO,
+                            finishMs, signEx.getMessage() != null ? signEx.getMessage() : "Signing error", false), 0L);
+                }
+            }
+
+            if (envelopes.isEmpty()) {
+                continue;
+            }
+
+            inFlightHttpCount.incrementAndGet();
+            clobRestClient.submitOrdersAsync(envelopes).whenComplete((responses, ex) -> {
+                inFlightHttpCount.decrementAndGet();
+                long finishMs = System.currentTimeMillis();
+                long rttMs = Math.max(0L, finishMs - startMs);
+                for (int i = 0; i < signedTasks.size(); i++) {
+                    ClobOrderResponse resp = (ex == null && responses != null && i < responses.size())
+                            ? responses.get(i) : null;
+                    handleSubmitCompletion(
+                            signedTasks.get(i), signedPendings.get(i), precomputedIds.get(i),
+                            startMs, finishMs, rttMs, resp, ex);
+                }
+            });
         }
     }
 

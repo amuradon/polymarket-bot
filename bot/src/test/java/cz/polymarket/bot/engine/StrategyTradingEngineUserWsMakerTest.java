@@ -13,6 +13,7 @@ import cz.polymarket.bot.connector.polymarket.auth.PolymarketSecretsResolver;
 import cz.polymarket.bot.connector.polymarket.clob.ClobOrderPayload;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketClobRestClient;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketEip712Signer;
+import cz.polymarket.bot.connector.polymarket.relayer.PolymarketRelayerClient;
 import cz.polymarket.bot.connector.polymarket.stream.PolymarketStreamParser;
 import cz.polymarket.bot.connector.ws.MarketWebSocketRuntime;
 import cz.polymarket.bot.domain.OrderBookQuote;
@@ -109,10 +110,14 @@ class StrategyTradingEngineUserWsMakerTest {
     private final AtomicReference<String> lastComputedServerOrderId = new AtomicReference<>("");
     private volatile CountDownLatch orderReceivedOnServerLatch = new CountDownLatch(1);
     private final List<ExecutionReport> recordedReports = new CopyOnWriteArrayList<>();
+    private final List<String> batchOrderBodies = new CopyOnWriteArrayList<>();
+    private final List<String> relayerSubmitBodies = new CopyOnWriteArrayList<>();
 
     @BeforeEach
     void setUp() throws Exception {
         recordedReports.clear();
+        batchOrderBodies.clear();
+        relayerSubmitBodies.clear();
         createdEngines.clear();
         postOrderDelayMs.set(0L);
         customOrderResponseMode.set("EIP712_LIVE");
@@ -148,7 +153,7 @@ class StrategyTradingEngineUserWsMakerTest {
                             {
                               "id": "15001",
                               "slug": "%s",
-                              "conditionId": "0xcond-15m",
+                              "conditionId": "0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
                               "clobTokenIds": "[\\"%s\\", \\"%s\\"]",
                               "outcomes": "[\\"Up\\", \\"Down\\"]",
                               "closed": false
@@ -233,6 +238,40 @@ class StrategyTradingEngineUserWsMakerTest {
                     {"canceled":["%s"],"not_canceled":{}}
                     """.formatted(id));
         });
+
+        router.post("/orders").handler(ctx -> {
+            try {
+                String raw = ctx.body().asString();
+                batchOrderBodies.add(raw);
+                JsonNode arr = objectMapper.readTree(raw);
+                StringBuilder sb = new StringBuilder("[");
+                for (int i = 0; i < arr.size(); i++) {
+                    if (i > 0) sb.append(',');
+                    ClobOrderPayload payload = objectMapper.treeToValue(arr.get(i).get("order"), ClobOrderPayload.class);
+                    String id = signer.computeOrderId(payload);
+                    sb.append("""
+                            {"success":true,"errorMsg":"","orderID":"%s","transactionsHashes":[],"status":"live","takingAmount":"0","makingAmount":"0"}
+                            """.formatted(id));
+                }
+                sb.append(']');
+                ctx.response().putHeader("Content-Type", "application/json").end(sb.toString());
+            } catch (Exception e) {
+                ctx.response().setStatusCode(500).end(e.getMessage());
+            }
+        });
+
+        router.get("/v1/account/transactions/params").handler(ctx -> ctx.response()
+                .putHeader("Content-Type", "application/json")
+                .end("{\"address\":\"%s\",\"nonce\":\"1\"}".formatted(TEST_EOA_ADDRESS)));
+        router.post("/submit").handler(ctx -> {
+            relayerSubmitBodies.add(ctx.body().asString());
+            ctx.response()
+                    .putHeader("Content-Type", "application/json")
+                    .end("{\"state\":\"STATE_CONFIRMED\",\"transactionID\":\"relayer-tx-1\",\"transactionHash\":\"0xfeedface\"}");
+        });
+        router.get("/v1/account/transactions/:id").handler(ctx -> ctx.response()
+                .putHeader("Content-Type", "application/json")
+                .end("{\"state\":\"STATE_CONFIRMED\",\"transaction_id\":\"relayer-tx-1\",\"transaction_hash\":\"0xfeedface\"}"));
 
         mockServer = vertx.createHttpServer().requestHandler(router);
         mockServer.listen(0).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
@@ -590,6 +629,74 @@ class StrategyTradingEngineUserWsMakerTest {
         assertThat(core.getOpenShares(TradeDirection.UP)).isCloseTo(5.0, within(1e-6));
     }
 
+    @Test
+    void shouldExecuteLiveBatchSubmitOrdersMergeAndPostCandleRedeemViaRelayer() {
+        StrategyTradingEngine engine = createEngine();
+        engine.initializeCredentialsAndSigner();
+        engine.syncAccountBalance(200.0);
+
+        String instId = createLiveProbeInstance(engine, 200.0);
+        rotateAndSeedBook(engine, 1795199400L, TOKEN_UP_C1, TOKEN_DOWN_C1);
+        CoreTradingEngine core = engine.getCoreEngine(instId);
+
+        // 1. Atomic 2-sided batch submission via POST /orders (5 sh UP @ $0.47 + 10 sh DOWN @ $0.47)
+        OrderCommand upCmd = new OrderCommand(
+                "batch-up-1", "mkt-15m", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                "BUY", BigDecimal.valueOf(0.47), BigDecimal.valueOf(5.0), OrderType.GTC_POST_ONLY);
+        OrderCommand downCmd = new OrderCommand(
+                "batch-down-1", "mkt-15m", "BTC-DOWN", Timeframe.FIFTEEN_MINUTES,
+                "BUY", BigDecimal.valueOf(0.47), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY);
+        core.submitOrders(List.of(upCmd, downCmd));
+
+        Awaitility.await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> {
+            assertThat(batchOrderBodies).hasSize(1);
+            assertThat(core.getOpenOrders())
+                    .filteredOn(o -> o.status() == OpenOrder.OrderStatus.OPEN)
+                    .hasSize(2);
+        });
+
+        String upClobId = core.getOpenOrders().stream()
+                .filter(o -> "batch-up-1".equals(o.clientOrderId())).findFirst().orElseThrow().clobOrderId();
+        String downClobId = core.getOpenOrders().stream()
+                .filter(o -> "batch-down-1".equals(o.clientOrderId())).findFirst().orElseThrow().clobOrderId();
+
+        // Fill both orders on /ws/user: 5 UP @ $0.47 ($2.35) + 10 DOWN @ $0.47 ($4.70) = $7.05 spent -> $192.95 cash
+        engine.onRawUserFrame("""
+                {
+                  "event_type": "trade",
+                  "id": "tx-pair-1",
+                  "status": "MATCHED",
+                  "maker_orders": [
+                    {"order_id":"%s","maker_address":"%s","matched_amount":"5","price":"0.47","fee_rate_bps":"0","side":"BUY"},
+                    {"order_id":"%s","maker_address":"%s","matched_amount":"10","price":"0.47","fee_rate_bps":"0","side":"BUY"}
+                  ]
+                }
+                """.formatted(upClobId, TEST_MAKER_ADDRESS, downClobId, TEST_MAKER_ADDRESS), System.currentTimeMillis());
+
+        assertThat(core.getOpenShares(TradeDirection.UP)).isCloseTo(5.0, within(1e-6));
+        assertThat(core.getOpenShares(TradeDirection.DOWN)).isCloseTo(10.0, within(1e-6));
+        assertThat(core.getCashBalanceUsd()).isCloseTo(192.95, within(1e-6));
+
+        // 2. Trigger mid-candle MERGE of min(5, 10) = 5 paired shares -> +$5.00 pUSD via Relayer!
+        long merged = core.requestMergePairedPositions();
+        assertThat(merged).isEqualTo(5L);
+        Awaitility.await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> {
+            assertThat(relayerSubmitBodies).hasSize(1);
+            assertThat(core.getCashBalanceUsd()).isCloseTo(197.95, within(1e-6));
+            assertThat(engine.getSharedLiveWalletGuard().getWalletBalanceUsd()).isCloseTo(197.95, within(1e-6));
+        });
+        assertThat(core.getOpenShares(TradeDirection.UP)).isCloseTo(0.0, within(1e-6));
+        assertThat(core.getOpenShares(TradeDirection.DOWN)).isCloseTo(5.0, within(1e-6));
+
+        // 3. Resolve candle with DOWN winning -> remaining 5 DOWN shares trigger post-candle REDEEM (+$5.00 pUSD -> $202.95)!
+        core.resolveCandle(TradeDirection.DOWN, 89_900.0, System.currentTimeMillis());
+        Awaitility.await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> {
+            assertThat(relayerSubmitBodies).hasSize(2);
+            assertThat(core.getCashBalanceUsd()).isCloseTo(202.95, within(1e-6));
+            assertThat(engine.getSharedLiveWalletGuard().getWalletBalanceUsd()).isCloseTo(202.95, within(1e-6));
+        });
+    }
+
     private String createLiveProbeInstance(StrategyTradingEngine engine, double capitalUsd) {
         StrategyInstanceStatusDto dto = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Probe-Live", "ProbeStrategy", "15m", "LIVE", capitalUsd,
@@ -620,7 +727,8 @@ class StrategyTradingEngineUserWsMakerTest {
                 Optional.of("passphrase-live"),
                 Optional.of("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="),
                 Optional.of(TEST_MAKER_ADDRESS),
-                Optional.of(TEST_EOA_ADDRESS)
+                Optional.of(TEST_EOA_ADDRESS),
+                Optional.of("test-relayer-key")
         );
         HttpClient httpClient = HttpClient.newHttpClient();
         String baseHttpUrl = "http://localhost:" + port;
@@ -630,6 +738,7 @@ class StrategyTradingEngineUserWsMakerTest {
                 paramService,
                 secretsResolver,
                 new PolymarketClobRestClient(baseHttpUrl, httpClient, objectMapper, secretsResolver),
+                new PolymarketRelayerClient(baseHttpUrl, "", httpClient, objectMapper, secretsResolver, 20L, 5),
                 new PolymarketGammaClient(baseHttpUrl, httpClient, objectMapper),
                 new PolymarketClobClient(vertx, marketWsRuntime, "ws://localhost:" + port + "/ws/clob", 1000L, 10000L),
                 new PolymarketPolyBoltClient(

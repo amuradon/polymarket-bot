@@ -476,6 +476,8 @@ public class BacktestEngine {
                 startingBalance
         );
         coreEngine.setMakerFeeRate(resolvedMakerFeeRate);
+        coreEngine.setMergeSettlementDelayMs(CoreTradingEngine.DEFAULT_MERGE_SETTLEMENT_DELAY_MS);
+        coreEngine.setRedeemSettlementDelayMs(CoreTradingEngine.DEFAULT_REDEEM_SETTLEMENT_DELAY_MS);
         Double explicitTakerFeeRate = resolveExplicitTakerFeeRate(request.strategyParams());
         if (explicitTakerFeeRate != null) {
             coreEngine.setTakerFeeRate(explicitTakerFeeRate);

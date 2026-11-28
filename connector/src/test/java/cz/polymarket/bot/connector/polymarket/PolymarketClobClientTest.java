@@ -400,7 +400,8 @@ class PolymarketClobClientTest {
                 "c2VjcmV0X2tleV9mb3JfdGVzdGluZ19wb2x5bWFya2V0X2htYWM=",
                 "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
                 "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-                "0x2c7536E3605D9C16a7a3D7b1898e529396a65c23"
+                "0x2c7536E3605D9C16a7a3D7b1898e529396a65c23",
+                ""
         );
 
         List<String> userEvents = new CopyOnWriteArrayList<>();

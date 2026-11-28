@@ -17,6 +17,7 @@ import cz.polymarket.bot.connector.polymarket.clob.ClobCancelResponse;
 import cz.polymarket.bot.connector.polymarket.clob.ClobOpenOrder;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketClobRestClient;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketEip712Signer;
+import cz.polymarket.bot.connector.polymarket.relayer.PolymarketRelayerClient;
 import cz.polymarket.bot.connector.polymarket.stream.ClobBookSink;
 import cz.polymarket.bot.connector.polymarket.stream.PolyBoltTick;
 import cz.polymarket.bot.connector.polymarket.stream.PolymarketStreamParser;
@@ -116,6 +117,7 @@ public class StrategyTradingEngine {
     private final StrategyParameterService strategyParameterService;
     private final PolymarketSecretsResolver secretsResolver;
     private final PolymarketClobRestClient clobRestClient;
+    private final PolymarketRelayerClient relayerClient;
     private final PolymarketGammaClient gammaClient;
     private final PolymarketClobClient clobWsClient;
     private final PolymarketPolyBoltClient polyBoltClient;
@@ -199,6 +201,7 @@ public class StrategyTradingEngine {
             StrategyParameterService strategyParameterService,
             PolymarketSecretsResolver secretsResolver,
             PolymarketClobRestClient clobRestClient,
+            PolymarketRelayerClient relayerClient,
             PolymarketGammaClient gammaClient,
             PolymarketClobClient clobWsClient,
             PolymarketPolyBoltClient polyBoltClient,
@@ -219,7 +222,7 @@ public class StrategyTradingEngine {
             @ConfigProperty(name = "polymarket.paper.order-latency-ms", defaultValue = "220") long defaultPaperOrderLatencyMs,
             @ConfigProperty(name = "polymarket.paper.maker-order-latency-ms", defaultValue = "40") long defaultPaperMakerOrderLatencyMs) {
         if (strategyParameterService == null || secretsResolver == null || clobRestClient == null
-                || gammaClient == null || clobWsClient == null || polyBoltClient == null
+                || relayerClient == null || gammaClient == null || clobWsClient == null || polyBoltClient == null
                 || binanceConnector == null || krakenConnector == null || coinbaseConnector == null
                 || streamParser == null || spotStreamProcessor == null || paperRepository == null
                 || stateStore == null || telemetryMonitor == null) {
@@ -228,6 +231,7 @@ public class StrategyTradingEngine {
         this.strategyParameterService = strategyParameterService;
         this.secretsResolver = secretsResolver;
         this.clobRestClient = clobRestClient;
+        this.relayerClient = relayerClient;
         this.gammaClient = gammaClient;
         this.clobWsClient = clobWsClient;
         this.polyBoltClient = polyBoltClient;
@@ -1731,6 +1735,7 @@ public class StrategyTradingEngine {
             }
 
             tfCtx.activeMarketInfo.set(nextMarket);
+            tfCtx.rememberConditionId(nextMarket);
             synchronized (strategyLock) {
                 boolean tokensChanged = !Objects.equals(nextMarket.yesTokenId(), tfCtx.liveOrderBook.getUpTokenId())
                         || !Objects.equals(nextMarket.noTokenId(), tfCtx.liveOrderBook.getDownTokenId());
@@ -1835,6 +1840,7 @@ public class StrategyTradingEngine {
         }
         TimeframeMarketContext tfCtx = timeframeContexts.get(timeframe);
         tfCtx.activeMarketInfo.set(marketInfo);
+        tfCtx.rememberConditionId(marketInfo);
         synchronized (strategyLock) {
             boolean tokensChanged = !Objects.equals(marketInfo.yesTokenId(), tfCtx.liveOrderBook.getUpTokenId())
                     || !Objects.equals(marketInfo.noTokenId(), tfCtx.liveOrderBook.getDownTokenId());
@@ -2610,6 +2616,10 @@ public class StrategyTradingEngine {
         core.setMakerFeeRate(config.makerFeeRate());
         core.setEnforceClobMinimums(true);
         core.setTradingEnabled(config.mode() != StrategyMode.OFF);
+        if (isPaper) {
+            core.setMergeSettlementDelayMs(CoreTradingEngine.DEFAULT_MERGE_SETTLEMENT_DELAY_MS);
+            core.setRedeemSettlementDelayMs(CoreTradingEngine.DEFAULT_REDEEM_SETTLEMENT_DELAY_MS);
+        }
 
         ManagedStrategyInstance inst = new ManagedStrategyInstance(
                 config,
@@ -2947,6 +2957,7 @@ public class StrategyTradingEngine {
         final TimeframeClobBookSink clobBookSink;
         final AtomicReference<PolymarketMarketInfo> activeMarketInfo = new AtomicReference<>();
         final AtomicReference<PolymarketMarketInfo> prefetchedNextMarketInfo = new AtomicReference<>();
+        final ConcurrentHashMap<Long, String> conditionIdByStartSec = new ConcurrentHashMap<>(8);
         final AtomicLong stagedBookEvalTsMs = new AtomicLong(0L);
         final CopyOnWriteArrayList<ManagedStrategyInstance> activeInstances = new CopyOnWriteArrayList<>();
         final CopyOnWriteArrayList<ManagedStrategyInstance> activePaperInstances = new CopyOnWriteArrayList<>();
@@ -2961,6 +2972,23 @@ public class StrategyTradingEngine {
             this.timeframe = timeframe;
             this.durationSeconds = timeframe.getDurationSeconds();
             this.clobBookSink = new TimeframeClobBookSink(this);
+        }
+
+        void rememberConditionId(PolymarketMarketInfo info) {
+            if (info != null && info.startSec() > 0L && info.conditionId() != null && !info.conditionId().isBlank()) {
+                conditionIdByStartSec.put(info.startSec(), info.conditionId().trim());
+                if (conditionIdByStartSec.size() > 32) {
+                    long minKey = Long.MAX_VALUE;
+                    for (Long k : conditionIdByStartSec.keySet()) {
+                        if (k < minKey) {
+                            minKey = k;
+                        }
+                    }
+                    if (minKey < Long.MAX_VALUE) {
+                        conditionIdByStartSec.remove(minKey);
+                    }
+                }
+            }
         }
     }
 
@@ -3010,6 +3038,87 @@ public class StrategyTradingEngine {
         public void executeOrder(
                 OrderCommand command, TradeDirection side, boolean isBuy,
                 int limitPriceMc, double normalizedShares, long submitTimestampMs) {
+            String clobTokenId = resolveClobTokenId(command, side, isBuy);
+            liveOrderExecutionManager.enqueueSubmit(new LiveExecutionTask.SubmitOrderTask(
+                    inst.config.instanceId(), command, side, isBuy,
+                    limitPriceMc, normalizedShares, submitTimestampMs, clobTokenId));
+        }
+
+        @Override
+        public void executeOrdersBatch(List<BatchOrderItem> items, long submitTimestampMs) {
+            if (items == null || items.isEmpty()) {
+                return;
+            }
+            if (items.size() == 1) {
+                BatchOrderItem single = items.getFirst();
+                executeOrder(single.command(), single.side(), single.isBuy(),
+                        single.limitPriceMc(), single.normalizedShares(), submitTimestampMs);
+                return;
+            }
+            List<LiveExecutionTask.SubmitOrderTask> tasks = new ArrayList<>(items.size());
+            for (BatchOrderItem item : items) {
+                String tokId = resolveClobTokenId(item.command(), item.side(), item.isBuy());
+                tasks.add(new LiveExecutionTask.SubmitOrderTask(
+                        inst.config.instanceId(), item.command(), item.side(), item.isBuy(),
+                        item.limitPriceMc(), item.normalizedShares(), submitTimestampMs, tokId));
+            }
+            liveOrderExecutionManager.enqueueSubmitBatch(new LiveExecutionTask.SubmitOrdersBatchTask(
+                    inst.config.instanceId(), Collections.unmodifiableList(tasks), submitTimestampMs));
+        }
+
+        @Override
+        public void cancelOrder(String clientOrderId, String clobOrderId, long cancelTimestampMs) {
+            liveOrderExecutionManager.enqueueCancel(new LiveExecutionTask.CancelOrderTask(
+                    inst.config.instanceId(), clientOrderId, clobOrderId, cancelTimestampMs));
+        }
+
+        @Override
+        public void cancelAllOrders(List<String> clientOrderIds, List<String> clobOrderIds, long cancelTimestampMs) {
+            liveOrderExecutionManager.enqueueCancelStrategy(new LiveExecutionTask.CancelStrategyOrdersTask(
+                    inst.config.instanceId(), clientOrderIds, clobOrderIds, cancelTimestampMs));
+        }
+
+        @Override
+        public boolean supportsLivePositionSettlement() {
+            return relayerClient.isConfigured();
+        }
+
+        @Override
+        public void executeMergePositions(long wholeShares, long timestampMs) {
+            PolymarketMarketInfo info = tfCtx.activeMarketInfo.get();
+            String condId = info != null && info.conditionId() != null ? info.conditionId().trim() : "";
+            if (condId.isEmpty() || !relayerClient.isConfigured()) {
+                deliverSettlementActionToInstance(inst, () -> inst.coreEngine.onLiveMergeCompleted(wholeShares * 1.00, false));
+                return;
+            }
+            relayerClient.mergePositionsAsync(condId, wholeShares * 1_000_000L)
+                    .whenComplete((res, ex) -> {
+                        boolean ok = ex == null && res != null && res.confirmed();
+                        if (!ok) {
+                            Log.warnf("[%s] Live MERGE of %d shares on %s did not confirm: %s",
+                                    inst.config.instanceId(), wholeShares, condId,
+                                    ex != null ? ex.getMessage() : (res != null ? res.errorMessage() : "unknown"));
+                        } else {
+                            Log.infof("[%s] Live MERGE confirmed (%d shares -> $%.2f pUSD, tx=%s)",
+                                    inst.config.instanceId(), wholeShares, wholeShares * 1.00, res.transactionHash());
+                        }
+                        deliverSettlementActionToInstance(inst,
+                                () -> inst.coreEngine.onLiveMergeCompleted(wholeShares * 1.00, ok));
+                    });
+        }
+
+        @Override
+        public void scheduleRedeemPositions(long settledCandleStartSec, double expectedPayoutUsd, long resolutionTimestampMs) {
+            String condId = resolveConditionIdForCandle(tfCtx, settledCandleStartSec);
+            if (condId.isEmpty() || !relayerClient.isConfigured()) {
+                deliverSettlementActionToInstance(inst, () -> inst.coreEngine.onLiveRedeemCompleted(expectedPayoutUsd));
+                return;
+            }
+            long initialDelayMs = streamsEnabled ? 20_000L : 50L;
+            scheduleRedeemAttempt(inst, condId, expectedPayoutUsd, initialDelayMs, 0);
+        }
+
+        private String resolveClobTokenId(OrderCommand command, TradeDirection side, boolean isBuy) {
             String clobTokenId = "";
             if (!isBuy) {
                 for (Position pos : inst.coreEngine.getOpenPositions()) {
@@ -3029,21 +3138,63 @@ public class StrategyTradingEngine {
                     clobTokenId = command.token();
                 }
             }
-            liveOrderExecutionManager.enqueueSubmit(new LiveExecutionTask.SubmitOrderTask(
-                    inst.config.instanceId(), command, side, isBuy,
-                    limitPriceMc, normalizedShares, submitTimestampMs, clobTokenId));
+            return clobTokenId;
         }
+    }
 
-        @Override
-        public void cancelOrder(String clientOrderId, String clobOrderId, long cancelTimestampMs) {
-            liveOrderExecutionManager.enqueueCancel(new LiveExecutionTask.CancelOrderTask(
-                    inst.config.instanceId(), clientOrderId, clobOrderId, cancelTimestampMs));
+    private String resolveConditionIdForCandle(TimeframeMarketContext tfCtx, long candleStartSec) {
+        String saved = tfCtx.conditionIdByStartSec.get(candleStartSec);
+        if (saved != null && !saved.isBlank()) {
+            return saved;
         }
+        PolymarketMarketInfo cur = tfCtx.activeMarketInfo.get();
+        if (cur != null && cur.conditionId() != null && !cur.conditionId().isBlank()) {
+            return cur.conditionId().trim();
+        }
+        return "";
+    }
 
-        @Override
-        public void cancelAllOrders(List<String> clientOrderIds, List<String> clobOrderIds, long cancelTimestampMs) {
-            liveOrderExecutionManager.enqueueCancelStrategy(new LiveExecutionTask.CancelStrategyOrdersTask(
-                    inst.config.instanceId(), clientOrderIds, clobOrderIds, cancelTimestampMs));
+    private void scheduleRedeemAttempt(
+            ManagedStrategyInstance inst,
+            String conditionId,
+            double expectedPayoutUsd,
+            long delayMs,
+            int attempt) {
+        Runnable trigger = () -> relayerClient.redeemPositionsAsync(conditionId)
+                .whenComplete((res, ex) -> {
+                    boolean ok = ex == null && res != null && res.confirmed();
+                    if (ok) {
+                        Log.infof("[%s] Live REDEEM confirmed ($%.2f pUSD, condition=%s, tx=%s)",
+                                inst.config.instanceId(), expectedPayoutUsd, conditionId, res.transactionHash());
+                        deliverSettlementActionToInstance(inst,
+                                () -> inst.coreEngine.onLiveRedeemCompleted(expectedPayoutUsd));
+                    } else if (attempt < 8) {
+                        long retryDelay = streamsEnabled ? 10_000L : 50L;
+                        scheduleRedeemAttempt(inst, conditionId, expectedPayoutUsd, retryDelay, attempt + 1);
+                    } else {
+                        Log.warnf("[%s] Live REDEEM exhausted retries for condition %s: %s",
+                                inst.config.instanceId(), conditionId,
+                                ex != null ? ex.getMessage() : (res != null ? res.errorMessage() : "unknown"));
+                        refreshAccountBalance();
+                    }
+                });
+
+        if (vertx != null && delayMs > 0L) {
+            vertx.setTimer(delayMs, id -> trigger.run());
+        } else {
+            trigger.run();
+        }
+    }
+
+    private void deliverSettlementActionToInstance(ManagedStrategyInstance inst, Runnable action) {
+        Thread stratWorker = this.marketStrategyThread;
+        if (workersRunning.get() && stratWorker != null && Thread.currentThread() != stratWorker) {
+            paperTimerTaskQueue.offer(action);
+            LockSupport.unpark(stratWorker);
+        } else {
+            synchronized (strategyLock) {
+                action.run();
+            }
         }
     }
 
@@ -3080,6 +3231,14 @@ public class StrategyTradingEngine {
                 double modelProbUpBeforeReset) {
             if (inst.paperExecutionEngine != null) {
                 inst.paperExecutionEngine.clearAllRestingOrders();
+            }
+        }
+
+        @Override
+        public void onDelayedSettlementScheduled(long releaseTimestampMs) {
+            if (inst.config.mode() == StrategyMode.PAPER) {
+                schedulePaperAction(inst, releaseTimestampMs,
+                        () -> inst.coreEngine.advanceAndFlushSettlements(releaseTimestampMs));
             }
         }
 

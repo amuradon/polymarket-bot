@@ -29,7 +29,8 @@ class PolymarketSecretsResolverTest {
               "passphrase": "test_passphrase_123",
               "secret": "c2VjcmV0X2tleV9mb3JfdGVzdGluZ19wb2x5bWFya2V0X2htYWM=",
               "address": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
-              "signer_address": "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23"
+              "signer_address": "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23",
+              "relayer_api_key": "relayer-key-xyz"
             }
             """;
 
@@ -51,11 +52,14 @@ class PolymarketSecretsResolverTest {
                 Optional.ofNullable(flattened.get("polymarket.secrets.passphrase")),
                 Optional.ofNullable(flattened.get("polymarket.secrets.secret")),
                 Optional.ofNullable(flattened.get("polymarket.secrets.address")),
-                Optional.ofNullable(flattened.get("polymarket.secrets.signer_address"))
+                Optional.ofNullable(flattened.get("polymarket.secrets.signer_address")),
+                Optional.ofNullable(flattened.get("polymarket.secrets.relayer_api_key"))
         );
 
         PolymarketCredentials creds = resolver.resolveCredentials();
         assertThat(creds.isCompleteForTrading()).isTrue();
+        assertThat(creds.hasRelayerCredentials()).isTrue();
+        assertThat(creds.relayerApiKey()).isEqualTo("relayer-key-xyz");
         assertThat(creds.signerKeyHex()).isEqualTo(TEST_SIGNER_KEY);
         assertThat(creds.apiKey()).isEqualTo("550e8400-e29b-41d4-a716-446655440000");
         assertThat(creds.passphrase()).isEqualTo("test_passphrase_123");
@@ -73,6 +77,7 @@ class PolymarketSecretsResolverTest {
                 Optional.of("direct-passphrase"),
                 Optional.of("c2VjcmV0X2tleV9mb3JfdGVzdGluZ19wb2x5bWFya2V0X2htYWM="),
                 Optional.of(TEST_DEPOSIT_WALLET),
+                Optional.empty(),
                 Optional.empty()
         );
 
@@ -84,6 +89,7 @@ class PolymarketSecretsResolverTest {
     @Test
     void shouldFailImmediatelyWhenMandatoryCredentialsAreMissing() {
         PolymarketSecretsResolver resolver = new PolymarketSecretsResolver(
+                Optional.empty(),
                 Optional.empty(),
                 Optional.empty(),
                 Optional.empty(),

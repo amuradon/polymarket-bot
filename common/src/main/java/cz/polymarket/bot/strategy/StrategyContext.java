@@ -107,6 +107,15 @@ public interface StrategyContext {
     }
 
     /**
+     * Returns collateral proceeds in USD currently awaiting {@code MERGE} or post-candle {@code REDEEM} settlement.
+     *
+     * @return pending settlement USD
+     */
+    default double getPendingSettlementUsd() {
+        return 0.0;
+    }
+
+    /**
      * Returns held conditional token shares for {@code side} available for new {@code SELL} orders
      * (total open shares minus shares already reserved by open/in-flight {@code SELL} orders).
      *

@@ -1,5 +1,6 @@
 package cz.polymarket.bot.connector.polymarket.clob;
 
+import cz.polymarket.bot.connector.polymarket.relayer.RelayerCall;
 import org.bouncycastle.asn1.sec.SECNamedCurves;
 import org.bouncycastle.asn1.x9.X9ECParameters;
 import org.bouncycastle.crypto.digests.SHA256Digest;
@@ -12,6 +13,7 @@ import org.bouncycastle.math.ec.FixedPointCombMultiplier;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
@@ -75,6 +77,31 @@ public final class PolymarketEip712Signer {
             keccak256("DepositWallet".getBytes(StandardCharsets.US_ASCII));
     private static final byte[] DEPOSIT_WALLET_VERSION_HASH =
             keccak256("1".getBytes(StandardCharsets.US_ASCII));
+    private static final byte[] EIP712_DOMAIN_TYPE_HASH = keccak256(
+            "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+                    .getBytes(StandardCharsets.US_ASCII));
+    private static final byte[] RELAYER_CALL_TYPE_HASH = keccak256(
+            "Call(address target,uint256 value,bytes data)".getBytes(StandardCharsets.US_ASCII));
+    private static final byte[] RELAYER_BATCH_TYPE_HASH = keccak256(
+            "Batch(address wallet,uint256 nonce,uint256 deadline,Call[] calls)Call(address target,uint256 value,bytes data)"
+                    .getBytes(StandardCharsets.US_ASCII));
+    private static final byte[] SESSION_SIGNER_MAGIC_BYTES =
+            HexFormat.of().parseHex("6492649264926492649264926492649264926492649264926492649264926492");
+
+    /** Polymarket DepositWallet CREATE2 factory on Polygon Mainnet. */
+    public static final String DEPOSIT_WALLET_FACTORY_ADDR = "0x00000000000Fb5C9ADea0298D729A0CB3823Cc07";
+    private static final String DEPOSIT_WALLET_IMPL_ADDR = "0x58CA52ebe0DadfdF531Cde7062e76746de4Db1eB";
+    private static final String DEPOSIT_WALLET_BEACON_ADDR = "0x7A18EDfe055488A3128f01F563e5B479D92ffc3a";
+    private static final byte[] ERC1967_CONST1 =
+            HexFormat.of().parseHex("cc3735a920a3ca505d382bbc545af43d6000803e6038573d6000fd5b3d6000f3");
+    private static final byte[] ERC1967_CONST2 =
+            HexFormat.of().parseHex("5155f3363d3d373d3d363d7f360894a13ba1a3210667c828492db98dca3e2076");
+    private static final byte[] ERC1967_BEACON_CONST1 =
+            HexFormat.of().parseHex("b3582b35133d50545afa5036515af43d6000803e604d573d6000fd5b3d6000f3");
+    private static final byte[] ERC1967_BEACON_CONST2 =
+            HexFormat.of().parseHex("1b60e01b36527fa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6c");
+    private static final byte[] ERC1967_BEACON_CONST3 =
+            HexFormat.of().parseHex("60195155f3363d3d373d3d363d602036600436635c60da");
 
     private final BigInteger privateKeyScalar;
     private final String signerEoaAddress;
@@ -398,6 +425,249 @@ public final class PolymarketEip712Signer {
         fullSig[lenOffset + 1] = (byte) (typeLen & 0xFF);
 
         return "0x" + HexFormat.of().formatHex(fullSig);
+    }
+
+    /**
+     * Signs a gasless Polymarket {@code DepositWallet} EIP-712 {@code Batch(address wallet,uint256 nonce,uint256 deadline,Call[] calls)}
+     * payload under domain {@code DepositWallet} ({@code version = "1"}, {@code chainId = 137}, {@code verifyingContract = depositWallet}),
+     * automatically applying either direct {@code OWNER} ECDSA signature or the {@code SESSION_KEY} EIP-6492-style
+     * session-signer envelope per Polymarket's {@code wallet.py}.
+     *
+     * @param depositWallet EIP-55 DepositWallet address
+     * @param calls         non-empty list of contract calls in the batch
+     * @param nonce         on-chain DepositWallet batch nonce
+     * @param deadlineSec   batch expiration Unix epoch seconds
+     * @return {@code 0x}-prefixed lowercase hex signature ready for Relayer {@code POST /submit}
+     */
+    public String signDepositWalletBatch(
+            String depositWallet,
+            List<RelayerCall> calls,
+            BigInteger nonce,
+            long deadlineSec) {
+        if (depositWallet == null || depositWallet.isBlank()) {
+            throw new IllegalArgumentException("depositWallet must not be blank");
+        }
+        if (calls == null || calls.isEmpty()) {
+            throw new IllegalArgumentException("calls must be non-empty");
+        }
+        if (nonce == null || nonce.signum() < 0) {
+            throw new IllegalArgumentException("nonce must be non-negative");
+        }
+        if (deadlineSec <= 0L) {
+            throw new IllegalArgumentException("deadlineSec must be positive");
+        }
+
+        byte[] walletBytes = decodeHexStrict(depositWallet, 20, "depositWallet");
+
+        // Domain separator: EIP712Domain(name="DepositWallet", version="1", chainId=137, verifyingContract=depositWallet)
+        byte[] domainBuf = new byte[5 * 32];
+        System.arraycopy(EIP712_DOMAIN_TYPE_HASH, 0, domainBuf, 0, 32);
+        System.arraycopy(DEPOSIT_WALLET_NAME_HASH, 0, domainBuf, 32, 32);
+        System.arraycopy(DEPOSIT_WALLET_VERSION_HASH, 0, domainBuf, 64, 32);
+        encodeUint64(POLYGON_CHAIN_ID, domainBuf, 96);
+        encodeAddressWord(walletBytes, domainBuf, 128);
+        byte[] depositDomainSeparator = keccak256(domainBuf);
+
+        // Hash each Call(address target,uint256 value,bytes data)
+        byte[] callHashesConcat = new byte[calls.size() * 32];
+        byte[] singleCallBuf = new byte[4 * 32];
+        for (int i = 0; i < calls.size(); i++) {
+            RelayerCall call = calls.get(i);
+            byte[] targetBytes = decodeHexStrict(call.target(), 20, "call.target");
+            byte[] dataBytes = decodeHexArbitrary(call.dataHex(), "call.dataHex");
+            byte[] dataHash = keccak256(dataBytes);
+            BigInteger val = call.value() != null ? call.value() : BigInteger.ZERO;
+
+            java.util.Arrays.fill(singleCallBuf, (byte) 0);
+            System.arraycopy(RELAYER_CALL_TYPE_HASH, 0, singleCallBuf, 0, 32);
+            encodeAddressWord(targetBytes, singleCallBuf, 32);
+            encodeUint256(val, singleCallBuf, 64);
+            System.arraycopy(dataHash, 0, singleCallBuf, 96, 32);
+            byte[] callStructHash = keccak256(singleCallBuf);
+            System.arraycopy(callStructHash, 0, callHashesConcat, i * 32, 32);
+        }
+        byte[] callsArrayHash = keccak256(callHashesConcat);
+
+        // Hash Batch(address wallet,uint256 nonce,uint256 deadline,Call[] calls)
+        byte[] batchBuf = new byte[5 * 32];
+        System.arraycopy(RELAYER_BATCH_TYPE_HASH, 0, batchBuf, 0, 32);
+        encodeAddressWord(walletBytes, batchBuf, 32);
+        encodeUint256(nonce, batchBuf, 64);
+        encodeUint64(deadlineSec, batchBuf, 96);
+        System.arraycopy(callsArrayHash, 0, batchBuf, 128, 32);
+        byte[] batchStructHash = keccak256(batchBuf);
+
+        byte[] eip712Payload = new byte[2 + 32 + 32];
+        eip712Payload[0] = 0x19;
+        eip712Payload[1] = 0x01;
+        System.arraycopy(depositDomainSeparator, 0, eip712Payload, 2, 32);
+        System.arraycopy(batchStructHash, 0, eip712Payload, 34, 32);
+        byte[] signingDigest = keccak256(eip712Payload);
+
+        byte[] rawSig65 = signDigestRecoverable65(signingDigest);
+        if (isDepositWalletOwner(this.signerEoaAddress, depositWallet)) {
+            return "0x" + HexFormat.of().formatHex(rawSig65);
+        }
+
+        // SESSION_KEY wrapper: abi.encode(bytes32(signerId), bytes32(0), bytes(rawSig65)) || SESSION_SIGNER_MAGIC_BYTES
+        byte[] signerBytes = decodeHexStrict(this.signerEoaAddress, 20, "signerEoaAddress");
+        byte[] wrapped = new byte[7 * 32 + SESSION_SIGNER_MAGIC_BYTES.length];
+        encodeAddressWord(signerBytes, wrapped, 0);
+        // word 1 (offset 32) = bytes32(0)
+        encodeUint64(96L, wrapped, 64); // dynamic offset to bytes = 3 * 32 = 96
+        encodeUint64(65L, wrapped, 96); // bytes length = 65
+        System.arraycopy(rawSig65, 0, wrapped, 128, 65);
+        System.arraycopy(SESSION_SIGNER_MAGIC_BYTES, 0, wrapped, 224, SESSION_SIGNER_MAGIC_BYTES.length);
+        return "0x" + HexFormat.of().formatHex(wrapped);
+    }
+
+    /**
+     * Checks whether {@code signerAddress} is the CREATE2 owner of {@code depositWalletAddress}
+     * (matching either Beacon or UUPS Polymarket DepositWallet derivation).
+     *
+     * @param signerAddress        EOA signer address
+     * @param depositWalletAddress DepositWallet address
+     * @return {@code true} when {@code signerAddress} is the direct owner of {@code depositWalletAddress}
+     */
+    public static boolean isDepositWalletOwner(String signerAddress, String depositWalletAddress) {
+        String walletChecksum = toEip55ChecksumAddress(depositWalletAddress);
+        return walletChecksum.equals(deriveBeaconDepositWalletAddress(signerAddress))
+                || walletChecksum.equals(deriveUupsDepositWalletAddress(signerAddress));
+    }
+
+    /**
+     * Derives the Polymarket Beacon CREATE2 {@code DepositWallet} address for {@code signerAddress}.
+     *
+     * @param signerAddress EOA owner address
+     * @return EIP-55 checksummed Beacon DepositWallet address
+     */
+    public static String deriveBeaconDepositWalletAddress(String signerAddress) {
+        byte[] factoryBytes = decodeHexStrict(DEPOSIT_WALLET_FACTORY_ADDR, 20, "factory");
+        byte[] signerBytes = decodeHexStrict(signerAddress, 20, "signerAddress");
+        byte[] beaconBytes = decodeHexStrict(DEPOSIT_WALLET_BEACON_ADDR, 20, "beacon");
+        byte[] args = new byte[64];
+        encodeAddressWord(factoryBytes, args, 0);
+        encodeAddressWord(signerBytes, args, 32);
+        byte[] salt = keccak256(args);
+
+        BigInteger prefixInt = new BigInteger("6100523D8160233D3973", 16)
+                .add(BigInteger.valueOf(args.length).shiftLeft(56));
+        byte[] prefix10 = toFixedBigEndianBytes(prefixInt, 10);
+        byte[] bytecode = concatBytes(
+                prefix10, beaconBytes, ERC1967_BEACON_CONST3, ERC1967_BEACON_CONST2, ERC1967_BEACON_CONST1, args);
+        return computeCreate2Address(factoryBytes, salt, keccak256(bytecode));
+    }
+
+    /**
+     * Derives the Polymarket UUPS CREATE2 {@code DepositWallet} address for {@code signerAddress}.
+     *
+     * @param signerAddress EOA owner address
+     * @return EIP-55 checksummed UUPS DepositWallet address
+     */
+    public static String deriveUupsDepositWalletAddress(String signerAddress) {
+        byte[] factoryBytes = decodeHexStrict(DEPOSIT_WALLET_FACTORY_ADDR, 20, "factory");
+        byte[] signerBytes = decodeHexStrict(signerAddress, 20, "signerAddress");
+        byte[] implBytes = decodeHexStrict(DEPOSIT_WALLET_IMPL_ADDR, 20, "implementation");
+        byte[] args = new byte[64];
+        encodeAddressWord(factoryBytes, args, 0);
+        encodeAddressWord(signerBytes, args, 32);
+        byte[] salt = keccak256(args);
+
+        BigInteger prefixInt = new BigInteger("61003D3D8160233D3973", 16)
+                .add(BigInteger.valueOf(args.length).shiftLeft(56));
+        byte[] prefix10 = toFixedBigEndianBytes(prefixInt, 10);
+        byte[] bytecode = concatBytes(
+                prefix10, implBytes, new byte[]{0x60, 0x09}, ERC1967_CONST2, ERC1967_CONST1, args);
+        return computeCreate2Address(factoryBytes, salt, keccak256(bytecode));
+    }
+
+    private byte[] signDigestRecoverable65(byte[] signingDigest) {
+        HMacDSAKCalculator kCalculator = new HMacDSAKCalculator(new SHA256Digest());
+        kCalculator.init(CURVE.getN(), privateKeyScalar, signingDigest);
+        BigInteger n = CURVE.getN();
+        BigInteger z = new BigInteger(1, signingDigest);
+
+        BigInteger r;
+        BigInteger s;
+        int recId;
+        while (true) {
+            BigInteger k = kCalculator.nextK();
+            ECPoint p = new FixedPointCombMultiplier().multiply(CURVE.getG(), k).normalize();
+            BigInteger xR = p.getAffineXCoord().toBigInteger();
+            BigInteger yR = p.getAffineYCoord().toBigInteger();
+            r = xR.mod(n);
+            if (r.signum() == 0) {
+                continue;
+            }
+            recId = (yR.testBit(0) ? 1 : 0) | (xR.compareTo(n) >= 0 ? 2 : 0);
+            s = k.modInverse(n).multiply(z.add(privateKeyScalar.multiply(r))).mod(n);
+            if (s.signum() == 0) {
+                continue;
+            }
+            if (s.compareTo(HALF_CURVE_ORDER) > 0) {
+                s = n.subtract(s);
+                recId ^= 1;
+            }
+            break;
+        }
+        byte[] sig65 = new byte[65];
+        encodeUint256(r, sig65, 0);
+        encodeUint256(s, sig65, 32);
+        sig65[64] = (byte) (recId + 27);
+        return sig65;
+    }
+
+    private static String computeCreate2Address(byte[] factory20, byte[] salt32, byte[] initCodeHash32) {
+        byte[] raw = new byte[1 + 20 + 32 + 32];
+        raw[0] = (byte) 0xFF;
+        System.arraycopy(factory20, 0, raw, 1, 20);
+        System.arraycopy(salt32, 0, raw, 21, 32);
+        System.arraycopy(initCodeHash32, 0, raw, 53, 32);
+        byte[] hash = keccak256(raw);
+        byte[] addr20 = new byte[20];
+        System.arraycopy(hash, 12, addr20, 0, 20);
+        return toEip55ChecksumAddress(HexFormat.of().formatHex(addr20));
+    }
+
+    private static byte[] toFixedBigEndianBytes(BigInteger val, int len) {
+        byte[] raw = val.toByteArray();
+        byte[] out = new byte[len];
+        if (raw.length == len + 1 && raw[0] == 0) {
+            System.arraycopy(raw, 1, out, 0, len);
+        } else if (raw.length <= len) {
+            System.arraycopy(raw, 0, out, len - raw.length, raw.length);
+        } else {
+            throw new IllegalArgumentException("Value overflows " + len + " bytes");
+        }
+        return out;
+    }
+
+    private static byte[] concatBytes(byte[]... parts) {
+        int total = 0;
+        for (byte[] p : parts) {
+            total += p.length;
+        }
+        byte[] out = new byte[total];
+        int pos = 0;
+        for (byte[] p : parts) {
+            System.arraycopy(p, 0, out, pos, p.length);
+            pos += p.length;
+        }
+        return out;
+    }
+
+    private static byte[] decodeHexArbitrary(String hex, String fieldName) {
+        if (hex == null) {
+            throw new IllegalArgumentException(fieldName + " must not be null");
+        }
+        String clean = hex.trim();
+        if (clean.startsWith("0x") || clean.startsWith("0X")) {
+            clean = clean.substring(2);
+        }
+        if ((clean.length() & 1) != 0) {
+            throw new IllegalArgumentException(fieldName + " must have even hex length");
+        }
+        return clean.isEmpty() ? new byte[0] : HexFormat.of().parseHex(clean);
     }
 
     /**

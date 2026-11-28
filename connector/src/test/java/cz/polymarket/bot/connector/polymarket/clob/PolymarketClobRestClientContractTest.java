@@ -438,6 +438,41 @@ class PolymarketClobRestClientContractTest {
         assertThat(heartbeatBodies).hasSize(3);
     }
 
+    @Test
+    void shouldSubmitBatchOrdersViaPostOrdersEndpoint() throws Exception {
+        AtomicReference<String> observedBody = new AtomicReference<>("");
+        server = vertx.createHttpServer()
+                .requestHandler(req -> req.bodyHandler(buf -> {
+                    byte[] bodyBytes = buf.getBytes();
+                    assertThat(req.method().name()).isEqualTo("POST");
+                    assertThat(req.path()).isEqualTo("/orders");
+                    assertThat(verifyL2Hmac(
+                            "POST", "/orders", req.getHeader("POLY_TIMESTAMP"), req.getHeader("POLY_SIGNATURE"), bodyBytes))
+                            .isTrue();
+                    observedBody.set(new String(bodyBytes, StandardCharsets.UTF_8));
+                    req.response().putHeader("Content-Type", "application/json").end("""
+                            [
+                              {"errorMsg":"","orderID":"0xbatch-1","takingAmount":"0","makingAmount":"0","status":"live","success":true},
+                              {"errorMsg":"","orderID":"0xbatch-2","takingAmount":"0","makingAmount":"0","status":"live","success":true}
+                            ]
+                            """);
+                }));
+
+        int port = server.listen(0).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS).actualPort();
+        PolymarketClobRestClient client = createClient(port);
+        PolymarketEip712Signer signer = new PolymarketEip712Signer(TEST_PRIVATE_KEY_HEX);
+        ClobOrderEnvelope env1 = signer.buildSignedBuyOrder(
+                TEST_MAKER_ADDR, TEST_API_KEY, TEST_TOKEN_ID_NO, 480, 5L, "GTC", true, 1001L, 1792741778193L);
+        ClobOrderEnvelope env2 = signer.buildSignedBuyOrder(
+                TEST_MAKER_ADDR, TEST_API_KEY, TEST_TOKEN_ID_NO, 470, 5L, "GTC", true, 1002L, 1792741778194L);
+
+        List<ClobOrderResponse> responses = client.submitOrdersAsync(List.of(env1, env2)).get(5, TimeUnit.SECONDS);
+        assertThat(responses).hasSize(2);
+        assertThat(responses.get(0).orderID()).isEqualTo("0xbatch-1");
+        assertThat(responses.get(1).orderID()).isEqualTo("0xbatch-2");
+        assertThat(observedBody.get()).startsWith("[");
+    }
+
     private PolymarketClobRestClient createClient(int port) {
         PolymarketSecretsResolver resolver = new PolymarketSecretsResolver(
                 Optional.of(TEST_PRIVATE_KEY_HEX),
@@ -445,7 +480,8 @@ class PolymarketClobRestClientContractTest {
                 Optional.of(TEST_PASSPHRASE),
                 Optional.of(TEST_SECRET),
                 Optional.of(TEST_MAKER_ADDR),
-                Optional.of(TEST_SIGNER_ADDR)
+                Optional.of(TEST_SIGNER_ADDR),
+                Optional.empty()
         );
         return new PolymarketClobRestClient(
                 "http://localhost:" + port,

@@ -57,6 +57,11 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     /** Default maximum allowed quote age in milliseconds before skipping stale order book quotes. */
     public static final long DEFAULT_MAX_QUOTE_AGE_MS = 250L;
 
+    /** Default simulated mid-candle {@code MERGE} settlement delay in milliseconds ({@code 5,000 ms}). */
+    public static final long DEFAULT_MERGE_SETTLEMENT_DELAY_MS = 5_000L;
+    /** Default simulated post-resolution {@code REDEEM} settlement delay in milliseconds ({@code 31,000 ms}). */
+    public static final long DEFAULT_REDEEM_SETTLEMENT_DELAY_MS = 31_000L;
+
     private static final long MAX_BOUNDARY_TWAP_OFFSET_MS = 10_000L;
     private static final double EPS = 1e-9;
 
@@ -74,7 +79,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         }
 
         /**
-         * Invoked when a position (or partial clip) is closed via {@code SELL} or binary candle settlement.
+         * Invoked when a position (or partial clip) is closed via {@code SELL}, {@code MERGE}, or binary candle settlement.
          *
          * @param tradeRecord finalized trade record
          */
@@ -94,6 +99,14 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                 TradeDirection actualOutcome,
                 List<TradeRecord> settledTrades,
                 double modelProbUp) {
+        }
+
+        /**
+         * Invoked when simulated {@code MERGE} or {@code REDEEM} proceeds are scheduled for release at {@code releaseTimestampMs}.
+         *
+         * @param releaseTimestampMs epoch timestamp in ms UTC when funds unlock
+         */
+        default void onDelayedSettlementScheduled(long releaseTimestampMs) {
         }
 
         /**
@@ -181,6 +194,14 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     private boolean enforceClobMinimums = true;
     private boolean tradingEnabled = true;
     private boolean warmupMode = false;
+    private long mergeSettlementDelayMs = 0L;
+    private long redeemSettlementDelayMs = 0L;
+
+    private long[] pendingSettlementReleaseTsMs = new long[16];
+    private double[] pendingSettlementAmountsUsd = new double[16];
+    private int pendingSettlementCount = 0;
+    private double pendingSettlementUsd = 0.0;
+    private boolean mergeInFlight = false;
 
     private long currentClockMs = 0L;
     private long activeCandleStartSec = 0L;
@@ -401,6 +422,16 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         this.enforceClobMinimums = enforceClobMinimums;
     }
 
+    /** Configures simulated mid-candle {@code MERGE} settlement delay in milliseconds ({@code 0} for instant). */
+    public void setMergeSettlementDelayMs(long mergeSettlementDelayMs) {
+        this.mergeSettlementDelayMs = Math.max(0L, mergeSettlementDelayMs);
+    }
+
+    /** Configures simulated post-candle {@code REDEEM} settlement delay in milliseconds ({@code 0} for instant). */
+    public void setRedeemSettlementDelayMs(long redeemSettlementDelayMs) {
+        this.redeemSettlementDelayMs = Math.max(0L, redeemSettlementDelayMs);
+    }
+
     /** Enables or disables order submission (set {@code false} in {@code OFF} mode while keeping indicators warm). */
     public void setTradingEnabled(boolean tradingEnabled) {
         this.tradingEnabled = tradingEnabled;
@@ -436,9 +467,16 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
      * @param clockMs epoch timestamp in milliseconds UTC
      */
     public void setCurrentClockMs(long clockMs) {
-        if (clockMs > this.currentClockMs) {
-            this.currentClockMs = clockMs;
-        }
+        advanceClock(clockMs);
+    }
+
+    /**
+     * Advances the engine clock and flushes any matured simulated {@code MERGE}/{@code REDEEM} proceeds into {@code cashBalanceUsd}.
+     *
+     * @param timestampMs epoch timestamp in milliseconds UTC
+     */
+    public void advanceAndFlushSettlements(long timestampMs) {
+        advanceClock(timestampMs);
     }
 
     /** Returns the current engine clock timestamp in epoch milliseconds UTC. */
@@ -463,6 +501,9 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         }
         this.reservedSellSharesUp = 0.0;
         this.reservedSellSharesDown = 0.0;
+        this.pendingSettlementCount = 0;
+        this.pendingSettlementUsd = 0.0;
+        this.mergeInFlight = false;
         clearOpenPositions();
         clearActiveOrdersMap();
         this.completedTradesHistory.clear();
@@ -741,6 +782,11 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     @Override
     public long getOrderBookMutationVersion() {
         return orderBook.getMutationVersion();
+    }
+
+    @Override
+    public double getPendingSettlementUsd() {
+        return pendingSettlementUsd;
     }
 
     @Override
@@ -1183,10 +1229,62 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
 
     @Override
     public void submitOrder(OrderCommand command) {
-        if (command == null || !tradingEnabled || warmupMode) {
+        OrderExecutionGateway.BatchOrderItem prepared = prepareOrderSubmission(command);
+        if (prepared == null) {
             return;
         }
         long submitTs = currentClockMs > 0L ? currentClockMs : System.currentTimeMillis();
+        if (executionGateway != null) {
+            executionGateway.executeOrder(
+                    prepared.command(),
+                    prepared.side(),
+                    prepared.isBuy(),
+                    prepared.limitPriceMc(),
+                    prepared.normalizedShares(),
+                    submitTs);
+        }
+    }
+
+    @Override
+    public void submitOrders(List<OrderCommand> commands) {
+        if (commands == null || commands.isEmpty()) {
+            return;
+        }
+        if (commands.size() == 1) {
+            submitOrder(commands.getFirst());
+            return;
+        }
+        List<OrderExecutionGateway.BatchOrderItem> preparedBatch = new ArrayList<>(commands.size());
+        for (int i = 0, n = commands.size(); i < n; i++) {
+            OrderExecutionGateway.BatchOrderItem item = prepareOrderSubmission(commands.get(i));
+            if (item != null) {
+                preparedBatch.add(item);
+            }
+        }
+        if (preparedBatch.isEmpty() || executionGateway == null) {
+            return;
+        }
+        long submitTs = currentClockMs > 0L ? currentClockMs : System.currentTimeMillis();
+        if (preparedBatch.size() == 1) {
+            OrderExecutionGateway.BatchOrderItem single = preparedBatch.getFirst();
+            executionGateway.executeOrder(
+                    single.command(),
+                    single.side(),
+                    single.isBuy(),
+                    single.limitPriceMc(),
+                    single.normalizedShares(),
+                    submitTs);
+        } else {
+            executionGateway.executeOrdersBatch(Collections.unmodifiableList(preparedBatch), submitTs);
+        }
+    }
+
+    private OrderExecutionGateway.BatchOrderItem prepareOrderSubmission(OrderCommand command) {
+        if (command == null || !tradingEnabled || warmupMode) {
+            return null;
+        }
+        long submitTs = currentClockMs > 0L ? currentClockMs : System.currentTimeMillis();
+        flushMaturedSettlements();
         if (activeOrders.containsKey(command.clientOrderId())) {
             ordersRejected++;
             activeStrategy.onExecutionReport(new ExecutionReport(
@@ -1199,7 +1297,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                     "Duplicate clientOrderId",
                     false
             ));
-            return;
+            return null;
         }
 
         boolean isBuy = "BUY".equalsIgnoreCase(command.side());
@@ -1217,18 +1315,10 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                 String reason = requiresDollarNotional
                         ? "Order below Polymarket minimum (5 shares and $1.00 notional)"
                         : "Order below Polymarket minimum (5 shares)";
-                ExecutionReport reject = new ExecutionReport(
-                        command.clientOrderId(),
-                        "",
-                        "REJECTED",
-                        BigDecimal.ZERO,
-                        BigDecimal.ZERO,
-                        submitTs,
-                        reason,
-                        false
-                );
-                activeStrategy.onExecutionReport(reject);
-                return;
+                activeStrategy.onExecutionReport(new ExecutionReport(
+                        command.clientOrderId(), "", "REJECTED", BigDecimal.ZERO, BigDecimal.ZERO,
+                        submitTs, reason, false));
+                return null;
             }
 
             double limitPrice = limitPriceMc * 1e-3;
@@ -1244,18 +1334,10 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                     Log.debugf("Rejected BUY %s: available=$%.2f < required=$%.2f",
                             command.clientOrderId(), availableUsd, requiredCollateralUsd);
                 }
-                ExecutionReport reject = new ExecutionReport(
-                        command.clientOrderId(),
-                        "",
-                        "REJECTED",
-                        BigDecimal.ZERO,
-                        BigDecimal.ZERO,
-                        submitTs,
-                        "Insufficient balance",
-                        false
-                );
-                activeStrategy.onExecutionReport(reject);
-                return;
+                activeStrategy.onExecutionReport(new ExecutionReport(
+                        command.clientOrderId(), "", "REJECTED", BigDecimal.ZERO, BigDecimal.ZERO,
+                        submitTs, "Insufficient balance", false));
+                return null;
             }
             if (collateralReservationGuard != null && collateralInstanceId != null
                     && !collateralReservationGuard.tryReserveBuyCollateral(collateralInstanceId, requiredCollateralUsd)) {
@@ -1264,18 +1346,10 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                     Log.debugf("Rejected BUY %s: shared wallet available=$%.2f < required=$%.2f",
                             command.clientOrderId(), collateralReservationGuard.getAvailableGlobalUsd(), requiredCollateralUsd);
                 }
-                ExecutionReport reject = new ExecutionReport(
-                        command.clientOrderId(),
-                        "",
-                        "REJECTED",
-                        BigDecimal.ZERO,
-                        BigDecimal.ZERO,
-                        submitTs,
-                        "Insufficient shared wallet balance",
-                        false
-                );
-                activeStrategy.onExecutionReport(reject);
-                return;
+                activeStrategy.onExecutionReport(new ExecutionReport(
+                        command.clientOrderId(), "", "REJECTED", BigDecimal.ZERO, BigDecimal.ZERO,
+                        submitTs, "Insufficient shared wallet balance", false));
+                return null;
             }
 
             double pUp = activeStrategy.getLastModelProbabilityUp();
@@ -1293,66 +1367,126 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                     * activeStrategy.getTimeframe().getDurationSeconds();
 
             TrackedOrder tracked = new TrackedOrder(
-                    command,
-                    side,
-                    true,
-                    limitPriceMc,
-                    wholeShares,
-                    requiredCollateralUsd,
-                    0.0,
-                    modelProbSide,
-                    marketAsk,
-                    candleSec,
-                    submitTs
-            );
+                    command, side, true, limitPriceMc, wholeShares, requiredCollateralUsd, 0.0,
+                    modelProbSide, marketAsk, candleSec, submitTs);
             reservedBuyUsd += requiredCollateralUsd;
             activeOrders.put(command.clientOrderId(), tracked);
             openOrdersSnapshotDirty = true;
             ordersSubmitted++;
 
-            if (executionGateway != null) {
-                executionGateway.executeOrder(command, side, true, limitPriceMc, wholeShares, submitTs);
-            }
+            return new OrderExecutionGateway.BatchOrderItem(command, side, true, limitPriceMc, wholeShares);
         } else {
             double availableSellShares = getAvailableSharesToSell(side);
             if (availableSellShares <= EPS) {
                 ordersRejected++;
                 activeStrategy.onExecutionReport(new ExecutionReport(
-                        command.clientOrderId(),
-                        "",
-                        "REJECTED",
-                        BigDecimal.ZERO,
-                        BigDecimal.ZERO,
-                        submitTs,
-                        "Insufficient available shares",
-                        false
-                ));
-                return;
+                        command.clientOrderId(), "", "REJECTED", BigDecimal.ZERO, BigDecimal.ZERO,
+                        submitTs, "Insufficient available shares", false));
+                return null;
             }
             double sellShares = Math.min(availableSellShares, command.size().doubleValue());
             long candleSec = activeCandleStartSec;
             TrackedOrder tracked = new TrackedOrder(
-                    command,
-                    side,
-                    false,
-                    limitPriceMc,
-                    sellShares,
-                    0.0,
-                    sellShares,
-                    0.50,
-                    limitPriceMc * 1e-3,
-                    candleSec,
-                    submitTs
-            );
+                    command, side, false, limitPriceMc, sellShares, 0.0, sellShares,
+                    0.50, limitPriceMc * 1e-3, candleSec, submitTs);
             addReservedSellShares(side, sellShares);
             activeOrders.put(command.clientOrderId(), tracked);
             openOrdersSnapshotDirty = true;
             ordersSubmitted++;
 
-            if (executionGateway != null) {
-                executionGateway.executeOrder(command, side, false, limitPriceMc, sellShares, submitTs);
+            return new OrderExecutionGateway.BatchOrderItem(command, side, false, limitPriceMc, sellShares);
+        }
+    }
+
+    @Override
+    public long requestMergePairedPositions() {
+        if (!tradingEnabled || warmupMode || mergeInFlight) {
+            return 0L;
+        }
+        double availUp = getAvailableSharesToSell(TradeDirection.UP);
+        double availDown = getAvailableSharesToSell(TradeDirection.DOWN);
+        long mergeShares = (long) Math.floor(Math.min(availUp, availDown) + EPS);
+        if (mergeShares <= 0L) {
+            return 0L;
+        }
+
+        long ts = currentClockMs > 0L ? currentClockMs : System.currentTimeMillis();
+        MergedLegSummary upLeg = deductPositionsForMergeFifo(TradeDirection.UP, mergeShares);
+        MergedLegSummary downLeg = deductPositionsForMergeFifo(TradeDirection.DOWN, mergeShares);
+        double combinedCostUsd = upLeg.costUsd + downLeg.costUsd;
+        double combinedFeeUsd = upLeg.feeUsd + downLeg.feeUsd;
+        double payoutUsd = mergeShares * 1.00;
+        double netPnl = payoutUsd - combinedCostUsd - combinedFeeUsd;
+        realizedEquityUsd += netPnl;
+
+        long candleSec = activeCandleStartSec > 0L ? activeCandleStartSec : upLeg.intervalStartSec;
+        double combinedEntryPrice = combinedCostUsd / mergeShares;
+        TradeRecord mergeRecord = new TradeRecord(
+                Instant.ofEpochMilli(upLeg.earliestEntryTsMs > 0L ? upLeg.earliestEntryTsMs : ts).toString(),
+                candleSec,
+                TradeDirection.UP,
+                combinedEntryPrice,
+                1.00,
+                combinedCostUsd,
+                mergeShares,
+                combinedFeeUsd,
+                netPnl,
+                "Paired Merge ($1.00)",
+                0.50,
+                combinedEntryPrice,
+                Math.max(0.0, 1.00 - combinedEntryPrice),
+                netPnl > 0.0,
+                realizedEquityUsd
+        );
+        completedTradesHistory.add(mergeRecord);
+        if (tradeLifecycleListener != null) {
+            tradeLifecycleListener.onTradeClosed(mergeRecord);
+        }
+
+        if (executionGateway != null && executionGateway.supportsLivePositionSettlement()) {
+            mergeInFlight = true;
+            pendingSettlementUsd += payoutUsd;
+            executionGateway.executeMergePositions(mergeShares, ts);
+        } else {
+            enqueueOrReleaseProceeds(ts, mergeSettlementDelayMs, payoutUsd);
+        }
+        return mergeShares;
+    }
+
+    /**
+     * Completes an asynchronous {@code LIVE} {@code mergePositions} Relayer transaction, crediting proceeds
+     * to free {@code cashBalanceUsd} and {@link CollateralReservationGuard}.
+     *
+     * @param proceedsUsd merged collateral proceeds in USD
+     * @param confirmed   {@code true} if confirmed on-chain
+     */
+    public void onLiveMergeCompleted(double proceedsUsd, boolean confirmed) {
+        this.mergeInFlight = false;
+        this.pendingSettlementUsd = Math.max(0.0, this.pendingSettlementUsd - Math.max(0.0, proceedsUsd));
+        if (confirmed && proceedsUsd > 0.0) {
+            this.cashBalanceUsd += proceedsUsd;
+            if (collateralReservationGuard != null && collateralInstanceId != null) {
+                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, proceedsUsd);
             }
         }
+        refreshAccountBalance();
+    }
+
+    /**
+     * Completes an asynchronous {@code LIVE} post-resolution {@code redeemPositions} Relayer transaction,
+     * crediting winning payout proceeds to free {@code cashBalanceUsd} and {@link CollateralReservationGuard}.
+     *
+     * @param proceedsUsd redeemed winning payout in USD
+     */
+    public void onLiveRedeemCompleted(double proceedsUsd) {
+        this.pendingSettlementUsd = Math.max(0.0, this.pendingSettlementUsd - Math.max(0.0, proceedsUsd));
+        if (proceedsUsd > 0.0) {
+            this.cashBalanceUsd += proceedsUsd;
+            if (collateralReservationGuard != null && collateralInstanceId != null) {
+                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, proceedsUsd);
+            }
+        }
+        refreshAccountBalance();
     }
 
     @Override
@@ -1602,11 +1736,12 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         }
 
         List<TradeRecord> settledRecords = new ArrayList<>(openPositions.size());
+        double totalPayoutUsd = 0.0;
         for (Position pos : openPositions) {
             double exitPrice = (pos.side() == resolvedOutcome) ? 1.00 : 0.00;
             double payout = pos.shares() * exitPrice;
             double netPnl = payout - pos.sizeUsd() - pos.entryFee();
-            cashBalanceUsd += payout;
+            totalPayoutUsd += payout;
             realizedEquityUsd += netPnl;
             boolean isWin = netPnl > 0.0;
 
@@ -1635,11 +1770,20 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         }
         clearOpenPositions();
 
+        long settledCandleSec = activeCandleStartSec > 0L
+                ? activeCandleStartSec
+                : settledRecords.getFirst().intervalStartSec();
+        if (totalPayoutUsd > EPS) {
+            if (executionGateway != null && executionGateway.supportsLivePositionSettlement() && !warmupMode) {
+                pendingSettlementUsd += totalPayoutUsd;
+                executionGateway.scheduleRedeemPositions(settledCandleSec, totalPayoutUsd, settlementTimeMs);
+            } else {
+                enqueueOrReleaseProceeds(settlementTimeMs, redeemSettlementDelayMs, totalPayoutUsd);
+            }
+        }
+
         List<TradeRecord> immutableSettled = Collections.unmodifiableList(settledRecords);
         if (tradeLifecycleListener != null && !warmupMode) {
-            long settledCandleSec = activeCandleStartSec > 0L
-                    ? activeCandleStartSec
-                    : settledRecords.getFirst().intervalStartSec();
             tradeLifecycleListener.onCandleSettled(
                     settledCandleSec, resolvedOutcome, immutableSettled, modelProbUpBeforeReset);
         }
@@ -1825,6 +1969,90 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         if (timestampMs > this.currentClockMs) {
             this.currentClockMs = timestampMs;
         }
+        if (pendingSettlementCount > 0) {
+            flushMaturedSettlements();
+        }
+    }
+
+    private void enqueueOrReleaseProceeds(long baseTimestampMs, long delayMs, double amountUsd) {
+        if (amountUsd <= EPS) {
+            return;
+        }
+        if (delayMs <= 0L || warmupMode) {
+            cashBalanceUsd += amountUsd;
+            return;
+        }
+        long releaseTsMs = Math.max(currentClockMs, baseTimestampMs) + delayMs;
+        if (pendingSettlementCount == pendingSettlementReleaseTsMs.length) {
+            int newCap = pendingSettlementReleaseTsMs.length << 1;
+            pendingSettlementReleaseTsMs = java.util.Arrays.copyOf(pendingSettlementReleaseTsMs, newCap);
+            pendingSettlementAmountsUsd = java.util.Arrays.copyOf(pendingSettlementAmountsUsd, newCap);
+        }
+        pendingSettlementReleaseTsMs[pendingSettlementCount] = releaseTsMs;
+        pendingSettlementAmountsUsd[pendingSettlementCount] = amountUsd;
+        pendingSettlementCount++;
+        pendingSettlementUsd += amountUsd;
+        if (tradeLifecycleListener != null && !warmupMode) {
+            tradeLifecycleListener.onDelayedSettlementScheduled(releaseTsMs);
+        }
+    }
+
+    private void flushMaturedSettlements() {
+        int writeIdx = 0;
+        for (int i = 0; i < pendingSettlementCount; i++) {
+            long relTs = pendingSettlementReleaseTsMs[i];
+            double amt = pendingSettlementAmountsUsd[i];
+            if (currentClockMs >= relTs) {
+                cashBalanceUsd += amt;
+                pendingSettlementUsd = Math.max(0.0, pendingSettlementUsd - amt);
+            } else {
+                pendingSettlementReleaseTsMs[writeIdx] = relTs;
+                pendingSettlementAmountsUsd[writeIdx] = amt;
+                writeIdx++;
+            }
+        }
+        pendingSettlementCount = writeIdx;
+        if (pendingSettlementCount == 0) {
+            pendingSettlementUsd = mergeInFlight ? pendingSettlementUsd : 0.0;
+        }
+    }
+
+    private record MergedLegSummary(double costUsd, double feeUsd, long earliestEntryTsMs, long intervalStartSec) {
+    }
+
+    private MergedLegSummary deductPositionsForMergeFifo(TradeDirection side, double sharesToMerge) {
+        double remaining = sharesToMerge;
+        double totalCost = 0.0;
+        double totalFee = 0.0;
+        long earliestTs = 0L;
+        long intervalSec = 0L;
+        for (int i = 0; i < openPositions.size() && remaining > EPS; ) {
+            Position pos = openPositions.get(i);
+            if (pos.side() != side) {
+                i++;
+                continue;
+            }
+            if (earliestTs == 0L) {
+                earliestTs = pos.entryTimestampMs();
+                intervalSec = pos.intervalStartSec();
+            }
+            double closed = Math.min(remaining, pos.shares());
+            double frac = closed / pos.shares();
+            double closedCost = closed * pos.entryPrice();
+            double closedFee = pos.entryFee() * frac;
+            totalCost += closedCost;
+            totalFee += closedFee;
+            remaining -= closed;
+            deductOpenPositionTotals(side, closed, closedCost);
+            double leftShares = pos.shares() - closed;
+            if (leftShares <= EPS) {
+                openPositions.remove(i);
+            } else {
+                openPositions.set(i, pos.withRemainingShares(leftShares, Math.max(0.0, pos.entryFee() - closedFee)));
+                i++;
+            }
+        }
+        return new MergedLegSummary(totalCost, totalFee, earliestTs, intervalSec);
     }
 
     private void clearAndCancelActiveOrdersAtBoundary(long boundaryTimestampMs) {

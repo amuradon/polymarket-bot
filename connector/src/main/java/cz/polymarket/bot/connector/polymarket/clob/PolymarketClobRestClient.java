@@ -48,6 +48,8 @@ public class PolymarketClobRestClient {
     private static final byte[] PATH_HEARTBEATS_BYTES = "/v1/heartbeats".getBytes(StandardCharsets.UTF_8);
     private static final byte[] EMPTY_BODY_BYTES = new byte[0];
     private static final int MAX_BATCH_CANCEL_IDS = 1_000;
+    /** Maximum number of signed orders accepted per {@code POST /orders} batch call. */
+    public static final int MAX_BATCH_POST_ORDERS = 15;
 
     private static final ThreadLocal<Mac> HMAC_SHA256_THREAD_LOCAL = ThreadLocal.withInitial(() -> {
         try {
@@ -195,6 +197,61 @@ public class PolymarketClobRestClient {
      */
     public ClobOrderResponse submitRawOrderJson(byte[] jsonBodyBytes) {
         return awaitSync(submitRawOrderJsonAsync(jsonBodyBytes));
+    }
+
+    /**
+     * Submits up to {@link #MAX_BATCH_POST_ORDERS} ({@code 15}) signed {@link ClobOrderEnvelope}s atomically
+     * over HTTP/2 to {@code POST /orders} with Level 2 HMAC-SHA256 authentication.
+     *
+     * @param envelopes non-empty list of 1..15 signed order envelopes
+     * @return future completing with parsed list of {@link ClobOrderResponse}s aligned by index
+     */
+    public CompletableFuture<List<ClobOrderResponse>> submitOrdersAsync(List<ClobOrderEnvelope> envelopes) {
+        if (envelopes == null || envelopes.isEmpty()) {
+            throw new IllegalArgumentException("envelopes must be non-empty");
+        }
+        if (envelopes.size() > MAX_BATCH_POST_ORDERS) {
+            throw new IllegalArgumentException(
+                    "POST /orders batch size cannot exceed " + MAX_BATCH_POST_ORDERS + ", got " + envelopes.size());
+        }
+        PolymarketCredentials creds = requireL2Credentials();
+        byte[] bodyBytes;
+        try {
+            bodyBytes = objectMapper.writeValueAsBytes(envelopes);
+        } catch (Exception e) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Failed to serialize batch orders", e));
+        }
+
+        HttpRequest request = signedRequestBuilder(ordersUri, creds, METHOD_POST_BYTES, PATH_ORDERS_BYTES, bodyBytes)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes))
+                .build();
+
+        return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                .handle((response, ex) -> {
+                    if (ex != null) {
+                        Throwable root = unwrap(ex);
+                        Log.errorf("CLOB POST /orders transport error: %s", root.getMessage());
+                        throw new IllegalStateException("CLOB POST /orders transport error: " + root.getMessage(), root);
+                    }
+                    int code = response.statusCode();
+                    String respBody = response.body() != null ? response.body() : "";
+                    if (code < 200 || code >= 300) {
+                        Log.warnf("CLOB POST /orders returned HTTP %d: %s", code, respBody);
+                        List<ClobOrderResponse> rejected = new ArrayList<>(envelopes.size());
+                        for (int i = 0; i < envelopes.size(); i++) {
+                            rejected.add(new ClobOrderResponse(
+                                    "HTTP " + code + ": " + respBody, "", "0", "0", "rejected", List.of(), false));
+                        }
+                        return Collections.unmodifiableList(rejected);
+                    }
+                    try {
+                        ClobOrderResponse[] parsed = objectMapper.readValue(respBody, ClobOrderResponse[].class);
+                        return List.of(parsed);
+                    } catch (Exception parseEx) {
+                        throw new IllegalStateException("CLOB POST /orders parse error: " + parseEx.getMessage(), parseEx);
+                    }
+                });
     }
 
     /**

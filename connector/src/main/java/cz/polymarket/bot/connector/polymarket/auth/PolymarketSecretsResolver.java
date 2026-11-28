@@ -9,7 +9,7 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 import java.util.Optional;
 
 /**
- * Resolves Polymarket CLOB L2 and EIP-712 / EIP-1271 signing credentials from Quarkus configuration.
+ * Resolves Polymarket CLOB L2, EIP-712 / EIP-1271 signing, and Relayer v2 credentials from Quarkus configuration.
  * <p>
  * Profile behavior:
  * <ul>
@@ -20,9 +20,9 @@ import java.util.Optional;
  *       ({@code quarkus.secretsmanager.config.enabled=false}) and credentials are read from JVM arguments
  *       ({@code -Dpolymarket.connector.*=...}) or environment variables ({@code POLYMARKET_CONNECTOR_*=...}).</li>
  * </ul>
- * All 6 credentials ({@code signer-key}, {@code api-key}, {@code passphrase}, {@code secret}, {@code address},
- * {@code signer-address}) are strictly mandatory; if any is missing or invalid, resolution fails immediately
- * with an exception.
+ * All 6 core CLOB credentials ({@code signer-key}, {@code api-key}, {@code passphrase}, {@code secret}, {@code address},
+ * {@code signer-address}) are strictly mandatory; {@code relayer-api-key} is resolved when configured for gasless
+ * {@code MERGE} and {@code REDEEM} operations.
  */
 @ApplicationScoped
 public class PolymarketSecretsResolver {
@@ -33,6 +33,7 @@ public class PolymarketSecretsResolver {
     private final String secret;
     private final String address;
     private final String signerAddress;
+    private final String relayerApiKey;
 
     /**
      * CDI constructor injecting Polymarket credentials from Quarkus configuration.
@@ -43,6 +44,7 @@ public class PolymarketSecretsResolver {
      * @param secret        Base64-encoded Polymarket CLOB L2 HMAC secret ({@code polymarket.connector.secret})
      * @param address       Polymarket Deposit / Maker wallet address ({@code polymarket.connector.address})
      * @param signerAddress Polymarket EOA signer address ({@code polymarket.connector.signer-address})
+     * @param relayerApiKey Polymarket Relayer v2 API key ({@code polymarket.connector.relayer-api-key})
      */
     @Inject
     public PolymarketSecretsResolver(
@@ -57,19 +59,22 @@ public class PolymarketSecretsResolver {
             @ConfigProperty(name = "polymarket.connector.address")
             Optional<String> address,
             @ConfigProperty(name = "polymarket.connector.signer-address")
-            Optional<String> signerAddress) {
+            Optional<String> signerAddress,
+            @ConfigProperty(name = "polymarket.connector.relayer-api-key")
+            Optional<String> relayerApiKey) {
         this.signerKey = sanitize(signerKey);
         this.apiKey = sanitize(apiKey);
         this.passphrase = sanitize(passphrase);
         this.secret = sanitize(secret);
         this.address = sanitize(address);
         this.signerAddress = sanitize(signerAddress);
+        this.relayerApiKey = sanitize(relayerApiKey);
     }
 
     /**
-     * Resolves and strictly validates all 6 Polymarket credentials from configuration without deriving
+     * Resolves and strictly validates all mandatory Polymarket credentials from configuration without deriving
      * {@code signerAddress} from {@code signerKey}. Throws {@link IllegalStateException} or
-     * {@link IllegalArgumentException} if any credential is missing or malformed.
+     * {@link IllegalArgumentException} if any mandatory credential is missing or malformed.
      *
      * @return validated {@link PolymarketCredentials}
      */
@@ -91,7 +96,8 @@ public class PolymarketSecretsResolver {
                 this.secret,
                 normalizedAddress,
                 normalizedAddress,
-                normalizedSignerAddress
+                normalizedSignerAddress,
+                this.relayerApiKey
         );
     }
 

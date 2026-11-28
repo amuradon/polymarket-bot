@@ -32,6 +32,10 @@ public class StrategyParameterService {
     private static final long FIVE_MIN_ADAPTED_MAX_TAU_MS = 285_000L;
 
     private static final Map<String, Set<String>> KEY_PARAMS_BY_STRATEGY = Map.of(
+            "AlmachMakerStrategy", Set.of(
+                    "minTauMs", "maxTauMs", "baseClipShares", "maxUnpairedSharesPerSide", "minMergeShares",
+                    "minQuotePrice", "maxFreshEntryPrice", "entryEdgeMargin", "maxPairCostSum", "cancelShieldSpotMoveUsd"
+            ),
             "OraclePulseLockStrategy", Set.of(
                     "minTauMs", "maxTauMs", "minModelProb", "minLogitEdgePre60", "minLogitEdgeLate",
                     "maxSpread", "maxRiskPerMarketUsd", "kellyBankrollUsd", "maxClipsPerMarket", "takerFeeRate"

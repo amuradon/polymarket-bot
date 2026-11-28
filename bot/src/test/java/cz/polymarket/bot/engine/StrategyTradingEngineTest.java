@@ -10,6 +10,7 @@ import cz.polymarket.bot.connector.polymarket.PolymarketGammaClient;
 import cz.polymarket.bot.connector.polymarket.PolymarketPolyBoltClient;
 import cz.polymarket.bot.connector.polymarket.auth.PolymarketSecretsResolver;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketClobRestClient;
+import cz.polymarket.bot.connector.polymarket.relayer.PolymarketRelayerClient;
 import cz.polymarket.bot.connector.polymarket.stream.PolymarketStreamParser;
 import cz.polymarket.bot.connector.ws.MarketWebSocketRuntime;
 import cz.polymarket.bot.domain.Timeframe;
@@ -610,7 +611,8 @@ class StrategyTradingEngineTest {
     @Test
     void shouldFailFastWhenLaunchingLiveStrategyWithoutCredentials() {
         PolymarketSecretsResolver emptyResolver = new PolymarketSecretsResolver(
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty()
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.empty()
         );
         HttpClient httpClient = HttpClient.newHttpClient();
         String baseHttpUrl = "http://localhost:" + port;
@@ -618,6 +620,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine unconfiguredEngine = new StrategyTradingEngine(
                 paramService, emptyResolver,
                 new PolymarketClobRestClient(baseHttpUrl, httpClient, objectMapper, emptyResolver),
+                new PolymarketRelayerClient(baseHttpUrl, "", httpClient, objectMapper, emptyResolver, 20L, 2),
                 new PolymarketGammaClient(baseHttpUrl, httpClient, objectMapper),
                 new PolymarketClobClient(vertx, marketWsRuntime, "ws://localhost:" + port + "/ws/clob", 1000L, 10000L),
                 new PolymarketPolyBoltClient(marketWsRuntime, "ws://localhost:" + port + "/ws/polybolt",
@@ -643,7 +646,8 @@ class StrategyTradingEngineTest {
                 Optional.of("passphrase-live"),
                 Optional.of("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="),
                 Optional.of(TEST_MAKER_ADDRESS),
-                Optional.of(TEST_EOA_ADDRESS)
+                Optional.of(TEST_EOA_ADDRESS),
+                Optional.empty()
         );
         HttpClient httpClient = HttpClient.newHttpClient();
         String baseHttpUrl = "http://localhost:" + port;
@@ -651,6 +655,7 @@ class StrategyTradingEngineTest {
                 createParameterService(),
                 secretsResolver,
                 new PolymarketClobRestClient(baseHttpUrl, httpClient, objectMapper, secretsResolver),
+                new PolymarketRelayerClient(baseHttpUrl, "", httpClient, objectMapper, secretsResolver, 20L, 2),
                 new PolymarketGammaClient(baseHttpUrl, httpClient, objectMapper),
                 new PolymarketClobClient(vertx, marketWsRuntime, "ws://localhost:" + port + "/ws/clob", 1000L, 10000L),
                 new PolymarketPolyBoltClient(

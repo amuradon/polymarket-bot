@@ -1,8 +1,8 @@
 package cz.polymarket.bot.connector.polymarket.auth;
 
 /**
- * Resolved Polymarket CLOB Level 1 (EIP-712 / EIP-1271 Deposit Wallet signing) and
- * Level 2 (HMAC-SHA256 REST & PolyBolt WebSocket authentication) credentials.
+ * Resolved Polymarket CLOB Level 1 (EIP-712 / EIP-1271 Deposit Wallet signing),
+ * Level 2 (HMAC-SHA256 REST & PolyBolt WebSocket authentication), and Relayer v2 gasless credentials.
  *
  * @param signerKeyHex  64-character secp256k1 private key hex string
  * @param apiKey        Polymarket CLOB API key UUID (also used as {@code owner} in order envelopes)
@@ -11,6 +11,7 @@ package cz.polymarket.bot.connector.polymarket.auth;
  * @param address       EIP-55 checksummed Polymarket Deposit/Proxy wallet address
  * @param makerAddress  EIP-55 checksummed maker address (defaults to {@code address})
  * @param signerAddress EIP-55 checksummed EOA address derived from {@code signerKeyHex} (sent in {@code POLY_ADDRESS})
+ * @param relayerApiKey Polymarket Relayer v2 API key ({@code RELAYER_API_KEY}), or empty when unconfigured
  */
 public record PolymarketCredentials(
         String signerKeyHex,
@@ -19,7 +20,8 @@ public record PolymarketCredentials(
         String secret,
         String address,
         String makerAddress,
-        String signerAddress
+        String signerAddress,
+        String relayerApiKey
 ) {
 
     /**
@@ -43,5 +45,14 @@ public record PolymarketCredentials(
                 && signerKeyHex != null && !signerKeyHex.isBlank()
                 && makerAddress != null && !makerAddress.isBlank()
                 && signerAddress != null && !signerAddress.isBlank();
+    }
+
+    /**
+     * Checks whether full trading credentials plus {@code relayerApiKey} are present for gasless {@code MERGE}/{@code REDEEM}.
+     *
+     * @return true if ready for Polymarket Relayer v2 gasless submissions
+     */
+    public boolean hasRelayerCredentials() {
+        return isCompleteForTrading() && relayerApiKey != null && !relayerApiKey.isBlank();
     }
 }
