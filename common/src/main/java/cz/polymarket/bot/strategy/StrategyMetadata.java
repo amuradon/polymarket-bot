@@ -1,6 +1,4 @@
-package cz.polymarket.bot.backtest.data;
-
-import org.eclipse.microprofile.openapi.annotations.media.Schema;
+package cz.polymarket.bot.strategy;
 
 import java.util.List;
 
@@ -11,7 +9,6 @@ import java.util.List;
  * @param timeframe candle timeframe code (e.g. {@code "15m"})
  * @param parameters ordered list of configurable parameter descriptors
  */
-@Schema(name = "StrategyMetadata", description = "Descriptor of a registered strategy and its parameters.")
 public record StrategyMetadata(
         String name,
         String timeframe,
@@ -28,7 +25,6 @@ public record StrategyMetadata(
      * @param keyParam whether this parameter is surfaced as a primary form input in the UI
      * @param group logical UI grouping label
      */
-    @Schema(name = "StrategyParameterDescriptor", description = "Metadata for a single strategy parameter.")
     public record StrategyParameterDescriptor(
             String name,
             String propertyName,

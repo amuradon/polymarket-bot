@@ -1,0 +1,100 @@
+package cz.polymarket.bot.engine;
+
+import cz.polymarket.bot.domain.Timeframe;
+
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * Immutable configuration definition for an independent strategy instance managed by {@link StrategyTradingEngine}.
+ *
+ * @param instanceId              unique identifier (e.g. {@code "oracle-15m-a"})
+ * @param label                   optional display label shown in Web UI (defaults to {@code instanceId})
+ * @param strategyName            registered {@link cz.polymarket.bot.strategy.TradingStrategy} name
+ * @param timeframe               candle interval ({@code 5m} or {@code 15m})
+ * @param mode                    operating mode ({@code LIVE}, {@code PAPER}, or {@code OFF})
+ * @param allocatedCapitalUsd     capital allocation ceiling in USD (enforced locally for {@code LIVE} and as starting capital for {@code PAPER})
+ * @param makerFeeRate            maker fee rate fraction (e.g. {@code 0.0})
+ * @param maxQuoteAgeMs           maximum CLOB quote age in milliseconds before skipping stale ticks
+ * @param paperOrderLatencyMs     simulated REST taker RTT in milliseconds for {@code PAPER} mode
+ * @param paperMakerOrderLatencyMs simulated maker place/cancel RTT in milliseconds for {@code PAPER} mode
+ * @param strategyParams          optional map of strategy parameter overrides
+ */
+public record StrategyInstanceConfig(
+        String instanceId,
+        String label,
+        String strategyName,
+        Timeframe timeframe,
+        StrategyMode mode,
+        double allocatedCapitalUsd,
+        double makerFeeRate,
+        long maxQuoteAgeMs,
+        long paperOrderLatencyMs,
+        long paperMakerOrderLatencyMs,
+        Map<String, Object> strategyParams
+) {
+
+    /**
+     * Validates and normalizes all strategy instance configuration fields.
+     */
+    public StrategyInstanceConfig {
+        if (instanceId == null || instanceId.isBlank()) {
+            throw new IllegalArgumentException("instanceId cannot be null or blank");
+        }
+        String trimmedId = instanceId.trim();
+        if (!trimmedId.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")) {
+            throw new IllegalArgumentException(
+                    "instanceId must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}, got: " + instanceId);
+        }
+        instanceId = trimmedId;
+        label = (label != null && !label.isBlank()) ? label.trim() : trimmedId;
+        if (strategyName == null || strategyName.isBlank()) {
+            throw new IllegalArgumentException("strategyName cannot be null or blank");
+        }
+        strategyName = strategyName.trim();
+        if (timeframe == null) {
+            throw new IllegalArgumentException("timeframe cannot be null");
+        }
+        if (mode == null) {
+            throw new IllegalArgumentException("mode cannot be null");
+        }
+        if (!Double.isFinite(allocatedCapitalUsd) || allocatedCapitalUsd < 0.0) {
+            throw new IllegalArgumentException("allocatedCapitalUsd must be finite and >= 0");
+        }
+        if (!Double.isFinite(makerFeeRate) || makerFeeRate < 0.0 || makerFeeRate > 0.10) {
+            throw new IllegalArgumentException("makerFeeRate must be in [0.0, 0.10]");
+        }
+        if (maxQuoteAgeMs < 1L) {
+            throw new IllegalArgumentException("maxQuoteAgeMs must be >= 1");
+        }
+        if (paperOrderLatencyMs < 0L || paperMakerOrderLatencyMs < 0L) {
+            throw new IllegalArgumentException("paper latency values must be >= 0");
+        }
+        strategyParams = strategyParams != null
+                ? Collections.unmodifiableMap(new LinkedHashMap<>(strategyParams))
+                : Map.of();
+    }
+
+    /**
+     * Returns a copy of this configuration with an updated {@link StrategyMode}.
+     *
+     * @param updatedMode new {@link StrategyMode}
+     * @return updated immutable {@link StrategyInstanceConfig}
+     */
+    public StrategyInstanceConfig withMode(StrategyMode updatedMode) {
+        return new StrategyInstanceConfig(
+                instanceId,
+                label,
+                strategyName,
+                timeframe,
+                updatedMode,
+                allocatedCapitalUsd,
+                makerFeeRate,
+                maxQuoteAgeMs,
+                paperOrderLatencyMs,
+                paperMakerOrderLatencyMs,
+                strategyParams
+        );
+    }
+}

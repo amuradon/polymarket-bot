@@ -1,7 +1,9 @@
 package cz.polymarket.bot.state;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.engine.Position;
+import cz.polymarket.bot.engine.StrategyInstanceConfig;
 import cz.polymarket.bot.engine.StrategyMode;
 import cz.polymarket.bot.strategy.TradeDirection;
 import org.junit.jupiter.api.Test;
@@ -10,13 +12,14 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Unit tests for {@link RuntimeStateStore} verifying atomic write-and-replace persistence and deserialization
- * of {@link RuntimeStateSnapshot}.
+ * Unit tests for {@link RuntimeStateStore} verifying schema v2 multi-strategy/multi-timeframe atomic
+ * persistence and safe ignoring of legacy schema v1 snapshots.
  */
 class RuntimeStateStoreTest {
 
@@ -24,7 +27,7 @@ class RuntimeStateStoreTest {
     Path tempDir;
 
     @Test
-    void shouldAtomicallySaveAndLoadRuntimeStateSnapshotWithTargetPriceModeAndOpenPositions() {
+    void shouldAtomicallySaveAndLoadSchemaV2MultiStrategySnapshot() {
         Path stateFile = tempDir.resolve("nested/runtime-state.json");
         RuntimeStateStore store = new RuntimeStateStore(stateFile.toString(), new ObjectMapper());
         assertThat(store.load()).isEmpty();
@@ -48,26 +51,25 @@ class RuntimeStateStoreTest {
                 true
         );
 
+        StrategyInstanceConfig cfg5m = new StrategyInstanceConfig(
+                "inst-5m", "MM-5m-Paper", "UtterParameciumStrategy", Timeframe.FIVE_MINUTES,
+                StrategyMode.PAPER, 1000.0, 0.0, 250L, 220L, 40L, Map.of("maxOrderShares", 25)
+        );
+        StrategyInstanceStateSnapshot instState = new StrategyInstanceStateSnapshot(
+                cfg5m, 944.0, 944.0, 1_795_000_000L, List.of(openPos), ""
+        );
+
+        TimeframeStateSnapshot tf15m = new TimeframeStateSnapshot(
+                "15m", 1_795_000_000L, 1_795_000_900L, 91_234.56, 91_240.0,
+                "tok-up-15m", "tok-down-15m"
+        );
+
         RuntimeStateSnapshot snapshot = new RuntimeStateSnapshot(
-                1_795_000_010_000L,
+                RuntimeStateSnapshot.CURRENT_SCHEMA_VERSION,
                 "BTCUSDT",
-                "15m",
-                StrategyMode.PAPER,
-                1_795_000_000L,
-                1_795_000_900L,
-                91_234.56,
-                "btc-updown-15m-1795000000",
-                "0xcond-abc",
-                "50942702967128588059751532145364262040082665861951814492817689719364041142318",
-                "50942702967128588059751532145364262040082665861951814492817689719364041142319",
-                1_795_000_009_000L,
-                1_795_000_009_500L,
-                91_240.00,
-                91_250.00,
-                91_220.00,
-                10_000.0,
-                9_944.0,
-                List.of(openPos)
+                1_795_000_010_000L,
+                Map.of("15m", tf15m),
+                List.of(instState)
         );
 
         store.save(snapshot);
@@ -78,11 +80,30 @@ class RuntimeStateStoreTest {
         Optional<RuntimeStateSnapshot> loadedOpt = store.load();
         assertThat(loadedOpt).isPresent();
         RuntimeStateSnapshot loaded = loadedOpt.get();
-        assertThat(loaded.strategyMode()).isEqualTo(StrategyMode.PAPER);
-        assertThat(loaded.twapOpenPrice()).isEqualTo(91_234.56);
-        assertThat(loaded.activeMarketSlug()).isEqualTo("btc-updown-15m-1795000000");
-        assertThat(loaded.openPositions()).hasSize(1);
-        assertThat(loaded.openPositions().getFirst().clientOrderId()).isEqualTo("client-1");
-        assertThat(loaded.openPositions().getFirst().trailingStopArmed()).isTrue();
+        assertThat(loaded.schemaVersion()).isEqualTo(2);
+        assertThat(loaded.timeframes()).containsKey("15m");
+        assertThat(loaded.timeframes().get("15m").twapOpenPrice()).isEqualTo(91_234.56);
+        assertThat(loaded.instances()).hasSize(1);
+        assertThat(loaded.instances().getFirst().config().instanceId()).isEqualTo("inst-5m");
+        assertThat(loaded.instances().getFirst().config().timeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
+        assertThat(loaded.instances().getFirst().config().mode()).isEqualTo(StrategyMode.PAPER);
+        assertThat(loaded.instances().getFirst().openPositions()).hasSize(1);
+        assertThat(loaded.instances().getFirst().openPositions().getFirst().trailingStopArmed()).isTrue();
+    }
+
+    @Test
+    void shouldIgnoreLegacySchemaV1SnapshotCleanly() throws Exception {
+        Path stateFile = tempDir.resolve("runtime-state.json");
+        Files.writeString(stateFile, """
+                {
+                  "savedAtEpochMs": 1795000000000,
+                  "symbol": "BTCUSDT",
+                  "timeframe": "15m",
+                  "strategyMode": "PAPER",
+                  "twapOpenPrice": 90000.0
+                }
+                """);
+        RuntimeStateStore store = new RuntimeStateStore(stateFile.toString(), new ObjectMapper());
+        assertThat(store.load()).isEmpty();
     }
 }

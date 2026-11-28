@@ -1,11 +1,11 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   Polymarket Bot Compute Infrastructure in eu-west-1 (Dublin). Provisions a 24/7 c8gn.xlarge EC2 instance
-  (4 vCPU Graviton4 ARM64, 30 Gbps Enhanced Networking) running the unified Polymarket Bot (Strategy Engine
-  in LIVE/PAPER/OFF mode + continuous Zstandard Data Collector) directly on Amazon Linux 2023 via systemd
+  (4 vCPU Graviton4 ARM64, 30 Gbps Enhanced Networking) running the unified Polymarket Bot (Multi-Strategy
+  Engine + continuous Zstandard Data Collector) directly on Amazon Linux 2023 via systemd
   (Bare-OS, zero Docker/NAT overhead), with Temurin Java 25, persistent 100 GiB gp3 EBS XFS auto-mounting,
-  runtime-state.json persistence across restarts, automatic rollback on failed health check, HFT kernel
-  TCP/busy-poll tuning, ENA IRQ isolation on CPU 0, and IMDSv2 token enforcement.
+  multi-strategy runtime-state.json persistence & cooperative restart handshake across upgrades, automatic
+  rollback on failed health check, HFT kernel TCP/busy-poll tuning, ENA IRQ isolation on CPU 0, and IMDSv2.
 
 Metadata:
   AWSToolsMetrics:
@@ -21,12 +21,6 @@ Parameters:
     Type: String
     Default: c8gn.xlarge
     Description: EC2 instance type (arm64 / Graviton4 4 vCPU + 30 Gbps ENA) for running the 4-Core Polymarket Bot.
-
-  StrategyMode:
-    Type: String
-    Default: LIVE
-    AllowedValues: [LIVE, PAPER, OFF]
-    Description: Initial StrategyMode (LIVE, PAPER, or OFF; subsequent runtime mode switches are persisted in runtime-state.json).
 
   LatestAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
@@ -291,7 +285,7 @@ Resources:
 
               if [ ! -f /etc/polymarket-bot/bot.env ]; then
                 cat << 'EOF' > /etc/polymarket-bot/bot.env
-              POLYMARKET_STRATEGY_MODE=${StrategyMode}
+              # Strategy instances are configured via Web UI / REST API and persisted in runtime-state.json.
               EOF
               fi
 
@@ -312,7 +306,6 @@ Resources:
               Environment="QUARKUS_PROFILE=prod"
               Environment="AWS_REGION=${AWS::Region}"
               Environment="POLYMARKET_CREDENTIALS_SECRET_ID=${PolymarketSecretId}"
-              Environment="POLYMARKET_STRATEGY_NAME=OraclePulseLockStrategy"
               Environment="POLYMARKET_COLLECTOR_DATA_DIR=/mnt/ebs/polymarket-bot/collector"
               Environment="POLYMARKET_PAPER_DATA_DIR=/mnt/ebs/polymarket-bot/paper"
               Environment="POLYMARKET_STATE_FILE=/mnt/ebs/polymarket-bot/state/runtime-state.json"
@@ -356,9 +349,39 @@ Resources:
               cat << 'EOF' > /usr/local/bin/deploy-polymarket-bot.sh
               #!/bin/bash
               set -euo pipefail
-              S3_ARTIFACT_URI="${!1:?Usage: deploy-polymarket-bot.sh s3://<bucket>/releases/bot-<version>.tar.gz}"
+              DRAIN_TIMEOUT_SEC="${!POLYMARKET_DRAIN_TIMEOUT_SEC:-960}"
+              FORCE_RESTART="${!POLYMARKET_FORCE_RESTART:-false}"
+              S3_ARTIFACT_URI=""
+
+              while [[ $# -gt 0 ]]; do
+                case "$1" in
+                  --drain-timeout-sec)
+                    DRAIN_TIMEOUT_SEC="$2"
+                    shift 2
+                    ;;
+                  --force)
+                    FORCE_RESTART="true"
+                    shift 1
+                    ;;
+                  *)
+                    if [ -z "$S3_ARTIFACT_URI" ]; then
+                      S3_ARTIFACT_URI="$1"
+                      shift 1
+                    else
+                      echo "Unknown argument: $1" >&2
+                      exit 1
+                    fi
+                    ;;
+                esac
+              done
+
+              : "${!S3_ARTIFACT_URI:?Usage: deploy-polymarket-bot.sh [--drain-timeout-sec N] [--force] s3://<bucket>/releases/bot-<version>.tar.gz}"
               SERVICE_NAME="${!POLYMARKET_SERVICE_NAME:-polymarket-bot}"
               HEALTH_URL="${!POLYMARKET_HEALTH_URL:-http://127.0.0.1:443/api/health}"
+              BASE_URL="${!HEALTH_URL%/api/health}"
+              PREPARE_URL="${!POLYMARKET_PREPARE_RESTART_URL:-${!BASE_URL}/api/deploy/prepare-restart}"
+              RESTART_STATUS_URL="${!POLYMARKET_RESTART_STATUS_URL:-${!BASE_URL}/api/deploy/restart-status}"
+              CANCEL_RESTART_URL="${!POLYMARKET_CANCEL_RESTART_URL:-${!BASE_URL}/api/deploy/cancel-restart}"
               MAX_ATTEMPTS="${!POLYMARKET_HEALTH_MAX_ATTEMPTS:-40}"
               APP_DIR="${!POLYMARKET_APP_DIR:-/opt/polymarket-bot}"
               STAGING_DIR="${!APP_DIR}.staging"
@@ -388,12 +411,40 @@ Resources:
               fi
               id -u polymarket >/dev/null 2>&1 && chown -R polymarket:polymarket "$STAGING_DIR" || true
 
+              # 2. Cooperative graceful drain handshake before stopping the active service
+              if systemctl is-active --quiet "$SERVICE_NAME"; then
+                if [ "$FORCE_RESTART" = "true" ]; then
+                  echo "Force restart requested (--force); skipping cooperative drain handshake."
+                elif curl -fsS -X POST --max-time 3 "$PREPARE_URL" >/dev/null 2>&1; then
+                  echo "Cooperative restart initiated at ${!PREPARE_URL}; waiting up to ${!DRAIN_TIMEOUT_SEC}s for WAITING_FOR_RESTART..."
+                  DRAIN_READY="false"
+                  for sec in $(seq 0 "$DRAIN_TIMEOUT_SEC"); do
+                    if R_STATUS=$(curl -fsS --max-time 2 "$RESTART_STATUS_URL" 2>/dev/null); then
+                      if echo "$R_STATUS" | jq -e '.readyForRestart == true' >/dev/null 2>&1; then
+                        DRAIN_READY="true"
+                        echo "All active strategies reported WAITING_FOR_RESTART (elapsed=${!sec}s)."
+                        break
+                      fi
+                    fi
+                    sleep 1
+                  done
+                  if [ "$DRAIN_READY" != "true" ]; then
+                    echo "ERROR: Timed out after ${!DRAIN_TIMEOUT_SEC}s waiting for safe restart; cancelling restart handshake!" >&2
+                    curl -fsS -X POST --max-time 3 "$CANCEL_RESTART_URL" >/dev/null 2>&1 || true
+                    rm -rf "$STAGING_DIR"
+                    exit 2
+                  fi
+                else
+                  echo "Cooperative restart endpoint unavailable on running release; falling back to systemd stop."
+                fi
+              fi
+
               HAD_PREVIOUS="false"
               if [ -f "$APP_DIR/quarkus-run.jar" ]; then
                 HAD_PREVIOUS="true"
               fi
 
-              # 2. Stop active service (persists runtime-state.json + flushes .jsonl.zst) and perform <1ms atomic directory swap
+              # 3. Stop active service (persists runtime-state.json + flushes .jsonl.zst) and perform <1ms atomic directory swap
               systemctl stop "$SERVICE_NAME" || true
               if [ "$HAD_PREVIOUS" = "true" ]; then
                 rm -rf "$PREVIOUS_DIR"

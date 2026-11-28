@@ -1,14 +1,13 @@
 package cz.polymarket.bot.service;
 
 import cz.polymarket.bot.collector.DataCollectorService;
-import cz.polymarket.bot.connector.polymarket.PolymarketMarketInfo;
-import cz.polymarket.bot.engine.StrategyMode;
+import cz.polymarket.bot.engine.SharedLiveWalletGuard;
 import cz.polymarket.bot.engine.StrategyTradingEngine;
 import cz.polymarket.bot.state.RuntimeStateSnapshot;
 import cz.polymarket.bot.state.RuntimeStateStore;
-import cz.polymarket.bot.storage.PaperTradeRepository;
 import cz.polymarket.bot.web.CollectorStatusDto;
 import cz.polymarket.bot.web.HealthDto;
+import cz.polymarket.bot.web.RestartStatusDto;
 import cz.polymarket.bot.web.StatusDto;
 import io.quarkus.logging.Log;
 import io.quarkus.runtime.ShutdownEvent;
@@ -23,31 +22,28 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * Coordinates deterministic startup, shutdown, runtime {@link StrategyMode} transitions,
- * {@link RuntimeStateSnapshot} persistence, and unified health/status evaluation across
- * {@link DataCollectorService} and {@link StrategyTradingEngine}.
+ * Coordinates startup state restoration, continuous {@link DataCollectorService} streams,
+ * multi-strategy/multi-timeframe {@link StrategyTradingEngine} lifecycle, cooperative restart
+ * handshakes, and unified status/health reporting.
  */
 @ApplicationScoped
 public class RuntimeCoordinator {
 
     private final DataCollectorService collectorService;
     private final StrategyTradingEngine tradingEngine;
-    private final PaperTradeRepository paperRepository;
     private final RuntimeStateStore stateStore;
 
     /**
      * Constructs the runtime coordinator.
      *
      * @param collectorService Data Collector orchestrator service
-     * @param tradingEngine    unified Strategy Trading Engine
-     * @param paperRepository  persistent paper trade repository
+     * @param tradingEngine    multi-strategy trading engine
      * @param stateStore       atomic runtime state store
      */
     @Inject
     public RuntimeCoordinator(
             DataCollectorService collectorService,
             StrategyTradingEngine tradingEngine,
-            PaperTradeRepository paperRepository,
             RuntimeStateStore stateStore) {
         if (collectorService == null) {
             throw new IllegalArgumentException("collectorService cannot be null");
@@ -55,21 +51,17 @@ public class RuntimeCoordinator {
         if (tradingEngine == null) {
             throw new IllegalArgumentException("tradingEngine cannot be null");
         }
-        if (paperRepository == null) {
-            throw new IllegalArgumentException("paperRepository cannot be null");
-        }
         if (stateStore == null) {
             throw new IllegalArgumentException("stateStore cannot be null");
         }
         this.collectorService = collectorService;
         this.tradingEngine = tradingEngine;
-        this.paperRepository = paperRepository;
         this.stateStore = stateStore;
     }
 
     /**
-     * Restores persisted {@link RuntimeStateSnapshot} (if present and current), starts Data Collector streams,
-     * and launches the Strategy Trading Engine in the effective {@link StrategyMode}.
+     * Restores persisted {@link RuntimeStateSnapshot} (or starts in Collector-Only mode with zero strategies),
+     * starts continuous Data Collector streams, and launches active strategy pipelines.
      *
      * @param event Quarkus startup event
      */
@@ -80,24 +72,19 @@ public class RuntimeCoordinator {
     /**
      * Deterministically initializes runtime state, Data Collector streams, and Strategy Engine for {@code nowEpochSec}.
      *
-     * @param nowEpochSec current epoch timestamp in seconds
+     * @param nowEpochSec current epoch timestamp in seconds UTC
      */
     public synchronized void startRuntime(long nowEpochSec) {
         Optional<RuntimeStateSnapshot> saved = stateStore.load();
         saved.ifPresent(snapshot -> tradingEngine.restoreStateSnapshot(snapshot, nowEpochSec));
 
-        if (tradingEngine.getStrategyMode() == StrategyMode.LIVE) {
-            tradingEngine.initializeCredentialsAndSigner();
-        }
-
         collectorService.startStreams(nowEpochSec);
-        tradingEngine.startConfiguredMode(nowEpochSec);
+        tradingEngine.startConfiguredInstances(nowEpochSec);
         stateStore.save(tradingEngine.captureStateSnapshot());
     }
 
     /**
-     * Persists the latest {@link RuntimeStateSnapshot} (including active market {@code twapOpenPrice},
-     * {@link StrategyMode}, and open positions) before stopping Strategy threads and flushing Data Collector Zstd files.
+     * Persists final state, stops strategy pipelines cleanly, and flushes Data Collector Zstd archives on shutdown.
      *
      * @param event Quarkus shutdown event
      */
@@ -106,8 +93,7 @@ public class RuntimeCoordinator {
     }
 
     /**
-     * Synchronously saves {@link RuntimeStateSnapshot}, stops Strategy workers/streams, and flushes/closes
-     * all Data Collector Zstandard writers.
+     * Synchronously saves {@link RuntimeStateSnapshot}, stops strategy workers/streams, and flushes Data Collector.
      */
     public synchronized void stopRuntime() {
         Log.info("Shutting down Polymarket Bot: saving RuntimeStateSnapshot, stopping Strategy pipeline, and flushing Data Collector...");
@@ -116,12 +102,11 @@ public class RuntimeCoordinator {
         RuntimeStateSnapshot finalSnapshot = tradingEngine.captureStateSnapshot();
         stateStore.save(finalSnapshot);
         collectorService.stopAndCloseAll();
-        Log.infof("Polymarket Bot shutdown complete (saved mode=%s, activeCandleStart=%d, twapOpenPrice=$%.2f)",
-                finalSnapshot.strategyMode(), finalSnapshot.activeCandleStartSec(), finalSnapshot.twapOpenPrice());
+        Log.infof("Polymarket Bot shutdown complete (persisted %d instance(s))", finalSnapshot.instances().size());
     }
 
     /**
-     * Evaluates the composite operational health of Data Collector and Strategy Engine.
+     * Evaluates composite operational health across Data Collector and all configured strategy instances.
      *
      * @return current {@link HealthDto}
      */
@@ -134,19 +119,24 @@ public class RuntimeCoordinator {
         }
         boolean strategyHealthy = tradingEngine.evaluateStrategyHealth(issues);
         boolean overallHealthy = collectorHealthy && strategyHealthy;
+        RestartStatusDto restartStatus = tradingEngine.getRestartStatus();
         return new HealthDto(
                 overallHealthy,
-                tradingEngine.getStrategyMode(),
+                tradingEngine.countActiveInstances(),
+                tradingEngine.countLiveInstances(),
+                tradingEngine.countPaperInstances(),
+                restartStatus.restartRequested(),
+                restartStatus.readyForRestart(),
                 collectorHealthy,
                 strategyHealthy,
-                tradingEngine.getTwapOpenPrice(),
+                tradingEngine.getTwapOpenPrices(),
                 List.copyOf(issues)
         );
     }
 
     /**
-     * Builds the unified {@link StatusDto} combining Strategy runtime state, Data Collector status,
-     * Paper Trading metrics, and 4-core / OS / WebSocket telemetry.
+     * Builds the unified {@link StatusDto} combining shared {@code LIVE} wallet status, {@code 5m}/{@code 15m} market
+     * views, managed strategy instances, cooperative restart status, Data Collector status, and 4-core telemetry.
      *
      * @return current {@link StatusDto}
      */
@@ -155,56 +145,19 @@ public class RuntimeCoordinator {
         List<String> issues = new ArrayList<>();
         boolean strategyHealthy = tradingEngine.evaluateStrategyHealth(issues);
         boolean overallHealthy = collector.healthy() && strategyHealthy;
-        PolymarketMarketInfo market = tradingEngine.getActiveMarketInfo();
+        SharedLiveWalletGuard walletGuard = tradingEngine.getSharedLiveWalletGuard();
 
         return new StatusDto(
                 overallHealthy,
-                tradingEngine.getStrategyMode(),
-                tradingEngine.getActiveStrategyName(),
-                tradingEngine.getOrderType(),
-                tradingEngine.getOrderLatencyMs(),
-                tradingEngine.getMakerOrderLatencyMs(),
-                tradingEngine.getMakerFeeRate(),
-                market != null ? market.slug() : "",
-                market != null ? market.yesTokenId() : "",
-                market != null ? market.noTokenId() : "",
-                tradingEngine.getTwapOpenPrice(),
-                tradingEngine.getCurrentSpotPrice(),
-                tradingEngine.getDepth1cUp(),
-                tradingEngine.getDepth1cDown(),
-                tradingEngine.getInitialCapital(),
-                tradingEngine.getCurrentBalance(),
-                tradingEngine.getActivePosition(),
-                tradingEngine.getOpenPositions(),
-                tradingEngine.getOpenOrders(),
-                paperRepository.getMetrics(),
+                tradingEngine.getSymbol(),
+                walletGuard.getWalletBalanceUsd(),
+                walletGuard.getGlobalReservedBuyUsd(),
+                walletGuard.getAvailableGlobalUsd(),
+                tradingEngine.getMarketStatuses(),
+                tradingEngine.getInstanceStatuses(),
+                tradingEngine.getRestartStatus(),
                 collector,
                 tradingEngine.getTelemetry()
         );
-    }
-
-    /**
-     * Switches the active {@link StrategyMode} at runtime and immediately persists the updated {@link RuntimeStateSnapshot}.
-     *
-     * @param targetMode target {@link StrategyMode} ({@code LIVE}, {@code PAPER}, or {@code OFF})
-     * @return updated {@link StatusDto}
-     */
-    public synchronized StatusDto switchStrategyMode(StrategyMode targetMode) {
-        tradingEngine.setStrategyMode(targetMode, Instant.now().getEpochSecond());
-        stateStore.save(tradingEngine.captureStateSnapshot());
-        return getStatus();
-    }
-
-    /**
-     * Resets engine state (and paper trade history when {@code resetPaperHistory} is {@code true}) and persists state.
-     *
-     * @param resetPaperHistory whether to also clear {@link PaperTradeRepository}
-     */
-    public synchronized void reset(boolean resetPaperHistory) {
-        tradingEngine.reset();
-        if (resetPaperHistory) {
-            paperRepository.reset();
-        }
-        stateStore.save(tradingEngine.captureStateSnapshot());
     }
 }

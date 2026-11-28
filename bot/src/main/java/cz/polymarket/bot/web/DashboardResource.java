@@ -1,11 +1,12 @@
 package cz.polymarket.bot.web;
 
 import cz.polymarket.bot.collector.DataCollectorService;
-import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.engine.StrategyMode;
 import cz.polymarket.bot.engine.StrategyTradingEngine;
 import cz.polymarket.bot.service.RuntimeCoordinator;
 import cz.polymarket.bot.storage.PaperTradeRepository;
+import cz.polymarket.bot.strategy.StrategyMetadata;
+import cz.polymarket.bot.strategy.StrategyParameterService;
 import io.quarkus.qute.Location;
 import io.quarkus.qute.Template;
 import io.quarkus.qute.TemplateInstance;
@@ -13,26 +14,27 @@ import io.smallrye.common.annotation.Blocking;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
+import jakarta.ws.rs.PUT;
 import jakarta.ws.rs.Path;
+import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
-import java.util.ArrayList;
-import java.util.Collections;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
 /**
- * Unified REST and Web Dashboard resource for Polymarket Bot.
- * Exposes the Qute dashboard ({@code GET /}), composite status and health checks ({@code GET /api/status},
- * {@code GET /api/health}), runtime {@link StrategyMode} switching ({@code POST /api/mode}),
- * 4-core / OS / WebSocket telemetry ({@code GET /api/telemetry}), open positions ({@code GET /api/positions}),
- * Paper Trading metrics and trade history ({@code GET /api/paper/metrics}, {@code GET /api/paper/trades}),
- * state reset ({@code POST /api/reset}), and Data Collector status ({@code GET /api/collector/status}).
+ * Unified REST and Web Dashboard resource for multi-strategy, multi-timeframe Polymarket Bot operations.
+ * Exposes Qute dashboard HTML ({@code GET /}), composite status/health/telemetry/collector endpoints,
+ * shared strategy catalog metadata ({@code GET /api/strategies/catalog}), full strategy instance CRUD
+ * and mode control ({@code /api/strategies/**}), per-strategy and global order cancellation
+ * ({@code POST /api/orders/cancel-all}), and cooperative restart controls ({@code /api/deploy/*}).
  */
 @Path("/")
 @Blocking
@@ -41,6 +43,7 @@ public class DashboardResource {
 
     private final RuntimeCoordinator coordinator;
     private final StrategyTradingEngine tradingEngine;
+    private final StrategyParameterService strategyParameterService;
     private final DataCollectorService collectorService;
     private final PaperTradeRepository paperRepository;
     private final Template dashboardTemplate;
@@ -48,65 +51,46 @@ public class DashboardResource {
     /**
      * Constructs the unified dashboard REST resource.
      *
-     * @param coordinator       runtime coordinator
-     * @param tradingEngine     strategy trading engine
-     * @param collectorService  Data Collector orchestrator service
-     * @param paperRepository   persistent paper trade repository
-     * @param dashboardTemplate Qute HTML dashboard template ({@code dashboard.html})
+     * @param coordinator              runtime coordinator
+     * @param tradingEngine            multi-strategy trading engine
+     * @param strategyParameterService shared strategy metadata &amp; instantiation service
+     * @param collectorService         Data Collector orchestrator service
+     * @param paperRepository          per-instance paper trade repository
+     * @param dashboardTemplate        Qute HTML dashboard template ({@code dashboard.html})
      */
     @Inject
     public DashboardResource(
             RuntimeCoordinator coordinator,
             StrategyTradingEngine tradingEngine,
+            StrategyParameterService strategyParameterService,
             DataCollectorService collectorService,
             PaperTradeRepository paperRepository,
             @Location("dashboard.html") Template dashboardTemplate) {
-        if (coordinator == null) {
-            throw new IllegalArgumentException("coordinator cannot be null");
-        }
-        if (tradingEngine == null) {
-            throw new IllegalArgumentException("tradingEngine cannot be null");
-        }
-        if (collectorService == null) {
-            throw new IllegalArgumentException("collectorService cannot be null");
-        }
-        if (paperRepository == null) {
-            throw new IllegalArgumentException("paperRepository cannot be null");
-        }
-        if (dashboardTemplate == null) {
-            throw new IllegalArgumentException("dashboardTemplate cannot be null");
+        if (coordinator == null || tradingEngine == null || strategyParameterService == null
+                || collectorService == null || paperRepository == null || dashboardTemplate == null) {
+            throw new IllegalArgumentException("DashboardResource dependencies cannot be null");
         }
         this.coordinator = coordinator;
         this.tradingEngine = tradingEngine;
+        this.strategyParameterService = strategyParameterService;
         this.collectorService = collectorService;
         this.paperRepository = paperRepository;
         this.dashboardTemplate = dashboardTemplate;
     }
 
     /**
-     * Renders the unified HTML dashboard combining Strategy mode controls, Data Collector status,
-     * active positions, Paper Trading metrics/trades, and 4-core / WebSocket telemetry.
+     * Renders the unified multi-strategy, multi-timeframe HTML dashboard.
      *
      * @return rendered {@link TemplateInstance}
      */
     @GET
     @Produces(MediaType.TEXT_HTML)
     public TemplateInstance getDashboard() {
-        StatusDto status = coordinator.getStatus();
-        List<TradeRecord> reversedTrades = new ArrayList<>(paperRepository.getTrades());
-        Collections.reverse(reversedTrades);
-
-        return dashboardTemplate
-                .data("status", status)
-                .data("activeMarketLabel", status.activeMarketSlug().isEmpty() ? "DISCOVERING" : status.activeMarketSlug())
-                .data("isLive", status.strategyMode() == StrategyMode.LIVE)
-                .data("isPaper", status.strategyMode() == StrategyMode.PAPER)
-                .data("isOff", status.strategyMode() == StrategyMode.OFF)
-                .data("trades", reversedTrades);
+        return dashboardTemplate.data("status", coordinator.getStatus());
     }
 
     /**
-     * Returns the composite {@link StatusDto} snapshot as JSON.
+     * Returns the unified composite {@link StatusDto} snapshot.
      *
      * @return HTTP 200 with {@link StatusDto}
      */
@@ -118,58 +102,21 @@ public class DashboardResource {
     }
 
     /**
-     * Evaluates operational health across Data Collector and Strategy Engine.
-     * Returns HTTP 200 when healthy or HTTP 503 when degraded so deployment scripts can trigger rollback.
+     * Evaluates health across Data Collector and active strategy pipelines.
      *
-     * @return HTTP 200 or 503 with {@link HealthDto}
+     * @return HTTP 200 when healthy or HTTP 503 when unhealthy
      */
     @GET
     @Path("/api/health")
     @Produces(MediaType.APPLICATION_JSON)
     public Response getHealth() {
         HealthDto health = coordinator.evaluateHealth();
-        Response.Status httpStatus = health.healthy()
-                ? Response.Status.OK
-                : Response.Status.SERVICE_UNAVAILABLE;
-        return Response.status(httpStatus).entity(health).build();
+        Response.Status code = health.healthy() ? Response.Status.OK : Response.Status.SERVICE_UNAVAILABLE;
+        return Response.status(code).entity(health).build();
     }
 
     /**
-     * Switches the runtime {@link StrategyMode} ({@code LIVE}, {@code PAPER}, or {@code OFF}).
-     *
-     * @param request mode switch request payload
-     * @return HTTP 200 with updated {@link StatusDto}, or HTTP 400 on invalid mode
-     */
-    @POST
-    @Path("/api/mode")
-    @Consumes(MediaType.APPLICATION_JSON)
-    @Produces(MediaType.APPLICATION_JSON)
-    public Response switchMode(ModeSwitchRequestDto request) {
-        if (request == null || request.mode() == null || request.mode().isBlank()) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(Map.of("error", "Missing 'mode' field (expected LIVE, PAPER, or OFF)"))
-                    .build();
-        }
-        final StrategyMode targetMode;
-        try {
-            targetMode = StrategyMode.parse(request.mode());
-        } catch (IllegalArgumentException e) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(Map.of("error", e.getMessage()))
-                    .build();
-        }
-        try {
-            StatusDto updated = coordinator.switchStrategyMode(targetMode);
-            return Response.ok(updated).build();
-        } catch (IllegalStateException e) {
-            return Response.status(Response.Status.CONFLICT)
-                    .entity(Map.of("error", e.getMessage()))
-                    .build();
-        }
-    }
-
-    /**
-     * Returns the current OS, JVM ZGC, 4-core thread utilization, order execution, and WebSocket stream telemetry.
+     * Returns OS TCP buffer, JVM ZGC, 4-core CPU utilization, execution latency, and stream telemetry.
      *
      * @return HTTP 200 with {@link TelemetryDto}
      */
@@ -181,76 +128,335 @@ public class DashboardResource {
     }
 
     /**
-     * Returns the list of currently open positions in the active candle.
+     * Returns Data Collector subsystem health and storage status.
      *
-     * @return HTTP 200 with {@code List<Position>}
-     */
-    @GET
-    @Path("/api/positions")
-    @Produces(MediaType.APPLICATION_JSON)
-    public Response getPositions() {
-        return Response.ok(tradingEngine.getOpenPositions()).build();
-    }
-
-    /**
-     * Returns aggregated Paper Trading performance metrics.
-     *
-     * @return HTTP 200 with {@code PerformanceMetrics}
-     */
-    @GET
-    @Path("/api/paper/metrics")
-    @Produces(MediaType.APPLICATION_JSON)
-    public Response getPaperMetrics() {
-        return Response.ok(paperRepository.getMetrics()).build();
-    }
-
-    /**
-     * Returns recorded Paper Trading execution history.
-     *
-     * @return HTTP 200 with {@code List<TradeRecord>}
-     */
-    @GET
-    @Path("/api/paper/trades")
-    @Produces(MediaType.APPLICATION_JSON)
-    public Response getPaperTrades() {
-        return Response.ok(paperRepository.getTrades()).build();
-    }
-
-    /**
-     * Resets engine state (and Paper Trading history when in {@code PAPER} mode or {@code resetPaper=true}).
-     *
-     * @param resetPaper optional flag forcing paper history reset regardless of current mode
-     * @return HTTP 200 confirmation payload
-     */
-    @POST
-    @Path("/api/reset")
-    @Produces(MediaType.APPLICATION_JSON)
-    public Response reset(@QueryParam("paper") Boolean resetPaper) {
-        boolean shouldResetPaper = Boolean.TRUE.equals(resetPaper)
-                || tradingEngine.getStrategyMode() == StrategyMode.PAPER;
-        coordinator.reset(shouldResetPaper);
-        return Response.ok(Map.of(
-                "status", "SUCCESS",
-                "strategyMode", tradingEngine.getStrategyMode().name(),
-                "paperHistoryReset", shouldResetPaper,
-                "initialCapital", tradingEngine.getInitialCapital(),
-                "currentBalance", tradingEngine.getCurrentBalance()
-        )).build();
-    }
-
-    /**
-     * Returns the operational status of the Data Collector subsystem.
-     *
-     * @return HTTP 200 when healthy or HTTP 503 when unhealthy with {@link CollectorStatusDto}
+     * @return HTTP 200 when healthy or HTTP 503 when unhealthy
      */
     @GET
     @Path("/api/collector/status")
     @Produces(MediaType.APPLICATION_JSON)
     public Response getCollectorStatus() {
         CollectorStatusDto collectorStatus = collectorService.getStatus();
-        Response.Status httpStatus = collectorStatus.healthy()
-                ? Response.Status.OK
-                : Response.Status.SERVICE_UNAVAILABLE;
-        return Response.status(httpStatus).entity(collectorStatus).build();
+        Response.Status code = collectorStatus.healthy() ? Response.Status.OK : Response.Status.SERVICE_UNAVAILABLE;
+        return Response.status(code).entity(collectorStatus).build();
+    }
+
+    /**
+     * Returns all available strategy implementations and their configurable parameter schemas.
+     *
+     * @return HTTP 200 with list of {@link StrategyMetadata}
+     */
+    @GET
+    @Path("/api/strategies/catalog")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response getStrategyCatalog() {
+        return Response.ok(strategyParameterService.listStrategies()).build();
+    }
+
+    /**
+     * Lists all configured strategy instances and their live/paper runtime state.
+     *
+     * @return HTTP 200 with list of {@link StrategyInstanceStatusDto}
+     */
+    @GET
+    @Path("/api/strategies")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response listInstances() {
+        return Response.ok(tradingEngine.getInstanceStatuses()).build();
+    }
+
+    /**
+     * Returns full runtime state for a single strategy instance.
+     *
+     * @param id unique strategy instance ID
+     * @return HTTP 200 with {@link StrategyInstanceStatusDto} or HTTP 404 if unknown
+     */
+    @GET
+    @Path("/api/strategies/{id}")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response getInstance(@PathParam("id") String id) {
+        try {
+            return Response.ok(tradingEngine.getInstanceStatus(id)).build();
+        } catch (IllegalArgumentException e) {
+            return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
+        }
+    }
+
+    /**
+     * Creates and optionally activates a new strategy instance.
+     *
+     * @param request instance creation specification
+     * @return HTTP 201 with created {@link StrategyInstanceStatusDto}, or HTTP 400 on invalid config
+     */
+    @POST
+    @Path("/api/strategies")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response createInstance(StrategyInstanceRequestDto request) {
+        try {
+            StrategyInstanceStatusDto created = tradingEngine.createInstance(request);
+            return Response.status(Response.Status.CREATED).entity(created).build();
+        } catch (IllegalArgumentException e) {
+            return errorResponse(Response.Status.BAD_REQUEST, e.getMessage());
+        } catch (IllegalStateException e) {
+            return errorResponse(Response.Status.CONFLICT, e.getMessage());
+        }
+    }
+
+    /**
+     * Updates configuration, timeframe, or parameters of a stopped ({@code OFF}) strategy instance.
+     *
+     * @param id      strategy instance ID
+     * @param request updated configuration
+     * @return HTTP 200 with updated {@link StrategyInstanceStatusDto}, HTTP 409 if not {@code OFF}, or HTTP 400/404
+     */
+    @PUT
+    @Path("/api/strategies/{id}")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response updateInstance(@PathParam("id") String id, StrategyInstanceRequestDto request) {
+        try {
+            return Response.ok(tradingEngine.updateInstance(id, request)).build();
+        } catch (IllegalStateException e) {
+            return errorResponse(Response.Status.CONFLICT, e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return errorResponse(Response.Status.BAD_REQUEST, e.getMessage());
+        }
+    }
+
+    /**
+     * Deletes a stopped ({@code OFF}) strategy instance and removes its persisted paper history.
+     *
+     * @param id strategy instance ID
+     * @return HTTP 200 confirmation JSON, HTTP 409 if not {@code OFF}, or HTTP 404 if unknown
+     */
+    @DELETE
+    @Path("/api/strategies/{id}")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response deleteInstance(@PathParam("id") String id) {
+        try {
+            tradingEngine.deleteInstance(id);
+            return Response.ok(Map.of("deleted", true, "instanceId", id)).build();
+        } catch (IllegalStateException e) {
+            return errorResponse(Response.Status.CONFLICT, e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
+        }
+    }
+
+    /**
+     * Switches a strategy instance's operating mode ({@code LIVE}, {@code PAPER}, or {@code OFF}).
+     * Switching to {@code OFF} immediately cancels all orders belonging only to this instance.
+     *
+     * @param id      strategy instance ID
+     * @param request target mode body
+     * @return HTTP 200 with updated {@link StrategyInstanceStatusDto}
+     */
+    @POST
+    @Path("/api/strategies/{id}/mode")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response switchInstanceMode(@PathParam("id") String id, InstanceModeSwitchRequestDto request) {
+        if (request == null || request.mode() == null || request.mode().isBlank()) {
+            return errorResponse(Response.Status.BAD_REQUEST, "Missing 'mode' in request body (expected LIVE, PAPER, or OFF)");
+        }
+        StrategyMode targetMode;
+        try {
+            targetMode = StrategyMode.parse(request.mode());
+        } catch (IllegalArgumentException e) {
+            return errorResponse(Response.Status.BAD_REQUEST, e.getMessage());
+        }
+        try {
+            StrategyInstanceStatusDto updated = tradingEngine.switchInstanceMode(
+                    id, targetMode, Instant.now().getEpochSecond());
+            return Response.ok(updated).build();
+        } catch (IllegalStateException e) {
+            return errorResponse(Response.Status.CONFLICT, e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
+        }
+    }
+
+    /**
+     * Cancels all active orders belonging strictly to {@code id} (via Polymarket {@code DELETE /orders} in {@code LIVE}).
+     *
+     * @param id strategy instance ID
+     * @return HTTP 200 with {@link CancelResultDto}
+     */
+    @POST
+    @Path("/api/strategies/{id}/cancel-all")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response cancelInstanceOrders(@PathParam("id") String id) {
+        try {
+            return Response.ok(tradingEngine.cancelInstanceOrders(id)).build();
+        } catch (IllegalArgumentException e) {
+            return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
+        }
+    }
+
+    /**
+     * Cancels a single order belonging to {@code id}.
+     *
+     * @param id            strategy instance ID
+     * @param clientOrderId client order identifier
+     * @return HTTP 200 with {@link CancelResultDto}
+     */
+    @POST
+    @Path("/api/strategies/{id}/orders/{clientOrderId}/cancel")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response cancelInstanceOrder(
+            @PathParam("id") String id,
+            @PathParam("clientOrderId") String clientOrderId) {
+        try {
+            return Response.ok(tradingEngine.cancelInstanceOrder(id, clientOrderId)).build();
+        } catch (IllegalArgumentException e) {
+            return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
+        }
+    }
+
+    /**
+     * Resets engine balance/positions and optionally clears persisted paper trade history for {@code id}.
+     *
+     * @param id         strategy instance ID
+     * @param resetPaper optional flag forcing paper history clear
+     * @return HTTP 200 with updated {@link StrategyInstanceStatusDto}
+     */
+    @POST
+    @Path("/api/strategies/{id}/reset")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response resetInstance(@PathParam("id") String id, @QueryParam("paper") Boolean resetPaper) {
+        try {
+            StrategyInstanceStatusDto cur = tradingEngine.getInstanceStatus(id);
+            boolean clearPaper = Boolean.TRUE.equals(resetPaper) || cur.config().mode() == StrategyMode.PAPER;
+            return Response.ok(tradingEngine.resetInstance(id, clearPaper)).build();
+        } catch (IllegalArgumentException e) {
+            return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
+        }
+    }
+
+    /**
+     * Returns open positions for a single strategy instance.
+     *
+     * @param id strategy instance ID
+     * @return HTTP 200 with list of positions
+     */
+    @GET
+    @Path("/api/strategies/{id}/positions")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response getInstancePositions(@PathParam("id") String id) {
+        try {
+            return Response.ok(tradingEngine.getInstancePositions(id)).build();
+        } catch (IllegalArgumentException e) {
+            return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
+        }
+    }
+
+    /**
+     * Returns active open/in-flight orders for a single strategy instance.
+     *
+     * @param id strategy instance ID
+     * @return HTTP 200 with list of open orders
+     */
+    @GET
+    @Path("/api/strategies/{id}/orders")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response getInstanceOrders(@PathParam("id") String id) {
+        try {
+            return Response.ok(tradingEngine.getInstanceOpenOrders(id)).build();
+        } catch (IllegalArgumentException e) {
+            return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
+        }
+    }
+
+    /**
+     * Returns isolated paper trading performance metrics for a strategy instance.
+     *
+     * @param id strategy instance ID
+     * @return HTTP 200 with {@code PerformanceMetrics}
+     */
+    @GET
+    @Path("/api/strategies/{id}/paper/metrics")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response getInstancePaperMetrics(@PathParam("id") String id) {
+        try {
+            StrategyInstanceStatusDto status = tradingEngine.getInstanceStatus(id);
+            return Response.ok(paperRepository.getMetrics(id, status.config().allocatedCapitalUsd())).build();
+        } catch (IllegalArgumentException e) {
+            return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
+        }
+    }
+
+    /**
+     * Returns isolated paper trading trade history for a strategy instance.
+     *
+     * @param id strategy instance ID
+     * @return HTTP 200 with {@code List<TradeRecord>}
+     */
+    @GET
+    @Path("/api/strategies/{id}/paper/trades")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response getInstancePaperTrades(@PathParam("id") String id) {
+        try {
+            tradingEngine.getInstanceStatus(id);
+            return Response.ok(paperRepository.getTrades(id)).build();
+        } catch (IllegalArgumentException e) {
+            return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
+        }
+    }
+
+    /**
+     * Emergency Global Cancel All across all active {@code LIVE} and {@code PAPER} strategy instances
+     * ({@code DELETE /cancel-all} + all simulated books).
+     *
+     * @return HTTP 200 with {@link CancelResultDto}
+     */
+    @POST
+    @Path("/api/orders/cancel-all")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response cancelAllGlobalOrders() {
+        return Response.ok(tradingEngine.cancelAllGlobalOrders()).build();
+    }
+
+    /**
+     * Initiates cooperative graceful restart across all running strategies.
+     *
+     * @return HTTP 200 with {@link RestartStatusDto}
+     */
+    @POST
+    @Path("/api/deploy/prepare-restart")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response prepareRestart() {
+        return Response.ok(tradingEngine.prepareRestart()).build();
+    }
+
+    /**
+     * Returns current cooperative restart readiness across all instances ({@code readyForRestart == true} when
+     * every active strategy has reached {@code WAITING_FOR_RESTART} with zero open orders and zero in-flight HTTP calls).
+     *
+     * @return HTTP 200 with {@link RestartStatusDto}
+     */
+    @GET
+    @Path("/api/deploy/restart-status")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response getRestartStatus() {
+        return Response.ok(tradingEngine.getRestartStatus()).build();
+    }
+
+    /**
+     * Aborts an in-progress cooperative restart handshake and resumes paused strategy instances.
+     *
+     * @return HTTP 200 with {@link RestartStatusDto}
+     */
+    @POST
+    @Path("/api/deploy/cancel-restart")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response cancelRestart() {
+        return Response.ok(tradingEngine.cancelRestart()).build();
+    }
+
+    private static Response errorResponse(Response.Status status, String message) {
+        return Response.status(status)
+                .entity(Map.of("error", message != null ? message : status.getReasonPhrase()))
+                .build();
     }
 }

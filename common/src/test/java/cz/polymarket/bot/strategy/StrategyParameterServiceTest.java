@@ -1,24 +1,7 @@
-package cz.polymarket.bot.backtest.service;
+package cz.polymarket.bot.strategy;
 
-import cz.polymarket.bot.backtest.data.StrategyMetadata;
-import cz.polymarket.bot.backtest.service.StrategyParameterService.ConfiguredStrategy;
-import cz.polymarket.bot.strategy.ExecutionReport;
-import cz.polymarket.bot.strategy.OraclePulseLockStrategy;
-import cz.polymarket.bot.strategy.OraclePulseLockStrategyConfig;
-import cz.polymarket.bot.strategy.PricingModelStrategy;
-import cz.polymarket.bot.strategy.PricingModelStrategyConfig;
-import cz.polymarket.bot.strategy.RoundMainstreamStrategy;
-import cz.polymarket.bot.strategy.RoundMainstreamStrategyConfig;
-import cz.polymarket.bot.strategy.StrategyContext;
-import cz.polymarket.bot.strategy.StrategyRegistry;
-import cz.polymarket.bot.strategy.TradingStrategy;
-import cz.polymarket.bot.strategy.UtterParameciumStrategy;
-import cz.polymarket.bot.strategy.UtterParameciumStrategyConfig;
-import cz.polymarket.bot.strategy.UtterParameciumStrategyV0;
-import cz.polymarket.bot.strategy.UtterParameciumStrategyV1;
-import cz.polymarket.bot.strategy.UtterParameciumStrategyV2;
-import cz.polymarket.bot.strategy.UtterParameciumStrategyV3;
-import cz.polymarket.bot.strategy.UtterParameciumStrategyV4;
+import cz.polymarket.bot.domain.Timeframe;
+import cz.polymarket.bot.strategy.StrategyParameterService.ConfiguredStrategy;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -81,8 +64,8 @@ class StrategyParameterServiceTest {
     }
 
     @Test
-    @DisplayName("Should instantiate custom-configured strategies with typed overrides across all 9 strategy implementations")
-    void shouldInstantiateConfiguredStrategiesWithOverrides() {
+    @DisplayName("Should instantiate custom-configured strategies across both 15m and 5m timeframes")
+    void shouldInstantiateConfiguredStrategiesAcrossTimeframes() {
         ConfiguredStrategy oracle = service.instantiateStrategy("OraclePulseLockStrategy", Map.of(
                 "minTauMs", 3000,
                 "maxRiskPerMarketUsd", 500,
@@ -113,6 +96,14 @@ class StrategyParameterServiceTest {
                 "minEffectiveSweepShares", 2500
         ));
         assertThat(((RoundMainstreamStrategy) round.strategy()).getConfig().minEffectiveSweepShares()).isEqualTo(2500);
+
+        // Verify all 9 strategies instantiate cleanly for 5m, including RoundMainstream maxTauMs auto-adaptation (< 300s)
+        for (StrategyMetadata meta : service.listStrategies()) {
+            ConfiguredStrategy fiveMin = service.instantiateStrategy(meta.name(), Timeframe.FIVE_MINUTES, Map.of());
+            assertThat(fiveMin.strategy().getTimeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
+        }
+        ConfiguredStrategy round5m = service.instantiateStrategy("RoundMainstreamStrategy", Timeframe.FIVE_MINUTES, Map.of());
+        assertThat(((RoundMainstreamStrategy) round5m.strategy()).getConfig().maxTauMs()).isLessThan(300_000L);
     }
 
     @Test
@@ -130,6 +121,12 @@ class StrategyParameterServiceTest {
         assertThatThrownBy(() -> service.instantiateStrategy("OraclePulseLockStrategy", Map.of("minTauMs", 100)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Tau window");
+
+        // Explicit 5m maxTauMs >= 300s must still fail fast
+        assertThatThrownBy(() -> service.instantiateStrategy(
+                "RoundMainstreamStrategy", Timeframe.FIVE_MINUTES, Map.of("maxTauMs", 450_000L)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid tau window");
     }
 
     @Test

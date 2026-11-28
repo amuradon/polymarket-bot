@@ -130,4 +130,29 @@ public interface TradingStrategy {
     default double getLastModelProbabilityUp() {
         return Double.NaN;
     }
+
+    /**
+     * Signals that a graceful application restart was requested.
+     * Strategies should stop opening new risk-increasing exposure and begin
+     * hedging, unwinding, or waiting until safe to restart.
+     */
+    default void onShutdownRequested() {
+    }
+
+    /**
+     * Signals that a previously requested graceful restart was cancelled and
+     * normal trading may resume.
+     */
+    default void onShutdownCancelled() {
+    }
+
+    /**
+     * Indicates whether this strategy currently has zero unmanaged risk or
+     * exposure and can be safely paused for restart.
+     *
+     * @return {@code true} if the strategy can enter {@code WAITING_FOR_RESTART}
+     */
+    default boolean isSafeToRestart() {
+        return true;
+    }
 }

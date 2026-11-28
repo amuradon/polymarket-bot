@@ -41,7 +41,9 @@ class PolymarketBotInfraVerificationTest {
         assertThat(ec2Yaml)
                 .contains("Default: polymarket-bot-base")
                 .contains("Default: c8gn.xlarge")
-                .contains("AllowedValues: [LIVE, PAPER, OFF]")
+                .doesNotContain("StrategyMode:")
+                .doesNotContain("POLYMARKET_STRATEGY_MODE")
+                .doesNotContain("POLYMARKET_STRATEGY_NAME")
                 .contains("/mnt/ebs/polymarket-bot/collector")
                 .contains("/mnt/ebs/polymarket-bot/paper")
                 .contains("/mnt/ebs/polymarket-bot/state/runtime-state.json")
@@ -49,6 +51,11 @@ class PolymarketBotInfraVerificationTest {
                 .contains("-Xmx4g")
                 .contains("polymarket-bot.service")
                 .contains("/usr/local/bin/deploy-polymarket-bot.sh")
+                .contains("/api/deploy/prepare-restart")
+                .contains("/api/deploy/restart-status")
+                .contains("/api/deploy/cancel-restart")
+                .contains("--drain-timeout-sec")
+                .contains("--force")
                 .contains("http://127.0.0.1:443/api/health")
                 .contains("Rolling back to previous working release");
 
@@ -101,9 +108,22 @@ class PolymarketBotInfraVerificationTest {
                 """, StandardCharsets.UTF_8);
         Files.writeString(binDir.resolve("curl"), """
                 #!/bin/bash
+                ARGS="$*"
+                if [[ "$ARGS" == *"/api/deploy/prepare-restart"* ]]; then
+                  echo '{"restartRequested":true,"readyForRestart":false}'
+                  exit 0
+                fi
+                if [[ "$ARGS" == *"/api/deploy/restart-status"* ]]; then
+                  echo '{"restartRequested":true,"readyForRestart":true}'
+                  exit 0
+                fi
+                if [[ "$ARGS" == *"/api/deploy/cancel-restart"* ]]; then
+                  echo '{"restartRequested":false}'
+                  exit 0
+                fi
                 VER=$(cat "%s/version.txt" 2>/dev/null || echo "broken")
                 if [ "$VER" = "1.0.0" ]; then
-                  echo '{"healthy":true,"strategyMode":"LIVE"}'
+                  echo '{"healthy":true,"activeInstances":0}'
                   exit 0
                 else
                   echo '{"healthy":false,"issues":["broken release"]}'

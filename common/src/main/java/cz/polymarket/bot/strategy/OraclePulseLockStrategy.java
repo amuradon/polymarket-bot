@@ -138,6 +138,7 @@ public class OraclePulseLockStrategy implements TradingStrategy, FastSpotMicroLi
     private double riskUsdCommitted = 0.0;
     private long lastOrderSubmitMs = -10_000L;
     private boolean orderInFlight = false;
+    private boolean shutdownRequested = false;
     private long orderInFlightSinceMs = 0L;
     private TradeDirection pendingDirection = TradeDirection.NO_TRADE;
     private double pendingEstAsk = 0.0;
@@ -212,6 +213,7 @@ public class OraclePulseLockStrategy implements TradingStrategy, FastSpotMicroLi
 
     @Override
     public void reset() {
+        shutdownRequested = false;
         fmRingHead = 0;
         fmRingLen = 0;
         pbTotalSeq = 0L;
@@ -671,7 +673,7 @@ public class OraclePulseLockStrategy implements TradingStrategy, FastSpotMicroLi
             orderInFlight = false;
             pendingDirection = TradeDirection.NO_TRADE;
         }
-        if (context == null || tauMs < config.minTauMs() || tauMs > config.maxTauMs() || histRingLen < 2) {
+        if (shutdownRequested || context == null || tauMs < config.minTauMs() || tauMs > config.maxTauMs() || histRingLen < 2) {
             return;
         }
         if ((nowMs - lastQuoteTsMs) > config.maxQuoteAgeMs()) {
@@ -916,5 +918,29 @@ public class OraclePulseLockStrategy implements TradingStrategy, FastSpotMicroLi
                 OrderType.FAK
         );
         context.getExecutionRouter().submitOrder(cmd);
+    }
+
+    @Override
+    public void onShutdownRequested() {
+        this.shutdownRequested = true;
+    }
+
+    @Override
+    public void onShutdownCancelled() {
+        this.shutdownRequested = false;
+    }
+
+    @Override
+    public boolean isSafeToRestart() {
+        if (context == null) {
+            return true;
+        }
+        if (orderInFlight || !context.getOpenOrders().isEmpty()) {
+            return false;
+        }
+        double up = context.getOpenShares(TradeDirection.UP);
+        double down = context.getOpenShares(TradeDirection.DOWN);
+        return (up <= 1e-6 && down <= 1e-6)
+                || (up > 1e-6 && down > 1e-6 && Math.abs(up - down) <= 1e-6);
     }
 }

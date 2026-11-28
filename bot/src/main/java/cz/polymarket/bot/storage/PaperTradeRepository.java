@@ -17,13 +17,17 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Stream;
 
 /**
- * Crash-resilient, append-only repository for paper trading trades and continuous metrics.
- * Persists trade executions to line-delimited JSON ({@code trades.jsonl}) and maintains atomic
- * metrics snapshots ({@code metrics.json}).
+ * Crash-resilient, instance-isolated repository for paper trading histories and continuous performance metrics.
+ * Persists per-instance trade executions to line-delimited JSON ({@code <dataDir>/<instanceId>/trades.jsonl})
+ * and atomic metrics snapshots ({@code <dataDir>/<instanceId>/metrics.json}).
  */
 @ApplicationScoped
 public class PaperTradeRepository {
@@ -31,34 +35,31 @@ public class PaperTradeRepository {
     private static final String TRADES_FILENAME = "trades.jsonl";
     private static final String METRICS_FILENAME = "metrics.json";
 
-    private final Path dataDirectory;
-    private final double initialCapital;
+    private final Path baseDataDirectory;
+    private final double defaultInitialCapital;
     private final ObjectMapper objectMapper;
     private final PerformanceMetricsCalculator metricsCalculator;
-
-    private final List<TradeRecord> trades = new CopyOnWriteArrayList<>();
-    private volatile PerformanceMetrics currentMetrics;
-    private volatile double currentBalance;
+    private final Map<String, InstancePaperStore> stores = new ConcurrentHashMap<>();
 
     /**
-     * Constructs and initializes the paper trade repository.
+     * Constructs the multi-instance paper trade repository.
      *
-     * @param dataDir           directory storing {@code trades.jsonl} and {@code metrics.json}
-     * @param initialCapital    initial virtual bankroll in USD
-     * @param objectMapper      shared Jackson {@link ObjectMapper}
-     * @param metricsCalculator performance metrics calculator
+     * @param dataDir               root directory holding per-instance subdirectories
+     * @param defaultInitialCapital fallback starting capital when not specified per instance
+     * @param objectMapper          shared Jackson {@link ObjectMapper}
+     * @param metricsCalculator     performance metrics calculator
      */
     @Inject
     public PaperTradeRepository(
             @ConfigProperty(name = "polymarket.paper.data-dir", defaultValue = "data/paper") String dataDir,
-            @ConfigProperty(name = "polymarket.paper.initial-capital", defaultValue = "10000.0") double initialCapital,
+            @ConfigProperty(name = "polymarket.paper.initial-capital", defaultValue = "10000.0") double defaultInitialCapital,
             ObjectMapper objectMapper,
             PerformanceMetricsCalculator metricsCalculator) {
         if (dataDir == null || dataDir.isBlank()) {
             throw new IllegalArgumentException("dataDir cannot be null or blank");
         }
-        if (initialCapital <= 0.0) {
-            throw new IllegalArgumentException("initialCapital must be positive");
+        if (defaultInitialCapital <= 0.0 || !Double.isFinite(defaultInitialCapital)) {
+            throw new IllegalArgumentException("defaultInitialCapital must be positive and finite");
         }
         if (objectMapper == null) {
             throw new IllegalArgumentException("objectMapper cannot be null");
@@ -66,171 +67,296 @@ public class PaperTradeRepository {
         if (metricsCalculator == null) {
             throw new IllegalArgumentException("metricsCalculator cannot be null");
         }
-
         Path path = Path.of(dataDir);
-        if (!path.isAbsolute()) {
-            path = path.toAbsolutePath();
-        }
-        this.dataDirectory = path;
-        this.initialCapital = initialCapital;
+        this.baseDataDirectory = path.isAbsolute() ? path : path.toAbsolutePath();
+        this.defaultInitialCapital = defaultInitialCapital;
         this.objectMapper = objectMapper;
         this.metricsCalculator = metricsCalculator;
 
-        initialize();
-    }
-
-    private synchronized void initialize() {
         try {
-            Files.createDirectories(dataDirectory);
-            Log.infof("Initializing paper trade storage in directory: %s", dataDirectory);
-
-            Path tradesFile = dataDirectory.resolve(TRADES_FILENAME);
-            if (Files.exists(tradesFile)) {
-                List<TradeRecord> loaded = new ArrayList<>();
-                try (BufferedReader reader = Files.newBufferedReader(tradesFile)) {
-                    String line;
-                    while ((line = reader.readLine()) != null) {
-                        line = line.trim();
-                        if (line.isEmpty()) {
-                            continue;
-                        }
-                        try {
-                            TradeRecord record = objectMapper.readValue(line, TradeRecord.class);
-                            loaded.add(record);
-                        } catch (Exception e) {
-                            Log.warnf("Skipping malformed paper trade line during replay: %s (%s)", line, e.getMessage());
-                        }
-                    }
-                }
-                trades.addAll(loaded);
-                Log.infof("Restored %d paper trades from %s", trades.size(), tradesFile);
-            } else {
-                Log.infof("No paper trades file found at %s - starting with fresh virtual balance $%.2f",
-                        tradesFile, initialCapital);
-            }
-
-            if (trades.isEmpty()) {
-                this.currentBalance = initialCapital;
-                this.currentMetrics = PerformanceMetrics.empty(initialCapital);
-            } else {
-                this.currentBalance = trades.getLast().balanceAfterTrade();
-                this.currentMetrics = metricsCalculator.calculate(trades, initialCapital);
-            }
+            Files.createDirectories(baseDataDirectory);
         } catch (IOException e) {
-            Log.errorf("Failed to initialize paper trade storage in %s: %s", dataDirectory, e.getMessage());
-            throw new RuntimeException("Could not initialize PaperTradeRepository", e);
+            throw new RuntimeException("Could not create paper trade root directory: " + baseDataDirectory, e);
         }
     }
 
     /**
-     * Appends an executed paper trade to {@code trades.jsonl} and atomically updates {@code metrics.json}.
+     * Returns or lazily initializes the isolated store for {@code instanceId}.
      *
-     * @param trade executed trade record
+     * @param instanceId     unique strategy instance identifier
+     * @param initialCapital starting virtual capital for metrics calculation and empty initialization
+     * @return isolated {@link InstancePaperStore}
      */
-    public synchronized void recordTrade(TradeRecord trade) {
-        if (trade == null) {
-            throw new IllegalArgumentException("Trade record cannot be null");
+    public InstancePaperStore getOrCreateStore(String instanceId, double initialCapital) {
+        String key = normalizeInstanceId(instanceId);
+        double resolvedCapital = (Double.isFinite(initialCapital) && initialCapital > 0.0)
+                ? initialCapital
+                : defaultInitialCapital;
+        return stores.computeIfAbsent(key, ignored -> new InstancePaperStore(
+                key, baseDataDirectory.resolve(key), resolvedCapital, objectMapper, metricsCalculator));
+    }
+
+    /**
+     * Appends an executed paper trade for {@code instanceId} and updates atomic metrics on disk.
+     *
+     * @param instanceId unique strategy instance identifier
+     * @param trade      executed trade record
+     */
+    public void recordTrade(String instanceId, TradeRecord trade) {
+        getOrCreateStore(instanceId, defaultInitialCapital).recordTrade(trade);
+    }
+
+    /**
+     * Returns an unmodifiable snapshot of all recorded paper trades for {@code instanceId}.
+     *
+     * @param instanceId unique strategy instance identifier
+     * @return recorded paper trades
+     */
+    public List<TradeRecord> getTrades(String instanceId) {
+        return getOrCreateStore(instanceId, defaultInitialCapital).getTrades();
+    }
+
+    /**
+     * Returns current aggregated performance metrics for {@code instanceId}.
+     *
+     * @param instanceId     unique strategy instance identifier
+     * @param initialCapital fallback starting capital when initializing lazily
+     * @return current {@link PerformanceMetrics}
+     */
+    public PerformanceMetrics getMetrics(String instanceId, double initialCapital) {
+        return getOrCreateStore(instanceId, initialCapital).getMetrics();
+    }
+
+    /**
+     * Returns current virtual balance in USD for {@code instanceId}.
+     *
+     * @param instanceId     unique strategy instance identifier
+     * @param initialCapital fallback starting capital when initializing lazily
+     * @return virtual balance in USD
+     */
+    public double getCurrentBalance(String instanceId, double initialCapital) {
+        return getOrCreateStore(instanceId, initialCapital).getCurrentBalance();
+    }
+
+    /**
+     * Clears paper trading history on disk and in memory for {@code instanceId}.
+     *
+     * @param instanceId unique strategy instance identifier
+     * @param newCapital new starting capital in USD
+     */
+    public void reset(String instanceId, double newCapital) {
+        double resolvedCapital = (Double.isFinite(newCapital) && newCapital > 0.0)
+                ? newCapital
+                : defaultInitialCapital;
+        String key = normalizeInstanceId(instanceId);
+        InstancePaperStore store = stores.get(key);
+        if (store != null) {
+            store.reset(resolvedCapital);
+        } else {
+            getOrCreateStore(key, resolvedCapital).reset(resolvedCapital);
+        }
+    }
+
+    /**
+     * Deletes all persisted paper files and removes the store for a deleted strategy instance.
+     *
+     * @param instanceId unique strategy instance identifier
+     */
+    public void deleteStore(String instanceId) {
+        String key = normalizeInstanceId(instanceId);
+        InstancePaperStore removed = stores.remove(key);
+        Path instanceDir = baseDataDirectory.resolve(key);
+        if (removed != null) {
+            removed.reset(defaultInitialCapital);
+        }
+        if (Files.exists(instanceDir)) {
+            try (Stream<Path> walk = Files.walk(instanceDir)) {
+                walk.sorted(Comparator.reverseOrder()).forEach(path -> {
+                    try {
+                        Files.deleteIfExists(path);
+                    } catch (IOException e) {
+                        Log.warnf("Failed deleting paper store file %s: %s", path, e.getMessage());
+                    }
+                });
+            } catch (IOException e) {
+                Log.warnf("Failed walking paper store directory %s: %s", instanceDir, e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Returns the configured default virtual capital in USD.
+     *
+     * @return default virtual capital
+     */
+    public double getDefaultInitialCapital() {
+        return defaultInitialCapital;
+    }
+
+    /**
+     * Returns the root paper data directory path.
+     *
+     * @return root directory path
+     */
+    public Path getBaseDataDirectory() {
+        return baseDataDirectory;
+    }
+
+    private static String normalizeInstanceId(String instanceId) {
+        if (instanceId == null || instanceId.isBlank()) {
+            throw new IllegalArgumentException("instanceId cannot be null or blank");
+        }
+        String trimmed = instanceId.trim();
+        if (!trimmed.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")) {
+            throw new IllegalArgumentException("Invalid instanceId for storage path: " + instanceId);
+        }
+        return trimmed;
+    }
+
+    /**
+     * Isolated per-instance paper storage backed by {@code trades.jsonl} and {@code metrics.json}.
+     */
+    public static final class InstancePaperStore {
+
+        private final String instanceId;
+        private final Path instanceDir;
+        private final ObjectMapper objectMapper;
+        private final PerformanceMetricsCalculator metricsCalculator;
+
+        private final List<TradeRecord> trades = new CopyOnWriteArrayList<>();
+        private volatile double initialCapital;
+        private volatile double currentBalance;
+        private volatile PerformanceMetrics currentMetrics;
+
+        private InstancePaperStore(
+                String instanceId,
+                Path instanceDir,
+                double initialCapital,
+                ObjectMapper objectMapper,
+                PerformanceMetricsCalculator metricsCalculator) {
+            this.instanceId = instanceId;
+            this.instanceDir = instanceDir;
+            this.initialCapital = initialCapital;
+            this.objectMapper = objectMapper;
+            this.metricsCalculator = metricsCalculator;
+            initialize();
         }
 
-        trades.add(trade);
-        this.currentBalance = trade.balanceAfterTrade();
-        this.currentMetrics = metricsCalculator.calculate(trades, initialCapital);
+        private synchronized void initialize() {
+            try {
+                Files.createDirectories(instanceDir);
+                Path tradesFile = instanceDir.resolve(TRADES_FILENAME);
+                if (Files.exists(tradesFile)) {
+                    List<TradeRecord> loaded = new ArrayList<>();
+                    try (BufferedReader reader = Files.newBufferedReader(tradesFile)) {
+                        String line;
+                        while ((line = reader.readLine()) != null) {
+                            String trimmed = line.trim();
+                            if (trimmed.isEmpty()) {
+                                continue;
+                            }
+                            try {
+                                loaded.add(objectMapper.readValue(trimmed, TradeRecord.class));
+                            } catch (Exception e) {
+                                Log.warnf("Skipping malformed paper trade line in %s: %s (%s)",
+                                        tradesFile, trimmed, e.getMessage());
+                            }
+                        }
+                    }
+                    trades.addAll(loaded);
+                    Log.infof("Restored %d paper trades for instance %s from %s",
+                            trades.size(), instanceId, tradesFile);
+                }
 
-        Path tradesFile = dataDirectory.resolve(TRADES_FILENAME);
-        try {
-            String jsonLine = objectMapper.writeValueAsString(trade) + System.lineSeparator();
-            Files.writeString(tradesFile, jsonLine,
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.APPEND,
-                    StandardOpenOption.WRITE);
-        } catch (IOException e) {
-            Log.errorf("Failed to append paper trade to %s: %s", tradesFile, e.getMessage());
-            throw new RuntimeException("Failed to persist paper trade to " + tradesFile, e);
+                if (trades.isEmpty()) {
+                    this.currentBalance = initialCapital;
+                    this.currentMetrics = PerformanceMetrics.empty(initialCapital);
+                } else {
+                    this.currentBalance = trades.getLast().balanceAfterTrade();
+                    this.currentMetrics = metricsCalculator.calculate(trades, initialCapital);
+                }
+            } catch (IOException e) {
+                throw new RuntimeException("Could not initialize paper store for " + instanceId, e);
+            }
         }
 
-        Path metricsFile = dataDirectory.resolve(METRICS_FILENAME);
-        Path tempFile = dataDirectory.resolve(METRICS_FILENAME + ".tmp");
-        try {
-            String metricsJson = objectMapper.writeValueAsString(currentMetrics);
-            Files.writeString(tempFile, metricsJson,
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.TRUNCATE_EXISTING,
-                    StandardOpenOption.WRITE);
-            Files.move(tempFile, metricsFile, StandardCopyOption.REPLACE_EXISTING);
-        } catch (Exception e) {
+        /**
+         * Appends an executed trade to {@code trades.jsonl} and atomically updates {@code metrics.json}.
+         */
+        public synchronized void recordTrade(TradeRecord trade) {
+            if (trade == null) {
+                throw new IllegalArgumentException("Trade record cannot be null");
+            }
+            trades.add(trade);
+            this.currentBalance = trade.balanceAfterTrade();
+            this.currentMetrics = metricsCalculator.calculate(trades, initialCapital);
+
+            Path tradesFile = instanceDir.resolve(TRADES_FILENAME);
+            try {
+                String jsonLine = objectMapper.writeValueAsString(trade) + System.lineSeparator();
+                Files.writeString(tradesFile, jsonLine,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.APPEND,
+                        StandardOpenOption.WRITE);
+            } catch (IOException e) {
+                throw new RuntimeException("Failed to persist paper trade to " + tradesFile, e);
+            }
+            writeMetricsSnapshot();
+        }
+
+        /**
+         * Clears paper history and sets initial balance to {@code newCapital}.
+         */
+        public synchronized void reset(double newCapital) {
+            this.initialCapital = newCapital;
+            trades.clear();
+            this.currentBalance = newCapital;
+            this.currentMetrics = PerformanceMetrics.empty(newCapital);
+            try {
+                Files.deleteIfExists(instanceDir.resolve(TRADES_FILENAME));
+            } catch (IOException e) {
+                Log.warnf("Failed deleting %s during reset: %s", instanceId, e.getMessage());
+            }
+            writeMetricsSnapshot();
+        }
+
+        /** Returns recorded paper trades for this instance. */
+        public List<TradeRecord> getTrades() {
+            return Collections.unmodifiableList(trades);
+        }
+
+        /** Returns current aggregated performance metrics for this instance. */
+        public PerformanceMetrics getMetrics() {
+            return currentMetrics;
+        }
+
+        /** Returns current virtual balance in USD for this instance. */
+        public double getCurrentBalance() {
+            return currentBalance;
+        }
+
+        /** Returns initial virtual capital in USD for this instance. */
+        public double getInitialCapital() {
+            return initialCapital;
+        }
+
+        private void writeMetricsSnapshot() {
+            Path metricsFile = instanceDir.resolve(METRICS_FILENAME);
+            Path tempFile = instanceDir.resolve(METRICS_FILENAME + ".tmp");
             try {
                 String metricsJson = objectMapper.writeValueAsString(currentMetrics);
-                Files.writeString(metricsFile, metricsJson,
+                Files.writeString(tempFile, metricsJson,
                         StandardOpenOption.CREATE,
                         StandardOpenOption.TRUNCATE_EXISTING,
                         StandardOpenOption.WRITE);
-            } catch (IOException ex) {
-                Log.warnf("Failed to write paper metrics snapshot: %s", ex.getMessage());
+                try {
+                    Files.move(tempFile, metricsFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (IOException atomicUnsupported) {
+                    Files.move(tempFile, metricsFile, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (IOException e) {
+                Log.warnf("Failed to write paper metrics snapshot for %s: %s", instanceId, e.getMessage());
             }
         }
-    }
-
-    /**
-     * Clears paper trading history on disk and in memory, resetting balance to {@code initialCapital}.
-     */
-    public synchronized void reset() {
-        trades.clear();
-        this.currentBalance = initialCapital;
-        this.currentMetrics = PerformanceMetrics.empty(initialCapital);
-
-        Path tradesFile = dataDirectory.resolve(TRADES_FILENAME);
-        try {
-            Files.deleteIfExists(tradesFile);
-        } catch (IOException e) {
-            Log.warnf("Failed to delete %s during paper reset: %s", tradesFile, e.getMessage());
-        }
-
-        Path metricsFile = dataDirectory.resolve(METRICS_FILENAME);
-        try {
-            String metricsJson = objectMapper.writeValueAsString(currentMetrics);
-            Files.writeString(metricsFile, metricsJson,
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.TRUNCATE_EXISTING,
-                    StandardOpenOption.WRITE);
-        } catch (IOException e) {
-            Log.warnf("Failed to write metrics.json during paper reset: %s", e.getMessage());
-        }
-        Log.infof("Reset paper trade storage to initial capital: $%.2f", initialCapital);
-    }
-
-    /**
-     * Returns an unmodifiable snapshot of all recorded paper trades.
-     *
-     * @return recorded paper trades
-     */
-    public List<TradeRecord> getTrades() {
-        return Collections.unmodifiableList(trades);
-    }
-
-    /**
-     * Returns the current aggregated paper trading performance metrics.
-     *
-     * @return current {@link PerformanceMetrics}
-     */
-    public PerformanceMetrics getMetrics() {
-        return currentMetrics;
-    }
-
-    /**
-     * Returns the current virtual paper balance in USD.
-     *
-     * @return current virtual balance
-     */
-    public double getCurrentBalance() {
-        return currentBalance;
-    }
-
-    /**
-     * Returns the configured initial virtual paper capital in USD.
-     *
-     * @return initial virtual capital
-     */
-    public double getInitialCapital() {
-        return initialCapital;
     }
 }

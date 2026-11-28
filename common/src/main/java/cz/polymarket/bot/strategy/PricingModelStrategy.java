@@ -138,6 +138,7 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
     private int filledSharesInMarket = 0;
     private long lastOrderSubmitMs = 0L;
     private boolean orderInFlight = false;
+    private boolean shutdownRequested = false;
     private String pendingClientOrderId = null;
     private TradeDirection pendingDirection = TradeDirection.NO_TRADE;
     private int pendingRequestedShares = 0;
@@ -227,6 +228,7 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
 
     @Override
     public void reset() {
+        shutdownRequested = false;
         spotRingHead = 0;
         spotRingLen = 0;
         probRingHead = 0;
@@ -730,7 +732,7 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
     }
 
     private void evaluateSignal(long nowMs, double sHatUsd) {
-        if (context == null || activeCandleEndMs <= 0L || orderInFlight) {
+        if (shutdownRequested || context == null || activeCandleEndMs <= 0L || orderInFlight) {
             return;
         }
         if (ordersFilledInMarket >= config.maxOrdersPerMarket()) {
@@ -948,5 +950,29 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
             return 0;
         }
         return ((rawMc + TICK_STEP_MC - 1) / TICK_STEP_MC) * TICK_STEP_MC;
+    }
+
+    @Override
+    public void onShutdownRequested() {
+        this.shutdownRequested = true;
+    }
+
+    @Override
+    public void onShutdownCancelled() {
+        this.shutdownRequested = false;
+    }
+
+    @Override
+    public boolean isSafeToRestart() {
+        if (context == null) {
+            return true;
+        }
+        if (orderInFlight || !context.getOpenOrders().isEmpty()) {
+            return false;
+        }
+        double up = context.getOpenShares(TradeDirection.UP);
+        double down = context.getOpenShares(TradeDirection.DOWN);
+        return (up <= 1e-6 && down <= 1e-6)
+                || (up > 1e-6 && down > 1e-6 && Math.abs(up - down) <= 1e-6);
     }
 }

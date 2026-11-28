@@ -1,5 +1,6 @@
 package cz.polymarket.bot.engine;
 
+import cz.polymarket.bot.calculator.PerformanceMetrics;
 import cz.polymarket.bot.connector.binance.BinanceStreamConnector;
 import cz.polymarket.bot.connector.coinbase.CoinbaseStreamConnector;
 import cz.polymarket.bot.connector.coinbase.CoinbaseStreamListener;
@@ -13,8 +14,7 @@ import cz.polymarket.bot.connector.polymarket.PolymarketPolyBoltClient;
 import cz.polymarket.bot.connector.polymarket.auth.PolymarketCredentials;
 import cz.polymarket.bot.connector.polymarket.auth.PolymarketSecretsResolver;
 import cz.polymarket.bot.connector.polymarket.clob.ClobCancelResponse;
-import cz.polymarket.bot.connector.polymarket.clob.ClobOrderEnvelope;
-import cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse;
+import cz.polymarket.bot.connector.polymarket.clob.ClobOpenOrder;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketClobRestClient;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketEip712Signer;
 import cz.polymarket.bot.connector.polymarket.stream.ClobBookSink;
@@ -30,7 +30,14 @@ import cz.polymarket.bot.connector.ws.StreamRedundancyStatus;
 import cz.polymarket.bot.connector.ws.TimestampedFrame;
 import cz.polymarket.bot.connector.ws.WebSocketStreamTelemetry;
 import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.domain.TradeRecord;
+import cz.polymarket.bot.engine.LiveOrderExecutionManager.CompletedExecution;
+import cz.polymarket.bot.engine.LiveOrderExecutionManager.LiveExecutionTask;
+import cz.polymarket.bot.engine.LiveOrderExecutionManager.LocalRestFill;
+import cz.polymarket.bot.engine.LiveOrderExecutionManager.OrderOwner;
+import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
+import cz.polymarket.bot.indicators.SpotTwapIndicator;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor.MonitoredThreadSpec;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor.SystemTelemetrySnapshot;
@@ -40,16 +47,23 @@ import cz.polymarket.bot.monitoring.WebSocketDisconnectEvent;
 import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import cz.polymarket.bot.state.RuntimeStateSnapshot;
 import cz.polymarket.bot.state.RuntimeStateStore;
+import cz.polymarket.bot.state.StrategyInstanceStateSnapshot;
+import cz.polymarket.bot.state.TimeframeStateSnapshot;
 import cz.polymarket.bot.storage.PaperTradeRepository;
 import cz.polymarket.bot.strategy.ExecutionReport;
-import cz.polymarket.bot.strategy.ExecutionRouter;
 import cz.polymarket.bot.strategy.OrderCommand;
-import cz.polymarket.bot.strategy.StrategyContext;
-import cz.polymarket.bot.strategy.StrategyRegistry;
+import cz.polymarket.bot.strategy.StrategyParameterService;
+import cz.polymarket.bot.strategy.StrategyParameterService.ConfiguredStrategy;
 import cz.polymarket.bot.strategy.TradeDirection;
 import cz.polymarket.bot.strategy.TradingStrategy;
 import cz.polymarket.bot.stream.SpotTwapProcessor;
+import cz.polymarket.bot.web.CancelResultDto;
+import cz.polymarket.bot.web.RestartStatusDto;
+import cz.polymarket.bot.web.RestartStatusDto.InstanceRestartStatusDto;
+import cz.polymarket.bot.web.StrategyInstanceRequestDto;
+import cz.polymarket.bot.web.StrategyInstanceStatusDto;
 import cz.polymarket.bot.web.TelemetryDto;
+import cz.polymarket.bot.web.TimeframeMarketStatusDto;
 import io.quarkus.logging.Log;
 import io.quarkus.scheduler.Scheduled;
 import io.vertx.core.Vertx;
@@ -62,87 +76,44 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.EnumMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 
 /**
- * Unified Strategy Trading Engine supporting {@link StrategyMode#LIVE}, {@link StrategyMode#PAPER},
- * and {@link StrategyMode#OFF} over the canonical shared {@link CoreTradingEngine}, {@link PolymarketOrderBook},
- * and {@link SimulatedClobExecutionEngine} in {@code common}.
- * <p>
- * Preserves the 4-core CPU-pinned pipeline designed for {@code c8gn.xlarge} (4 physical Graviton4 cores):
- * <ul>
- *   <li><b>vCPU #0 ({@code clob-user-worker} + housekeeping)</b>: OS/ENA interrupts, ZGC, Quarkus HTTP/scheduler,
- *       Data Collector Zstandard writers, 1s telemetry/state maintenance, and authenticated
- *       {@code POLYMARKET-CLOB-USER} trade balance reconciliation in {@link StrategyMode#LIVE}.</li>
- *   <li><b>vCPU #1 ({@code market-ws-io-reader})</b>: Consolidated single-EventLoop native {@code epoll} + BoringSSL
- *       reader ({@link MarketWebSocketRuntime}) servicing all WebSocket sockets into lock-free MPSC queues.</li>
- *   <li><b>vCPU #2 ({@code market-strategy-worker})</b>: Fused single-writer loop draining execution reports,
- *       CLOB L2 orderbook deltas into {@link PolymarketOrderBook}, PolyBolt oracle ticks, and Binance/Kraken/Coinbase
- *       spot trades into {@link CoreTradingEngine} with zero cross-thread quote handoff.</li>
- *   <li><b>vCPU #3 ({@code order-execution-io-worker})</b>: Dedicated isolated core exclusively executing EIP-712
- *       signing and HTTP {@code POST /order} / {@code DELETE /order} execution in {@link StrategyMode#LIVE}.</li>
- * </ul>
+ * Unified multi-strategy, multi-timeframe ({@code 5m} + {@code 15m}) execution orchestrator supporting
+ * concurrent isolated {@code LIVE} and {@code PAPER} strategy instances, dynamic Collector-Only mode
+ * ({@code 0} active strategies), non-blocking HTTP/2 async CLOB dispatch on {@code CPU #3},
+ * cooperative restart handshake ({@code WAITING_FOR_RESTART}), and startup CLOB reconciliation.
  */
 @ApplicationScoped
-public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
+public class StrategyTradingEngine {
 
     private static final double TAKER_FEE_RATE = PolymarketOrderBook.DEFAULT_TAKER_FEE_RATE;
     private static final long DEBUG_MESSAGE_LOG_INTERVAL = 100L;
     private static final int MAX_TRACKED_USER_TRADES = 1024;
     private static final int MAX_LOCAL_REST_FILLS = 64;
     private static final long REALTIME_CLOCK_WINDOW_MS = 3_600_000L;
-    private static final long MAX_BOUNDARY_TWAP_OFFSET_MS = 10_000L;
     private static final long MARKET_PREFETCH_LOOKAHEAD_SEC = 60L;
 
-    private sealed interface LiveExecutionTask {
-        record SubmitOrderTask(
-                OrderCommand command,
-                TradeDirection side,
-                boolean isBuy,
-                int limitPriceMc,
-                double normalizedShares,
-                long submitTimestampMs,
-                String clobTokenId
-        ) implements LiveExecutionTask {}
-
-        record CancelOrderTask(
-                String clientOrderId,
-                String clobOrderId,
-                long cancelTimestampMs
-        ) implements LiveExecutionTask {}
-
-        record CancelAllOrdersTask(
-                long cancelTimestampMs
-        ) implements LiveExecutionTask {}
-    }
-
-    private record CompletedExecution(
-            ExecutionReport report,
-            long reportTimestampMs,
-            long rttMs
-    ) {}
-
-    private record LocalRestFill(
-            String clobOrderId,
-            boolean isBuy,
-            double shares,
-            double price,
-            double signedDeltaUsd
-    ) {}
-
+    private final StrategyParameterService strategyParameterService;
     private final PolymarketSecretsResolver secretsResolver;
     private final PolymarketClobRestClient clobRestClient;
     private final PolymarketGammaClient gammaClient;
@@ -157,57 +128,51 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
     private final RuntimeStateStore stateStore;
     private final SystemNetworkTelemetryMonitor telemetryMonitor;
     private final Vertx vertx;
-    private final CoreTradingEngine coreEngine;
-    private final SimulatedClobExecutionEngine paperExecutionEngine;
-    private final OrderExecutionGateway paperExecutionGateway;
-    private final OrderExecutionGateway liveExecutionGateway;
-    private final EngineClobBookSink clobBookSink;
+
     private final String symbol;
-    private final String timeframe;
-    private final long durationSeconds;
     private final boolean streamsEnabled;
-    private final String orderType;
-    private final double makerFeeRate;
-    private final long maxQuoteAgeMs;
-    private final long orderLatencyMs;
-    private final long makerOrderLatencyMs;
+    private final double defaultMakerFeeRate;
+    private final long defaultMaxQuoteAgeMs;
+    private final double defaultPaperCapital;
+    private final long defaultPaperOrderLatencyMs;
+    private final long defaultPaperMakerOrderLatencyMs;
 
     private final Object strategyLock = new Object();
-    private final AtomicReference<PolymarketMarketInfo> activeMarketInfo = new AtomicReference<>();
-    private final AtomicReference<PolymarketMarketInfo> prefetchedNextMarketInfo = new AtomicReference<>();
-    private final AtomicLong polyBoltMarketMsgCount = new AtomicLong(0L);
-    private final AtomicLong clobMarketMsgCount = new AtomicLong(0L);
-    private final AtomicLong lastEvaluatedMarketCycleStart = new AtomicLong(0L);
-    private final AtomicLong debugPolyBoltBatchCounter = new AtomicLong(0L);
-    private final AtomicLong debugClobBatchCounter = new AtomicLong(0L);
-    private final AtomicBoolean balanceSyncRequested = new AtomicBoolean(false);
-    private final AtomicBoolean balanceSyncInFlight = new AtomicBoolean(false);
+    private final SharedLiveWalletGuard sharedLiveWalletGuard = new SharedLiveWalletGuard();
+    private final Map<Timeframe, TimeframeMarketContext> timeframeContexts = new EnumMap<>(Timeframe.class);
+    private final Map<String, ManagedStrategyInstance> instances = new LinkedHashMap<>();
 
-    // 4-Core Pipeline Coordination Queues & Staged Book Timestamp
-    private final AtomicBoolean workersRunning = new AtomicBoolean(false);
-    private final AtomicLong stagedBookEvalTsMs = new AtomicLong(0L);
-    private final AtomicLong conflatedQuotesCount = new AtomicLong(0L);
-    private final ConcurrentLinkedQueue<LiveExecutionTask> orderExecutionQueue = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<CompletedExecution> executionReportQueue = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<Runnable> paperTimerTaskQueue = new ConcurrentLinkedQueue<>();
-    private final ConcurrentHashMap<String, String> clientToClobOrderId = new ConcurrentHashMap<>(16);
-    private final ConcurrentHashMap<String, String> clobToClientOrderId = new ConcurrentHashMap<>(16);
+    private final LiveOrderExecutionManager liveOrderExecutionManager;
+
+    private final AtomicBoolean workersRunning = new AtomicBoolean(false);
+    private final AtomicBoolean balanceSyncRequested = new AtomicBoolean(false);
+    private final AtomicBoolean balanceSyncInFlight = new AtomicBoolean(false);
+    private final AtomicLong conflatedQuotesCount = new AtomicLong(0L);
+    private final AtomicLong polyBoltMarketMsgCount = new AtomicLong(0L);
+    private final AtomicLong clobMarketMsgCount = new AtomicLong(0L);
+    private final AtomicLong debugPolyBoltBatchCounter = new AtomicLong(0L);
+    private final AtomicLong debugClobBatchCounter = new AtomicLong(0L);
+
+    private volatile boolean restartRequested = false;
+    private volatile long restartRequestedAtMs = 0L;
+    private volatile boolean polyBoltStartedByEngine = false;
+    private volatile PolymarketCredentials credentials;
+    private volatile PolymarketEip712Signer eip712Signer;
+
+    private volatile Thread clobUserWorkerThread;
+    private volatile Thread marketStrategyThread;
+    private volatile Thread telemetryMaintenanceThread;
+    private final AtomicLong userWorkerBusyNs = new AtomicLong(0L);
+    private final AtomicLong marketStrategyWorkerBusyNs = new AtomicLong(0L);
+
     private final Map<String, Boolean> processedMakerTradeOrderKeys = new LinkedHashMap<>(256, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
             return size() > MAX_TRACKED_USER_TRADES;
         }
     };
-
-    // Dedicated Worker Threads (vCPU #0, #2, #3; vCPU #1 is owned by MarketWebSocketRuntime) & Busy Time Accumulators
-    private volatile Thread clobUserWorkerThread;
-    private volatile Thread marketStrategyThread;
-    private volatile Thread orderExecutionWorkerThread;
-    private volatile Thread telemetryMaintenanceThread;
-    private final AtomicLong userWorkerBusyNs = new AtomicLong(0L);
-    private final AtomicLong marketStrategyWorkerBusyNs = new AtomicLong(0L);
-    private final AtomicLong orderExecutionWorkerBusyNs = new AtomicLong(0L);
-
     private final Map<String, Double> appliedUserTradeDeltas = new LinkedHashMap<>(128, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Double> eldest) {
@@ -216,45 +181,12 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
     };
     private final Deque<LocalRestFill> pendingWsLocalFills = new ArrayDeque<>(16);
 
-    private volatile StrategyMode strategyMode;
-    private volatile boolean polyBoltStartedByEngine = false;
-    private volatile String subscribedStrategyMarketSlug = null;
-    private volatile double liveInitialCapital = 0.0;
-    private volatile PolymarketCredentials credentials;
-    private volatile PolymarketEip712Signer eip712Signer;
-    private volatile double candleHigh = 0.0;
-    private volatile double candleLow = 0.0;
-
     /**
-     * Constructs the unified Strategy Trading Engine backed by {@link CoreTradingEngine}.
-     *
-     * @param strategyRegistry       registry of available trading strategies
-     * @param secretsResolver        AWS Secrets Manager / environment credentials resolver
-     * @param clobRestClient         Polymarket CLOB REST client (L2 HMAC + EIP-712 order gateway)
-     * @param gammaClient            Polymarket Gamma REST client ({@code GET /markets/slug/{slug}})
-     * @param clobWsClient           Polymarket CLOB Market &amp; User WebSocket client
-     * @param polyBoltClient         Polymarket PolyBolt v2 authenticated WebSocket client
-     * @param binanceConnector       Binance Spot {@code aggTrades} WebSocket connector
-     * @param krakenConnector        Kraken Spot {@code trade} WebSocket connector ({@code USDTUSD} + {@code <SYMBOL>})
-     * @param coinbaseConnector      Coinbase Spot {@code matches} WebSocket connector
-     * @param streamParser           JSON frame parser for PolyBolt and CLOB streams
-     * @param spotStreamProcessor    CDI processor parsing Binance, Kraken, and Coinbase spot trades into shared indicators
-     * @param paperRepository        persistent paper trade repository ({@code trades.jsonl} + {@code metrics.json})
-     * @param stateStore             atomic disk persistence store for {@link RuntimeStateSnapshot}
-     * @param telemetryMonitor       OS kernel TCP buffer, JVM ZGC, and per-thread CPU utilization monitor
-     * @param vertx                  Vert.x instance used for simulated paper execution latency timers
-     * @param configuredStrategyMode initial configured {@link StrategyMode} ({@code LIVE}, {@code PAPER}, or {@code OFF})
-     * @param strategyName           configured strategy name (defaults to {@code OraclePulseLockStrategy})
-     * @param symbol                 trading asset symbol (defaults to {@code BTCUSDT})
-     * @param timeframe              market timeframe (defaults to {@code 15m})
-     * @param streamsEnabled         whether to connect strategy WebSocket streams when in {@code LIVE} or {@code PAPER} mode
-     * @param orderType              CLOB order time-in-force in {@code LIVE} mode (defaults to {@code FAK})
-     * @param maxQuoteAgeMs          maximum allowed orderbook quote age in milliseconds before skipping signal evaluation
-     * @param orderLatencyMs         simulated CLOB gateway delay in milliseconds in {@code PAPER} mode (defaults to {@code 220})
+     * Constructs the multi-strategy, multi-timeframe {@link StrategyTradingEngine}.
      */
     @Inject
     public StrategyTradingEngine(
-            StrategyRegistry strategyRegistry,
+            StrategyParameterService strategyParameterService,
             PolymarketSecretsResolver secretsResolver,
             PolymarketClobRestClient clobRestClient,
             PolymarketGammaClient gammaClient,
@@ -269,69 +201,21 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
             RuntimeStateStore stateStore,
             SystemNetworkTelemetryMonitor telemetryMonitor,
             Vertx vertx,
-            @ConfigProperty(name = "polymarket.strategy.mode", defaultValue = "LIVE")
-            String configuredStrategyMode,
-            @ConfigProperty(name = "polymarket.strategy.name", defaultValue = "OraclePulseLockStrategy")
-            String strategyName,
-            @ConfigProperty(name = "polymarket.trading.symbol", defaultValue = "BTCUSDT")
-            String symbol,
-            @ConfigProperty(name = "polymarket.trading.timeframe", defaultValue = "15m")
-            String timeframe,
-            @ConfigProperty(name = "polymarket.trading.streams-enabled", defaultValue = "true")
-            boolean streamsEnabled,
-            @ConfigProperty(name = "polymarket.trading.order-type", defaultValue = "FAK")
-            String orderType,
-            @ConfigProperty(name = "polymarket.trading.maker-fee-rate", defaultValue = "0.0")
-            double makerFeeRate,
-            @ConfigProperty(name = "polymarket.trading.max-quote-age-ms", defaultValue = "250")
-            long maxQuoteAgeMs,
-            @ConfigProperty(name = "polymarket.paper.order-latency-ms", defaultValue = "220")
-            long orderLatencyMs,
-            @ConfigProperty(name = "polymarket.paper.maker-order-latency-ms", defaultValue = "40")
-            long makerOrderLatencyMs) {
-        if (strategyRegistry == null) {
-            throw new IllegalArgumentException("strategyRegistry cannot be null");
+            @ConfigProperty(name = "polymarket.trading.symbol", defaultValue = "BTCUSDT") String symbol,
+            @ConfigProperty(name = "polymarket.trading.streams-enabled", defaultValue = "true") boolean streamsEnabled,
+            @ConfigProperty(name = "polymarket.trading.maker-fee-rate", defaultValue = "0.0") double defaultMakerFeeRate,
+            @ConfigProperty(name = "polymarket.trading.max-quote-age-ms", defaultValue = "250") long defaultMaxQuoteAgeMs,
+            @ConfigProperty(name = "polymarket.paper.initial-capital", defaultValue = "10000.0") double defaultPaperCapital,
+            @ConfigProperty(name = "polymarket.paper.order-latency-ms", defaultValue = "220") long defaultPaperOrderLatencyMs,
+            @ConfigProperty(name = "polymarket.paper.maker-order-latency-ms", defaultValue = "40") long defaultPaperMakerOrderLatencyMs) {
+        if (strategyParameterService == null || secretsResolver == null || clobRestClient == null
+                || gammaClient == null || clobWsClient == null || polyBoltClient == null
+                || binanceConnector == null || krakenConnector == null || coinbaseConnector == null
+                || streamParser == null || spotStreamProcessor == null || paperRepository == null
+                || stateStore == null || telemetryMonitor == null) {
+            throw new IllegalArgumentException("StrategyTradingEngine dependencies cannot be null");
         }
-        if (secretsResolver == null) {
-            throw new IllegalArgumentException("secretsResolver cannot be null");
-        }
-        if (clobRestClient == null) {
-            throw new IllegalArgumentException("clobRestClient cannot be null");
-        }
-        if (gammaClient == null) {
-            throw new IllegalArgumentException("gammaClient cannot be null");
-        }
-        if (clobWsClient == null) {
-            throw new IllegalArgumentException("clobWsClient cannot be null");
-        }
-        if (polyBoltClient == null) {
-            throw new IllegalArgumentException("polyBoltClient cannot be null");
-        }
-        if (binanceConnector == null) {
-            throw new IllegalArgumentException("binanceConnector cannot be null");
-        }
-        if (krakenConnector == null) {
-            throw new IllegalArgumentException("krakenConnector cannot be null");
-        }
-        if (coinbaseConnector == null) {
-            throw new IllegalArgumentException("coinbaseConnector cannot be null");
-        }
-        if (streamParser == null) {
-            throw new IllegalArgumentException("streamParser cannot be null");
-        }
-        if (spotStreamProcessor == null) {
-            throw new IllegalArgumentException("spotStreamProcessor cannot be null");
-        }
-        if (paperRepository == null) {
-            throw new IllegalArgumentException("paperRepository cannot be null");
-        }
-        if (stateStore == null) {
-            throw new IllegalArgumentException("stateStore cannot be null");
-        }
-        if (telemetryMonitor == null) {
-            throw new IllegalArgumentException("telemetryMonitor cannot be null");
-        }
-
+        this.strategyParameterService = strategyParameterService;
         this.secretsResolver = secretsResolver;
         this.clobRestClient = clobRestClient;
         this.gammaClient = gammaClient;
@@ -346,68 +230,33 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
         this.stateStore = stateStore;
         this.telemetryMonitor = telemetryMonitor;
         this.vertx = vertx;
-        this.strategyMode = StrategyMode.parse(configuredStrategyMode);
-        this.symbol = symbol != null && !symbol.isBlank() ? symbol.trim() : "BTCUSDT";
-        this.timeframe = timeframe != null && !timeframe.isBlank() ? timeframe.trim() : "15m";
-        this.durationSeconds = PolymarketMarketInfo.parseTimeframeSeconds(this.timeframe);
+        this.symbol = (symbol != null && !symbol.isBlank()) ? symbol.trim() : "BTCUSDT";
         this.streamsEnabled = streamsEnabled;
-        this.orderType = orderType != null && !orderType.isBlank() ? orderType.trim().toUpperCase(Locale.ROOT) : "FAK";
-        this.makerFeeRate = Double.isFinite(makerFeeRate) ? makerFeeRate : 0.0;
-        this.maxQuoteAgeMs = Math.max(10L, maxQuoteAgeMs);
-        this.orderLatencyMs = Math.max(0L, orderLatencyMs);
-        this.makerOrderLatencyMs = Math.max(0L, makerOrderLatencyMs);
+        this.defaultMakerFeeRate = Double.isFinite(defaultMakerFeeRate) ? defaultMakerFeeRate : 0.0;
+        this.defaultMaxQuoteAgeMs = Math.max(10L, defaultMaxQuoteAgeMs);
+        this.defaultPaperCapital = (Double.isFinite(defaultPaperCapital) && defaultPaperCapital > 0.0)
+                ? defaultPaperCapital : 10_000.0;
+        this.defaultPaperOrderLatencyMs = Math.max(0L, defaultPaperOrderLatencyMs);
+        this.defaultPaperMakerOrderLatencyMs = Math.max(0L, defaultPaperMakerOrderLatencyMs);
 
-        String resolvedName = (strategyName == null || strategyName.isBlank())
-                ? "OraclePulseLockStrategy"
-                : strategyName.trim();
-        TradingStrategy strategy = strategyRegistry.getStrategy(resolvedName);
-        double startingBalance = this.strategyMode == StrategyMode.PAPER ? paperRepository.getCurrentBalance() : 0.0;
+        for (Timeframe tf : Timeframe.values()) {
+            timeframeContexts.put(tf, new TimeframeMarketContext(tf));
+        }
 
-        PolymarketOrderBook sharedOrderBook = new PolymarketOrderBook();
-        this.coreEngine = new CoreTradingEngine(
-                sharedOrderBook,
-                spotStreamProcessor.getIndicator(),
-                spotStreamProcessor.getFastSpotMicroIndicator(),
-                strategy,
-                this.symbol,
-                startingBalance
+        this.liveOrderExecutionManager = new LiveOrderExecutionManager(
+                clobRestClient,
+                () -> {
+                    ensureSignerReady();
+                    return credentials;
+                },
+                () -> {
+                    ensureSignerReady();
+                    return eip712Signer;
+                },
+                executionReportQueue,
+                this::onAsyncExecutionQueued,
+                this::recordLocalRestFill
         );
-        this.coreEngine.setMaxQuoteAgeMs(this.maxQuoteAgeMs);
-        this.coreEngine.setTakerFeeRate(TAKER_FEE_RATE);
-        this.coreEngine.setMakerFeeRate(this.makerFeeRate);
-        this.coreEngine.setEnforceClobMinimums(true);
-        this.coreEngine.setTradingEnabled(this.strategyMode != StrategyMode.OFF);
-        this.coreEngine.setTradeLifecycleListener(new EngineTradeLifecycleBridge());
-
-        this.clobBookSink = new EngineClobBookSink();
-        this.paperExecutionEngine = new SimulatedClobExecutionEngine(
-                sharedOrderBook, this.orderLatencyMs, this.makerOrderLatencyMs);
-        this.paperExecutionEngine.bind(this::schedulePaperSimulatedAction, this::onPaperSimulatedReport);
-        this.paperExecutionGateway = new OrderExecutionGateway() {
-            @Override
-            public void executeOrder(
-                    OrderCommand command,
-                    TradeDirection side,
-                    boolean isBuy,
-                    int limitPriceMc,
-                    double normalizedShares,
-                    long submitTimestampMs) {
-                logOrderSubmissionDiagnostics("PAPER", command, side, isBuy, limitPriceMc, normalizedShares);
-                paperExecutionEngine.executeOrder(command, side, isBuy, limitPriceMc, normalizedShares, submitTimestampMs);
-            }
-
-            @Override
-            public void cancelOrder(String clientOrderId, String clobOrderId, long cancelTimestampMs) {
-                paperExecutionEngine.cancelOrder(clientOrderId, clobOrderId, cancelTimestampMs);
-            }
-
-            @Override
-            public void cancelAllOrders(long cancelTimestampMs) {
-                paperExecutionEngine.cancelAllOrders(cancelTimestampMs);
-            }
-        };
-        this.liveExecutionGateway = new LiveClobExecutionGateway();
-        updateActiveExecutionGateway(this.strategyMode);
 
         this.clobWsClient.setDisconnectListener(this::onStreamUnexpectedDisconnect);
         this.polyBoltClient.setDisconnectListener(this::onStreamUnexpectedDisconnect);
@@ -416,69 +265,12 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
         this.coinbaseConnector.setDisconnectListener(this::onStreamUnexpectedDisconnect);
     }
 
-    private void updateActiveExecutionGateway(StrategyMode mode) {
-        synchronized (strategyLock) {
-            if (mode == StrategyMode.PAPER) {
-                coreEngine.setTradingEnabled(true);
-                coreEngine.setExecutionGateway(paperExecutionGateway);
-            } else if (mode == StrategyMode.LIVE) {
-                coreEngine.setTradingEnabled(true);
-                coreEngine.setExecutionGateway(liveExecutionGateway);
-            } else {
-                coreEngine.setTradingEnabled(false);
-                coreEngine.setExecutionGateway(null);
-            }
-        }
-    }
-
-    private void schedulePaperSimulatedAction(long targetTimestampMs, Runnable action) {
-        if (vertx == null) {
-            action.run();
-            return;
-        }
-        long nowRefMs;
-        synchronized (strategyLock) {
-            long clockMs = coreEngine.getCurrentClockMs();
-            long wallNow = System.currentTimeMillis();
-            nowRefMs = (clockMs > 0L && Math.abs(wallNow - clockMs) >= REALTIME_CLOCK_WINDOW_MS)
-                    ? clockMs
-                    : wallNow;
-        }
-        long diffMs = targetTimestampMs - nowRefMs;
-        if (diffMs <= 0L) {
-            action.run();
-            return;
-        }
-        long delayMs = Math.max(1L, diffMs);
-        vertx.setTimer(delayMs, id -> {
-            if (this.strategyMode != StrategyMode.PAPER) {
-                return;
-            }
-            Thread stratWorker = this.marketStrategyThread;
-            if (workersRunning.get() && stratWorker != null) {
-                paperTimerTaskQueue.offer(action);
-                LockSupport.unpark(stratWorker);
-            } else {
-                synchronized (strategyLock) {
-                    action.run();
-                }
-            }
-        });
-    }
-
-    private void onPaperSimulatedReport(ExecutionReport report, long reportTimestampMs, long totalRttMs) {
-        synchronized (strategyLock) {
-            if (this.strategyMode != StrategyMode.PAPER) {
-                return;
-            }
-            coreEngine.onExecutionReport(report, reportTimestampMs, totalRttMs);
-            logTerminalExecutionDecision("PAPER", report, totalRttMs);
-        }
-    }
+    // -------------------------------------------------------------------------
+    // Startup, State Snapshot Restoration & CLOB Reconciliation
+    // -------------------------------------------------------------------------
 
     /**
-     * Resolves Polymarket credentials via {@link PolymarketSecretsResolver} and initializes the
-     * {@link PolymarketEip712Signer}. Fails fast with {@link IllegalStateException} if credentials are invalid.
+     * Resolves Polymarket credentials via {@link PolymarketSecretsResolver} and initializes {@link PolymarketEip712Signer}.
      */
     public synchronized void initializeCredentialsAndSigner() {
         try {
@@ -490,88 +282,397 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
             if (resolved.hasL2Credentials()) {
                 polyBoltClient.configureCredentials(resolved.apiKey(), resolved.secret(), resolved.passphrase());
             }
-            Log.infof("Initialized Polymarket credentials and EIP-712 signer (makerAddress=%s, signerAddress=%s)",
-                    resolved.makerAddress(), resolved.signerAddress());
         } catch (Exception e) {
-            Log.fatalf("Fatal configuration error: failed to initialize Polymarket credentials for live trading: %s",
-                    e.getMessage());
+            Log.fatalf("Fatal configuration error: failed to initialize Polymarket credentials: %s", e.getMessage());
             throw new IllegalStateException("Failed to resolve Polymarket credentials for live trading", e);
         }
     }
 
     /**
-     * Starts the engine according to the currently configured (or restored) {@link StrategyMode}.
+     * Restores all configured strategy instances and non-expired per-timeframe candle state from schema v2 snapshot.
      *
-     * @param nowEpochSec current epoch timestamp in seconds
+     * @param snapshot    loaded schema v2 snapshot
+     * @param nowEpochSec current epoch seconds UTC
      */
-    public synchronized void startConfiguredMode(long nowEpochSec) {
-        StrategyMode mode = this.strategyMode;
-        updateActiveExecutionGateway(mode);
-        if (mode == StrategyMode.LIVE) {
-            initializeCredentialsAndSigner();
-            if (streamsEnabled) {
-                syncAccountBalanceFromClob();
+    public synchronized void restoreStateSnapshot(RuntimeStateSnapshot snapshot, long nowEpochSec) {
+        if (snapshot == null) {
+            return;
+        }
+        synchronized (strategyLock) {
+            for (ManagedStrategyInstance existing : instances.values()) {
+                detachInstanceFromContextAndIndicators(existing);
             }
-        } else if (mode == StrategyMode.PAPER) {
-            synchronized (strategyLock) {
-                if (coreEngine.getOpenPositions().isEmpty()) {
-                    coreEngine.resetAccountState(paperRepository.getCurrentBalance(), false, false);
+            instances.clear();
+            sharedLiveWalletGuard.reset();
+
+            // 1. Restore active non-expired timeframe contexts
+            for (Timeframe tf : Timeframe.values()) {
+                TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+                TimeframeStateSnapshot savedTf = snapshot.timeframes().get(tf.getCode());
+                if (savedTf == null) {
+                    continue;
+                }
+                long currentStartSec = PolymarketMarketInfo.alignCycleStart(nowEpochSec, tfCtx.durationSeconds);
+                long savedEndSec = savedTf.candleEndSec() > savedTf.candleStartSec()
+                        ? savedTf.candleEndSec()
+                        : (savedTf.candleStartSec() + tfCtx.durationSeconds);
+                if (savedTf.candleStartSec() <= 0L
+                        || savedTf.candleStartSec() != currentStartSec
+                        || nowEpochSec >= savedEndSec) {
+                    continue;
+                }
+                tfCtx.lastBoundaryTwapStartSec = savedTf.candleStartSec();
+                tfCtx.lastBoundaryTwapPrice = savedTf.twapOpenPrice();
+                tfCtx.lastSpotPrice = savedTf.spotPrice();
+                if (savedTf.twapOpenPrice() > 0.0 || !savedTf.upTokenId().isBlank()) {
+                    String slug = PolymarketMarketInfo.buildMarketSlug(symbol, tf.getCode(), savedTf.candleStartSec());
+                    PolymarketMarketInfo restoredMarket = new PolymarketMarketInfo(
+                            slug, "", savedTf.candleStartSec(), savedEndSec,
+                            savedTf.upTokenId().isBlank() ? List.of() : List.of(savedTf.upTokenId(), savedTf.downTokenId()),
+                            false, null);
+                    tfCtx.activeMarketInfo.set(restoredMarket);
+                    tfCtx.liveOrderBook.setMarketTokenIds(savedTf.upTokenId(), savedTf.downTokenId());
+                    tfCtx.clobBookSink.updateTokens(savedTf.upTokenId(), savedTf.downTokenId());
+                }
+            }
+
+            // 2. Restore each configured strategy instance (saved mode always resumes RUNNING when != OFF)
+            for (StrategyInstanceStateSnapshot savedInst : snapshot.instances()) {
+                if (savedInst == null || savedInst.config() == null) {
+                    continue;
+                }
+                try {
+                    ManagedStrategyInstance inst = buildManagedInstance(savedInst.config());
+                    inst.reconciliationWarning = savedInst.reconciliationWarning();
+                    TimeframeMarketContext tfCtx = timeframeContexts.get(inst.config.timeframe());
+                    TimeframeStateSnapshot savedTf = snapshot.timeframes().get(inst.config.timeframe().getCode());
+                    boolean sameActiveCandle = savedTf != null
+                            && tfCtx.lastBoundaryTwapStartSec > 0L
+                            && savedInst.activeCandleStartSec() == tfCtx.lastBoundaryTwapStartSec;
+
+                    if (inst.config.mode() != StrategyMode.OFF && sameActiveCandle) {
+                        double restoredBalance = inst.config.mode() == StrategyMode.LIVE
+                                ? (savedInst.cashBalanceUsd() > 0.0 ? savedInst.cashBalanceUsd() : inst.config.allocatedCapitalUsd())
+                                : paperRepository.getCurrentBalance(inst.config.instanceId(), inst.config.allocatedCapitalUsd());
+                        long candleEndSec = savedTf.candleEndSec() > savedTf.candleStartSec()
+                                ? savedTf.candleEndSec()
+                                : (savedTf.candleStartSec() + tfCtx.durationSeconds);
+                        inst.coreEngine.restoreActiveCandleSnapshot(
+                                savedTf.candleStartSec(),
+                                candleEndSec,
+                                savedTf.twapOpenPrice(),
+                                savedTf.spotPrice(),
+                                savedTf.candleStartSec() * 1_000L,
+                                savedTf.candleStartSec() * 1_000L + 1_000L,
+                                savedTf.upTokenId(),
+                                savedTf.downTokenId(),
+                                restoredBalance,
+                                inst.config.mode() == StrategyMode.LIVE,
+                                savedInst.openPositions()
+                        );
+                    }
+                    instances.put(inst.config.instanceId(), inst);
+                    registerInstanceIntoContext(inst);
+                } catch (Exception e) {
+                    Log.errorf("Failed restoring persisted strategy instance %s: %s",
+                            savedInst.config().instanceId(), e.getMessage());
                 }
             }
         }
+        Log.infof("Restored multi-strategy snapshot: totalInstances=%d, active=%d",
+                instances.size(), countActiveInstances());
+    }
 
-        Log.infof("Initializing StrategyTradingEngine in mode=%s with strategy=%s (symbol=%s, timeframe=%s, durationSec=%d, orderType=%s, maxQuoteAgeMs=%d, orderLatencyMs=%d, initialCapital=$%.2f, currentBalance=$%.2f)",
-                mode, getActiveStrategyName(), symbol, timeframe, durationSeconds, orderType, maxQuoteAgeMs, orderLatencyMs,
-                getInitialCapital(), getCurrentBalance());
+    /**
+     * Captures the current multi-strategy, multi-timeframe {@link RuntimeStateSnapshot} (schema v2).
+     * Always persists each instance's configured {@link StrategyMode} ({@code LIVE}/{@code PAPER}/{@code OFF}),
+     * never temporary cooperative-restart states such as {@code WAITING_FOR_RESTART}.
+     *
+     * @return immutable {@link RuntimeStateSnapshot}
+     */
+    public RuntimeStateSnapshot captureStateSnapshot() {
+        synchronized (strategyLock) {
+            Map<String, TimeframeStateSnapshot> tfMap = new LinkedHashMap<>();
+            for (Timeframe tf : Timeframe.values()) {
+                TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+                PolymarketMarketInfo market = tfCtx.activeMarketInfo.get();
+                long startSec = market != null ? market.startSec() : tfCtx.lastBoundaryTwapStartSec;
+                long endSec = market != null ? market.endSec()
+                        : (startSec > 0L ? startSec + tfCtx.durationSeconds : 0L);
+                String upToken = market != null && market.yesTokenId() != null
+                        ? market.yesTokenId() : tfCtx.liveOrderBook.getUpTokenId();
+                String downToken = market != null && market.noTokenId() != null
+                        ? market.noTokenId() : tfCtx.liveOrderBook.getDownTokenId();
+                tfMap.put(tf.getCode(), new TimeframeStateSnapshot(
+                        tf.getCode(),
+                        startSec,
+                        endSec,
+                        tfCtx.lastBoundaryTwapPrice,
+                        tfCtx.lastSpotPrice,
+                        upToken,
+                        downToken
+                ));
+            }
 
-        if (mode == StrategyMode.OFF) {
-            stopStrategyStreams();
-            return;
-        }
-        if (streamsEnabled) {
-            startStrategyStreams(nowEpochSec);
+            List<StrategyInstanceStateSnapshot> instSnapshots = new ArrayList<>(instances.size());
+            for (ManagedStrategyInstance inst : instances.values()) {
+                instSnapshots.add(new StrategyInstanceStateSnapshot(
+                        inst.config,
+                        inst.coreEngine.getCashBalanceUsd(),
+                        inst.coreEngine.getRealizedEquityUsd(),
+                        inst.coreEngine.getActiveCandleStartSec(),
+                        List.copyOf(inst.coreEngine.getOpenPositions()),
+                        inst.reconciliationWarning
+                ));
+            }
+            return new RuntimeStateSnapshot(
+                    RuntimeStateSnapshot.CURRENT_SCHEMA_VERSION,
+                    symbol,
+                    System.currentTimeMillis(),
+                    tfMap,
+                    instSnapshots
+            );
         }
     }
 
     /**
-     * Switches the runtime {@link StrategyMode} ({@code LIVE}, {@code PAPER}, or {@code OFF}), starting or stopping
-     * strategy worker threads and WebSocket subscriptions accordingly while leaving Data Collector untouched.
+     * Initializes workers, streams, and startup CLOB reconciliation at application startup.
+     * Starts cleanly in Collector-Only mode when zero active strategy instances exist.
      *
-     * @param targetMode  target {@link StrategyMode}
      * @param nowEpochSec current epoch timestamp in seconds
      */
-    public synchronized void setStrategyMode(StrategyMode targetMode, long nowEpochSec) {
+    public synchronized void startConfiguredInstances(long nowEpochSec) {
+        if (hasAnyLiveInstance()) {
+            initializeCredentialsAndSigner();
+            if (streamsEnabled) {
+                reconcileLiveStateOnStartup();
+            }
+        }
+        reconcileWorkersAndStreams(nowEpochSec);
+        Log.infof("Initialized StrategyTradingEngine (symbol=%s, totalInstances=%d, active=%d, live=%d, paper=%d)",
+                symbol, instances.size(), countActiveInstances(), countLiveInstances(), countPaperInstances());
+    }
+
+    /**
+     * Synchronizes CLOB state before enabling {@code LIVE} order submission:
+     * cancels any orphaned resting exchange orders via {@code DELETE /orders}, refreshes shared USDC wallet balance,
+     * and validates on-chain conditional token shares against restored {@code LIVE} open positions (fail-safing
+     * mismatched {@code LIVE} instances to {@code OFF} with an explicit reconciliation warning).
+     */
+    public synchronized void reconcileLiveStateOnStartup() {
+        if (!hasAnyLiveInstance()) {
+            return;
+        }
+        ensureSignerReady();
+        // Temporarily pause LIVE submission during startup reconciliation
+        synchronized (strategyLock) {
+            for (ManagedStrategyInstance inst : instances.values()) {
+                if (inst.config.mode() == StrategyMode.LIVE) {
+                    inst.coreEngine.setTradingEnabled(false);
+                }
+            }
+        }
+
+        try {
+            // 1. Sync shared USDC wallet balance
+            double freeUsd = clobRestClient.getCollateralBalanceUsd();
+            sharedLiveWalletGuard.syncWalletBalanceUsd(freeUsd);
+
+            // 2. Cancel any orphaned resting CLOB orders from prior runs via batch DELETE /orders
+            List<ClobOpenOrder> clobOrders = clobRestClient.getOpenOrders();
+            if (clobOrders != null && !clobOrders.isEmpty()) {
+                List<String> orphanIds = new ArrayList<>(clobOrders.size());
+                for (ClobOpenOrder o : clobOrders) {
+                    if (o != null && o.orderId() != null && !o.orderId().isBlank()) {
+                        orphanIds.add(o.orderId());
+                    }
+                }
+                if (!orphanIds.isEmpty()) {
+                    Log.warnf("Startup CLOB reconciliation cancelling %d orphaned resting order(s) via DELETE /orders",
+                            orphanIds.size());
+                    clobRestClient.cancelOrders(orphanIds);
+                }
+            }
+
+            // 3. Verify expected conditional token balances per asset ID against CLOB
+            Map<String, Double> expectedByToken = new LinkedHashMap<>();
+            Map<String, List<ManagedStrategyInstance>> ownersByToken = new LinkedHashMap<>();
+            synchronized (strategyLock) {
+                for (ManagedStrategyInstance inst : instances.values()) {
+                    if (inst.config.mode() != StrategyMode.LIVE) {
+                        continue;
+                    }
+                    for (Position pos : inst.coreEngine.getOpenPositions()) {
+                        if (pos.shares() > 1e-6 && !pos.clobTokenId().isBlank()) {
+                            expectedByToken.merge(pos.clobTokenId(), pos.shares(), Double::sum);
+                            ownersByToken.computeIfAbsent(pos.clobTokenId(), k -> new ArrayList<>()).add(inst);
+                        }
+                    }
+                }
+            }
+
+            for (Map.Entry<String, Double> entry : expectedByToken.entrySet()) {
+                String tokenId = entry.getKey();
+                double expectedShares = entry.getValue();
+                long microShares = clobRestClient.getConditionalTokenBalanceMicroShares(tokenId);
+                double onChainShares = microShares / 1_000_000.0;
+                if (onChainShares + 0.01 < expectedShares) {
+                    String warning = String.format(Locale.ROOT,
+                            "Startup CLOB reconciliation mismatch on token %s: expected %.2f shares, CLOB reports %.2f shares — fail-safed LIVE instance to OFF",
+                            tokenId, expectedShares, onChainShares);
+                    Log.error(warning);
+                    synchronized (strategyLock) {
+                        for (ManagedStrategyInstance affected : ownersByToken.getOrDefault(tokenId, List.of())) {
+                            disableInstanceFailSafeLocked(affected, warning);
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.errorf("Startup CLOB reconciliation encountered an error: %s", e.getMessage());
+        } finally {
+            synchronized (strategyLock) {
+                for (ManagedStrategyInstance inst : instances.values()) {
+                    if (inst.config.mode() == StrategyMode.LIVE && inst.runtimeState == StrategyRuntimeState.RUNNING) {
+                        inst.coreEngine.setTradingEnabled(true);
+                    }
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Dynamic Multi-Strategy CRUD, Mode Switching & Order Cancellation
+    // -------------------------------------------------------------------------
+
+    /**
+     * Creates and registers a new strategy instance, persisting state and starting workers/streams if active.
+     *
+     * @param req instance creation request
+     * @return created {@link StrategyInstanceStatusDto}
+     */
+    public synchronized StrategyInstanceStatusDto createInstance(StrategyInstanceRequestDto req) {
+        if (req == null) {
+            throw new IllegalArgumentException("Request body cannot be null");
+        }
+        String instanceId = (req.instanceId() != null && !req.instanceId().isBlank())
+                ? req.instanceId().trim()
+                : generateInstanceId(req.strategyName(), req.timeframe());
+        if (instances.containsKey(instanceId)) {
+            throw new IllegalArgumentException("Strategy instance '" + instanceId + "' already exists");
+        }
+        StrategyInstanceConfig config = buildValidatedConfig(instanceId, req);
+        ManagedStrategyInstance inst = buildManagedInstance(config);
+
+        if (config.mode() == StrategyMode.LIVE) {
+            initializeCredentialsAndSigner();
+            if (streamsEnabled) {
+                syncAccountBalanceFromClob();
+            }
+        }
+
+        long nowEpochSec = Instant.now().getEpochSecond();
+        synchronized (strategyLock) {
+            instances.put(config.instanceId(), inst);
+            seedInstanceFromActiveContextLocked(inst);
+            registerInstanceIntoContext(inst);
+        }
+        reconcileWorkersAndStreams(nowEpochSec);
+        stateStore.save(captureStateSnapshot());
+        return toInstanceStatusDto(inst);
+    }
+
+    /**
+     * Updates configuration/parameters/timeframe of an existing strategy instance.
+     * The instance must currently be in {@code OFF} mode.
+     *
+     * @param instanceId existing instance ID
+     * @param req        updated settings
+     * @return updated {@link StrategyInstanceStatusDto}
+     */
+    public synchronized StrategyInstanceStatusDto updateInstance(String instanceId, StrategyInstanceRequestDto req) {
+        if (req == null) {
+            throw new IllegalArgumentException("Request body cannot be null");
+        }
+        ManagedStrategyInstance existing = requireInstance(instanceId);
+        if (existing.config.mode() != StrategyMode.OFF) {
+            throw new IllegalStateException(
+                    "Instance '" + instanceId + "' must be switched to OFF before editing configuration or parameters");
+        }
+        StrategyInstanceConfig newConfig = buildValidatedConfig(existing.config.instanceId(), req);
+        ManagedStrategyInstance rebuilt = buildManagedInstance(newConfig);
+        if (newConfig.mode() == StrategyMode.LIVE) {
+            initializeCredentialsAndSigner();
+            if (streamsEnabled) {
+                syncAccountBalanceFromClob();
+            }
+        }
+
+        long nowEpochSec = Instant.now().getEpochSecond();
+        synchronized (strategyLock) {
+            detachInstanceFromContextAndIndicators(existing);
+            instances.put(newConfig.instanceId(), rebuilt);
+            seedInstanceFromActiveContextLocked(rebuilt);
+            registerInstanceIntoContext(rebuilt);
+        }
+        reconcileWorkersAndStreams(nowEpochSec);
+        stateStore.save(captureStateSnapshot());
+        return toInstanceStatusDto(rebuilt);
+    }
+
+    /**
+     * Deletes a stopped ({@code OFF}) strategy instance and cleans up its isolated paper data directory.
+     *
+     * @param instanceId instance ID to delete
+     */
+    public synchronized void deleteInstance(String instanceId) {
+        ManagedStrategyInstance existing = requireInstance(instanceId);
+        if (existing.config.mode() != StrategyMode.OFF) {
+            throw new IllegalStateException("Instance '" + instanceId + "' must be switched to OFF before deletion");
+        }
+        synchronized (strategyLock) {
+            detachInstanceFromContextAndIndicators(existing);
+            instances.remove(existing.config.instanceId());
+            sharedLiveWalletGuard.releaseAllForInstance(existing.config.instanceId());
+        }
+        paperRepository.deleteStore(existing.config.instanceId());
+        reconcileWorkersAndStreams(Instant.now().getEpochSecond());
+        stateStore.save(captureStateSnapshot());
+    }
+
+    /**
+     * Switches a single strategy instance between {@code LIVE}, {@code PAPER}, and {@code OFF}.
+     * Switching out of {@code LIVE} or {@code PAPER} immediately cancels ONLY that instance's orders
+     * without disturbing any sibling strategies.
+     *
+     * @param instanceId  instance ID
+     * @param targetMode  target {@link StrategyMode}
+     * @param nowEpochSec current epoch seconds UTC
+     * @return updated {@link StrategyInstanceStatusDto}
+     */
+    public synchronized StrategyInstanceStatusDto switchInstanceMode(
+            String instanceId, StrategyMode targetMode, long nowEpochSec) {
         if (targetMode == null) {
             throw new IllegalArgumentException("targetMode cannot be null");
         }
-        StrategyMode previousMode = this.strategyMode;
+        ManagedStrategyInstance existing = requireInstance(instanceId);
+        StrategyMode previousMode = existing.config.mode();
         if (previousMode == targetMode) {
-            if (targetMode == StrategyMode.OFF && workersRunning.get()) {
-                stopStrategyStreams();
-            } else if (targetMode != StrategyMode.OFF && streamsEnabled && !workersRunning.get()) {
-                if (targetMode == StrategyMode.LIVE) {
-                    initializeCredentialsAndSigner();
-                    syncAccountBalanceFromClob();
+            if (targetMode != StrategyMode.OFF && existing.runtimeState == StrategyRuntimeState.STOPPED) {
+                synchronized (strategyLock) {
+                    existing.runtimeState = StrategyRuntimeState.RUNNING;
+                    existing.coreEngine.setTradingEnabled(true);
                 }
-                startStrategyStreams(nowEpochSec);
             }
-            return;
+            reconcileWorkersAndStreams(nowEpochSec);
+            return toInstanceStatusDto(existing);
         }
 
-        if (targetMode == StrategyMode.OFF) {
-            Log.infof("Switching StrategyTradingEngine mode %s -> OFF (stopping strategy threads and streams)...", previousMode);
-            cancelLiveOpenOrdersSafely("mode switch to OFF");
-            this.strategyMode = StrategyMode.OFF;
-            updateActiveExecutionGateway(StrategyMode.OFF);
-            stopStrategyStreams();
-            stateStore.save(captureStateSnapshot());
-            return;
+        if (previousMode != StrategyMode.OFF) {
+            cancelInstanceOrdersInternal(existing, "mode switch to " + targetMode);
         }
 
-        if (previousMode == StrategyMode.LIVE && targetMode != StrategyMode.LIVE) {
-            cancelLiveOpenOrdersSafely("mode switch to " + targetMode);
-        }
-
+        StrategyInstanceConfig nextConfig = existing.config.withMode(targetMode);
         if (targetMode == StrategyMode.LIVE) {
             initializeCredentialsAndSigner();
             if (streamsEnabled) {
@@ -579,175 +680,433 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
             }
         }
 
-        Log.infof("Switching StrategyTradingEngine mode %s -> %s...", previousMode, targetMode);
-        long currentCycleStartSec = PolymarketMarketInfo.alignCycleStart(nowEpochSec, durationSeconds);
+        ManagedStrategyInstance rebuilt = buildManagedInstance(nextConfig);
         synchronized (strategyLock) {
-            orderExecutionQueue.clear();
-            executionReportQueue.clear();
-            paperTimerTaskQueue.clear();
-            paperExecutionEngine.clearAllRestingOrders();
-            clientToClobOrderId.clear();
-            clobToClientOrderId.clear();
-            double modeBalance = targetMode == StrategyMode.PAPER
-                    ? paperRepository.getCurrentBalance()
-                    : coreEngine.getCashBalanceUsd();
-            coreEngine.resetAccountState(modeBalance, true, false);
-            long existingCandleStart = coreEngine.getActiveCandleStartSec();
-            if (existingCandleStart > 0L && existingCandleStart != currentCycleStartSec) {
-                coreEngine.clearCandleBounds();
-                candleHigh = 0.0;
-                candleLow = 0.0;
-            } else {
-                coreEngine.replayActiveCandleTargetPriceIfPresent();
+            detachInstanceFromContextAndIndicators(existing);
+            sharedLiveWalletGuard.releaseAllForInstance(existing.config.instanceId());
+            instances.put(nextConfig.instanceId(), rebuilt);
+            if (targetMode != StrategyMode.OFF) {
+                seedInstanceFromActiveContextLocked(rebuilt);
             }
+            registerInstanceIntoContext(rebuilt);
         }
 
-        this.strategyMode = targetMode;
-        updateActiveExecutionGateway(targetMode);
-        if (streamsEnabled) {
-            if (!workersRunning.get()) {
-                startStrategyStreams(nowEpochSec);
-            } else if (targetMode == StrategyMode.LIVE) {
-                ensureLiveUserWorkerAndStreamRunning();
-            } else if (targetMode == StrategyMode.PAPER) {
-                stopLiveUserWorkerAndStream();
-            }
-        }
+        reconcileWorkersAndStreams(nowEpochSec);
         stateStore.save(captureStateSnapshot());
+        return toInstanceStatusDto(rebuilt);
     }
 
     /**
-     * Starts the CPU-pinned strategy worker threads and binds market streams to {@code market-strategy-worker}
-     * ({@code CPU #2}) plus the authenticated CLOB User stream to {@code clob-user-worker} ({@code CPU #0}) in {@code LIVE} mode.
+     * Cancels all active orders belonging strictly to {@code instanceId} (using {@code DELETE /orders} in {@code LIVE}).
+     *
+     * @param instanceId strategy instance identifier
+     * @return {@link CancelResultDto}
+     */
+    public synchronized CancelResultDto cancelInstanceOrders(String instanceId) {
+        ManagedStrategyInstance inst = requireInstance(instanceId);
+        int count = cancelInstanceOrdersInternal(inst, "REST /api/strategies/" + instanceId + "/cancel-all");
+        return new CancelResultDto(
+                "INSTANCE",
+                inst.config.instanceId(),
+                count,
+                "Cancelled " + count + " open order(s) for instance " + inst.config.instanceId()
+        );
+    }
+
+    /**
+     * Cancels a single order belonging to {@code instanceId}.
+     *
+     * @param instanceId    strategy instance identifier
+     * @param clientOrderId client order ID
+     * @return {@link CancelResultDto}
+     */
+    public synchronized CancelResultDto cancelInstanceOrder(String instanceId, String clientOrderId) {
+        if (clientOrderId == null || clientOrderId.isBlank()) {
+            throw new IllegalArgumentException("clientOrderId cannot be blank");
+        }
+        ManagedStrategyInstance inst = requireInstance(instanceId);
+        boolean found;
+        synchronized (strategyLock) {
+            found = inst.coreEngine.getOpenOrders().stream()
+                    .anyMatch(o -> clientOrderId.equals(o.clientOrderId()));
+            inst.coreEngine.cancelOrder(clientOrderId);
+        }
+        return new CancelResultDto(
+                "ORDER",
+                inst.config.instanceId(),
+                found ? 1 : 0,
+                "Requested cancel for order " + clientOrderId + " on instance " + inst.config.instanceId()
+        );
+    }
+
+    /**
+     * Global emergency cancel across ALL active {@code LIVE} and {@code PAPER} strategy instances,
+     * invoking Polymarket {@code DELETE /cancel-all} and clearing all {@code PAPER} resting books.
+     *
+     * @return {@link CancelResultDto}
+     */
+    public synchronized CancelResultDto cancelAllGlobalOrders() {
+        int localCount = 0;
+        boolean hasLiveOrCreds = hasAnyLiveInstance() || (credentials != null && credentials.hasL2Credentials());
+        synchronized (strategyLock) {
+            for (ManagedStrategyInstance inst : instances.values()) {
+                localCount += inst.coreEngine.getOpenOrders().size();
+                if (inst.config.mode() == StrategyMode.PAPER) {
+                    inst.coreEngine.cancelAllOrders();
+                    if (inst.paperExecutionEngine != null) {
+                        inst.paperExecutionEngine.clearAllRestingOrders();
+                    }
+                } else if (inst.config.mode() == StrategyMode.LIVE) {
+                    inst.coreEngine.cancelAllOrders();
+                }
+            }
+        }
+        if (hasLiveOrCreds) {
+            liveOrderExecutionManager.enqueueCancelAllGlobal(
+                    new LiveExecutionTask.CancelAllGlobalOrdersTask(System.currentTimeMillis()));
+        }
+        Log.warnf("Executed GLOBAL cancelAllOrders across %d instance(s), localOpenOrders=%d",
+                instances.size(), localCount);
+        return new CancelResultDto(
+                "GLOBAL",
+                null,
+                localCount,
+                "Triggered global DELETE /cancel-all and cleared all active PAPER/LIVE orders"
+        );
+    }
+
+    /**
+     * Resets state and optionally persisted paper trade history for a single strategy instance.
+     *
+     * @param instanceId        strategy instance identifier
+     * @param resetPaperHistory {@code true} to wipe {@code data/paper/<instanceId>/trades.jsonl}
+     * @return updated {@link StrategyInstanceStatusDto}
+     */
+    public synchronized StrategyInstanceStatusDto resetInstance(String instanceId, boolean resetPaperHistory) {
+        ManagedStrategyInstance inst = requireInstance(instanceId);
+        cancelInstanceOrdersInternal(inst, "instance reset");
+        if (resetPaperHistory && inst.config.mode() == StrategyMode.PAPER) {
+            paperRepository.reset(inst.config.instanceId(), inst.config.allocatedCapitalUsd());
+        }
+        synchronized (strategyLock) {
+            double resetBal = inst.config.mode() == StrategyMode.PAPER
+                    ? paperRepository.getCurrentBalance(inst.config.instanceId(), inst.config.allocatedCapitalUsd())
+                    : (inst.config.mode() == StrategyMode.LIVE ? inst.config.allocatedCapitalUsd() : 0.0);
+            if (inst.paperExecutionEngine != null) {
+                inst.paperExecutionEngine.clearAllRestingOrders();
+            }
+            inst.reconciliationWarning = "";
+            inst.lastError = "";
+            inst.coreEngine.resetAccountState(resetBal, true, false);
+            seedInstanceFromActiveContextLocked(inst);
+        }
+        stateStore.save(captureStateSnapshot());
+        return toInstanceStatusDto(inst);
+    }
+
+    // -------------------------------------------------------------------------
+    // Cooperative Restart Protocol (WAITING_FOR_RESTART)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Initiates cooperative restart handshake: signals all {@code RUNNING} strategies via
+     * {@link TradingStrategy#onShutdownRequested()} and begins draining safe instances into
+     * {@link StrategyRuntimeState#WAITING_FOR_RESTART}.
+     *
+     * @return current {@link RestartStatusDto}
+     */
+    public synchronized RestartStatusDto prepareRestart() {
+        if (!this.restartRequested) {
+            this.restartRequested = true;
+            this.restartRequestedAtMs = System.currentTimeMillis();
+            Log.info("Cooperative restart requested: signaling all active strategies to wind down safely...");
+        }
+        synchronized (strategyLock) {
+            for (ManagedStrategyInstance inst : instances.values()) {
+                if (inst.config.mode() != StrategyMode.OFF && inst.runtimeState == StrategyRuntimeState.RUNNING) {
+                    try {
+                        inst.strategy.onShutdownRequested();
+                    } catch (Throwable t) {
+                        inst.lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                        Log.warnf("Strategy %s threw during onShutdownRequested(): %s", inst.config.instanceId(), t.getMessage());
+                    }
+                    inst.runtimeState = StrategyRuntimeState.STOPPING_FOR_RESTART;
+                }
+            }
+            evaluateCooperativeRestartTransitionsLocked();
+        }
+        stateStore.save(captureStateSnapshot());
+        return getRestartStatus();
+    }
+
+    /**
+     * Evaluates and returns current cooperative restart readiness across all managed instances.
+     *
+     * @return {@link RestartStatusDto}
+     */
+    public RestartStatusDto getRestartStatus() {
+        boolean transitioned = false;
+        if (restartRequested) {
+            synchronized (strategyLock) {
+                transitioned = evaluateCooperativeRestartTransitionsLocked();
+            }
+            if (transitioned) {
+                stateStore.save(captureStateSnapshot());
+            }
+        }
+        synchronized (strategyLock) {
+            boolean allSafeWaiting = true;
+            int totalOpenOrders = 0;
+            List<InstanceRestartStatusDto> list = new ArrayList<>(instances.size());
+            for (ManagedStrategyInstance inst : instances.values()) {
+                int openOrders = inst.coreEngine.getOpenOrders().size();
+                int openPositions = inst.coreEngine.getOpenPositions().size();
+                totalOpenOrders += openOrders;
+                boolean safe = true;
+                if (inst.config.mode() != StrategyMode.OFF) {
+                    try {
+                        safe = inst.strategy.isSafeToRestart();
+                    } catch (Throwable t) {
+                        safe = false;
+                    }
+                    if (inst.runtimeState != StrategyRuntimeState.WAITING_FOR_RESTART) {
+                        allSafeWaiting = false;
+                    }
+                }
+                list.add(new InstanceRestartStatusDto(
+                        inst.config.instanceId(),
+                        inst.config.label(),
+                        inst.config.strategyName(),
+                        inst.config.timeframe().getCode(),
+                        inst.config.mode(),
+                        inst.runtimeState,
+                        openOrders,
+                        openPositions,
+                        safe
+                ));
+            }
+            int inFlight = liveOrderExecutionManager.getInFlightHttpCount();
+            boolean ready = restartRequested && allSafeWaiting && totalOpenOrders == 0 && inFlight == 0;
+            return new RestartStatusDto(
+                    restartRequested,
+                    ready,
+                    restartRequestedAtMs,
+                    inFlight,
+                    totalOpenOrders,
+                    Collections.unmodifiableList(list)
+            );
+        }
+    }
+
+    /**
+     * Aborts an active cooperative restart handshake and resumes any paused instances cleanly.
+     *
+     * @return updated {@link RestartStatusDto}
+     */
+    public synchronized RestartStatusDto cancelRestart() {
+        this.restartRequested = false;
+        this.restartRequestedAtMs = 0L;
+        synchronized (strategyLock) {
+            for (ManagedStrategyInstance inst : instances.values()) {
+                if (inst.config.mode() != StrategyMode.OFF
+                        && (inst.runtimeState == StrategyRuntimeState.STOPPING_FOR_RESTART
+                        || inst.runtimeState == StrategyRuntimeState.WAITING_FOR_RESTART)) {
+                    try {
+                        inst.strategy.onShutdownCancelled();
+                    } catch (Throwable t) {
+                        Log.warnf("Strategy %s threw during onShutdownCancelled(): %s", inst.config.instanceId(), t.getMessage());
+                    }
+                    inst.coreEngine.setTradingEnabled(true);
+                    inst.runtimeState = StrategyRuntimeState.RUNNING;
+                }
+            }
+        }
+        Log.info("Cooperative restart cancelled: resumed all previously active strategies");
+        stateStore.save(captureStateSnapshot());
+        return getRestartStatus();
+    }
+
+    private boolean evaluateCooperativeRestartTransitionsLocked() {
+        if (!restartRequested) {
+            return false;
+        }
+        boolean anyChanged = false;
+        for (ManagedStrategyInstance inst : instances.values()) {
+            if (inst.config.mode() == StrategyMode.OFF || inst.runtimeState != StrategyRuntimeState.STOPPING_FOR_RESTART) {
+                continue;
+            }
+            boolean safe = false;
+            try {
+                safe = inst.strategy.isSafeToRestart();
+            } catch (Throwable t) {
+                inst.lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                Log.warnf("Strategy %s isSafeToRestart() threw: %s", inst.config.instanceId(), t.getMessage());
+            }
+            if (!safe) {
+                continue;
+            }
+            if (inst.coreEngine.hasOpenOrders()) {
+                inst.coreEngine.cancelAllOrders();
+                continue;
+            }
+            inst.coreEngine.setTradingEnabled(false);
+            inst.runtimeState = StrategyRuntimeState.WAITING_FOR_RESTART;
+            anyChanged = true;
+            Log.infof("Strategy instance '%s' reported safe-to-restart -> transitioned to WAITING_FOR_RESTART",
+                    inst.config.instanceId());
+        }
+        return anyChanged;
+    }
+
+    // -------------------------------------------------------------------------
+    // Dynamic Worker Threads & Stream Orchestration
+    // -------------------------------------------------------------------------
+
+    /**
+     * Synchronizes worker threads and exchange WebSocket feeds with the current active strategy set.
      *
      * @param nowEpochSec current epoch timestamp in seconds
      */
-    public synchronized void startStrategyStreams(long nowEpochSec) {
-        StrategyMode mode = this.strategyMode;
-        if (mode == StrategyMode.OFF) {
+    public synchronized void reconcileWorkersAndStreams(long nowEpochSec) {
+        if (!streamsEnabled) {
+            reconcileWorkerThreadsOnly(hasAnyLiveInstance());
             return;
         }
-        Log.infof("Starting 4-core strategy pipeline (%s) and WebSocket streams for symbol=%s, timeframe=%s...",
-                mode, symbol, timeframe);
+        boolean anyActive = countActiveInstances() > 0;
+        boolean anyLive = hasAnyLiveInstance();
+
+        if (!anyActive) {
+            stopStrategyStreams();
+            return;
+        }
+
         if (workersRunning.compareAndSet(false, true)) {
-            if (mode == StrategyMode.LIVE) {
-                Thread userThread = Thread.ofPlatform()
-                        .daemon(true)
-                        .priority(Thread.NORM_PRIORITY)
-                        .name("clob-user-worker")
-                        .unstarted(this::clobUserWorkerLoop);
-                this.clobUserWorkerThread = userThread;
-                userThread.start();
-            }
             Thread stratThread = Thread.ofPlatform()
                     .daemon(true)
                     .priority(Thread.MAX_PRIORITY)
                     .name("market-strategy-worker")
                     .unstarted(this::marketStrategyWorkerLoop);
-            Thread execThread = Thread.ofPlatform()
-                    .daemon(true)
-                    .priority(Thread.MAX_PRIORITY)
-                    .name("order-execution-io-worker")
-                    .unstarted(this::orderExecutionWorkerLoop);
             Thread maintThread = Thread.ofPlatform()
                     .daemon(true)
                     .priority(Thread.MIN_PRIORITY)
                     .name("telemetry-maintenance-worker")
                     .unstarted(this::telemetryMaintenanceLoop);
             this.marketStrategyThread = stratThread;
-            this.orderExecutionWorkerThread = execThread;
             this.telemetryMaintenanceThread = maintThread;
             stratThread.start();
-            execThread.start();
             maintThread.start();
-        }
 
-        polyBoltClient.attachStrategyConsumer(new RawWebSocketListener() {
-            @Override
-            public void onMessage(String rawJson, long recvTs) {
-                onRawPolyBoltFrame(rawJson, recvTs);
-            }
-
-            @Override
-            public void onMessageBytes(TimestampedFrame frame) {
-                if (frame != null) {
-                    onRawPolyBoltFrame(frame.rawText(), frame.recvTs());
+            polyBoltClient.attachStrategyConsumer(new RawWebSocketListener() {
+                @Override
+                public void onMessage(String rawJson, long recvTs) {
+                    onRawPolyBoltFrame(rawJson, recvTs);
                 }
-            }
-        }, this.marketStrategyThread);
 
-        if (!polyBoltClient.isStreamsActive() && polyBoltClient.hasCredentials()) {
-            polyBoltClient.startCollectorStreams(symbol, null, null);
-            this.polyBoltStartedByEngine = true;
+                @Override
+                public void onMessageBytes(TimestampedFrame frame) {
+                    if (frame != null) {
+                        onRawPolyBoltFrame(frame.rawText(), frame.recvTs());
+                    }
+                }
+            }, this.marketStrategyThread);
+
+            if (!polyBoltClient.isStreamsActive() && polyBoltClient.hasCredentials()) {
+                polyBoltClient.startCollectorStreams(symbol, null, null);
+                this.polyBoltStartedByEngine = true;
+            }
+
+            binanceConnector.startSpotAggTradesBatch(symbol, this::onRawBinanceFrameBatch, this.marketStrategyThread);
+            krakenConnector.start(symbol, true, new KrakenStreamListener() {
+                @Override
+                public void onStreamMessage(String normSymbol, String rawJson, long recvTimestampMs) {
+                    onRawKrakenFrame(normSymbol, rawJson, recvTimestampMs);
+                }
+
+                @Override
+                public void onStreamFrame(String normSymbol, byte[] rawUtf8Bytes, long recvTimestampMs) {
+                    onRawKrakenFrameBytes(normSymbol, rawUtf8Bytes, recvTimestampMs);
+                }
+            }, this.marketStrategyThread);
+            coinbaseConnector.start(symbol, new CoinbaseStreamListener() {
+                @Override
+                public void onStreamMessage(String normSymbol, String rawJson, long recvTimestampMs) {
+                    onRawCoinbaseFrame(normSymbol, rawJson, recvTimestampMs);
+                }
+
+                @Override
+                public void onStreamFrame(String normSymbol, byte[] rawUtf8Bytes, long recvTimestampMs) {
+                    onRawCoinbaseFrameBytes(normSymbol, rawUtf8Bytes, recvTimestampMs);
+                }
+            }, this.marketStrategyThread);
         }
 
-        binanceConnector.startSpotAggTradesBatch(symbol, this::onRawBinanceFrameBatch, this.marketStrategyThread);
-        krakenConnector.start(symbol, true, new KrakenStreamListener() {
-            @Override
-            public void onStreamMessage(String normSymbol, String rawJson, long recvTimestampMs) {
-                onRawKrakenFrame(normSymbol, rawJson, recvTimestampMs);
-            }
-
-            @Override
-            public void onStreamFrame(String normSymbol, byte[] rawUtf8Bytes, long recvTimestampMs) {
-                onRawKrakenFrameBytes(normSymbol, rawUtf8Bytes, recvTimestampMs);
-            }
-        }, this.marketStrategyThread);
-        coinbaseConnector.start(symbol, new CoinbaseStreamListener() {
-            @Override
-            public void onStreamMessage(String normSymbol, String rawJson, long recvTimestampMs) {
-                onRawCoinbaseFrame(normSymbol, rawJson, recvTimestampMs);
-            }
-
-            @Override
-            public void onStreamFrame(String normSymbol, byte[] rawUtf8Bytes, long recvTimestampMs) {
-                onRawCoinbaseFrameBytes(normSymbol, rawUtf8Bytes, recvTimestampMs);
-            }
-        }, this.marketStrategyThread);
-
-        if (mode == StrategyMode.LIVE && credentials != null && credentials.hasL2Credentials()) {
-            clobWsClient.openUserStream(credentials, this::onRawUserFrame, this.clobUserWorkerThread);
+        if (anyLive) {
+            liveOrderExecutionManager.start();
+            ensureLiveUserWorkerAndStreamRunning();
+        } else {
+            liveOrderExecutionManager.stop();
+            stopLiveUserWorkerAndStream();
         }
-        discoverAndRotateMarket(nowEpochSec);
+
+        // Dynamically manage per-timeframe CLOB dual Active-Active streams
+        for (Timeframe tf : Timeframe.values()) {
+            TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+            if (!tfCtx.activeInstances.isEmpty()) {
+                discoverAndRotateMarket(tfCtx, nowEpochSec);
+            } else if (tfCtx.subscribedMarketSlug != null) {
+                clobWsClient.closeMarketStream(tfCtx.subscribedMarketSlug);
+                tfCtx.subscribedMarketSlug = null;
+            }
+        }
+    }
+
+    private void reconcileWorkerThreadsOnly(boolean liveNeeded) {
+        // Offline test mode (streamsEnabled = false): keep CPU #3 async HTTP executor aligned with LIVE instances
+        if (liveNeeded) {
+            liveOrderExecutionManager.start();
+        } else if (liveOrderExecutionManager.isRunning()) {
+            liveOrderExecutionManager.stop();
+        }
     }
 
     /**
-     * Stops all strategy worker threads and disconnects strategy-owned WebSocket streams while leaving
-     * Data Collector PolyBolt, CLOB, and Binance {@code bookTicker} streams untouched.
+     * Stops all strategy worker threads and strategy-owned WebSocket streams while leaving
+     * {@code DataCollectorService} continuous streams untouched.
      */
     public synchronized void stopStrategyStreams() {
-        cancelLiveOpenOrdersSafely("strategy stream stop / shutdown");
+        for (ManagedStrategyInstance inst : instances.values()) {
+            if (inst.config.mode() != StrategyMode.OFF && inst.coreEngine.hasOpenOrders()) {
+                cancelInstanceOrdersInternal(inst, "strategy stream stop / shutdown");
+            }
+        }
         workersRunning.set(false);
+        liveOrderExecutionManager.stop();
         polyBoltClient.detachStrategyConsumer();
         if (polyBoltStartedByEngine) {
             polyBoltStartedByEngine = false;
             polyBoltClient.stopCollectorStreams();
         }
         clobWsClient.stopAllStrategyStreams();
-        subscribedStrategyMarketSlug = null;
+        for (TimeframeMarketContext tfCtx : timeframeContexts.values()) {
+            tfCtx.subscribedMarketSlug = null;
+            tfCtx.stagedBookEvalTsMs.set(0L);
+        }
         binanceConnector.stopSpotAggTrades();
         krakenConnector.stop();
         coinbaseConnector.stop();
-        orderExecutionQueue.clear();
         executionReportQueue.clear();
         paperTimerTaskQueue.clear();
-        paperExecutionEngine.clearAllRestingOrders();
-        clientToClobOrderId.clear();
-        clobToClientOrderId.clear();
-        stagedBookEvalTsMs.set(0L);
+        liveOrderExecutionManager.clearAllMappings();
 
         Thread t0 = this.clobUserWorkerThread;
         Thread t2 = this.marketStrategyThread;
-        Thread t3 = this.orderExecutionWorkerThread;
         Thread tm = this.telemetryMaintenanceThread;
         unparkAllWorkers();
         joinQuietly(t0);
         joinQuietly(t2);
-        joinQuietly(t3);
         joinQuietly(tm);
         clobUserWorkerThread = null;
         marketStrategyThread = null;
-        orderExecutionWorkerThread = null;
         telemetryMaintenanceThread = null;
     }
 
@@ -779,132 +1138,10 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
         }
     }
 
-    private static void joinQuietly(Thread thread) {
-        if (thread == null || thread == Thread.currentThread()) {
-            return;
-        }
-        try {
-            thread.join(1_000L);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-    }
+    // -------------------------------------------------------------------------
+    // Dedicated CPU-Pinned Worker Loops (#0, #2)
+    // -------------------------------------------------------------------------
 
-    /**
-     * Captures an immutable {@link RuntimeStateSnapshot} of the current active market target price,
-     * {@link StrategyMode}, balances, and open positions for seamless recovery across deployments.
-     *
-     * @return current {@link RuntimeStateSnapshot}
-     */
-    public RuntimeStateSnapshot captureStateSnapshot() {
-        PolymarketMarketInfo market = activeMarketInfo.get();
-        synchronized (strategyLock) {
-            return new RuntimeStateSnapshot(
-                    System.currentTimeMillis(),
-                    symbol,
-                    timeframe,
-                    strategyMode,
-                    coreEngine.getActiveCandleStartSec(),
-                    coreEngine.getActiveCandleEndSec(),
-                    coreEngine.getTwapOpenPrice(),
-                    market != null ? market.slug() : "",
-                    market != null ? market.conditionId() : "",
-                    market != null ? market.yesTokenId() : "",
-                    market != null ? market.noTokenId() : "",
-                    coreEngine.getLastPolyBoltTwapOracleTsMs(),
-                    coreEngine.getLastPolyBoltPriceOracleTsMs(),
-                    coreEngine.getCurrentSpotPrice(),
-                    candleHigh,
-                    candleLow,
-                    getInitialCapital(),
-                    getCurrentBalance(),
-                    List.copyOf(coreEngine.getOpenPositions())
-            );
-        }
-    }
-
-    /**
-     * Restores persisted runtime state from {@link RuntimeStateSnapshot} during application startup.
-     * Always restores {@link StrategyMode}; restores market target price ({@code twapOpenPrice}),
-     * market metadata, and open positions only when {@code snapshot.activeCandleStartSec()} matches
-     * the currently active market interval at {@code nowEpochSec}.
-     *
-     * @param snapshot    loaded runtime state snapshot
-     * @param nowEpochSec current epoch timestamp in seconds
-     */
-    public synchronized void restoreStateSnapshot(RuntimeStateSnapshot snapshot, long nowEpochSec) {
-        if (snapshot == null) {
-            return;
-        }
-        if (snapshot.strategyMode() != null) {
-            this.strategyMode = snapshot.strategyMode();
-            updateActiveExecutionGateway(this.strategyMode);
-        }
-        long currentCycleStartSec = PolymarketMarketInfo.alignCycleStart(nowEpochSec, durationSeconds);
-        long savedEndSec = snapshot.activeCandleEndSec() > snapshot.activeCandleStartSec()
-                ? snapshot.activeCandleEndSec()
-                : (snapshot.activeCandleStartSec() + durationSeconds);
-
-        if (snapshot.activeCandleStartSec() <= 0L
-                || snapshot.activeCandleStartSec() != currentCycleStartSec
-                || nowEpochSec >= savedEndSec) {
-            Log.infof("Loaded RuntimeStateSnapshot mode=%s; skipping expired candle state (savedCandleStart=%d, currentCycleStart=%d)",
-                    this.strategyMode, snapshot.activeCandleStartSec(), currentCycleStartSec);
-            return;
-        }
-
-        synchronized (strategyLock) {
-            candleHigh = snapshot.candleHigh();
-            candleLow = snapshot.candleLow();
-
-            String yesToken = snapshot.yesTokenId();
-            String noToken = snapshot.noTokenId();
-            if (!snapshot.activeMarketSlug().isBlank() && !yesToken.isBlank() && !noToken.isBlank()) {
-                PolymarketMarketInfo restoredMarket = new PolymarketMarketInfo(
-                        snapshot.activeMarketSlug(),
-                        snapshot.conditionId(),
-                        snapshot.activeCandleStartSec(),
-                        savedEndSec,
-                        List.of(yesToken, noToken),
-                        false,
-                        null
-                );
-                this.activeMarketInfo.set(restoredMarket);
-                this.clobBookSink.updateTokens(yesToken, noToken);
-            }
-
-            boolean isLive = this.strategyMode == StrategyMode.LIVE;
-            if (isLive && snapshot.initialCapital() > 0.0 && this.liveInitialCapital <= 0.0) {
-                this.liveInitialCapital = snapshot.initialCapital();
-            }
-            double restoredBalance = isLive
-                    ? (snapshot.currentBalance() > 0.0 ? snapshot.currentBalance() : coreEngine.getCashBalanceUsd())
-                    : paperRepository.getCurrentBalance();
-
-            long spotTsMs = Math.max(snapshot.activeCandleStartSec() * 1_000L + 1_000L, snapshot.savedAtTimestampMs());
-            coreEngine.restoreActiveCandleSnapshot(
-                    snapshot.activeCandleStartSec(),
-                    savedEndSec,
-                    snapshot.twapOpenPrice(),
-                    snapshot.currentSpotPrice(),
-                    snapshot.lastTwapOracleTimestampMs(),
-                    Math.max(snapshot.lastCryptoPriceOracleTimestampMs(), spotTsMs),
-                    yesToken,
-                    noToken,
-                    restoredBalance,
-                    isLive,
-                    snapshot.openPositions()
-            );
-        }
-        Log.infof("Restored active candle [%d, %d] from RuntimeStateSnapshot: mode=%s, slug=%s, twapOpenPrice=$%.2f, openPositions=%d",
-                snapshot.activeCandleStartSec(), savedEndSec, this.strategyMode,
-                snapshot.activeMarketSlug(), snapshot.twapOpenPrice(), getOpenPositions().size());
-    }
-
-    /**
-     * Dedicated loop for vCPU #0 ({@code clob-user-worker}): drains authenticated {@code POLYMARKET-CLOB-USER}
-     * trade balance updates without head-of-line blocking from synchronous {@code POST /order} HTTP execution.
-     */
     private void clobUserWorkerLoop() {
         LinuxCpuAffinity.pinCurrentThreadIfSupported(0, "vCPU #0: User WS & Control");
         List<TimestampedFrame> scratchBatch = new ArrayList<>(32);
@@ -934,11 +1171,6 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
         }
     }
 
-    /**
-     * Fused single-core L1-cache loop for vCPU #2 ({@code market-strategy-worker}): drains execution reports,
-     * paper latency callbacks, CLOB L2 orderbook batches, PolyBolt oracle ticks, and Binance/Kraken/Coinbase
-     * spot trades, then evaluates {@link CoreTradingEngine#onOrderBookUpdated(long)} on the same core.
-     */
     private void marketStrategyWorkerLoop() {
         LinuxCpuAffinity.pinCurrentThreadIfSupported(2, "vCPU #2: Book & Strategy");
         List<TimestampedFrame> scratchBatch = new ArrayList<>(64);
@@ -950,45 +1182,57 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
             while ((timerTask = paperTimerTaskQueue.poll()) != null) {
                 didWork = true;
                 synchronized (strategyLock) {
-                    timerTask.run();
+                    try {
+                        timerTask.run();
+                    } catch (Throwable t) {
+                        Log.warnf("Paper timer task failed: %s", t.getMessage());
+                    }
                 }
             }
 
             CompletedExecution completed;
             while ((completed = executionReportQueue.poll()) != null) {
                 didWork = true;
-                synchronized (strategyLock) {
-                    coreEngine.onExecutionReport(completed.report(), completed.reportTimestampMs(), completed.rttMs());
-                    logTerminalExecutionDecision("LIVE", completed.report(), completed.rttMs());
-                }
+                deliverExecutionToInstanceLockedSafe(completed);
             }
 
             if (clobWsClient.drainMarketStreams(scratchBatch) > 0) {
                 didWork = true;
             }
-
             if (polyBoltClient.drainStreams(scratchBatch) > 0) {
                 didWork = true;
             }
-
             if (binanceConnector.drainStreams(scratchBatch) > 0) {
                 didWork = true;
             }
-
             if (krakenConnector.drainStreams(scratchBatch) > 0) {
                 didWork = true;
             }
-
             if (coinbaseConnector.drainStream(scratchBatch) > 0) {
                 didWork = true;
             }
 
-            long stagedTs = stagedBookEvalTsMs.getAndSet(0L);
-            if (stagedTs > 0L) {
-                didWork = true;
-                long evalNowMs = System.currentTimeMillis();
+            long evalNowMs = System.currentTimeMillis();
+            for (Timeframe tf : Timeframe.values()) {
+                TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+                long stagedTs = tfCtx.stagedBookEvalTsMs.getAndSet(0L);
+                if (stagedTs > 0L) {
+                    didWork = true;
+                    long ts = Math.max(stagedTs, evalNowMs);
+                    synchronized (strategyLock) {
+                        dispatchOrderBookUpdateLocked(tfCtx, ts);
+                    }
+                }
+            }
+
+            if (restartRequested) {
+                boolean transitioned;
                 synchronized (strategyLock) {
-                    coreEngine.onOrderBookUpdated(Math.max(stagedTs, evalNowMs));
+                    transitioned = evaluateCooperativeRestartTransitionsLocked();
+                }
+                if (transitioned) {
+                    didWork = true;
+                    stateStore.save(captureStateSnapshot());
                 }
             }
 
@@ -1005,7 +1249,7 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
                     || binanceConnector.hasQueuedFrames()
                     || krakenConnector.hasQueuedFrames()
                     || coinbaseConnector.hasQueuedFrames()
-                    || stagedBookEvalTsMs.get() > 0L);
+                    || hasStagedBookEval());
             if (!workersRunning.get()
                     || !paperTimerTaskQueue.isEmpty()
                     || !executionReportQueue.isEmpty()
@@ -1014,7 +1258,7 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
                     || binanceConnector.hasQueuedFrames()
                     || krakenConnector.hasQueuedFrames()
                     || coinbaseConnector.hasQueuedFrames()
-                    || stagedBookEvalTsMs.get() > 0L) {
+                    || hasStagedBookEval()) {
                 continue;
             }
             if (clobWsClient.prepareMarketStreamsToPark()
@@ -1027,69 +1271,36 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
             if (!workersRunning.get()
                     || !paperTimerTaskQueue.isEmpty()
                     || !executionReportQueue.isEmpty()
-                    || stagedBookEvalTsMs.get() > 0L) {
+                    || hasStagedBookEval()) {
                 continue;
             }
             LockSupport.parkNanos(this, ReconnectingWebSocketStream.IDLE_PARK_TIMEOUT_NS);
         }
     }
 
-    /**
-     * Dedicated isolated loop for vCPU #3 ({@code order-execution-io-worker}): exclusively executes EIP-712 signing
-     * and HTTP {@code POST /order} calls without interference from WebSocket streams, GC, or IRQs.
-     */
-    private void orderExecutionWorkerLoop() {
-        LinuxCpuAffinity.pinCurrentThreadIfSupported(3, "vCPU #3: Order Execution");
-        while (workersRunning.get()) {
-            boolean didWork = false;
-            long startNs = System.nanoTime();
-
-            LiveExecutionTask task;
-            while ((task = orderExecutionQueue.poll()) != null) {
-                didWork = true;
-                switch (task) {
-                    case LiveExecutionTask.SubmitOrderTask submit -> executeLiveOrderTask(submit, true);
-                    case LiveExecutionTask.CancelOrderTask cancel -> executeLiveCancelTask(cancel, true);
-                    case LiveExecutionTask.CancelAllOrdersTask cancelAll -> executeLiveCancelAllTask(cancelAll, true);
-                }
-            }
-
-            if (didWork) {
-                orderExecutionWorkerBusyNs.addAndGet(Math.max(0L, System.nanoTime() - startNs));
-                continue;
-            }
-
-            ReconnectingWebSocketStream.spinWaitBeforePark(
-                    () -> !workersRunning.get() || !orderExecutionQueue.isEmpty());
-            if (!workersRunning.get() || !orderExecutionQueue.isEmpty()) {
-                continue;
-            }
-            LockSupport.parkNanos(this, ReconnectingWebSocketStream.IDLE_PARK_TIMEOUT_NS);
-        }
-    }
-
-    /**
-     * Low-priority background maintenance loop on vCPU #0 for 1s `/proc/net/tcp` telemetry sampling,
-     * `GET /balance-allowance` REST synchronization, and off-hot-path {@link RuntimeStateSnapshot} backup.
-     */
     private void telemetryMaintenanceLoop() {
         LinuxCpuAffinity.pinCurrentThreadIfSupported(0, "vCPU #0: Telemetry Maintenance");
         long lastTelemetrySampleNs = 0L;
         long lastHistoryRecordNs = 0L;
-        StrategyMode lastSavedMode = null;
-        long lastSavedCandleStart = -1L;
-        long lastSavedTwapBits = Long.MIN_VALUE;
-        int lastSavedOpenPositions = -1;
-        String lastSavedSlug = null;
 
         while (workersRunning.get()) {
             if (balanceSyncRequested.compareAndSet(true, false)) {
                 try {
-                    if (this.strategyMode == StrategyMode.LIVE) {
+                    if (hasAnyLiveInstance()) {
                         syncAccountBalanceFromClob();
                     }
                 } finally {
                     balanceSyncInFlight.set(false);
+                }
+            }
+
+            if (restartRequested) {
+                boolean transitioned;
+                synchronized (strategyLock) {
+                    transitioned = evaluateCooperativeRestartTransitionsLocked();
+                }
+                if (transitioned) {
+                    stateStore.save(captureStateSnapshot());
                 }
             }
 
@@ -1101,30 +1312,6 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
                     lastHistoryRecordNs = nowNs;
                     recordTelemetryHistorySnapshot(sysSnap, clobWsClient.getStreamTelemetries());
                 }
-
-                StrategyMode curMode = this.strategyMode;
-                long curCandleStart;
-                long curTwapBits;
-                int curPosCount;
-                synchronized (strategyLock) {
-                    curCandleStart = coreEngine.getActiveCandleStartSec();
-                    curTwapBits = Double.doubleToLongBits(coreEngine.getTwapOpenPrice());
-                    curPosCount = coreEngine.getOpenPositions().size();
-                }
-                PolymarketMarketInfo curMarket = activeMarketInfo.get();
-                String curSlug = curMarket != null ? curMarket.slug() : "";
-                if (curMode != lastSavedMode
-                        || curCandleStart != lastSavedCandleStart
-                        || curTwapBits != lastSavedTwapBits
-                        || curPosCount != lastSavedOpenPositions
-                        || !Objects.equals(curSlug, lastSavedSlug)) {
-                    lastSavedMode = curMode;
-                    lastSavedCandleStart = curCandleStart;
-                    lastSavedTwapBits = curTwapBits;
-                    lastSavedOpenPositions = curPosCount;
-                    lastSavedSlug = curSlug;
-                    stateStore.save(captureStateSnapshot());
-                }
             }
 
             if (!workersRunning.get() || balanceSyncRequested.get()) {
@@ -1134,45 +1321,27 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
         }
     }
 
-    private void unparkAllWorkers() {
-        Thread t0 = this.clobUserWorkerThread;
-        if (t0 != null) {
-            LockSupport.unpark(t0);
-        }
-        Thread t2 = this.marketStrategyThread;
-        if (t2 != null) {
-            LockSupport.unpark(t2);
-        }
-        Thread t3 = this.orderExecutionWorkerThread;
-        if (t3 != null) {
-            LockSupport.unpark(t3);
-        }
-        Thread tm = this.telemetryMaintenanceThread;
-        if (tm != null) {
-            LockSupport.unpark(tm);
-        }
-    }
+    // -------------------------------------------------------------------------
+    // /ws/user Event Routing & Shared Wallet Balance Reconciliation
+    // -------------------------------------------------------------------------
 
     /**
-     * Processes a raw JSON frame from the authenticated Polymarket CLOB User WebSocket channel ({@code /ws/user})
-     * and reconciles the live USDC account balance without double-counting local REST fills.
+     * Routes authenticated {@code /ws/user} trade fills and cancellations to the owning strategy instance
+     * by {@code clobOrderId}, reconciling shared live wallet cash without double-counting REST fills.
      *
-     * @param rawJson         raw User channel JSON frame
-     * @param recvTimestampMs local receipt timestamp in epoch milliseconds
+     * @param rawJson         raw User WS JSON frame
+     * @param recvTimestampMs receipt timestamp in epoch ms UTC
      */
     public void onRawUserFrame(String rawJson, long recvTimestampMs) {
         if (rawJson == null || rawJson.isBlank() || "PONG".equalsIgnoreCase(rawJson)) {
             return;
         }
-        if (Log.isDebugEnabled()) {
-            Log.debugf("Received Polymarket CLOB user channel frame at %d ms: %s", recvTimestampMs, rawJson);
-        }
         List<PolymarketUserTradeEvent> tradeEvents = streamParser.parseUserTradeEvents(rawJson);
         for (PolymarketUserTradeEvent event : tradeEvents) {
             String orderId = event.orderId() != null ? event.orderId().trim() : "";
-            String trackedClientId = !orderId.isEmpty() ? clobToClientOrderId.get(orderId) : null;
-            if (trackedClientId != null) {
-                applyTrackedMakerUserTradeEvent(trackedClientId, orderId, event, recvTimestampMs);
+            OrderOwner owner = !orderId.isEmpty() ? liveOrderExecutionManager.resolveOwner(orderId) : null;
+            if (owner != null) {
+                applyTrackedMakerUserTradeEvent(owner, orderId, event, recvTimestampMs);
             } else {
                 applyUserTradeEvent(event);
             }
@@ -1182,11 +1351,11 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
             if ("CANCELLATION".equalsIgnoreCase(orderEv.eventSubType())
                     || "CANCELED".equalsIgnoreCase(orderEv.status())
                     || "CANCELLED".equalsIgnoreCase(orderEv.status())) {
-                String clientOrderId = clobToClientOrderId.remove(orderEv.orderId());
-                if (clientOrderId != null) {
-                    clientToClobOrderId.remove(clientOrderId);
-                    deliverLiveExecutionReport(new ExecutionReport(
-                            clientOrderId,
+                OrderOwner owner = liveOrderExecutionManager.resolveOwner(orderEv.orderId());
+                if (owner != null) {
+                    liveOrderExecutionManager.clearOrderMapping(owner.clientOrderId(), orderEv.orderId());
+                    deliverLiveExecutionReport(owner.instanceId(), new ExecutionReport(
+                            owner.clientOrderId(),
                             orderEv.orderId(),
                             "CANCELLED",
                             BigDecimal.ZERO,
@@ -1194,24 +1363,20 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
                             recvTimestampMs > 0L ? recvTimestampMs : System.currentTimeMillis(),
                             "Order cancelled via /ws/user",
                             false
-                    ), 0L, true);
+                    ), 0L);
                 }
             }
         }
     }
 
     private void applyTrackedMakerUserTradeEvent(
-            String clientOrderId,
+            OrderOwner owner,
             String clobOrderId,
             PolymarketUserTradeEvent event,
             long recvTimestampMs) {
         String status = event.status() != null ? event.status().trim() : "";
         String tradeId = event.tradeId() != null ? event.tradeId().trim() : "";
-        if ("FAILED".equalsIgnoreCase(status)) {
-            Log.warnf("Maker /ws/user trade %s FAILED for order %s (%s)", tradeId, clientOrderId, clobOrderId);
-            return;
-        }
-        if ("RETRYING".equalsIgnoreCase(status)) {
+        if ("FAILED".equalsIgnoreCase(status) || "RETRYING".equalsIgnoreCase(status)) {
             return;
         }
         double size = event.size();
@@ -1224,8 +1389,8 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
             return;
         }
         long ts = recvTimestampMs > 0L ? recvTimestampMs : System.currentTimeMillis();
-        deliverLiveExecutionReport(new ExecutionReport(
-                clientOrderId,
+        deliverLiveExecutionReport(owner.instanceId(), new ExecutionReport(
+                owner.clientOrderId(),
                 clobOrderId,
                 "PARTIALLY_FILLED",
                 BigDecimal.valueOf(price),
@@ -1233,7 +1398,7 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
                 ts,
                 "Maker fill via /ws/user (" + status + ")",
                 true
-        ), 0L, true);
+        ), 0L);
     }
 
     private synchronized boolean markMakerTradeOrderProcessedIfAbsent(String key) {
@@ -1247,14 +1412,12 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
     private void applyUserTradeEvent(PolymarketUserTradeEvent event) {
         String status = event.status() != null ? event.status().trim() : "";
         String tradeId = event.tradeId() != null ? event.tradeId().trim() : "";
-
         if ("FAILED".equalsIgnoreCase(status)) {
             if (!tradeId.isEmpty()) {
                 Double previousDelta = removeAppliedTradeDelta(tradeId);
                 if (previousDelta != null && previousDelta != 0.0) {
-                    applyAccountBalanceDelta(-previousDelta);
-                    Log.warnf("Reverted live balance delta $%.2f for FAILED WS user trade %s: balance=$%.2f",
-                            previousDelta, tradeId, getCurrentBalance());
+                    double cur = sharedLiveWalletGuard.getWalletBalanceUsd();
+                    sharedLiveWalletGuard.syncWalletBalanceUsd(Math.max(0.0, cur - previousDelta));
                 }
             }
             return;
@@ -1262,7 +1425,6 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
         if ("RETRYING".equalsIgnoreCase(status)) {
             return;
         }
-
         double size = event.size();
         double price = event.price();
         String side = event.side() != null ? event.side().trim() : "";
@@ -1271,45 +1433,31 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
         if (size <= 0.0 || price <= 0.0 || (!isBuy && !isSell)) {
             return;
         }
-
-        double notionalUsd = size * price;
         double feeRate = event.feeRateBps() >= 0 ? (event.feeRateBps() / 10_000.0) : TAKER_FEE_RATE;
-        double feeUsd = (price > 0.0 && price < 1.0)
-                ? (size * feeRate * price * (1.0 - price))
-                : 0.0;
-        double signedDeltaUsd = isBuy ? -(notionalUsd + feeUsd) : (notionalUsd - feeUsd);
+        double feeUsd = (price > 0.0 && price < 1.0) ? (size * feeRate * price * (1.0 - price)) : 0.0;
+        double signedDeltaUsd = isBuy ? -(size * price + feeUsd) : (size * price - feeUsd);
 
         if (!tradeId.isEmpty() && !recordAppliedTradeDeltaIfAbsent(tradeId, signedDeltaUsd)) {
             return;
         }
-
         LocalRestFill matchedLocalFill = consumeMatchingLocalRestFill(event.orderId(), isBuy, size, price);
         if (matchedLocalFill != null) {
             double feeAdjustment = signedDeltaUsd - matchedLocalFill.signedDeltaUsd();
             if (Math.abs(feeAdjustment) > 1e-6) {
-                applyAccountBalanceDelta(feeAdjustment);
+                double cur = sharedLiveWalletGuard.getWalletBalanceUsd();
+                sharedLiveWalletGuard.syncWalletBalanceUsd(Math.max(0.0, cur + feeAdjustment));
             }
-            Log.infof("Confirmed WS user trade %s for local REST order (%s %.2f shares @ %.4f, fee=$%.4f): balance=$%.2f",
-                    tradeId, side.toUpperCase(Locale.ROOT), size, price, feeUsd, getCurrentBalance());
             return;
         }
-
-        applyAccountBalanceDelta(signedDeltaUsd);
-        Log.infof("Updated live balance from WS user trade %s (%s %.2f shares @ %.4f, fee=$%.4f, delta=$%.2f): balance=$%.2f",
-                tradeId, side.toUpperCase(Locale.ROOT), size, price, feeUsd, signedDeltaUsd, getCurrentBalance());
+        double cur = sharedLiveWalletGuard.getWalletBalanceUsd();
+        sharedLiveWalletGuard.syncWalletBalanceUsd(Math.max(0.0, cur + signedDeltaUsd));
     }
 
-    private synchronized void recordLocalRestFill(String clobOrderId, boolean isBuy, double shares, double price, double signedDeltaUsd) {
+    private synchronized void recordLocalRestFill(LocalRestFill fill) {
         while (pendingWsLocalFills.size() >= MAX_LOCAL_REST_FILLS) {
             pendingWsLocalFills.pollFirst();
         }
-        pendingWsLocalFills.addLast(new LocalRestFill(
-                clobOrderId != null ? clobOrderId : "",
-                isBuy,
-                shares,
-                price,
-                signedDeltaUsd
-        ));
+        pendingWsLocalFills.addLast(fill);
     }
 
     private synchronized LocalRestFill consumeMatchingLocalRestFill(String orderId, boolean isBuy, double shares, double price) {
@@ -1324,7 +1472,7 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
                 }
                 continue;
             }
-            if (candidate.isBuy() == isBuy
+            if (candidate.buy() == isBuy
                     && Math.abs(candidate.shares() - shares) <= 1e-3
                     && Math.abs(candidate.price() - price) <= 2e-3) {
                 it.remove();
@@ -1347,56 +1495,32 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
     }
 
     /**
-     * Synchronizes the in-memory live balance with the authoritative Polymarket CLOB collateral USDC balance.
+     * Updates the shared {@code LIVE} wallet USDC ceiling from Polymarket CLOB REST without overriding
+     * individual instances' configured capital allocation caps.
      *
-     * @param accountBalanceUsd available Polymarket account USDC collateral balance in USD
+     * @param accountBalanceUsd authoritative free USDC reported by CLOB
      */
-    public synchronized void syncAccountBalance(double accountBalanceUsd) {
+    public void syncAccountBalance(double accountBalanceUsd) {
         if (!Double.isFinite(accountBalanceUsd) || accountBalanceUsd < 0.0) {
             throw new IllegalArgumentException("accountBalanceUsd must be finite and non-negative");
         }
-        if (this.liveInitialCapital <= 0.0) {
-            this.liveInitialCapital = accountBalanceUsd;
-        }
-        synchronized (strategyLock) {
-            if (this.strategyMode != StrategyMode.PAPER) {
-                coreEngine.syncLiveCollateralBalanceUsd(accountBalanceUsd);
-            }
-        }
+        sharedLiveWalletGuard.syncWalletBalanceUsd(accountBalanceUsd);
     }
 
     /**
-     * Applies a signed balance delta to the in-memory live account balance.
-     *
-     * @param deltaUsd signed USD balance change
-     */
-    public synchronized void applyAccountBalanceDelta(double deltaUsd) {
-        if (Double.isFinite(deltaUsd) && deltaUsd != 0.0) {
-            synchronized (strategyLock) {
-                if (this.strategyMode != StrategyMode.PAPER) {
-                    coreEngine.applyLiveBalanceDeltaUsd(deltaUsd);
-                }
-            }
-        }
-    }
-
-    /**
-     * Fetches the authoritative Polymarket CLOB collateral USDC balance via REST and updates in-memory state.
+     * Fetches the authoritative Polymarket CLOB collateral USDC balance via REST and updates {@link SharedLiveWalletGuard}.
      */
     public void syncAccountBalanceFromClob() {
         try {
             double collateralUsd = clobRestClient.getCollateralBalanceUsd();
             syncAccountBalance(collateralUsd);
-            Log.infof("Synchronized Polymarket live account collateral balance: $%.2f (initialCapital=$%.2f)",
-                    getCurrentBalance(), liveInitialCapital);
         } catch (Exception e) {
             Log.warnf("Failed to synchronize Polymarket collateral balance from CLOB REST API: %s", e.getMessage());
         }
     }
 
-    @Override
     public void refreshAccountBalance() {
-        if (this.strategyMode != StrategyMode.LIVE) {
+        if (!hasAnyLiveInstance() || !streamsEnabled) {
             return;
         }
         if (!balanceSyncInFlight.compareAndSet(false, true)) {
@@ -1420,286 +1544,441 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
         }
     }
 
-    /**
-     * Periodically checks for 15m market cycle boundary transitions and rotates the active strategy CLOB market subscription.
-     */
+    // -------------------------------------------------------------------------
+    // Market Discovery & Timeframe Context Feeds (5m + 15m)
+    // -------------------------------------------------------------------------
+
     @Scheduled(every = "${polymarket.trading.discovery-interval:5s}", concurrentExecution = Scheduled.ConcurrentExecution.SKIP)
     public void scheduledMarketRollover() {
-        if (!streamsEnabled || this.strategyMode == StrategyMode.OFF || !workersRunning.get() || this.marketStrategyThread == null) {
+        if (!streamsEnabled || !workersRunning.get() || this.marketStrategyThread == null) {
             return;
         }
-        discoverAndRotateMarket(Instant.now().getEpochSecond());
+        long nowSec = Instant.now().getEpochSecond();
+        for (Timeframe tf : Timeframe.values()) {
+            TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+            if (!tfCtx.activeInstances.isEmpty()) {
+                discoverAndRotateMarket(tfCtx, nowSec);
+            }
+        }
     }
 
-    /**
-     * Periodically sends a {@code GET /time} keepalive heartbeat to the Polymarket CLOB REST API in {@code LIVE} mode.
-     */
     @Scheduled(every = "${polymarket.trading.keepalive-interval:15s}", concurrentExecution = Scheduled.ConcurrentExecution.SKIP)
     public void scheduledKeepalive() {
-        if (!streamsEnabled || this.strategyMode != StrategyMode.LIVE || !workersRunning.get() || this.marketStrategyThread == null) {
+        if (!streamsEnabled || !hasAnyLiveInstance() || !workersRunning.get()) {
             return;
         }
         clobRestClient.pingKeepalive();
     }
 
     /**
-     * Discovers the active market for the cycle containing {@code nowEpochSec} via {@code GET /markets/slug/{slug}}
-     * and rotates the dual Strategy CLOB WebSocket subscription if the cycle has changed or is not yet subscribed.
+     * Discovers and activates the active Polymarket market for {@code timeframe}.
      *
+     * @param timeframe   target candle timeframe
      * @param nowEpochSec current epoch timestamp in seconds
-     * @return discovered {@link PolymarketMarketInfo} if found
+     * @return discovered market if available
      */
-    public Optional<PolymarketMarketInfo> discoverAndRotateMarket(long nowEpochSec) {
-        long cycleStartSec = PolymarketMarketInfo.alignCycleStart(nowEpochSec, durationSeconds);
-        String expectedSlug = PolymarketMarketInfo.buildMarketSlug(symbol, timeframe, cycleStartSec);
+    public Optional<PolymarketMarketInfo> discoverAndRotateMarket(Timeframe timeframe, long nowEpochSec) {
+        return discoverAndRotateMarket(timeframeContexts.get(timeframe), nowEpochSec);
+    }
 
-        PolymarketMarketInfo current = activeMarketInfo.get();
+    private Optional<PolymarketMarketInfo> discoverAndRotateMarket(TimeframeMarketContext tfCtx, long nowEpochSec) {
+        if (tfCtx == null) {
+            return Optional.empty();
+        }
+        long cycleStartSec = PolymarketMarketInfo.alignCycleStart(nowEpochSec, tfCtx.durationSeconds);
+        String expectedSlug = PolymarketMarketInfo.buildMarketSlug(symbol, tfCtx.timeframe.getCode(), cycleStartSec);
+
+        PolymarketMarketInfo current = tfCtx.activeMarketInfo.get();
         if (current != null && expectedSlug.equals(current.slug())) {
-            if (!expectedSlug.equals(this.subscribedStrategyMarketSlug)) {
-                openStrategyClobStreamForMarket(current);
+            if (!expectedSlug.equals(tfCtx.subscribedMarketSlug)) {
+                openStrategyClobStreamForMarket(tfCtx, current);
             }
-            long nextCycleStartSec = cycleStartSec + durationSeconds;
+            long nextCycleStartSec = cycleStartSec + tfCtx.durationSeconds;
             if (nowEpochSec >= nextCycleStartSec - MARKET_PREFETCH_LOOKAHEAD_SEC) {
-                prefetchUpcomingMarket(nextCycleStartSec);
+                prefetchUpcomingMarket(tfCtx, nextCycleStartSec);
             }
             return Optional.of(current);
         }
 
         Optional<PolymarketMarketInfo> discovered;
-        PolymarketMarketInfo prefetched = prefetchedNextMarketInfo.get();
+        PolymarketMarketInfo prefetched = tfCtx.prefetchedNextMarketInfo.get();
         if (prefetched != null && expectedSlug.equals(prefetched.slug())) {
-            prefetchedNextMarketInfo.compareAndSet(prefetched, null);
+            tfCtx.prefetchedNextMarketInfo.compareAndSet(prefetched, null);
             discovered = Optional.of(prefetched);
         } else {
-            discovered = gammaClient.fetchMarketBySlug(expectedSlug, durationSeconds);
+            discovered = gammaClient.fetchMarketBySlug(expectedSlug, tfCtx.durationSeconds);
         }
-
         if (discovered.isEmpty()) {
-            if (Log.isDebugEnabled()) {
-                Log.debugf("Market %s not yet available on Gamma API", expectedSlug);
-            }
             return Optional.empty();
         }
 
         PolymarketMarketInfo nextMarket = discovered.get();
         String previousSlugToClose = null;
         synchronized (this) {
-            PolymarketMarketInfo latestCurrent = activeMarketInfo.get();
-            if (latestCurrent != null && nextMarket.slug().equals(latestCurrent.slug())) {
-                if (!nextMarket.slug().equals(this.subscribedStrategyMarketSlug)) {
-                    openStrategyClobStreamForMarket(latestCurrent);
+            PolymarketMarketInfo latest = tfCtx.activeMarketInfo.get();
+            if (latest != null && nextMarket.slug().equals(latest.slug())) {
+                if (!nextMarket.slug().equals(tfCtx.subscribedMarketSlug)) {
+                    openStrategyClobStreamForMarket(tfCtx, latest);
                 }
-                return Optional.of(latestCurrent);
+                return Optional.of(latest);
             }
-            if (latestCurrent != null && !latestCurrent.slug().equals(nextMarket.slug())) {
-                evaluateCompletedMarketStreamActivity(latestCurrent.slug(), latestCurrent.startSec());
-                previousSlugToClose = latestCurrent.slug();
+            if (latest != null && !latest.slug().equals(nextMarket.slug())) {
+                previousSlugToClose = latest.slug();
             }
 
-            activeMarketInfo.set(nextMarket);
+            tfCtx.activeMarketInfo.set(nextMarket);
             synchronized (strategyLock) {
-                if (coreEngine.getActiveCandleStartSec() == 0L) {
-                    coreEngine.beginCandleCycle(
-                            nextMarket.startSec(),
-                            nextMarket.endSec(),
-                            0.0,
-                            nextMarket.yesTokenId(),
-                            nextMarket.noTokenId(),
-                            true
-                    );
-                } else {
-                    coreEngine.setActiveMarketTokens(nextMarket.yesTokenId(), nextMarket.noTokenId(), true);
+                tfCtx.liveOrderBook.setMarketTokenIds(nextMarket.yesTokenId(), nextMarket.noTokenId());
+                tfCtx.clobBookSink.updateTokens(nextMarket.yesTokenId(), nextMarket.noTokenId());
+                for (ManagedStrategyInstance inst : tfCtx.activeInstances) {
+                    try {
+                        if (inst.coreEngine.getActiveCandleStartSec() == 0L) {
+                            inst.coreEngine.beginCandleCycle(
+                                    nextMarket.startSec(),
+                                    nextMarket.endSec(),
+                                    0.0,
+                                    nextMarket.yesTokenId(),
+                                    nextMarket.noTokenId(),
+                                    true
+                            );
+                        } else {
+                            inst.coreEngine.setActiveMarketTokens(nextMarket.yesTokenId(), nextMarket.noTokenId(), true);
+                        }
+                        if (inst.privatePaperBook != null) {
+                            inst.privatePaperBook.setMarketTokenIds(nextMarket.yesTokenId(), nextMarket.noTokenId());
+                        }
+                    } catch (Throwable t) {
+                        inst.lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                        Log.errorf("Error rotating market on instance %s: %s", inst.config.instanceId(), t.getMessage());
+                    }
                 }
-                clobBookSink.updateTokens(nextMarket.yesTokenId(), nextMarket.noTokenId());
             }
-            this.stagedBookEvalTsMs.set(0L);
+            tfCtx.stagedBookEvalTsMs.set(0L);
         }
+
         if (previousSlugToClose != null) {
             clobWsClient.closeMarketStream(previousSlugToClose);
         }
-        openStrategyClobStreamForMarket(nextMarket);
+        openStrategyClobStreamForMarket(tfCtx, nextMarket);
 
-        long nextCycleStartSec = cycleStartSec + durationSeconds;
+        long nextCycleStartSec = cycleStartSec + tfCtx.durationSeconds;
         if (nowEpochSec >= nextCycleStartSec - MARKET_PREFETCH_LOOKAHEAD_SEC) {
-            prefetchUpcomingMarket(nextCycleStartSec);
+            prefetchUpcomingMarket(tfCtx, nextCycleStartSec);
         }
-
-        Log.infof("Subscribed Strategy (%s) to Polymarket market %s (conditionId=%s, yesToken=%s, noToken=%s)",
-                this.strategyMode, nextMarket.slug(), nextMarket.conditionId(), nextMarket.yesTokenId(), nextMarket.noTokenId());
+        Log.infof("Subscribed [%s] strategies (%d active) to Polymarket market %s",
+                tfCtx.timeframe.getCode(), tfCtx.activeInstances.size(), nextMarket.slug());
         return Optional.of(nextMarket);
     }
 
-    private synchronized void openStrategyClobStreamForMarket(PolymarketMarketInfo market) {
-        if (!this.streamsEnabled || market == null || this.strategyMode == StrategyMode.OFF) {
+    private synchronized void openStrategyClobStreamForMarket(TimeframeMarketContext tfCtx, PolymarketMarketInfo market) {
+        if (!streamsEnabled || market == null || tfCtx.activeInstances.isEmpty() || !workersRunning.get()) {
             return;
         }
         clobWsClient.openMarketStreamBatch(
                 market.slug(),
                 market.clobTokenIds(),
-                this::onRawClobFrameBatch,
+                batch -> onRawClobFrameBatch(tfCtx, batch),
                 this.marketStrategyThread
         );
-        this.subscribedStrategyMarketSlug = market.slug();
+        tfCtx.subscribedMarketSlug = market.slug();
         Thread stratWorker = this.marketStrategyThread;
         if (stratWorker != null) {
             LockSupport.unpark(stratWorker);
         }
     }
 
-    private void prefetchUpcomingMarket(long nextCycleStartSec) {
-        String nextSlug = PolymarketMarketInfo.buildMarketSlug(symbol, timeframe, nextCycleStartSec);
-        PolymarketMarketInfo existing = prefetchedNextMarketInfo.get();
+    private void prefetchUpcomingMarket(TimeframeMarketContext tfCtx, long nextCycleStartSec) {
+        String nextSlug = PolymarketMarketInfo.buildMarketSlug(symbol, tfCtx.timeframe.getCode(), nextCycleStartSec);
+        PolymarketMarketInfo existing = tfCtx.prefetchedNextMarketInfo.get();
         if (existing != null && nextSlug.equals(existing.slug())) {
             return;
         }
-        Optional<PolymarketMarketInfo> fetched = gammaClient.fetchMarketBySlug(nextSlug, durationSeconds);
-        if (fetched.isPresent()) {
-            PolymarketMarketInfo nextInfo = fetched.get();
-            prefetchedNextMarketInfo.set(nextInfo);
-            Log.infof("Pre-fetched upcoming Polymarket market %s (yesToken=%s, noToken=%s) ahead of cycle rollover",
-                    nextInfo.slug(), nextInfo.yesTokenId(), nextInfo.noTokenId());
-        }
-    }
-
-    private void evaluateCompletedMarketStreamActivity(String marketLabel, long marketStartSec) {
-        if (marketStartSec > 0L && !tryAdvanceMonotonic(lastEvaluatedMarketCycleStart, marketStartSec)) {
-            return;
-        }
-        long polyBoltCount = polyBoltMarketMsgCount.getAndSet(0L);
-        long clobCount = clobMarketMsgCount.getAndSet(0L);
-
-        if (polyBoltCount == 0L || clobCount == 0L) {
-            Log.errorf("Market %s completed with missing WebSocket stream messages (polyBoltMessages=%d, clobWsMessages=%d)",
-                    marketLabel, polyBoltCount, clobCount);
-        }
-        Log.infof("Market %s summary statistics: mode=%s, polyBoltMessages=%d, clobWsMessages=%d, twapOpen=%.2f, lastSpot=%.2f, high=%.2f, low=%.2f, balance=$%.2f",
-                marketLabel, strategyMode, polyBoltCount, clobCount, getTwapOpenPrice(), getCurrentSpotPrice(), candleHigh, candleLow, getCurrentBalance());
+        Optional<PolymarketMarketInfo> fetched = gammaClient.fetchMarketBySlug(nextSlug, tfCtx.durationSeconds);
+        fetched.ifPresent(nextInfo -> tfCtx.prefetchedNextMarketInfo.set(nextInfo));
     }
 
     /**
-     * Processes a raw JSON frame from the authenticated PolyBolt v2 WebSocket stream.
-     *
-     * @param rawJson         raw PolyBolt JSON text frame
-     * @param recvTimestampMs local receipt timestamp in epoch milliseconds
+     * Explicit market info setter for synthetic tests across a specific timeframe.
      */
+    public synchronized void setActiveMarketInfo(PolymarketMarketInfo marketInfo) {
+        if (marketInfo == null) {
+            return;
+        }
+        long dur = (marketInfo.endSec() > marketInfo.startSec())
+                ? (marketInfo.endSec() - marketInfo.startSec())
+                : Timeframe.FIFTEEN_MINUTES.getDurationSeconds();
+        Timeframe tf = dur <= 300L ? Timeframe.FIVE_MINUTES : Timeframe.FIFTEEN_MINUTES;
+        setActiveMarketInfo(tf, marketInfo);
+    }
+
+    /**
+     * Explicit market info setter for a specific timeframe in synthetic tests.
+     */
+    public synchronized void setActiveMarketInfo(Timeframe timeframe, PolymarketMarketInfo marketInfo) {
+        if (timeframe == null || marketInfo == null) {
+            return;
+        }
+        TimeframeMarketContext tfCtx = timeframeContexts.get(timeframe);
+        tfCtx.activeMarketInfo.set(marketInfo);
+        synchronized (strategyLock) {
+            tfCtx.liveOrderBook.setMarketTokenIds(marketInfo.yesTokenId(), marketInfo.noTokenId());
+            tfCtx.clobBookSink.updateTokens(marketInfo.yesTokenId(), marketInfo.noTokenId());
+            for (ManagedStrategyInstance inst : tfCtx.activeInstances) {
+                inst.coreEngine.beginCandleCycle(
+                        marketInfo.startSec(),
+                        marketInfo.endSec(),
+                        tfCtx.lastBoundaryTwapPrice,
+                        marketInfo.yesTokenId(),
+                        marketInfo.noTokenId(),
+                        true
+                );
+                if (inst.privatePaperBook != null) {
+                    inst.privatePaperBook.setMarketTokenIds(marketInfo.yesTokenId(), marketInfo.noTokenId());
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // High-Frequency Market Data Fan-Out (PolyBolt, CEX Spot, CLOB)
+    // -------------------------------------------------------------------------
+
     public void onRawPolyBoltFrame(String rawJson, long recvTimestampMs) {
         if (rawJson == null || rawJson.isBlank()) {
             return;
         }
-        if (Log.isTraceEnabled()) {
-            Log.tracef("Received raw PolyBolt frame at %d ms: %s", recvTimestampMs, rawJson);
-        }
         List<PolyBoltTick> ticks = streamParser.parsePolyBoltFrame(rawJson, recvTimestampMs);
         if (!ticks.isEmpty()) {
-            long marketTotal = polyBoltMarketMsgCount.incrementAndGet();
-            if (Log.isDebugEnabled()) {
-                long debugCount = debugPolyBoltBatchCounter.incrementAndGet();
-                if (debugCount % DEBUG_MESSAGE_LOG_INTERVAL == 0L) {
-                    PolyBoltTick last = ticks.getLast();
-                    Log.debugf("Processed %d PolyBolt messages (marketMessages=%d, latestChannel=%s, latestPrice=%.2f)",
-                            debugCount, marketTotal, last.isTwap() ? "price.crypto.twap" : "price.crypto", last.price());
+            polyBoltMarketMsgCount.incrementAndGet();
+            for (PolyBoltTick tick : ticks) {
+                if (tick.isTwap()) {
+                    onPolymarketCryptoTwap60s(
+                            tick.timestampMs(), tick.symbol(), tick.source(),
+                            tick.price(), tick.windowSeconds(), tick.oracleTimestampMs());
+                } else {
+                    onPolymarketCryptoPrice(
+                            tick.timestampMs(), tick.symbol(), tick.source(),
+                            tick.price(), tick.oracleTimestampMs());
                 }
             }
         }
-        for (PolyBoltTick tick : ticks) {
-            if (tick.isTwap()) {
-                onPolymarketCryptoTwap60s(
-                        tick.timestampMs(),
-                        tick.symbol(),
-                        tick.source(),
-                        tick.price(),
-                        tick.windowSeconds(),
-                        tick.oracleTimestampMs()
-                );
-            } else {
-                onPolymarketCryptoPrice(
-                        tick.timestampMs(),
-                        tick.symbol(),
-                        tick.source(),
-                        tick.price(),
-                        tick.oracleTimestampMs()
-                );
+    }
+
+    public void onPolymarketCryptoTwap60s(
+            long timestampMs, String sym, String source, double twapPrice, int windowSeconds, long twapTimestampMs) {
+        if (twapPrice <= 0.0 || timestampMs <= 0L) {
+            return;
+        }
+        synchronized (strategyLock) {
+            for (Timeframe tf : Timeframe.values()) {
+                TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+                long boundaryMs = (timestampMs / (tfCtx.durationSeconds * 1_000L)) * (tfCtx.durationSeconds * 1_000L);
+                long boundarySec = boundaryMs / 1_000L;
+                if (Math.abs(timestampMs - boundaryMs) <= 10_000L && boundarySec > tfCtx.lastBoundaryTwapStartSec) {
+                    tfCtx.lastBoundaryTwapStartSec = boundarySec;
+                    tfCtx.lastBoundaryTwapPrice = twapPrice;
+                }
+                tfCtx.lastTwapOracleTsMs = Math.max(tfCtx.lastTwapOracleTsMs, twapTimestampMs);
+                for (int i = 0, n = tfCtx.activeInstances.size(); i < n; i++) {
+                    ManagedStrategyInstance inst = tfCtx.activeInstances.get(i);
+                    if (inst.runtimeState == StrategyRuntimeState.WAITING_FOR_RESTART) {
+                        continue;
+                    }
+                    try {
+                        inst.coreEngine.onPolyBoltCryptoTwap60s(
+                                timestampMs, sym, source, twapPrice, windowSeconds, twapTimestampMs);
+                    } catch (Throwable t) {
+                        inst.lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                        Log.errorf("Isolated error in instance %s on TWAP: %s", inst.config.instanceId(), t.getMessage());
+                    }
+                }
             }
         }
     }
 
-    private static boolean tryAdvanceMonotonic(AtomicLong tracker, long candidate) {
-        if (candidate <= 0L) {
-            return true;
+    public void onPolymarketCryptoPrice(
+            long timestampMs, String sym, String source, double price, long priceTimestampMs) {
+        if (price <= 0.0 || timestampMs <= 0L) {
+            return;
         }
-        while (true) {
-            long prev = tracker.get();
-            if (candidate <= prev) {
-                return false;
-            }
-            if (tracker.compareAndSet(prev, candidate)) {
-                return true;
+        synchronized (strategyLock) {
+            for (Timeframe tf : Timeframe.values()) {
+                TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+                tfCtx.lastSpotPrice = price;
+                tfCtx.lastCryptoPriceOracleTsMs = Math.max(tfCtx.lastCryptoPriceOracleTsMs, priceTimestampMs);
+                for (int i = 0, n = tfCtx.activeInstances.size(); i < n; i++) {
+                    ManagedStrategyInstance inst = tfCtx.activeInstances.get(i);
+                    if (inst.runtimeState == StrategyRuntimeState.WAITING_FOR_RESTART) {
+                        continue;
+                    }
+                    try {
+                        inst.coreEngine.onPolyBoltCryptoPrice(timestampMs, sym, source, price, priceTimestampMs);
+                    } catch (Throwable t) {
+                        inst.lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                        Log.errorf("Isolated error in instance %s on PolyBolt price: %s", inst.config.instanceId(), t.getMessage());
+                    }
+                }
             }
         }
     }
 
-    /**
-     * Processes a batch of raw CLOB JSON frames on {@code market-strategy-worker} ({@code CPU #2}),
-     * fast-forwarding past superseded dual snapshots, mutating {@link PolymarketOrderBook} directly via
-     * {@link ClobBookSink}, and staging book evaluation for same-core execution after CEX/PolyBolt drains.
-     *
-     * @param batch chronological batch of CLOB frames drained from the inbound queue
-     */
-    public void onRawClobFrameBatch(List<TimestampedFrame> batch) {
+    public void onRawBinanceFrameBatch(List<TimestampedFrame> batch) {
+        if (batch == null || batch.isEmpty()) {
+            return;
+        }
+        synchronized (strategyLock) {
+            updateAllActiveInstanceClocksLocked(batch.getLast().recvTs());
+            spotStreamProcessor.processBinanceFrameBatch(batch);
+        }
+    }
+
+    public void onRawKrakenFrame(String streamSymbol, String rawJson, long recvTimestampMs) {
+        synchronized (strategyLock) {
+            updateAllActiveInstanceClocksLocked(recvTimestampMs);
+            spotStreamProcessor.processKrakenFrame(streamSymbol, rawJson, recvTimestampMs);
+        }
+    }
+
+    public void onRawKrakenFrameBytes(String streamSymbol, byte[] rawUtf8Bytes, long recvTimestampMs) {
+        synchronized (strategyLock) {
+            updateAllActiveInstanceClocksLocked(recvTimestampMs);
+            spotStreamProcessor.processKrakenFrameBytes(streamSymbol, rawUtf8Bytes, recvTimestampMs);
+        }
+    }
+
+    public void onRawCoinbaseFrame(String streamSymbol, String rawJson, long recvTimestampMs) {
+        synchronized (strategyLock) {
+            updateAllActiveInstanceClocksLocked(recvTimestampMs);
+            spotStreamProcessor.processCoinbaseFrame(streamSymbol, rawJson, recvTimestampMs);
+        }
+    }
+
+    public void onRawCoinbaseFrameBytes(String streamSymbol, byte[] rawUtf8Bytes, long recvTimestampMs) {
+        synchronized (strategyLock) {
+            updateAllActiveInstanceClocksLocked(recvTimestampMs);
+            spotStreamProcessor.processCoinbaseFrameBytes(streamSymbol, rawUtf8Bytes, recvTimestampMs);
+        }
+    }
+
+    private void onRawClobFrameBatch(TimeframeMarketContext tfCtx, List<TimestampedFrame> batch) {
         if (batch == null || batch.isEmpty()) {
             return;
         }
         PolymarketStreamParser.ClobBatchResult result;
         synchronized (strategyLock) {
-            result = streamParser.applyClobFrameBatch(batch, clobBookSink);
+            result = streamParser.applyClobFrameBatch(batch, tfCtx.clobBookSink);
         }
         if (result.fastForwardedFramesCount() > 0) {
-            PolymarketMarketInfo info = activeMarketInfo.get();
+            PolymarketMarketInfo info = tfCtx.activeMarketInfo.get();
             if (info != null) {
                 clobWsClient.addMarketCoalescedFrames(info.slug(), result.fastForwardedFramesCount());
             }
         }
         if (result.appliedFramesCount() > 0) {
-            long marketTotal = clobMarketMsgCount.addAndGet(result.appliedFramesCount());
-            if (Log.isDebugEnabled()) {
-                long debugCount = debugClobBatchCounter.incrementAndGet();
-                if (debugCount % DEBUG_MESSAGE_LOG_INTERVAL == 0L) {
-                    PolymarketOrderBook book = coreEngine.getOrderBook();
-                    Log.debugf("Processed %d CLOB WS batches (marketMessages=%d, bestBidUp=%.4f, bestAskUp=%.4f, depth1cUp=%.1f, depth1cDown=%.1f)",
-                            debugCount, marketTotal, book.getBestBidUp(), book.getBestAskUp(), book.getDepth1cUp(), book.getDepth1cDown());
-                }
-            }
+            clobMarketMsgCount.addAndGet(result.appliedFramesCount());
             if (result.updated()) {
-                stageOrEvaluateBookUpdate(result.lastUpdatedRecvTs());
+                stageOrEvaluateBookUpdate(tfCtx, result.lastUpdatedRecvTs());
             }
         }
     }
 
     /**
-     * Processes a single raw JSON frame from the Polymarket CLOB Market WebSocket stream.
-     *
-     * @param rawJson         raw CLOB JSON text frame
-     * @param recvTimestampMs local receipt timestamp in epoch milliseconds
+     * Evaluates an explicit {@link OrderBookQuote} across active instances (for deterministic tests).
      */
-    public void onRawClobFrame(String rawJson, long recvTimestampMs) {
-        if (Log.isTraceEnabled()) {
-            Log.tracef("Received raw CLOB WS frame at %d ms: %s", recvTimestampMs, rawJson);
+    public void onOrderBookQuote(OrderBookQuote quote) {
+        if (quote == null) {
+            return;
         }
-        boolean updated;
         synchronized (strategyLock) {
-            updated = streamParser.applyClobFrame(rawJson, recvTimestampMs, clobBookSink);
-        }
-        if (updated) {
-            clobMarketMsgCount.incrementAndGet();
-            stageOrEvaluateBookUpdate(recvTimestampMs);
+            for (Timeframe tf : Timeframe.values()) {
+                TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+                if (!tfCtx.activeInstances.isEmpty()) {
+                    applyQuoteToContextLocked(tfCtx, quote);
+                }
+            }
         }
     }
 
-    private void stageOrEvaluateBookUpdate(long recvTimestampMs) {
+    /**
+     * Evaluates an explicit {@link OrderBookQuote} strictly for a single {@link Timeframe}.
+     */
+    public void onOrderBookQuote(Timeframe timeframe, OrderBookQuote quote) {
+        if (timeframe == null || quote == null) {
+            return;
+        }
+        synchronized (strategyLock) {
+            applyQuoteToContextLocked(timeframeContexts.get(timeframe), quote);
+        }
+    }
+
+    private void applyQuoteToContextLocked(TimeframeMarketContext tfCtx, OrderBookQuote quote) {
+        boolean seededLiveBook = false;
+        for (int i = 0, n = tfCtx.activeInstances.size(); i < n; i++) {
+            ManagedStrategyInstance inst = tfCtx.activeInstances.get(i);
+            if (inst.runtimeState == StrategyRuntimeState.WAITING_FOR_RESTART) {
+                continue;
+            }
+            if (inst.config.mode() == StrategyMode.LIVE) {
+                seededLiveBook = true;
+            }
+            try {
+                inst.coreEngine.onDirectOrderBookQuote(quote);
+                if (inst.config.mode() == StrategyMode.PAPER && inst.paperExecutionEngine != null) {
+                    inst.paperExecutionEngine.onOrderBookMutated(quote.timestampMs());
+                }
+            } catch (Throwable t) {
+                inst.lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                Log.errorf("Isolated error in instance %s onDirectOrderBookQuote: %s",
+                        inst.config.instanceId(), t.getMessage());
+            }
+        }
+        if (!seededLiveBook) {
+            seedDirectQuoteSnapshot(tfCtx.liveOrderBook, quote);
+        }
+    }
+
+    private static void seedDirectQuoteSnapshot(PolymarketOrderBook book, OrderBookQuote quote) {
+        long ts = quote.timestampMs();
+        if (Double.isFinite(quote.bestBidUp()) && quote.bestBidUp() > 0.0
+                && Double.isFinite(quote.bestAskUp()) && quote.bestAskUp() > 0.0) {
+            book.clearSideForSnapshot(true);
+            book.setSnapshotLevel(true, true, toTick(quote.bestBidUp()), Math.max(1.0, quote.depth1cUp()));
+            book.setSnapshotLevel(true, false, toTick(quote.bestAskUp()), Math.max(1.0, quote.depth1cUp()));
+            book.finishBookSnapshot(true, ts);
+        }
+        if (Double.isFinite(quote.bestBidDown()) && quote.bestBidDown() > 0.0
+                && Double.isFinite(quote.bestAskDown()) && quote.bestAskDown() > 0.0) {
+            book.clearSideForSnapshot(false);
+            book.setSnapshotLevel(false, true, toTick(quote.bestBidDown()), Math.max(1.0, quote.depth1cDown()));
+            book.setSnapshotLevel(false, false, toTick(quote.bestAskDown()), Math.max(1.0, quote.depth1cDown()));
+            book.finishBookSnapshot(false, ts);
+        }
+    }
+
+    private static int toTick(double price) {
+        return Math.clamp((int) Math.round(price * PolymarketOrderBook.MAX_TICK), 1, PolymarketOrderBook.MAX_TICK - 1);
+    }
+
+    /**
+     * Processes a single raw CLOB JSON frame against a specific timeframe context (useful in tests).
+     */
+    public void onRawClobFrame(Timeframe timeframe, String rawJson, long recvTimestampMs) {
+        TimeframeMarketContext tfCtx = timeframeContexts.get(timeframe);
+        boolean updated;
+        synchronized (strategyLock) {
+            updated = streamParser.applyClobFrame(rawJson, recvTimestampMs, tfCtx.clobBookSink);
+        }
+        if (updated) {
+            clobMarketMsgCount.incrementAndGet();
+            stageOrEvaluateBookUpdate(tfCtx, recvTimestampMs);
+        }
+    }
+
+    private void stageOrEvaluateBookUpdate(TimeframeMarketContext tfCtx, long recvTimestampMs) {
         long safeTs = recvTimestampMs > 0L ? recvTimestampMs : System.currentTimeMillis();
         Thread stratWorker = this.marketStrategyThread;
         if (workersRunning.get() && stratWorker != null && Thread.currentThread() == stratWorker) {
-            long prev = stagedBookEvalTsMs.getAndSet(safeTs);
+            long prev = tfCtx.stagedBookEvalTsMs.getAndSet(safeTs);
             if (prev > 0L) {
                 conflatedQuotesCount.incrementAndGet();
             }
@@ -1709,363 +1988,64 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
                     ? Math.max(safeTs, wallNowMs)
                     : safeTs;
             synchronized (strategyLock) {
-                coreEngine.onOrderBookUpdated(evalTs);
+                dispatchOrderBookUpdateLocked(tfCtx, evalTs);
             }
         }
     }
 
-    @Override
-    public ExecutionRouter getExecutionRouter() {
-        return this;
-    }
-
-    @Override
-    public double getAccountBalanceUsd() {
-        synchronized (strategyLock) {
-            return coreEngine.getAccountBalanceUsd();
-        }
-    }
-
-    @Override
-    public double getReservedBuyCollateralUsd() {
-        synchronized (strategyLock) {
-            return coreEngine.getReservedBuyCollateralUsd();
-        }
-    }
-
-    @Override
-    public List<OpenOrder> getOpenOrders() {
-        synchronized (strategyLock) {
-            return coreEngine.getOpenOrders();
-        }
-    }
-
-    @Override
-    public double getOpenShares(TradeDirection side) {
-        synchronized (strategyLock) {
-            return coreEngine.getOpenShares(side);
-        }
-    }
-
-    @Override
-    public double getAvailableSharesToSell(TradeDirection side) {
-        synchronized (strategyLock) {
-            return coreEngine.getAvailableSharesToSell(side);
-        }
-    }
-
-    @Override
-    public double estimateBuyFillableShares(TradeDirection side, double limitPrice) {
-        synchronized (strategyLock) {
-            return coreEngine.estimateBuyFillableShares(side, limitPrice);
-        }
-    }
-
-    @Override
-    public double estimateBuyFillVwap(TradeDirection side, double requestedShares, double limitPrice) {
-        synchronized (strategyLock) {
-            return coreEngine.estimateBuyFillVwap(side, requestedShares, limitPrice);
-        }
-    }
-
-    @Override
-    public void submitOrder(OrderCommand command) {
-        if (command == null) {
-            return;
-        }
-        if (this.strategyMode == StrategyMode.OFF) {
-            Log.warnf("Ignoring submitOrder(%s) because StrategyMode is OFF", command.clientOrderId());
-            return;
-        }
-        synchronized (strategyLock) {
-            coreEngine.submitOrder(command);
-        }
-    }
-
-    @Override
-    public void cancelOrder(String clientOrderId) {
-        if (clientOrderId == null || clientOrderId.isBlank() || this.strategyMode == StrategyMode.OFF) {
-            return;
-        }
-        synchronized (strategyLock) {
-            coreEngine.cancelOrder(clientOrderId);
-        }
-    }
-
-    @Override
-    public void cancelAllOrders() {
-        if (this.strategyMode == StrategyMode.OFF) {
-            return;
-        }
-        synchronized (strategyLock) {
-            coreEngine.cancelAllOrders();
-        }
-    }
-
-    /**
-     * Settles all open positions for the completed 15m candle according to the binary resolution outcome.
-     * In {@link StrategyMode#PAPER}, appends settled trades to {@link PaperTradeRepository}.
-     *
-     * @param actualOutcome resolved candle outcome ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
-     * @param finalPrice    closing reference price
-     */
-    public void resolveCandle(TradeDirection actualOutcome, double finalPrice) {
-        synchronized (strategyLock) {
-            long start = coreEngine.getActiveCandleStartSec();
-            long end = coreEngine.getActiveCandleEndSec();
-            double open = coreEngine.getTwapOpenPrice() > 0.0 ? coreEngine.getTwapOpenPrice() : finalPrice;
-            double high = candleHigh > 0.0 ? Math.max(candleHigh, Math.max(open, finalPrice)) : Math.max(open, finalPrice);
-            double low = candleLow > 0.0 ? Math.min(candleLow, Math.min(open, finalPrice)) : Math.min(open, finalPrice);
-            int openBefore = coreEngine.getOpenPositions().size();
-            long settleTs = coreEngine.getCurrentClockMs() > 0L ? coreEngine.getCurrentClockMs() : System.currentTimeMillis();
-
-            coreEngine.resolveCandle(actualOutcome, finalPrice, settleTs);
-
-            Log.infof("Resolved market candle [%d, %d] (%s): outcome=%s, open=%.2f, close=%.2f, high=%.2f, low=%.2f, settledPositions=%d, balance=$%.2f",
-                    start, end, strategyMode, actualOutcome, open, finalPrice, high, low, openBefore, getCurrentBalance());
-            candleHigh = 0.0;
-            candleLow = 0.0;
-        }
-    }
-
-    /**
-     * Processes a PolyBolt {@code price.crypto.twap} (60s) update, delegating monotonic filtering and
-     * 15m candle boundary resolution to {@link CoreTradingEngine}.
-     *
-     * @param timestampMs     local receipt timestamp in epoch milliseconds
-     * @param symbol          PolyBolt symbol (e.g. {@code "btcusd"})
-     * @param source          oracle source (e.g. {@code "chainlink"})
-     * @param twapPrice       60-second Chainlink TWAP price in USD
-     * @param windowSeconds   TWAP window in seconds (60)
-     * @param twapTimestampMs oracle timestamp in epoch milliseconds
-     */
-    public void onPolymarketCryptoTwap60s(
-            long timestampMs,
-            String symbol,
-            String source,
-            double twapPrice,
-            int windowSeconds,
-            long twapTimestampMs) {
-        if (twapPrice <= 0.0 || timestampMs <= 0L) {
-            return;
-        }
-        long effectiveTsMs = twapTimestampMs > 0L ? twapTimestampMs : timestampMs;
-        long candleStartSec = (effectiveTsMs / 1_000L / durationSeconds) * durationSeconds;
-        long offsetFromBoundaryMs = Math.abs(effectiveTsMs - candleStartSec * 1_000L);
-
-        synchronized (strategyLock) {
-            long prevCandleStart = coreEngine.getActiveCandleStartSec();
-            if (prevCandleStart > 0L
-                    && candleStartSec == prevCandleStart + durationSeconds
-                    && offsetFromBoundaryMs <= MAX_BOUNDARY_TWAP_OFFSET_MS) {
-                PolymarketMarketInfo currentMarket = activeMarketInfo.get();
-                String marketLabel = (currentMarket != null && currentMarket.startSec() == prevCandleStart)
-                        ? currentMarket.slug()
-                        : PolymarketMarketInfo.buildMarketSlug(this.symbol, this.timeframe, prevCandleStart);
-                evaluateCompletedMarketStreamActivity(marketLabel, prevCandleStart);
-                candleHigh = 0.0;
-                candleLow = 0.0;
-            } else if (prevCandleStart > 0L && candleStartSec > prevCandleStart) {
-                candleHigh = 0.0;
-                candleLow = 0.0;
+    private void dispatchOrderBookUpdateLocked(TimeframeMarketContext tfCtx, long evalTimestampMs) {
+        for (int i = 0, n = tfCtx.activeInstances.size(); i < n; i++) {
+            ManagedStrategyInstance inst = tfCtx.activeInstances.get(i);
+            if (inst.runtimeState == StrategyRuntimeState.WAITING_FOR_RESTART) {
+                continue;
             }
-            coreEngine.onPolyBoltCryptoTwap60s(timestampMs, symbol, source, twapPrice, windowSeconds, twapTimestampMs);
+            try {
+                inst.coreEngine.onOrderBookUpdated(evalTimestampMs);
+            } catch (Throwable t) {
+                inst.lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                Log.errorf("Isolated error in instance %s onOrderBookUpdated: %s",
+                        inst.config.instanceId(), t.getMessage());
+            }
         }
     }
 
-    /**
-     * Processes a PolyBolt {@code price.crypto} 1-second spot price update and forwards it to {@link CoreTradingEngine}.
-     *
-     * @param timestampMs      local receipt timestamp in epoch milliseconds
-     * @param symbol           PolyBolt symbol (e.g. {@code "btcusd"})
-     * @param source           oracle source (e.g. {@code "chainlink"})
-     * @param price            1s Chainlink price in USD
-     * @param priceTimestampMs oracle timestamp in epoch milliseconds
-     */
-    public void onPolymarketCryptoPrice(
-            long timestampMs,
-            String symbol,
-            String source,
-            double price,
-            long priceTimestampMs) {
-        if (price <= 0.0 || timestampMs <= 0L) {
+    private void updateAllActiveInstanceClocksLocked(long recvTimestampMs) {
+        if (recvTimestampMs <= 0L) {
             return;
         }
-        synchronized (strategyLock) {
-            if (coreEngine.onPolyBoltCryptoPrice(timestampMs, symbol, source, price, priceTimestampMs)) {
-                if (candleHigh == 0.0 || price > candleHigh) {
-                    candleHigh = price;
-                }
-                if (candleLow == 0.0 || price < candleLow) {
-                    candleLow = price;
+        for (Timeframe tf : Timeframe.values()) {
+            TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+            for (int i = 0, n = tfCtx.activeInstances.size(); i < n; i++) {
+                ManagedStrategyInstance inst = tfCtx.activeInstances.get(i);
+                if (inst.runtimeState != StrategyRuntimeState.WAITING_FOR_RESTART) {
+                    inst.coreEngine.setCurrentClockMs(recvTimestampMs);
                 }
             }
         }
     }
 
-    /**
-     * Processes a batch of forward-progressing Binance Spot {@code aggTrades} frames into shared indicators.
-     *
-     * @param batch chronological batch of fast-forwarded Binance {@code aggTrade} frames
-     */
-    public void onRawBinanceFrameBatch(List<TimestampedFrame> batch) {
-        if (batch == null || batch.isEmpty()) {
-            return;
-        }
-        synchronized (strategyLock) {
-            coreEngine.setCurrentClockMs(batch.getLast().recvTs());
-            spotStreamProcessor.processBinanceFrameBatch(batch);
-        }
-    }
+    // -------------------------------------------------------------------------
+    // Health, Telemetry & Status Accessors
+    // -------------------------------------------------------------------------
 
     /**
-     * Processes a raw JSON text frame from the Kraken Spot v2 {@code trade} WebSocket stream.
-     *
-     * @param streamSymbol    normalized Kraken stream symbol (e.g. {@code "USDTUSD"}, {@code "BTCUSD"})
-     * @param rawJson         raw Kraken JSON frame
-     * @param recvTimestampMs local receipt timestamp in epoch milliseconds
-     */
-    public void onRawKrakenFrame(String streamSymbol, String rawJson, long recvTimestampMs) {
-        synchronized (strategyLock) {
-            coreEngine.setCurrentClockMs(recvTimestampMs);
-            spotStreamProcessor.processKrakenFrame(streamSymbol, rawJson, recvTimestampMs);
-        }
-    }
-
-    /**
-     * Processes a raw UTF-8 {@code byte[]} frame from the Kraken Spot v2 {@code trade} WebSocket stream.
-     *
-     * @param streamSymbol    normalized Kraken stream symbol (e.g. {@code "USDTUSD"}, {@code "BTCUSD"})
-     * @param rawUtf8Bytes    raw UTF-8 JSON bytes
-     * @param recvTimestampMs local receipt timestamp in epoch milliseconds
-     */
-    public void onRawKrakenFrameBytes(String streamSymbol, byte[] rawUtf8Bytes, long recvTimestampMs) {
-        synchronized (strategyLock) {
-            coreEngine.setCurrentClockMs(recvTimestampMs);
-            spotStreamProcessor.processKrakenFrameBytes(streamSymbol, rawUtf8Bytes, recvTimestampMs);
-        }
-    }
-
-    /**
-     * Processes a raw JSON text frame from the Coinbase Spot {@code matches} WebSocket stream.
-     *
-     * @param streamSymbol    normalized Coinbase stream symbol (e.g. {@code "BTCUSD"})
-     * @param rawJson         raw Coinbase JSON frame
-     * @param recvTimestampMs local receipt timestamp in epoch milliseconds
-     */
-    public void onRawCoinbaseFrame(String streamSymbol, String rawJson, long recvTimestampMs) {
-        synchronized (strategyLock) {
-            coreEngine.setCurrentClockMs(recvTimestampMs);
-            spotStreamProcessor.processCoinbaseFrame(streamSymbol, rawJson, recvTimestampMs);
-        }
-    }
-
-    /**
-     * Processes a raw UTF-8 {@code byte[]} frame from the Coinbase Spot {@code matches} WebSocket stream.
-     *
-     * @param streamSymbol    normalized Coinbase stream symbol (e.g. {@code "BTCUSD"})
-     * @param rawUtf8Bytes    raw UTF-8 JSON bytes
-     * @param recvTimestampMs local receipt timestamp in epoch milliseconds
-     */
-    public void onRawCoinbaseFrameBytes(String streamSymbol, byte[] rawUtf8Bytes, long recvTimestampMs) {
-        synchronized (strategyLock) {
-            coreEngine.setCurrentClockMs(recvTimestampMs);
-            spotStreamProcessor.processCoinbaseFrameBytes(streamSymbol, rawUtf8Bytes, recvTimestampMs);
-        }
-    }
-
-    /**
-     * Processes an explicit {@link OrderBookQuote}, enforcing {@code maxQuoteAgeMs} freshness, seeding
-     * {@link PolymarketOrderBook}, and dispatching to {@link CoreTradingEngine}.
-     *
-     * @param quote current BBO quote across Up and Down tokens
-     */
-    public void onOrderBookQuote(OrderBookQuote quote) {
-        if (quote == null) {
-            return;
-        }
-        long wallNowMs = System.currentTimeMillis();
-        synchronized (strategyLock) {
-            if (quote.timestampMs() > 0L && Math.abs(wallNowMs - quote.timestampMs()) < REALTIME_CLOCK_WINDOW_MS) {
-                coreEngine.setCurrentClockMs(wallNowMs);
-            }
-            coreEngine.onDirectOrderBookQuote(quote);
-        }
-    }
-
-    /**
-     * Explicitly sets the active market metadata and updates {@link PolymarketOrderBook} token mappings.
-     *
-     * @param marketInfo active {@link PolymarketMarketInfo}
-     */
-    public synchronized void setActiveMarketInfo(PolymarketMarketInfo marketInfo) {
-        this.activeMarketInfo.set(marketInfo);
-        if (marketInfo != null) {
-            synchronized (strategyLock) {
-                coreEngine.setActiveMarketTokens(marketInfo.yesTokenId(), marketInfo.noTokenId(), true);
-                clobBookSink.updateTokens(marketInfo.yesTokenId(), marketInfo.noTokenId());
-            }
-        }
-    }
-
-    /**
-     * Resets engine state and clears open positions.
-     */
-    public void reset() {
-        synchronized (strategyLock) {
-            double resetBalance = strategyMode == StrategyMode.PAPER
-                    ? paperRepository.getInitialCapital()
-                    : coreEngine.getCashBalanceUsd();
-            coreEngine.resetAccountState(resetBalance, true, true);
-            spotStreamProcessor.reset();
-            polyBoltMarketMsgCount.set(0L);
-            clobMarketMsgCount.set(0L);
-            lastEvaluatedMarketCycleStart.set(0L);
-            debugPolyBoltBatchCounter.set(0L);
-            debugClobBatchCounter.set(0L);
-            candleHigh = 0.0;
-            candleLow = 0.0;
-            stagedBookEvalTsMs.set(0L);
-            prefetchedNextMarketInfo.set(null);
-            orderExecutionQueue.clear();
-            executionReportQueue.clear();
-            paperTimerTaskQueue.clear();
-            paperExecutionEngine.clearAllRestingOrders();
-            clientToClobOrderId.clear();
-            clobToClientOrderId.clear();
-            if (strategyMode == StrategyMode.LIVE && coreEngine.getCashBalanceUsd() > 0.0) {
-                liveInitialCapital = coreEngine.getCashBalanceUsd();
-            }
-        }
-        synchronized (this) {
-            appliedUserTradeDeltas.clear();
-            pendingWsLocalFills.clear();
-        }
-        Log.info("Reset StrategyTradingEngine internal state");
-    }
-
-    /**
-     * Evaluates whether the Strategy Trading Engine satisfies all operational health checks for the active
-     * {@link StrategyMode}, appending any detected failures to {@code issues}.
-     *
-     * @param issues mutable list receiving human-readable descriptions of failing checks
-     * @return {@code true} if healthy for the current {@link StrategyMode}
+     * Evaluates health across Data Collector-dependent strategy pipelines and all active instances.
      */
     public boolean evaluateStrategyHealth(List<String> issues) {
-        StrategyMode mode = this.strategyMode;
-        if (mode == StrategyMode.OFF) {
+        int active = countActiveInstances();
+        if (active == 0) {
             boolean ok = true;
             if (workersRunning.get()) {
-                issues.add("Strategy workers still marked running in OFF mode");
+                issues.add("Strategy workers still marked running in Collector-Only mode (0 active instances)");
                 ok = false;
             }
             if (clobWsClient.hasQueuedMarketFrames() || clobWsClient.hasQueuedUserFrames()) {
-                issues.add("Strategy CLOB queue has unconsumed frames in OFF mode");
+                issues.add("Strategy CLOB queue has unconsumed frames in Collector-Only mode");
                 ok = false;
             }
             int polyBoltDepth = polyBoltClient.getStrategyQueueDepth();
             if (polyBoltDepth > 0) {
-                issues.add("Strategy PolyBolt queue depth is " + polyBoltDepth + " (> 0) in OFF mode");
+                issues.add("Strategy PolyBolt queue depth is " + polyBoltDepth + " (> 0) in Collector-Only mode");
                 ok = false;
             }
             return ok;
@@ -2077,14 +2057,19 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
 
         boolean ok = true;
         if (!workersRunning.get()
-                || marketStrategyThread == null || !marketStrategyThread.isAlive()
-                || orderExecutionWorkerThread == null || !orderExecutionWorkerThread.isAlive()) {
-            issues.add("Strategy worker threads are not running for mode " + mode);
+                || marketStrategyThread == null || !marketStrategyThread.isAlive()) {
+            issues.add("Strategy worker thread (CPU #2) is not running");
             ok = false;
         }
-        if (mode == StrategyMode.LIVE && (clobUserWorkerThread == null || !clobUserWorkerThread.isAlive())) {
-            issues.add("CLOB user worker thread is not running in LIVE mode");
-            ok = false;
+        if (hasAnyLiveInstance()) {
+            if (!liveOrderExecutionManager.isRunning()) {
+                issues.add("Live order execution worker (CPU #3) is not running");
+                ok = false;
+            }
+            if (clobUserWorkerThread == null || !clobUserWorkerThread.isAlive()) {
+                issues.add("CLOB user worker thread is not running with LIVE instances active");
+                ok = false;
+            }
         }
         if (polyBoltClient.getTwapState() != ConnectionState.CONNECTED
                 || polyBoltClient.getCryptoPriceState() != ConnectionState.CONNECTED) {
@@ -2104,25 +2089,27 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
             issues.add("Coinbase Spot matches stream is not CONNECTED");
             ok = false;
         }
-        PolymarketMarketInfo market = activeMarketInfo.get();
+
         Map<String, ConnectionState> clobStates = clobWsClient.getConnectionStates();
-        if (market == null || clobStates.get(market.slug()) != ConnectionState.CONNECTED) {
-            issues.add("Strategy Polymarket CLOB market stream is not CONNECTED");
-            ok = false;
+        for (Timeframe tf : Timeframe.values()) {
+            TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+            if (!tfCtx.activeInstances.isEmpty()) {
+                PolymarketMarketInfo market = tfCtx.activeMarketInfo.get();
+                if (market == null || clobStates.get(market.slug()) != ConnectionState.CONNECTED) {
+                    issues.add("CLOB market stream for timeframe " + tf.getCode() + " is not CONNECTED");
+                    ok = false;
+                }
+            }
         }
-        if (mode == StrategyMode.LIVE && clobStates.get("USER") != ConnectionState.CONNECTED) {
-            issues.add("Polymarket CLOB USER stream is not CONNECTED in LIVE mode");
+        if (hasAnyLiveInstance() && clobStates.get("USER") != ConnectionState.CONNECTED) {
+            issues.add("Polymarket CLOB USER stream is not CONNECTED");
             ok = false;
         }
         return ok;
     }
 
     /**
-     * Builds a comprehensive point-in-time {@link TelemetryDto} snapshot combining OS TCP buffers,
-     * JVM ZGC metrics, native transport/TLS status, 4-core thread utilization, order execution latency,
-     * WebSocket stream queues, disconnect forensic snapshots, and historical time-series samples.
-     *
-     * @return current {@link TelemetryDto}
+     * Aggregates OS, ZGC, 4-core CPU utilization, WebSocket streams, and execution metrics into {@link TelemetryDto}.
      */
     public TelemetryDto getTelemetry() {
         SystemTelemetrySnapshot sys = telemetryMonitor.getLatestOrSample(buildMonitoredThreadSpecs());
@@ -2140,23 +2127,25 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
             history = telemetryMonitor.getHistory();
         }
 
-        long submitted;
-        long filled;
-        long rejected;
-        long staleSkipped;
-        long lastAgeMs;
-        long maxAgeMs;
-        long lastRttMs;
-        long maxRttMs;
+        long submitted = 0L;
+        long filled = 0L;
+        long rejected = 0L;
+        long staleSkipped = 0L;
+        long lastAgeMs = 0L;
+        long maxAgeMs = 0L;
+        long lastRttMs = 0L;
+        long maxRttMs = 0L;
         synchronized (strategyLock) {
-            submitted = coreEngine.getOrdersSubmitted();
-            filled = coreEngine.getOrdersFilled();
-            rejected = coreEngine.getOrdersRejected();
-            staleSkipped = coreEngine.getStaleQuotesSkipped();
-            lastAgeMs = coreEngine.getLastQuoteAgeMs();
-            maxAgeMs = coreEngine.getMaxQuoteAgeMsObserved();
-            lastRttMs = coreEngine.getLastOrderRttMs();
-            maxRttMs = coreEngine.getMaxOrderRttMs();
+            for (ManagedStrategyInstance inst : instances.values()) {
+                submitted += inst.coreEngine.getOrdersSubmitted();
+                filled += inst.coreEngine.getOrdersFilled();
+                rejected += inst.coreEngine.getOrdersRejected();
+                staleSkipped += inst.coreEngine.getStaleQuotesSkipped();
+                lastAgeMs = Math.max(lastAgeMs, inst.coreEngine.getLastQuoteAgeMs());
+                maxAgeMs = Math.max(maxAgeMs, inst.coreEngine.getMaxQuoteAgeMsObserved());
+                lastRttMs = Math.max(lastRttMs, inst.coreEngine.getLastOrderRttMs());
+                maxRttMs = Math.max(maxRttMs, inst.coreEngine.getMaxOrderRttMs());
+            }
         }
 
         return new TelemetryDto(
@@ -2195,31 +2184,20 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
         );
     }
 
-    /**
-     * Captures a diagnostic snapshot at the exact moment a WebSocket stream disconnects unexpectedly,
-     * recording it in the bounded {@link SystemNetworkTelemetryMonitor} ring buffer and logging
-     * full system/thread/queue forensics.
-     *
-     * @param streamSnap telemetry snapshot of the disconnected stream
-     */
     public void onStreamUnexpectedDisconnect(WebSocketStreamTelemetry streamSnap) {
         if (streamSnap == null) {
             return;
         }
         SystemTelemetrySnapshot sys = telemetryMonitor.getLatestOrSample(buildMonitoredThreadSpecs());
         double ioReaderCpu = extractThreadCpuPct(sys.threads(), 1);
-        double marketStrategyWorkerCpu = extractThreadCpuPct(sys.threads(), 2);
+        double strategyCpu = extractThreadCpuPct(sys.threads(), 2);
         StreamRedundancyStatus redundancy =
                 clobWsClient.describeMarketStreamRedundancy(streamSnap.streamName());
         if (!redundancy.dualStream()) {
             redundancy = binanceConnector.describeStreamRedundancy(streamSnap.streamName());
         }
-        String remoteLabel = streamSnap.remoteAddress() != null && !streamSnap.remoteAddress().isEmpty()
-                ? streamSnap.remoteAddress()
-                : "unknown";
         String peerStateLabel = redundancy.dualStream() ? redundancy.peerState().name() : "SINGLE_STREAM";
-
-        WebSocketDisconnectEvent event = new WebSocketDisconnectEvent(
+        telemetryMonitor.recordDisconnectEvent(new WebSocketDisconnectEvent(
                 System.currentTimeMillis(),
                 streamSnap.streamName(),
                 streamSnap.remoteAddress() != null ? streamSnap.remoteAddress() : "",
@@ -2239,72 +2217,11 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
                 sys.tcpRcvCollapsed(),
                 sys.processCpuLoadPct(),
                 ioReaderCpu,
-                marketStrategyWorkerCpu
-        );
-        telemetryMonitor.recordDisconnectEvent(event);
-        if (redundancy.dualStream() && redundancy.failoverActive()) {
-            String peerRemote = redundancy.peerRemoteAddress().isEmpty() ? "unknown" : redundancy.peerRemoteAddress();
-            Log.warnf("[%s] Recorded WebSocket disconnect forensics (remote=%s, code=%d, reason=%s, FAILOVER ACTIVE: peerStream=%s is %s @ %s — 0 ms stream outage, queueDepth=%d/%d, queueLagMs=%d/%d, processUs=%d/%d, tcpRxBytes=%d, tcpCollapsed=%d, procCpu=%.1f%%, ioReaderCpu=%.1f%%, marketStrategyCpu=%.1f%%)",
-                    event.streamName(),
-                    remoteLabel,
-                    event.closeCode(),
-                    event.closeReason(),
-                    event.peerStreamName(),
-                    event.peerState(),
-                    peerRemote,
-                    event.queueDepthAtDisconnect(),
-                    event.maxQueueDepth(),
-                    event.lastQueueLagMs(),
-                    event.maxQueueLagMs(),
-                    event.lastProcessTimeUs(),
-                    event.maxProcessTimeUs(),
-                    event.tcpRxQueueBytes(),
-                    event.tcpRcvCollapsed(),
-                    event.processCpuLoadPct(),
-                    event.ioReaderCpuPct(),
-                    event.marketStrategyWorkerCpuPct());
-        } else if (redundancy.dualStream()) {
-            Log.warnf("[%s] Recorded WebSocket disconnect forensics (remote=%s, code=%d, reason=%s, BOTH STREAMS DOWN: peerStream=%s is %s, queueDepth=%d/%d, queueLagMs=%d/%d, processUs=%d/%d, tcpRxBytes=%d, tcpCollapsed=%d, procCpu=%.1f%%, ioReaderCpu=%.1f%%, marketStrategyCpu=%.1f%%)",
-                    event.streamName(),
-                    remoteLabel,
-                    event.closeCode(),
-                    event.closeReason(),
-                    event.peerStreamName(),
-                    event.peerState(),
-                    event.queueDepthAtDisconnect(),
-                    event.maxQueueDepth(),
-                    event.lastQueueLagMs(),
-                    event.maxQueueLagMs(),
-                    event.lastProcessTimeUs(),
-                    event.maxProcessTimeUs(),
-                    event.tcpRxQueueBytes(),
-                    event.tcpRcvCollapsed(),
-                    event.processCpuLoadPct(),
-                    event.ioReaderCpuPct(),
-                    event.marketStrategyWorkerCpuPct());
-        } else {
-            Log.warnf("[%s] Recorded WebSocket disconnect forensics (remote=%s, code=%d, reason=%s, mode=SINGLE_STREAM, queueDepth=%d/%d, queueLagMs=%d/%d, processUs=%d/%d, tcpRxBytes=%d, tcpCollapsed=%d, procCpu=%.1f%%, ioReaderCpu=%.1f%%, marketStrategyCpu=%.1f%%)",
-                    event.streamName(),
-                    remoteLabel,
-                    event.closeCode(),
-                    event.closeReason(),
-                    event.queueDepthAtDisconnect(),
-                    event.maxQueueDepth(),
-                    event.lastQueueLagMs(),
-                    event.maxQueueLagMs(),
-                    event.lastProcessTimeUs(),
-                    event.maxProcessTimeUs(),
-                    event.tcpRxQueueBytes(),
-                    event.tcpRcvCollapsed(),
-                    event.processCpuLoadPct(),
-                    event.ioReaderCpuPct(),
-                    event.marketStrategyWorkerCpuPct());
-        }
+                strategyCpu
+        ));
     }
 
-    private void recordTelemetryHistorySnapshot(
-            SystemTelemetrySnapshot sys,
-            List<WebSocketStreamTelemetry> clobStreams) {
+    private void recordTelemetryHistorySnapshot(SystemTelemetrySnapshot sys, List<WebSocketStreamTelemetry> clobStreams) {
         int clobQueueDepth = 0;
         long clobMaxLagMs = 0L;
         if (clobStreams != null) {
@@ -2317,12 +2234,14 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
                 }
             }
         }
-        long lastQuoteAge;
+        long lastQuoteAge = 0L;
         synchronized (strategyLock) {
-            lastQuoteAge = coreEngine.getLastQuoteAgeMs();
+            for (ManagedStrategyInstance inst : instances.values()) {
+                lastQuoteAge = Math.max(lastQuoteAge, inst.coreEngine.getLastQuoteAgeMs());
+            }
         }
         List<ThreadUtilizationTelemetry> threads = sys.threads();
-        TelemetryHistoryPoint point = new TelemetryHistoryPoint(
+        telemetryMonitor.recordHistoryPoint(new TelemetryHistoryPoint(
                 System.currentTimeMillis(),
                 sys.processCpuLoadPct(),
                 sys.systemCpuLoadPct(),
@@ -2335,8 +2254,7 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
                 clobMaxLagMs,
                 lastQuoteAge,
                 sys.usedHeapMb()
-        );
-        telemetryMonitor.recordHistoryPoint(point);
+        ));
     }
 
     private static double extractThreadCpuPct(List<ThreadUtilizationTelemetry> threads, int index) {
@@ -2355,219 +2273,504 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
                 new MonitoredThreadSpec("vCPU #0: User WS & Control", "clob-user-worker", clobUserWorkerThread, userWorkerBusyNs.get()),
                 new MonitoredThreadSpec("vCPU #1: Market WS I/O", MarketWebSocketRuntime.DEDICATED_MARKET_IO_THREAD_NAME, ioReader, -1L),
                 new MonitoredThreadSpec("vCPU #2: Book & Strategy", "market-strategy-worker", marketStrategyThread, marketStrategyWorkerBusyNs.get()),
-                new MonitoredThreadSpec("vCPU #3: Order Execution", "order-execution-io-worker", orderExecutionWorkerThread, orderExecutionWorkerBusyNs.get())
+                new MonitoredThreadSpec("vCPU #3: Order Execution", "order-execution-io-worker", liveOrderExecutionManager.getWorkerThread(), liveOrderExecutionManager.getWorkerBusyNs())
         );
     }
 
-    /**
-     * Returns the underlying shared {@link CoreTradingEngine}.
-     *
-     * @return shared {@link CoreTradingEngine}
-     */
-    public CoreTradingEngine getCoreEngine() {
-        return coreEngine;
-    }
+    // -------------------------------------------------------------------------
+    // Public Status Queries for UI & REST
+    // -------------------------------------------------------------------------
 
-    /**
-     * Returns the current {@link StrategyMode} ({@code LIVE}, {@code PAPER}, or {@code OFF}).
-     *
-     * @return current {@link StrategyMode}
-     */
-    public StrategyMode getStrategyMode() {
-        return strategyMode;
-    }
-
-    /**
-     * Returns the initial bankroll in USD for the active {@link StrategyMode}.
-     *
-     * @return initial capital in USD
-     */
-    public double getInitialCapital() {
-        return strategyMode == StrategyMode.PAPER ? paperRepository.getInitialCapital() : liveInitialCapital;
-    }
-
-    /**
-     * Returns the current balance in USD for the active {@link StrategyMode}.
-     *
-     * @return current balance in USD
-     */
-    public double getCurrentBalance() {
-        if (strategyMode == StrategyMode.PAPER) {
-            return paperRepository.getCurrentBalance();
-        }
+    public List<StrategyInstanceStatusDto> getInstanceStatuses() {
         synchronized (strategyLock) {
-            return coreEngine.getCashBalanceUsd();
+            List<StrategyInstanceStatusDto> list = new ArrayList<>(instances.size());
+            for (ManagedStrategyInstance inst : instances.values()) {
+                list.add(toInstanceStatusDtoLocked(inst));
+            }
+            return Collections.unmodifiableList(list);
         }
     }
 
-    /**
-     * Returns the captured 60-second Chainlink TWAP target price for the active 15m candle.
-     *
-     * @return target price in USD (or {@code 0.0} if not yet locked)
-     */
-    public double getTwapOpenPrice() {
+    public StrategyInstanceStatusDto getInstanceStatus(String instanceId) {
+        ManagedStrategyInstance inst = requireInstance(instanceId);
+        return toInstanceStatusDto(inst);
+    }
+
+    public List<Position> getInstancePositions(String instanceId) {
+        ManagedStrategyInstance inst = requireInstance(instanceId);
         synchronized (strategyLock) {
-            return coreEngine.getTwapOpenPrice();
+            return List.copyOf(inst.coreEngine.getOpenPositions());
         }
     }
 
-    /**
-     * Returns the configured simulated CLOB order gateway latency in milliseconds (used in {@code PAPER} mode).
-     *
-     * @return paper order latency in milliseconds
-     */
-    public long getOrderLatencyMs() {
-        return orderLatencyMs;
-    }
-
-    /**
-     * Returns the configured simulated CLOB maker/cancel latency in milliseconds (used in {@code PAPER} mode).
-     *
-     * @return paper maker order latency in milliseconds
-     */
-    public long getMakerOrderLatencyMs() {
-        return makerOrderLatencyMs;
-    }
-
-    /**
-     * Returns the configured maker fee rate (negative values model maker rebates).
-     *
-     * @return maker fee rate
-     */
-    public double getMakerFeeRate() {
-        return makerFeeRate;
-    }
-
-    /**
-     * Returns the number of PolyBolt WebSocket messages received by Strategy in the current market cycle.
-     *
-     * @return current market PolyBolt message count
-     */
-    public long getPolyBoltMarketMessageCount() {
-        return polyBoltMarketMsgCount.get();
-    }
-
-    /**
-     * Returns the number of Polymarket CLOB WebSocket messages received by Strategy in the current market cycle.
-     *
-     * @return current market CLOB WebSocket message count
-     */
-    public long getClobMarketMessageCount() {
-        return clobMarketMsgCount.get();
-    }
-
-    /**
-     * Returns the name of the active trading strategy.
-     *
-     * @return strategy name
-     */
-    public String getActiveStrategyName() {
-        return coreEngine.getActiveStrategy().getName();
-    }
-
-    /**
-     * Returns the configured CLOB order time-in-force (e.g. {@code "FAK"}).
-     *
-     * @return order type string
-     */
-    public String getOrderType() {
-        return orderType;
-    }
-
-    /**
-     * Returns the currently tracked Polymarket market metadata, if any.
-     *
-     * @return active {@link PolymarketMarketInfo} or {@code null}
-     */
-    public PolymarketMarketInfo getActiveMarketInfo() {
-        return activeMarketInfo.get();
-    }
-
-    /**
-     * Returns the pre-fetched upcoming Polymarket market metadata when inside the lookahead window, or {@code null}.
-     *
-     * @return pre-fetched upcoming {@link PolymarketMarketInfo} or {@code null}
-     */
-    public PolymarketMarketInfo getPrefetchedNextMarketInfo() {
-        return prefetchedNextMarketInfo.get();
-    }
-
-    /**
-     * Returns the latest active position, or {@code null} if idle.
-     *
-     * @return active {@link Position}
-     */
-    public Position getActivePosition() {
+    public List<OpenOrder> getInstanceOpenOrders(String instanceId) {
+        ManagedStrategyInstance inst = requireInstance(instanceId);
         synchronized (strategyLock) {
-            return coreEngine.getLatestOpenPosition();
+            return inst.coreEngine.getOpenOrders();
         }
     }
 
-    /**
-     * Returns an unmodifiable snapshot of all open positions in the active candle.
-     *
-     * @return open positions
-     */
-    public List<Position> getOpenPositions() {
+    public Map<String, TimeframeMarketStatusDto> getMarketStatuses() {
         synchronized (strategyLock) {
-            return List.copyOf(coreEngine.getOpenPositions());
+            Map<String, TimeframeMarketStatusDto> result = new LinkedHashMap<>();
+            for (Timeframe tf : Timeframe.values()) {
+                TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+                PolymarketMarketInfo info = tfCtx.activeMarketInfo.get();
+                PolymarketOrderBook book = tfCtx.liveOrderBook;
+                long startSec = info != null ? info.startSec() : tfCtx.lastBoundaryTwapStartSec;
+                long endSec = info != null ? info.endSec() : (startSec > 0L ? startSec + tfCtx.durationSeconds : 0L);
+                result.put(tf.getCode(), new TimeframeMarketStatusDto(
+                        tf.getCode(),
+                        info != null ? info.slug() : "",
+                        info != null ? info.yesTokenId() : book.getUpTokenId(),
+                        info != null ? info.noTokenId() : book.getDownTokenId(),
+                        startSec,
+                        endSec,
+                        tfCtx.lastBoundaryTwapPrice,
+                        tfCtx.lastSpotPrice,
+                        book.getBestBidUp(),
+                        book.getBestAskUp(),
+                        book.getDepth1cUp(),
+                        book.getBestBidDown(),
+                        book.getBestAskDown(),
+                        book.getDepth1cDown()
+                ));
+            }
+            return Collections.unmodifiableMap(result);
         }
     }
 
-    /**
-     * Returns the latest normalized orderbook quote dispatched to the strategy, or {@code null} if none received yet.
-     *
-     * @return latest {@link OrderBookQuote}
-     */
-    public OrderBookQuote getLatestQuote() {
+    public Map<String, Double> getTwapOpenPrices() {
         synchronized (strategyLock) {
-            return coreEngine.getLatestDispatchedQuote();
+            Map<String, Double> map = new LinkedHashMap<>();
+            for (Timeframe tf : Timeframe.values()) {
+                map.put(tf.getCode(), timeframeContexts.get(tf).lastBoundaryTwapPrice);
+            }
+            return Collections.unmodifiableMap(map);
         }
     }
 
-    /**
-     * Lazily returns the current effective 1-cent L2 ask depth for the UP token in shares (zero hot-path overhead).
-     *
-     * @return 1-cent UP ask depth in shares
-     */
-    public double getDepth1cUp() {
-        OrderBookQuote q = getLatestQuote();
-        return q != null ? q.depth1cUp() : 0.0;
+    public SharedLiveWalletGuard getSharedLiveWalletGuard() {
+        return sharedLiveWalletGuard;
     }
 
-    /**
-     * Lazily returns the current effective 1-cent L2 ask depth for the DOWN token in shares (zero hot-path overhead).
-     *
-     * @return 1-cent DOWN ask depth in shares
-     */
-    public double getDepth1cDown() {
-        OrderBookQuote q = getLatestQuote();
-        return q != null ? q.depth1cDown() : 0.0;
+    public String getSymbol() {
+        return symbol;
     }
 
-    /**
-     * Returns the latest observed spot price in USD.
-     *
-     * @return spot price in USD
-     */
-    public double getCurrentSpotPrice() {
+    public int countActiveInstances() {
         synchronized (strategyLock) {
-            return coreEngine.getCurrentSpotPrice();
+            int count = 0;
+            for (ManagedStrategyInstance inst : instances.values()) {
+                if (inst.config.mode() != StrategyMode.OFF) {
+                    count++;
+                }
+            }
+            return count;
         }
     }
 
-    private String resolveClobTokenId(String strategyToken, boolean isDown) {
-        PolymarketMarketInfo info = activeMarketInfo.get();
-        if (info != null) {
-            String candidate = isDown ? info.noTokenId() : info.yesTokenId();
-            if (!candidate.isBlank()) {
-                return candidate;
+    public int countLiveInstances() {
+        synchronized (strategyLock) {
+            int count = 0;
+            for (ManagedStrategyInstance inst : instances.values()) {
+                if (inst.config.mode() == StrategyMode.LIVE) {
+                    count++;
+                }
+            }
+            return count;
+        }
+    }
+
+    public int countPaperInstances() {
+        synchronized (strategyLock) {
+            int count = 0;
+            for (ManagedStrategyInstance inst : instances.values()) {
+                if (inst.config.mode() == StrategyMode.PAPER) {
+                    count++;
+                }
+            }
+            return count;
+        }
+    }
+
+    public boolean hasAnyLiveInstance() {
+        return countLiveInstances() > 0;
+    }
+
+    /**
+     * Resolves or exposes internal {@link CoreTradingEngine} for test verification.
+     */
+    public CoreTradingEngine getCoreEngine(String instanceId) {
+        return requireInstance(instanceId).coreEngine;
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Instance Construction & Execution Wiring
+    // -------------------------------------------------------------------------
+
+    private StrategyInstanceConfig buildValidatedConfig(String instanceId, StrategyInstanceRequestDto req) {
+        if (req.strategyName() == null || req.strategyName().isBlank()) {
+            throw new IllegalArgumentException("strategyName cannot be blank");
+        }
+        Timeframe tf = (req.timeframe() != null && !req.timeframe().isBlank())
+                ? Timeframe.fromCode(req.timeframe())
+                : Timeframe.FIFTEEN_MINUTES;
+        StrategyMode mode = (req.mode() != null && !req.mode().isBlank())
+                ? StrategyMode.parse(req.mode())
+                : StrategyMode.PAPER;
+        double capital = req.allocatedCapitalUsd() != null ? req.allocatedCapitalUsd() : defaultPaperCapital;
+        double makerFee = req.makerFeeRate() != null ? req.makerFeeRate() : defaultMakerFeeRate;
+        long quoteAgeMs = req.maxQuoteAgeMs() != null ? req.maxQuoteAgeMs() : defaultMaxQuoteAgeMs;
+        long takerLatencyMs = req.paperOrderLatencyMs() != null ? req.paperOrderLatencyMs() : defaultPaperOrderLatencyMs;
+        long makerLatencyMs = req.paperMakerOrderLatencyMs() != null ? req.paperMakerOrderLatencyMs() : defaultPaperMakerOrderLatencyMs;
+
+        return new StrategyInstanceConfig(
+                instanceId,
+                req.label(),
+                req.strategyName(),
+                tf,
+                mode,
+                capital,
+                makerFee,
+                quoteAgeMs,
+                takerLatencyMs,
+                makerLatencyMs,
+                req.strategyParams()
+        );
+    }
+
+    private ManagedStrategyInstance buildManagedInstance(StrategyInstanceConfig config) {
+        ConfiguredStrategy configured = strategyParameterService.instantiateStrategy(
+                config.strategyName(), config.timeframe(), config.strategyParams());
+        TradingStrategy strategy = configured.strategy();
+        TimeframeMarketContext tfCtx = timeframeContexts.get(config.timeframe());
+
+        boolean isLive = config.mode() == StrategyMode.LIVE;
+        boolean isPaper = config.mode() == StrategyMode.PAPER;
+        PolymarketOrderBook instanceBook;
+        PolymarketOrderBook privatePaperBook = null;
+        SimulatedClobExecutionEngine paperSim = null;
+
+        if (isPaper) {
+            privatePaperBook = new PolymarketOrderBook();
+            privatePaperBook.copyRawExchangeBookFrom(tfCtx.liveOrderBook);
+            instanceBook = privatePaperBook;
+            paperSim = new SimulatedClobExecutionEngine(
+                    privatePaperBook, config.paperOrderLatencyMs(), config.paperMakerOrderLatencyMs());
+        } else {
+            instanceBook = tfCtx.liveOrderBook;
+        }
+
+        double startingBalance = isPaper
+                ? paperRepository.getOrCreateStore(config.instanceId(), config.allocatedCapitalUsd()).getCurrentBalance()
+                : (isLive ? config.allocatedCapitalUsd() : 0.0);
+
+        CoreTradingEngine core = new CoreTradingEngine(
+                instanceBook,
+                spotStreamProcessor.getIndicator(),
+                spotStreamProcessor.getFastSpotMicroIndicator(),
+                strategy,
+                symbol,
+                startingBalance
+        );
+        core.setMaxQuoteAgeMs(config.maxQuoteAgeMs());
+        core.setTakerFeeRate(TAKER_FEE_RATE);
+        core.setMakerFeeRate(config.makerFeeRate());
+        core.setEnforceClobMinimums(true);
+        core.setTradingEnabled(config.mode() != StrategyMode.OFF);
+
+        ManagedStrategyInstance inst = new ManagedStrategyInstance(
+                config,
+                config.mode() == StrategyMode.OFF ? StrategyRuntimeState.STOPPED : StrategyRuntimeState.RUNNING,
+                strategy,
+                core,
+                privatePaperBook,
+                paperSim,
+                configured.effectiveParams(),
+                configured.appliedOverrides()
+        );
+
+        core.setTradeLifecycleListener(new InstanceTradeLifecycleBridge(inst));
+        if (isLive) {
+            core.setCollateralReservationGuard(config.instanceId(), sharedLiveWalletGuard);
+            OrderExecutionGateway liveGw = new InstanceLiveExecutionGateway(inst, tfCtx);
+            inst.executionGateway = liveGw;
+            core.setExecutionGateway(liveGw);
+        } else if (isPaper) {
+            paperSim.bind(
+                    (targetTsMs, action) -> schedulePaperAction(inst, targetTsMs, action),
+                    (report, reportTsMs, totalRttMs) -> onPaperSimulatedReport(inst, report, reportTsMs, totalRttMs)
+            );
+            OrderExecutionGateway paperGw = new OrderExecutionGateway() {
+                @Override
+                public void executeOrder(
+                        OrderCommand command, TradeDirection side, boolean isBuy,
+                        int limitPriceMc, double normalizedShares, long submitTimestampMs) {
+                    inst.paperExecutionEngine.executeOrder(
+                            command, side, isBuy, limitPriceMc, normalizedShares, submitTimestampMs);
+                }
+
+                @Override
+                public void cancelOrder(String clientOrderId, String clobOrderId, long cancelTimestampMs) {
+                    inst.paperExecutionEngine.cancelOrder(clientOrderId, clobOrderId, cancelTimestampMs);
+                }
+
+                @Override
+                public void cancelAllOrders(List<String> clientOrderIds, List<String> clobOrderIds, long cancelTimestampMs) {
+                    inst.paperExecutionEngine.cancelAllOrders(clientOrderIds, clobOrderIds, cancelTimestampMs);
+                }
+            };
+            inst.executionGateway = paperGw;
+            core.setExecutionGateway(paperGw);
+        } else {
+            core.detachIndicatorListeners();
+        }
+        return inst;
+    }
+
+    private void registerInstanceIntoContext(ManagedStrategyInstance inst) {
+        if (inst.config.mode() == StrategyMode.OFF) {
+            return;
+        }
+        TimeframeMarketContext tfCtx = timeframeContexts.get(inst.config.timeframe());
+        if (!tfCtx.activeInstances.contains(inst)) {
+            tfCtx.activeInstances.add(inst);
+        }
+        if (inst.config.mode() == StrategyMode.PAPER && !tfCtx.activePaperInstances.contains(inst)) {
+            tfCtx.activePaperInstances.add(inst);
+        }
+    }
+
+    private void detachInstanceFromContextAndIndicators(ManagedStrategyInstance inst) {
+        TimeframeMarketContext tfCtx = timeframeContexts.get(inst.config.timeframe());
+        tfCtx.activeInstances.remove(inst);
+        tfCtx.activePaperInstances.remove(inst);
+        inst.coreEngine.detachIndicatorListeners();
+        inst.coreEngine.setTradingEnabled(false);
+    }
+
+    private void seedInstanceFromActiveContextLocked(ManagedStrategyInstance inst) {
+        TimeframeMarketContext tfCtx = timeframeContexts.get(inst.config.timeframe());
+        if (inst.privatePaperBook != null) {
+            inst.privatePaperBook.copyRawExchangeBookFrom(tfCtx.liveOrderBook);
+        }
+        PolymarketMarketInfo market = tfCtx.activeMarketInfo.get();
+        if (market != null) {
+            inst.coreEngine.beginCandleCycle(
+                    market.startSec(),
+                    market.endSec(),
+                    tfCtx.lastBoundaryTwapPrice,
+                    market.yesTokenId(),
+                    market.noTokenId(),
+                    true
+            );
+        } else if (tfCtx.lastBoundaryTwapStartSec > 0L) {
+            inst.coreEngine.beginCandleCycle(
+                    tfCtx.lastBoundaryTwapStartSec,
+                    tfCtx.lastBoundaryTwapStartSec + tfCtx.durationSeconds,
+                    tfCtx.lastBoundaryTwapPrice,
+                    tfCtx.liveOrderBook.getUpTokenId(),
+                    tfCtx.liveOrderBook.getDownTokenId(),
+                    true
+            );
+        }
+        if (tfCtx.lastSpotPrice > 0.0 && tfCtx.lastCryptoPriceOracleTsMs > 0L) {
+            inst.coreEngine.onPolyBoltCryptoPrice(
+                    tfCtx.lastCryptoPriceOracleTsMs, symbol, "cached-seed", tfCtx.lastSpotPrice, tfCtx.lastCryptoPriceOracleTsMs);
+        }
+    }
+
+    private void disableInstanceFailSafeLocked(ManagedStrategyInstance inst, String warning) {
+        detachInstanceFromContextAndIndicators(inst);
+        sharedLiveWalletGuard.releaseAllForInstance(inst.config.instanceId());
+        inst.config = inst.config.withMode(StrategyMode.OFF);
+        inst.runtimeState = StrategyRuntimeState.STOPPED;
+        inst.reconciliationWarning = warning;
+        inst.coreEngine.setExecutionGateway(null);
+    }
+
+    private int cancelInstanceOrdersInternal(ManagedStrategyInstance inst, String reason) {
+        List<String> clientIds = new ArrayList<>();
+        List<String> clobIds = new ArrayList<>();
+        synchronized (strategyLock) {
+            List<OpenOrder> open = inst.coreEngine.getOpenOrders();
+            for (OpenOrder o : open) {
+                clientIds.add(o.clientOrderId());
+                if (o.clobOrderId() != null && !o.clobOrderId().isBlank()) {
+                    clobIds.add(o.clobOrderId());
+                }
+            }
+            if (!open.isEmpty()) {
+                inst.coreEngine.cancelAllOrders();
             }
         }
-        if (strategyToken != null && strategyToken.chars().allMatch(Character::isDigit) && strategyToken.length() > 10) {
-            return strategyToken;
+        if (inst.config.mode() == StrategyMode.LIVE) {
+            liveOrderExecutionManager.enqueueCancelStrategy(new LiveExecutionTask.CancelStrategyOrdersTask(
+                    inst.config.instanceId(),
+                    clientIds,
+                    clobIds,
+                    System.currentTimeMillis()
+            ));
+        } else if (inst.config.mode() == StrategyMode.PAPER && inst.paperExecutionEngine != null && clientIds.isEmpty()) {
+            inst.paperExecutionEngine.clearAllRestingOrders();
         }
-        return "";
+        Log.infof("Cancelled %d order(s) for instance %s (%s)", clientIds.size(), inst.config.instanceId(), reason);
+        return clientIds.size();
+    }
+
+    private void schedulePaperAction(ManagedStrategyInstance inst, long targetTimestampMs, Runnable action) {
+        if (vertx == null) {
+            action.run();
+            return;
+        }
+        long nowRefMs;
+        synchronized (strategyLock) {
+            long clockMs = inst.coreEngine.getCurrentClockMs();
+            long wallNow = System.currentTimeMillis();
+            nowRefMs = (clockMs > 0L && Math.abs(wallNow - clockMs) >= REALTIME_CLOCK_WINDOW_MS) ? clockMs : wallNow;
+        }
+        long diffMs = targetTimestampMs - nowRefMs;
+        if (diffMs <= 0L) {
+            action.run();
+            return;
+        }
+        vertx.setTimer(Math.max(1L, diffMs), id -> {
+            if (inst.config.mode() != StrategyMode.PAPER) {
+                return;
+            }
+            Thread stratWorker = this.marketStrategyThread;
+            if (workersRunning.get() && stratWorker != null && Thread.currentThread() != stratWorker) {
+                paperTimerTaskQueue.offer(action);
+                LockSupport.unpark(stratWorker);
+            } else {
+                synchronized (strategyLock) {
+                    if (inst.config.mode() == StrategyMode.PAPER) {
+                        action.run();
+                    }
+                }
+            }
+        });
+    }
+
+    private void onPaperSimulatedReport(
+            ManagedStrategyInstance inst, ExecutionReport report, long reportTimestampMs, long totalRttMs) {
+        synchronized (strategyLock) {
+            if (inst.config.mode() != StrategyMode.PAPER) {
+                return;
+            }
+            try {
+                inst.coreEngine.onExecutionReport(report, reportTimestampMs, totalRttMs);
+            } catch (Throwable t) {
+                inst.lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                Log.errorf("Isolated error in PAPER instance %s onExecutionReport: %s",
+                        inst.config.instanceId(), t.getMessage());
+            }
+        }
+    }
+
+    private void onAsyncExecutionQueued() {
+        Thread stratWorker = this.marketStrategyThread;
+        if (workersRunning.get() && stratWorker != null && Thread.currentThread() != stratWorker) {
+            LockSupport.unpark(stratWorker);
+            return;
+        }
+        CompletedExecution completed;
+        while ((completed = executionReportQueue.poll()) != null) {
+            deliverExecutionToInstanceLockedSafe(completed);
+        }
+    }
+
+    private void deliverLiveExecutionReport(String instanceId, ExecutionReport report, long rttMs) {
+        long ts = report.timestampMs() > 0L ? report.timestampMs() : System.currentTimeMillis();
+        CompletedExecution completed = new CompletedExecution(instanceId, report, ts, rttMs);
+        Thread stratWorker = this.marketStrategyThread;
+        if (workersRunning.get() && stratWorker != null && Thread.currentThread() != stratWorker) {
+            executionReportQueue.offer(completed);
+            LockSupport.unpark(stratWorker);
+        } else {
+            deliverExecutionToInstanceLockedSafe(completed);
+        }
+    }
+
+    private void deliverExecutionToInstanceLockedSafe(CompletedExecution completed) {
+        synchronized (strategyLock) {
+            ManagedStrategyInstance inst = instances.get(completed.instanceId());
+            if (inst == null) {
+                return;
+            }
+            try {
+                inst.coreEngine.onExecutionReport(completed.report(), completed.timestampMs(), completed.rttMs());
+            } catch (Throwable t) {
+                inst.lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                Log.errorf("Isolated error delivering execution report to %s: %s",
+                        inst.config.instanceId(), t.getMessage());
+            }
+        }
+    }
+
+    private StrategyInstanceStatusDto toInstanceStatusDto(ManagedStrategyInstance inst) {
+        synchronized (strategyLock) {
+            return toInstanceStatusDtoLocked(inst);
+        }
+    }
+
+    private StrategyInstanceStatusDto toInstanceStatusDtoLocked(ManagedStrategyInstance inst) {
+        PerformanceMetrics metrics = inst.config.mode() == StrategyMode.PAPER
+                ? paperRepository.getMetrics(inst.config.instanceId(), inst.config.allocatedCapitalUsd())
+                : null;
+        return new StrategyInstanceStatusDto(
+                inst.config,
+                inst.runtimeState,
+                inst.effectiveParams,
+                inst.appliedOverrides,
+                inst.coreEngine.getCashBalanceUsd(),
+                inst.coreEngine.getRealizedEquityUsd(),
+                inst.coreEngine.getReservedBuyCollateralUsd(),
+                List.copyOf(inst.coreEngine.getOpenPositions()),
+                inst.coreEngine.getOpenOrders(),
+                metrics,
+                inst.coreEngine.getOrdersSubmitted(),
+                inst.coreEngine.getOrdersFilled(),
+                inst.coreEngine.getOrdersRejected(),
+                inst.coreEngine.getLastOrderRttMs(),
+                inst.reconciliationWarning,
+                inst.lastError
+        );
+    }
+
+    private ManagedStrategyInstance requireInstance(String instanceId) {
+        if (instanceId == null || instanceId.isBlank()) {
+            throw new IllegalArgumentException("instanceId cannot be blank");
+        }
+        ManagedStrategyInstance inst = instances.get(instanceId.trim());
+        if (inst == null) {
+            throw new IllegalArgumentException("Unknown strategy instance: " + instanceId);
+        }
+        return inst;
+    }
+
+    private String generateInstanceId(String strategyName, String timeframe) {
+        String base = (strategyName != null ? strategyName : "strategy")
+                .replace("Strategy", "")
+                .replaceAll("[^A-Za-z0-9]", "")
+                .toLowerCase(Locale.ROOT);
+        if (base.isEmpty()) {
+            base = "strat";
+        }
+        String tfPart = (timeframe != null && !timeframe.isBlank()) ? timeframe.trim().toLowerCase(Locale.ROOT) : "15m";
+        String suffix = UUID.randomUUID().toString().substring(0, 6);
+        String candidate = base + "-" + tfPart + "-" + suffix;
+        return candidate.length() > 64 ? candidate.substring(0, 64) : candidate;
+    }
+
+    private boolean hasStagedBookEval() {
+        for (Timeframe tf : Timeframe.values()) {
+            if (timeframeContexts.get(tf).stagedBookEvalTsMs.get() > 0L) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void ensureSignerReady() {
@@ -2575,340 +2778,104 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
             initializeCredentialsAndSigner();
         }
         if (credentials == null || !credentials.isCompleteForTrading() || eip712Signer == null) {
-            String msg = "Live Polymarket credentials (signerKey, apiKey, passphrase, secret, makerAddress) are not configured";
-            Log.fatal(msg);
-            throw new IllegalStateException(msg);
+            throw new IllegalStateException("Live Polymarket credentials or signer not configured");
         }
     }
 
-    private void logOrderSubmissionDiagnostics(
-            String modeLabel,
-            OrderCommand command,
-            TradeDirection side,
-            boolean isBuy,
-            int limitPriceMc,
-            double normalizedShares) {
-        PolymarketOrderBook book = coreEngine.getOrderBook();
-        boolean isUp = side == TradeDirection.UP;
-        double limitPrice = limitPriceMc * 1e-3;
-        double bestAsk = isUp ? book.getBestAskUp() : book.getBestAskDown();
-        double bestBid = isUp ? book.getBestBidUp() : book.getBestBidDown();
-        double depth1c = isUp ? book.getDepth1cUp() : book.getDepth1cDown();
-        double fillableSh = isBuy ? book.estimateBuyFillableShares(isUp, limitPrice) : normalizedShares;
-        double estFillVwap = isBuy ? book.estimateBuyFillVwap(isUp, normalizedShares, limitPrice) : bestBid;
-        double pUp = coreEngine.getActiveStrategy().getLastModelProbabilityUp();
-        double modelProb = (Double.isFinite(pUp) && pUp > 0.0 && pUp < 1.0)
-                ? (isUp ? pUp : (1.0 - pUp))
-                : Double.NaN;
-        double edge = (Double.isFinite(modelProb) && Double.isFinite(estFillVwap))
-                ? (modelProb - estFillVwap)
-                : Double.NaN;
-        Log.infof("[%s] Submitting %s order %s (%s): limit=%.3f, shares=%.2f, bestBid=%.4f, bestAsk=%.4f, depth1c=%.1f, fillableSh=%.1f, estFillVwap=%.4f, modelProb=%.4f, edge=%.4f, quoteAgeMs=%d, wsOneWayMs=%d",
-                modeLabel,
-                isBuy ? "BUY" : "SELL",
-                command.clientOrderId(),
-                side,
-                limitPrice,
-                normalizedShares,
-                bestBid,
-                bestAsk,
-                depth1c,
-                fillableSh,
-                estFillVwap,
-                modelProb,
-                edge,
-                coreEngine.getLastQuoteAgeMs(),
-                book.getLastObservedOneWayLatencyMs());
+    private void unparkAllWorkers() {
+        LockSupport.unpark(clobUserWorkerThread);
+        LockSupport.unpark(marketStrategyThread);
+        LockSupport.unpark(telemetryMaintenanceThread);
     }
 
-    private static void logTerminalExecutionDecision(String modeLabel, ExecutionReport report, long rttMs) {
-        if ("FILLED".equalsIgnoreCase(report.status()) || "PARTIALLY_FILLED".equalsIgnoreCase(report.status())) {
-            Log.infof("[%s] Order %s %s (clobOrderId=%s): executedShares=%s @ %s (rtt=%d ms)",
-                    modeLabel,
-                    report.clientOrderId(),
-                    report.status(),
-                    report.exchangeOrderId(),
-                    report.executedSize(),
-                    report.executedPrice(),
-                    rttMs);
-        } else {
-            Log.warnf("[%s] Order %s %s (clobOrderId=%s, rtt=%d ms): %s",
-                    modeLabel,
-                    report.clientOrderId(),
-                    report.status(),
-                    report.exchangeOrderId(),
-                    rttMs,
-                    report.message());
-        }
-    }
-
-    private void cancelLiveOpenOrdersSafely(String reason) {
-        if (this.strategyMode != StrategyMode.LIVE) {
-            return;
-        }
-        boolean hasOpen;
-        synchronized (strategyLock) {
-            hasOpen = coreEngine.hasOpenOrders();
-        }
-        if (!hasOpen || credentials == null || !credentials.hasL2Credentials()) {
+    private static void joinQuietly(Thread thread) {
+        if (thread == null || thread == Thread.currentThread()) {
             return;
         }
         try {
-            ClobCancelResponse resp = clobRestClient.cancelAllOrders();
-            Log.infof("Cancelled LIVE open maker orders on %s: canceled=%d",
-                    reason, resp != null && resp.canceled() != null ? resp.canceled().size() : 0);
-        } catch (Exception e) {
-            Log.warnf("Failed cancelling LIVE open orders on %s: %s", reason, e.getMessage());
+            thread.join(1_000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
-    private void executeLiveOrderTask(LiveExecutionTask.SubmitOrderTask task, boolean asyncReportDelivery) {
-        OrderCommand command = task.command();
-        if (task.clobTokenId().isBlank()) {
-            Log.warnf("Cannot submit live %s order %s: active market token ID is not resolved",
-                    task.isBuy() ? "BUY" : "SELL", command.clientOrderId());
-            deliverLiveExecutionReport(new ExecutionReport(
-                    command.clientOrderId(),
-                    "",
-                    "REJECTED",
-                    BigDecimal.ZERO,
-                    BigDecimal.ZERO,
-                    System.currentTimeMillis(),
-                    "Active market token ID not resolved",
-                    false
-            ), 0L, asyncReportDelivery);
-            return;
-        }
+    // -------------------------------------------------------------------------
+    // Internal Supporting Types
+    // -------------------------------------------------------------------------
 
-        long orderStartMs = System.currentTimeMillis();
-        try {
-            ensureSignerReady();
-            String wireOrderType = command.orderType().clobWireOrderType();
-            boolean postOnly = command.orderType().isPostOnly();
-            ClobOrderEnvelope envelope;
-            if (task.isBuy()) {
-                long wholeShares = Math.max(1L, Math.round(task.normalizedShares()));
-                envelope = eip712Signer.buildSignedBuyOrder(
-                        credentials.makerAddress(),
-                        credentials.apiKey(),
-                        task.clobTokenId(),
-                        task.limitPriceMc(),
-                        wholeShares,
-                        wireOrderType,
-                        postOnly
-                );
-            } else {
-                long microShares = Math.max(1L, Math.round(task.normalizedShares() * 1_000_000.0));
-                envelope = eip712Signer.buildSignedSellOrder(
-                        credentials.makerAddress(),
-                        credentials.apiKey(),
-                        task.clobTokenId(),
-                        task.limitPriceMc(),
-                        microShares,
-                        wireOrderType,
-                        postOnly,
-                        PolymarketEip712Signer.generateOrderSalt(),
-                        orderStartMs
-                );
-            }
+    private final class TimeframeMarketContext {
+        final Timeframe timeframe;
+        final long durationSeconds;
+        final PolymarketOrderBook liveOrderBook = new PolymarketOrderBook();
+        final TimeframeClobBookSink clobBookSink;
+        final AtomicReference<PolymarketMarketInfo> activeMarketInfo = new AtomicReference<>();
+        final AtomicReference<PolymarketMarketInfo> prefetchedNextMarketInfo = new AtomicReference<>();
+        final AtomicLong stagedBookEvalTsMs = new AtomicLong(0L);
+        final CopyOnWriteArrayList<ManagedStrategyInstance> activeInstances = new CopyOnWriteArrayList<>();
+        final CopyOnWriteArrayList<ManagedStrategyInstance> activePaperInstances = new CopyOnWriteArrayList<>();
+        volatile String subscribedMarketSlug;
+        volatile long lastBoundaryTwapStartSec = 0L;
+        volatile double lastBoundaryTwapPrice = 0.0;
+        volatile double lastSpotPrice = 0.0;
+        volatile long lastCryptoPriceOracleTsMs = -1L;
+        volatile long lastTwapOracleTsMs = -1L;
 
-            ClobOrderResponse response = clobRestClient.submitOrder(envelope);
-            long finishMs = System.currentTimeMillis();
-            long rttMs = Math.max(0L, finishMs - orderStartMs);
-            String sideLabel = task.isBuy() ? "BUY" : "SELL";
-            double actualShares = response.filledShares(sideLabel);
-            String clobOrderId = response.orderID() != null ? response.orderID().trim() : "";
-            String respStatus = response.status() != null ? response.status().trim() : "";
-            boolean isLiveResting = "live".equalsIgnoreCase(respStatus)
-                    || "delayed".equalsIgnoreCase(respStatus)
-                    || (command.orderType().isRestingCapable() && !clobOrderId.isEmpty() && response.success());
-
-            if (!response.success()) {
-                String err = (response.errorMsg() != null && !response.errorMsg().isBlank())
-                        ? response.errorMsg()
-                        : ("Order status: " + response.status());
-                deliverLiveExecutionReport(new ExecutionReport(
-                        command.clientOrderId(),
-                        clobOrderId,
-                        "REJECTED",
-                        BigDecimal.ZERO,
-                        BigDecimal.ZERO,
-                        finishMs,
-                        err,
-                        false
-                ), rttMs, asyncReportDelivery);
-                return;
-            }
-
-            if (actualShares > 0.0) {
-                int avgMc = response.avgPriceMc(sideLabel);
-                double fillPrice = avgMc > 0 ? (avgMc / 1_000.0) : (task.limitPriceMc() / 1_000.0);
-                double filledShares = task.isBuy() ? actualShares : Math.min(task.normalizedShares(), actualShares);
-                double feeUsd = (fillPrice > 0.0 && fillPrice < 1.0)
-                        ? (filledShares * TAKER_FEE_RATE * fillPrice * (1.0 - fillPrice))
-                        : 0.0;
-                double signedDeltaUsd = task.isBuy()
-                        ? -(filledShares * fillPrice + feeUsd)
-                        : (filledShares * fillPrice - feeUsd);
-                recordLocalRestFill(clobOrderId, task.isBuy(), filledShares, fillPrice, signedDeltaUsd);
-
-                boolean partialWithRest = isLiveResting && !clobOrderId.isEmpty()
-                        && (filledShares + 1e-9 < task.normalizedShares());
-                if (partialWithRest) {
-                    clientToClobOrderId.put(command.clientOrderId(), clobOrderId);
-                    clobToClientOrderId.put(clobOrderId, command.clientOrderId());
-                }
-                deliverLiveExecutionReport(new ExecutionReport(
-                        command.clientOrderId(),
-                        clobOrderId,
-                        partialWithRest ? "PARTIALLY_FILLED" : "FILLED",
-                        BigDecimal.valueOf(fillPrice),
-                        BigDecimal.valueOf(filledShares),
-                        finishMs,
-                        partialWithRest ? "Partial taker match, remainder resting" : "Matched on Polymarket CLOB",
-                        false
-                ), rttMs, asyncReportDelivery);
-                return;
-            }
-
-            if (isLiveResting && !clobOrderId.isEmpty()) {
-                clientToClobOrderId.put(command.clientOrderId(), clobOrderId);
-                clobToClientOrderId.put(clobOrderId, command.clientOrderId());
-                deliverLiveExecutionReport(new ExecutionReport(
-                        command.clientOrderId(),
-                        clobOrderId,
-                        "NEW",
-                        BigDecimal.ZERO,
-                        BigDecimal.ZERO,
-                        finishMs,
-                        "Maker order resting on Polymarket CLOB (status=" + respStatus + ")",
-                        false
-                ), rttMs, asyncReportDelivery);
-                return;
-            }
-
-            String err = (response.errorMsg() != null && !response.errorMsg().isBlank())
-                    ? response.errorMsg()
-                    : ("Order status: " + response.status());
-            deliverLiveExecutionReport(new ExecutionReport(
-                    command.clientOrderId(),
-                    clobOrderId,
-                    "REJECTED",
-                    BigDecimal.ZERO,
-                    BigDecimal.ZERO,
-                    finishMs,
-                    err,
-                    false
-            ), rttMs, asyncReportDelivery);
-        } catch (Exception e) {
-            long finishMs = System.currentTimeMillis();
-            long rttMs = Math.max(0L, finishMs - orderStartMs);
-            deliverLiveExecutionReport(new ExecutionReport(
-                    command.clientOrderId(),
-                    "",
-                    "REJECTED",
-                    BigDecimal.ZERO,
-                    BigDecimal.ZERO,
-                    finishMs,
-                    e.getMessage() != null ? e.getMessage() : "CLOB REST failure",
-                    false
-            ), rttMs, asyncReportDelivery);
+        TimeframeMarketContext(Timeframe timeframe) {
+            this.timeframe = timeframe;
+            this.durationSeconds = timeframe.getDurationSeconds();
+            this.clobBookSink = new TimeframeClobBookSink(this);
         }
     }
 
-    private void executeLiveCancelTask(LiveExecutionTask.CancelOrderTask task, boolean asyncReportDelivery) {
-        String clobOrderId = task.clobOrderId();
-        if (clobOrderId == null || clobOrderId.isBlank()) {
-            clobOrderId = clientToClobOrderId.get(task.clientOrderId());
-        }
-        if (clobOrderId == null || clobOrderId.isBlank()) {
-            Log.debugf("Skipping LIVE cancel for %s: no CLOB order ID mapped (likely rejected)", task.clientOrderId());
-            return;
-        }
-        long startMs = System.currentTimeMillis();
-        try {
-            ClobCancelResponse resp = clobRestClient.cancelOrder(clobOrderId);
-            long finishMs = System.currentTimeMillis();
-            long rttMs = Math.max(0L, finishMs - startMs);
-            if (resp != null && resp.isCanceled(clobOrderId)) {
-                clientToClobOrderId.remove(task.clientOrderId());
-                clobToClientOrderId.remove(clobOrderId);
-                deliverLiveExecutionReport(new ExecutionReport(
-                        task.clientOrderId(),
-                        clobOrderId,
-                        "CANCELLED",
-                        BigDecimal.ZERO,
-                        BigDecimal.ZERO,
-                        finishMs,
-                        "Order cancelled on Polymarket CLOB",
-                        false
-                ), rttMs, asyncReportDelivery);
-            } else {
-                Log.debugf("CLOB order %s not canceled (likely matched in flight): %s",
-                        clobOrderId, resp != null ? resp.notCanceled() : "null");
-            }
-        } catch (Exception e) {
-            Log.errorf("Failed to cancel CLOB order %s (%s): %s", task.clientOrderId(), clobOrderId, e.getMessage());
+    private static final class ManagedStrategyInstance {
+        volatile StrategyInstanceConfig config;
+        volatile StrategyRuntimeState runtimeState;
+        volatile String reconciliationWarning = "";
+        volatile String lastError = "";
+        final TradingStrategy strategy;
+        final CoreTradingEngine coreEngine;
+        final PolymarketOrderBook privatePaperBook;
+        final SimulatedClobExecutionEngine paperExecutionEngine;
+        final Map<String, Object> effectiveParams;
+        final Map<String, Object> appliedOverrides;
+        volatile OrderExecutionGateway executionGateway;
+
+        ManagedStrategyInstance(
+                StrategyInstanceConfig config,
+                StrategyRuntimeState runtimeState,
+                TradingStrategy strategy,
+                CoreTradingEngine coreEngine,
+                PolymarketOrderBook privatePaperBook,
+                SimulatedClobExecutionEngine paperExecutionEngine,
+                Map<String, Object> effectiveParams,
+                Map<String, Object> appliedOverrides) {
+            this.config = config;
+            this.runtimeState = runtimeState;
+            this.strategy = strategy;
+            this.coreEngine = coreEngine;
+            this.privatePaperBook = privatePaperBook;
+            this.paperExecutionEngine = paperExecutionEngine;
+            this.effectiveParams = effectiveParams;
+            this.appliedOverrides = appliedOverrides;
         }
     }
 
-    private void executeLiveCancelAllTask(LiveExecutionTask.CancelAllOrdersTask task, boolean asyncReportDelivery) {
-        long startMs = System.currentTimeMillis();
-        try {
-            ClobCancelResponse resp = clobRestClient.cancelAllOrders();
-            long finishMs = System.currentTimeMillis();
-            long rttMs = Math.max(0L, finishMs - startMs);
-            if (resp != null && resp.canceled() != null) {
-                for (String canceledClobId : resp.canceled()) {
-                    String clientOrderId = clobToClientOrderId.remove(canceledClobId);
-                    if (clientOrderId != null) {
-                        clientToClobOrderId.remove(clientOrderId);
-                        deliverLiveExecutionReport(new ExecutionReport(
-                                clientOrderId,
-                                canceledClobId,
-                                "CANCELLED",
-                                BigDecimal.ZERO,
-                                BigDecimal.ZERO,
-                                finishMs,
-                                "Bulk order cancelled on Polymarket CLOB",
-                                false
-                        ), rttMs, asyncReportDelivery);
-                    }
-                }
-            }
-        } catch (Exception e) {
-            Log.errorf("Failed to cancel all CLOB orders: %s", e.getMessage());
-        }
-    }
+    private final class InstanceLiveExecutionGateway implements OrderExecutionGateway {
+        private final ManagedStrategyInstance inst;
+        private final TimeframeMarketContext tfCtx;
 
-    private void deliverLiveExecutionReport(ExecutionReport report, long rttMs, boolean asyncReportDelivery) {
-        long reportTs = report.timestampMs() > 0L ? report.timestampMs() : System.currentTimeMillis();
-        Thread stratWorker = this.marketStrategyThread;
-        if (asyncReportDelivery && workersRunning.get() && stratWorker != null && Thread.currentThread() != stratWorker) {
-            executionReportQueue.offer(new CompletedExecution(report, reportTs, rttMs));
-            LockSupport.unpark(stratWorker);
-        } else {
-            synchronized (strategyLock) {
-                coreEngine.onExecutionReport(report, reportTs, rttMs);
-                logTerminalExecutionDecision("LIVE", report, rttMs);
-            }
+        InstanceLiveExecutionGateway(ManagedStrategyInstance inst, TimeframeMarketContext tfCtx) {
+            this.inst = inst;
+            this.tfCtx = tfCtx;
         }
-    }
 
-    private final class LiveClobExecutionGateway implements OrderExecutionGateway {
         @Override
         public void executeOrder(
-                OrderCommand command,
-                TradeDirection side,
-                boolean isBuy,
-                int limitPriceMc,
-                double normalizedShares,
-                long submitTimestampMs) {
-            logOrderSubmissionDiagnostics("LIVE", command, side, isBuy, limitPriceMc, normalizedShares);
-            boolean isDown = side == TradeDirection.DOWN;
+                OrderCommand command, TradeDirection side, boolean isBuy,
+                int limitPriceMc, double normalizedShares, long submitTimestampMs) {
             String clobTokenId = "";
             if (!isBuy) {
-                for (Position pos : coreEngine.getOpenPositions()) {
+                for (Position pos : inst.coreEngine.getOpenPositions()) {
                     if (pos.side() == side && !pos.clobTokenId().isBlank()) {
                         clobTokenId = pos.clobTokenId();
                         break;
@@ -2916,84 +2883,56 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
                 }
             }
             if (clobTokenId.isBlank()) {
-                clobTokenId = resolveClobTokenId(command.token(), isDown);
+                PolymarketMarketInfo info = tfCtx.activeMarketInfo.get();
+                if (info != null) {
+                    clobTokenId = (side == TradeDirection.DOWN) ? info.noTokenId() : info.yesTokenId();
+                }
+                if (clobTokenId.isBlank() && command.token() != null
+                        && command.token().chars().allMatch(Character::isDigit) && command.token().length() > 10) {
+                    clobTokenId = command.token();
+                }
             }
-
-            LiveExecutionTask.SubmitOrderTask task = new LiveExecutionTask.SubmitOrderTask(
-                    command, side, isBuy, limitPriceMc, normalizedShares, submitTimestampMs, clobTokenId);
-            Thread ioWorker = orderExecutionWorkerThread;
-            if (workersRunning.get() && ioWorker != null && Thread.currentThread() == marketStrategyThread) {
-                orderExecutionQueue.offer(task);
-                LockSupport.unpark(ioWorker);
-            } else {
-                executeLiveOrderTask(task, false);
-            }
+            liveOrderExecutionManager.enqueueSubmit(new LiveExecutionTask.SubmitOrderTask(
+                    inst.config.instanceId(), command, side, isBuy,
+                    limitPriceMc, normalizedShares, submitTimestampMs, clobTokenId));
         }
 
         @Override
         public void cancelOrder(String clientOrderId, String clobOrderId, long cancelTimestampMs) {
-            String resolvedClobId = (clobOrderId != null && !clobOrderId.isBlank()) ? clobOrderId : "";
-            if (resolvedClobId.isEmpty()) {
-                for (Position pos : coreEngine.getOpenPositions()) {
-                    if (clientOrderId.equals(pos.clientOrderId()) && !pos.clobOrderId().isBlank()) {
-                        resolvedClobId = pos.clobOrderId();
-                        break;
-                    }
-                }
-            }
-            LiveExecutionTask.CancelOrderTask task = new LiveExecutionTask.CancelOrderTask(
-                    clientOrderId, resolvedClobId, cancelTimestampMs);
-            Thread ioWorker = orderExecutionWorkerThread;
-            if (workersRunning.get() && ioWorker != null && Thread.currentThread() == marketStrategyThread) {
-                orderExecutionQueue.offer(task);
-                LockSupport.unpark(ioWorker);
-            } else {
-                executeLiveCancelTask(task, false);
-            }
+            liveOrderExecutionManager.enqueueCancel(new LiveExecutionTask.CancelOrderTask(
+                    inst.config.instanceId(), clientOrderId, clobOrderId, cancelTimestampMs));
         }
 
         @Override
-        public void cancelAllOrders(long cancelTimestampMs) {
-            LiveExecutionTask.CancelAllOrdersTask task = new LiveExecutionTask.CancelAllOrdersTask(cancelTimestampMs);
-            Thread ioWorker = orderExecutionWorkerThread;
-            if (workersRunning.get() && ioWorker != null && Thread.currentThread() == marketStrategyThread) {
-                orderExecutionQueue.offer(task);
-                LockSupport.unpark(ioWorker);
-            } else {
-                executeLiveCancelAllTask(task, false);
-            }
+        public void cancelAllOrders(List<String> clientOrderIds, List<String> clobOrderIds, long cancelTimestampMs) {
+            liveOrderExecutionManager.enqueueCancelStrategy(new LiveExecutionTask.CancelStrategyOrdersTask(
+                    inst.config.instanceId(), clientOrderIds, clobOrderIds, cancelTimestampMs));
         }
     }
 
-    private final class EngineTradeLifecycleBridge implements CoreTradingEngine.TradeLifecycleListener {
+    private final class InstanceTradeLifecycleBridge implements CoreTradingEngine.TradeLifecycleListener {
+        private final ManagedStrategyInstance inst;
+
+        InstanceTradeLifecycleBridge(ManagedStrategyInstance inst) {
+            this.inst = inst;
+        }
+
         @Override
         public void onPositionOpened(Position position, long rttMs) {
-            Log.infof("Opened %s position: %s (clobOrderId=%s) %s %.2f shares @ %.4f ($%.2f, fee: $%.4f, modelProb=%.4f, edge=%.4f, rtt=%d ms)",
-                    strategyMode,
-                    position.clientOrderId(),
-                    position.clobOrderId(),
-                    position.side(),
-                    position.shares(),
-                    position.entryPrice(),
-                    position.sizeUsd(),
-                    position.entryFee(),
-                    position.modelProbability(),
-                    position.edge(),
-                    rttMs);
+            Log.infof("[%s][%s] Opened %s position %s: %s %.2f @ %.4f ($%.2f, rtt=%d ms)",
+                    inst.config.instanceId(), inst.config.timeframe().getCode(), inst.config.mode(),
+                    position.clientOrderId(), position.side(), position.shares(),
+                    position.entryPrice(), position.sizeUsd(), rttMs);
         }
 
         @Override
         public void onTradeClosed(TradeRecord tradeRecord) {
-            if (strategyMode == StrategyMode.PAPER) {
-                paperRepository.recordTrade(tradeRecord);
+            if (inst.config.mode() == StrategyMode.PAPER) {
+                paperRepository.recordTrade(inst.config.instanceId(), tradeRecord);
             }
-            Log.infof("Closed %s trade: %s @ %.4f -> Net PnL: $%.2f (%s), Balance: $%.2f",
-                    strategyMode,
-                    tradeRecord.side(),
-                    tradeRecord.exitPrice(),
-                    tradeRecord.netPnl(),
-                    tradeRecord.exitReason(),
-                    getCurrentBalance());
+            Log.infof("[%s][%s] Closed %s trade: %s @ %.4f -> Net PnL $%.2f (%s)",
+                    inst.config.instanceId(), inst.config.timeframe().getCode(), inst.config.mode(),
+                    tradeRecord.side(), tradeRecord.exitPrice(), tradeRecord.netPnl(), tradeRecord.exitReason());
         }
 
         @Override
@@ -3002,17 +2941,20 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
         }
     }
 
-    private final class EngineClobBookSink implements ClobBookSink {
+    private static final class TimeframeClobBookSink implements ClobBookSink {
+        private final TimeframeMarketContext tfCtx;
         private volatile byte[] upTokenBytes = new byte[0];
         private volatile byte[] downTokenBytes = new byte[0];
 
+        TimeframeClobBookSink(TimeframeMarketContext tfCtx) {
+            this.tfCtx = tfCtx;
+        }
+
         void updateTokens(String upTokenId, String downTokenId) {
             this.upTokenBytes = (upTokenId != null && !upTokenId.isBlank())
-                    ? upTokenId.getBytes(StandardCharsets.UTF_8)
-                    : new byte[0];
+                    ? upTokenId.getBytes(StandardCharsets.UTF_8) : new byte[0];
             this.downTokenBytes = (downTokenId != null && !downTokenId.isBlank())
-                    ? downTokenId.getBytes(StandardCharsets.UTF_8)
-                    : new byte[0];
+                    ? downTokenId.getBytes(StandardCharsets.UTF_8) : new byte[0];
         }
 
         @Override
@@ -3030,11 +2972,10 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
             if (assetId == null || assetId.isEmpty()) {
                 return -1;
             }
-            PolymarketOrderBook book = coreEngine.getOrderBook();
-            if (assetId.equals(book.getUpTokenId())) {
+            if (assetId.equals(tfCtx.liveOrderBook.getUpTokenId())) {
                 return 1;
             }
-            if (assetId.equals(book.getDownTokenId())) {
+            if (assetId.equals(tfCtx.liveOrderBook.getDownTokenId())) {
                 return 0;
             }
             return -1;
@@ -3042,52 +2983,116 @@ public class StrategyTradingEngine implements StrategyContext, ExecutionRouter {
 
         @Override
         public boolean tryAcceptServerTimestamp(boolean isUp, long serverTimestampMs) {
-            return coreEngine.getOrderBook().tryAcceptServerTimestamp(isUp, serverTimestampMs);
+            boolean accepted = tfCtx.liveOrderBook.tryAcceptServerTimestamp(isUp, serverTimestampMs);
+            if (accepted) {
+                for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
+                    PolymarketOrderBook paperBook = tfCtx.activePaperInstances.get(i).privatePaperBook;
+                    if (paperBook != null) {
+                        paperBook.tryAcceptServerTimestamp(isUp, serverTimestampMs);
+                    }
+                }
+            }
+            return accepted;
         }
 
         @Override
         public void updateObservedLatency(long receiptTimestampMs, long serverTimestampMs) {
-            coreEngine.getOrderBook().updateObservedLatency(receiptTimestampMs, serverTimestampMs);
+            tfCtx.liveOrderBook.updateObservedLatency(receiptTimestampMs, serverTimestampMs);
+            for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
+                PolymarketOrderBook paperBook = tfCtx.activePaperInstances.get(i).privatePaperBook;
+                if (paperBook != null) {
+                    paperBook.updateObservedLatency(receiptTimestampMs, serverTimestampMs);
+                }
+            }
         }
 
         @Override
         public void onBookSnapshotStart(boolean isUp) {
-            coreEngine.getOrderBook().clearSideForSnapshot(isUp);
+            tfCtx.liveOrderBook.clearSideForSnapshot(isUp);
+            for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
+                PolymarketOrderBook paperBook = tfCtx.activePaperInstances.get(i).privatePaperBook;
+                if (paperBook != null) {
+                    paperBook.clearSideForSnapshot(isUp);
+                }
+            }
         }
 
         @Override
         public void onBookSnapshotLevel(boolean isUp, boolean isBid, int tick, double size) {
-            coreEngine.getOrderBook().setSnapshotLevel(isUp, isBid, tick, size);
+            tfCtx.liveOrderBook.setSnapshotLevel(isUp, isBid, tick, size);
+            for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
+                PolymarketOrderBook paperBook = tfCtx.activePaperInstances.get(i).privatePaperBook;
+                if (paperBook != null) {
+                    paperBook.setSnapshotLevel(isUp, isBid, tick, size);
+                }
+            }
         }
 
         @Override
         public void onBookSnapshotEnd(boolean isUp, long recvTimestampMs) {
-            coreEngine.getOrderBook().finishBookSnapshot(isUp, recvTimestampMs);
-            if (strategyMode == StrategyMode.PAPER) {
-                paperExecutionEngine.onOrderBookMutated(recvTimestampMs);
+            tfCtx.liveOrderBook.finishBookSnapshot(isUp, recvTimestampMs);
+            for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
+                ManagedStrategyInstance paperInst = tfCtx.activePaperInstances.get(i);
+                if (paperInst.privatePaperBook != null) {
+                    paperInst.privatePaperBook.finishBookSnapshot(isUp, recvTimestampMs);
+                    if (paperInst.paperExecutionEngine != null) {
+                        try {
+                            paperInst.paperExecutionEngine.onOrderBookMutated(recvTimestampMs);
+                        } catch (Throwable t) {
+                            paperInst.lastError = t.getMessage();
+                        }
+                    }
+                }
             }
         }
 
         @Override
         public void onPriceChangeLevel(boolean isUp, boolean isBid, int tick, double size, long recvTimestampMs) {
-            coreEngine.getOrderBook().applyTickDelta(isUp, isBid, tick, size, recvTimestampMs);
-            if (strategyMode == StrategyMode.PAPER) {
-                paperExecutionEngine.onOrderBookMutated(recvTimestampMs);
+            tfCtx.liveOrderBook.applyTickDelta(isUp, isBid, tick, size, recvTimestampMs);
+            for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
+                ManagedStrategyInstance paperInst = tfCtx.activePaperInstances.get(i);
+                if (paperInst.privatePaperBook != null) {
+                    paperInst.privatePaperBook.applyTickDelta(isUp, isBid, tick, size, recvTimestampMs);
+                    if (paperInst.paperExecutionEngine != null) {
+                        try {
+                            paperInst.paperExecutionEngine.onOrderBookMutated(recvTimestampMs);
+                        } catch (Throwable t) {
+                            paperInst.lastError = t.getMessage();
+                        }
+                    }
+                }
             }
         }
 
         @Override
         public void onBboHint(boolean isUp, int bestBidTick, int bestAskTick, long recvTimestampMs) {
-            coreEngine.getOrderBook().applyBboHint(isUp, bestBidTick, bestAskTick, recvTimestampMs);
-            if (strategyMode == StrategyMode.PAPER) {
-                paperExecutionEngine.onOrderBookMutated(recvTimestampMs);
+            tfCtx.liveOrderBook.applyBboHint(isUp, bestBidTick, bestAskTick, recvTimestampMs);
+            for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
+                ManagedStrategyInstance paperInst = tfCtx.activePaperInstances.get(i);
+                if (paperInst.privatePaperBook != null) {
+                    paperInst.privatePaperBook.applyBboHint(isUp, bestBidTick, bestAskTick, recvTimestampMs);
+                    if (paperInst.paperExecutionEngine != null) {
+                        try {
+                            paperInst.paperExecutionEngine.onOrderBookMutated(recvTimestampMs);
+                        } catch (Throwable t) {
+                            paperInst.lastError = t.getMessage();
+                        }
+                    }
+                }
             }
         }
 
         @Override
         public void onLastTrade(boolean isUp, boolean isBuyTaker, int tick, double size, long recvTimestampMs) {
-            if (strategyMode == StrategyMode.PAPER) {
-                paperExecutionEngine.onLastTrade(isUp, isBuyTaker, tick, size, recvTimestampMs);
+            for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
+                ManagedStrategyInstance paperInst = tfCtx.activePaperInstances.get(i);
+                if (paperInst.paperExecutionEngine != null) {
+                    try {
+                        paperInst.paperExecutionEngine.onLastTrade(isUp, isBuyTaker, tick, size, recvTimestampMs);
+                    } catch (Throwable t) {
+                        paperInst.lastError = t.getMessage();
+                    }
+                }
             }
         }
     }

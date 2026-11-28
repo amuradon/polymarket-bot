@@ -20,6 +20,15 @@ public interface StrategyContext {
     ExecutionRouter getExecutionRouter();
 
     /**
+     * Returns the candle timeframe bound to this strategy execution context.
+     *
+     * @return active timeframe
+     */
+    default cz.polymarket.bot.domain.Timeframe getTimeframe() {
+        return cz.polymarket.bot.domain.Timeframe.FIFTEEN_MINUTES;
+    }
+
+    /**
      * Returns the currently available (unreserved) account collateral balance in USD.
      *
      * @return available balance in USD

@@ -93,7 +93,14 @@ public class RuntimeStateStore {
                 return Optional.empty();
             }
             RuntimeStateSnapshot snapshot = objectMapper.readValue(json, RuntimeStateSnapshot.class);
-            return Optional.ofNullable(snapshot);
+            if (snapshot == null || snapshot.schemaVersion() != RuntimeStateSnapshot.CURRENT_SCHEMA_VERSION) {
+                Log.warnf("Ignoring incompatible runtime-state schema at %s (expected schemaVersion=%d, found=%s); starting in Collector-Only mode",
+                        stateFilePath,
+                        RuntimeStateSnapshot.CURRENT_SCHEMA_VERSION,
+                        snapshot != null ? snapshot.schemaVersion() : "null");
+                return Optional.empty();
+            }
+            return Optional.of(snapshot);
         } catch (Exception e) {
             Log.warnf("Could not load RuntimeStateSnapshot from %s: %s", stateFilePath, e.getMessage());
             return Optional.empty();

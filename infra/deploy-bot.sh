@@ -20,6 +20,8 @@ BASE_STACK_NAME="polymarket-bot-base"
 EC2_STACK_NAME="polymarket-bot-ec2"
 ARTIFACT_BUCKET=""
 INSTANCE_ID=""
+DRAIN_TIMEOUT_SEC="960"
+FORCE_RESTART="false"
 
 usage() {
     cat << EOF
@@ -31,6 +33,8 @@ Options:
   -e, --ec2-stack <name>           EC2 Compute Stack Name (default: polymarket-bot-ec2)
   -a, --artifact-bucket <bucket>   Amazon S3 artifact bucket name override
   -i, --instance-id <id>           EC2 Instance ID override
+      --drain-timeout-sec <sec>    Cooperative restart wait timeout (default: 960)
+      --force                      Bypass cooperative strategy drain handshake
   -h, --help                       Show this help message
 EOF
     exit 1
@@ -57,6 +61,14 @@ while [[ $# -gt 0 ]]; do
         -i|--instance-id)
             INSTANCE_ID="$2"
             shift 2
+            ;;
+        --drain-timeout-sec)
+            DRAIN_TIMEOUT_SEC="$2"
+            shift 2
+            ;;
+        --force)
+            FORCE_RESTART="true"
+            shift 1
             ;;
         -h|--help)
             usage
@@ -166,13 +178,18 @@ fi
 
 echo "      Target EC2 Instance ID: ${INSTANCE_ID}"
 
+DEPLOY_FLAGS="--drain-timeout-sec ${DRAIN_TIMEOUT_SEC}"
+if [ "$FORCE_RESTART" = "true" ]; then
+    DEPLOY_FLAGS="${DEPLOY_FLAGS} --force"
+fi
+
 TEMP_PARAMS=$(mktemp)
 cat << EOF > "${TEMP_PARAMS}"
 {
   "commands": [
     "set -euxo pipefail",
     "export AWS_REGION=${REGION}",
-    "sudo /usr/local/bin/deploy-polymarket-bot.sh \"${S3_ARTIFACT_URI}\"",
+    "sudo /usr/local/bin/deploy-polymarket-bot.sh ${DEPLOY_FLAGS} \"${S3_ARTIFACT_URI}\"",
     "sudo systemctl status polymarket-bot --no-pager",
     "curl -fsS http://127.0.0.1:443/api/health"
   ]
@@ -182,7 +199,8 @@ EOF
 SSM_COMMAND_ID=$(aws ssm send-command \
     --instance-ids "${INSTANCE_ID}" \
     --document-name "AWS-RunShellScript" \
-    --comment "Deploy Polymarket Bot ${RELEASE_VERSION} (Bare-OS systemd + auto-rollback)" \
+    --comment "Deploy Polymarket Bot ${RELEASE_VERSION} (cooperative restart + auto-rollback)" \
+    --timeout-seconds "$((DRAIN_TIMEOUT_SEC + 300))" \
     --parameters "file://${TEMP_PARAMS}" \
     --region "${REGION}" \
     --query "Command.CommandId" \

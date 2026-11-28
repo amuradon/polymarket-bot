@@ -101,6 +101,39 @@ public class PolymarketOrderBook {
     }
 
     /**
+     * Copies raw L2 exchange book levels, token identifiers, and watermark timestamps from {@code source}
+     * while clearing any local consumed liquidity memory. Used when starting an isolated {@code PAPER}
+     * instance mid-candle so its private book immediately mirrors the active {@code LIVE} exchange book.
+     *
+     * @param source pristine exchange order book for the same timeframe
+     */
+    public void copyRawExchangeBookFrom(PolymarketOrderBook source) {
+        if (source == null || source == this) {
+            return;
+        }
+        clearConsumedLiquidity();
+        System.arraycopy(source.upBids, 0, this.upBids, 0, upBids.length);
+        System.arraycopy(source.upAsks, 0, this.upAsks, 0, upAsks.length);
+        System.arraycopy(source.upBidMask, 0, this.upBidMask, 0, upBidMask.length);
+        System.arraycopy(source.upAskMask, 0, this.upAskMask, 0, upAskMask.length);
+        System.arraycopy(source.downBids, 0, this.downBids, 0, downBids.length);
+        System.arraycopy(source.downAsks, 0, this.downAsks, 0, downAsks.length);
+        System.arraycopy(source.downBidMask, 0, this.downBidMask, 0, downBidMask.length);
+        System.arraycopy(source.downAskMask, 0, this.downAskMask, 0, downAskMask.length);
+        this.bestUpBidTick = source.bestUpBidTick;
+        this.bestUpAskTick = source.bestUpAskTick;
+        this.bestDownBidTick = source.bestDownBidTick;
+        this.bestDownAskTick = source.bestDownAskTick;
+        this.upTokenId = source.upTokenId;
+        this.downTokenId = source.downTokenId;
+        this.lastUpdateTimeMs = source.lastUpdateTimeMs;
+        this.lastUpServerTimestampMs = source.lastUpServerTimestampMs;
+        this.lastDownServerTimestampMs = source.lastDownServerTimestampMs;
+        this.lastObservedOneWayLatencyMs = source.lastObservedOneWayLatencyMs;
+        invalidateQuoteCache();
+    }
+
+    /**
      * Configures the Polymarket CLOB token IDs for UP and DOWN outcomes for the active market.
      *
      * @param upTokenId   token ID for the UP ("Up" / YES) outcome

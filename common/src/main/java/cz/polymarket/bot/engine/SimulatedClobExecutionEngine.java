@@ -315,7 +315,10 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     }
 
     @Override
-    public void cancelAllOrders(long timestampMs) {
+    public void cancelAllOrders(
+            List<String> clientOrderIds,
+            List<String> clobOrderIds,
+            long timestampMs) {
         if (reportSink == null) {
             return;
         }

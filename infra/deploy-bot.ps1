@@ -43,7 +43,13 @@ param(
     [string]$ArtifactBucket = "",
 
     [Parameter(Mandatory = $false)]
-    [string]$InstanceId = ""
+    [string]$InstanceId = "",
+
+    [Parameter(Mandatory = $false)]
+    [int]$DrainTimeoutSec = 960,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
@@ -163,10 +169,15 @@ if (-not $InstanceId -or $InstanceId -eq "None") {
 
 Write-Host "      Target EC2 Instance ID: $InstanceId" -ForegroundColor Green
 
+$DeployFlags = "--drain-timeout-sec $DrainTimeoutSec"
+if ($Force.IsPresent) {
+    $DeployFlags = "$DeployFlags --force"
+}
+
 $Commands = @(
     "set -euxo pipefail",
     "export AWS_REGION=$Region",
-    "sudo /usr/local/bin/deploy-polymarket-bot.sh `"$S3ArtifactUri`"",
+    "sudo /usr/local/bin/deploy-polymarket-bot.sh $DeployFlags `"$S3ArtifactUri`"",
     "sudo systemctl status polymarket-bot --no-pager",
     "curl -fsS http://127.0.0.1:443/api/health"
 )
@@ -185,7 +196,8 @@ try {
     $SsmCommandId = (aws ssm send-command `
         --instance-ids $InstanceId `
         --document-name "AWS-RunShellScript" `
-        --comment "Deploy Polymarket Bot $ReleaseVersion (Bare-OS systemd + auto-rollback)" `
+        --comment "Deploy Polymarket Bot $ReleaseVersion (cooperative restart + auto-rollback)" `
+        --timeout-seconds ($DrainTimeoutSec + 300) `
         --parameters "file://$ForwardPath" `
         --region $Region `
         --query "Command.CommandId" `
@@ -203,7 +215,8 @@ Write-Host "      Dispatched SSM Command ID: $SsmCommandId. Waiting for executio
 
 $Status = "Pending"
 $WaitCount = 0
-while ($Status -in @("Pending", "InProgress", "Delayed") -and $WaitCount -lt 60) {
+$MaxWaitCount = [Math]::Ceiling(($DrainTimeoutSec + 300) / 3)
+while ($Status -in @("Pending", "InProgress", "Delayed") -and $WaitCount -lt $MaxWaitCount) {
     Start-Sleep -Seconds 3
     $WaitCount += 1
     $Status = (aws ssm get-command-invocation `

@@ -13,10 +13,13 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -311,6 +314,84 @@ class PolymarketClobRestClientContractTest {
         } finally {
             restLogger.removeHandler(handler);
         }
+    }
+
+    @Test
+    void shouldExecuteConcurrentAsyncSubmitBulkCancelGlobalCancelAllAndOpenOrdersQuery() throws Exception {
+        List<String> observedRequests = new CopyOnWriteArrayList<>();
+        AtomicReference<String> cancelOrdersBody = new AtomicReference<>();
+
+        server = vertx.createHttpServer()
+                .requestHandler(req -> req.bodyHandler(bodyBuf -> {
+                    String method = req.method().name();
+                    String path = req.path();
+                    byte[] bodyBytes = bodyBuf.getBytes();
+                    assertThat(verifyL2Hmac(method, path, req.getHeader("POLY_TIMESTAMP"),
+                            req.getHeader("POLY_SIGNATURE"), bodyBytes)).isTrue();
+                    observedRequests.add(method + " " + path);
+
+                    if ("POST".equals(method) && "/order".equals(path)) {
+                        req.response().putHeader("Content-Type", "application/json").end("""
+                                {"errorMsg":"","orderID":"0xasync-1","takingAmount":"0","makingAmount":"0","status":"live","success":true}
+                                """);
+                    } else if ("DELETE".equals(method) && "/orders".equals(path)) {
+                        cancelOrdersBody.set(new String(bodyBytes, StandardCharsets.UTF_8));
+                        req.response().putHeader("Content-Type", "application/json").end("""
+                                {"canceled":["0xord-1","0xord-2"],"not_canceled":{}}
+                                """);
+                    } else if ("DELETE".equals(method) && "/cancel-all".equals(path)) {
+                        req.response().putHeader("Content-Type", "application/json").end("""
+                                {"canceled":["0xord-3"],"not_canceled":{}}
+                                """);
+                    } else if ("GET".equals(method) && "/data/orders".equals(path)) {
+                        req.response().putHeader("Content-Type", "application/json").end("""
+                                [
+                                  {
+                                    "id":"0xopen-1",
+                                    "status":"LIVE",
+                                    "asset_id":"123456",
+                                    "side":"BUY",
+                                    "price":"0.48",
+                                    "original_size":"25.0",
+                                    "size_matched":"5.0"
+                                  }
+                                ]
+                                """);
+                    } else {
+                        req.response().setStatusCode(404).end();
+                    }
+                }));
+
+        int port = server.listen(0).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS).actualPort();
+        PolymarketClobRestClient client = createClient(port);
+        PolymarketEip712Signer signer = new PolymarketEip712Signer(TEST_PRIVATE_KEY_HEX);
+        ClobOrderEnvelope env1 = signer.buildSignedBuyOrder(
+                TEST_MAKER_ADDR, TEST_API_KEY, TEST_TOKEN_ID_NO, 480, 10L, "GTC", true, 5423363231144297L, 1792741778193L);
+        ClobOrderEnvelope env2 = signer.buildSignedBuyOrder(
+                TEST_MAKER_ADDR, TEST_API_KEY, TEST_TOKEN_ID_NO, 470, 10L, "GTC", true, 5423363231144298L, 1792741778194L);
+
+        CompletableFuture<ClobOrderResponse> f1 = client.submitOrderAsync(env1);
+        CompletableFuture<ClobOrderResponse> f2 = client.submitOrderAsync(env2);
+        CompletableFuture.allOf(f1, f2).get(5, TimeUnit.SECONDS);
+        assertThat(f1.join().success()).isTrue();
+        assertThat(f2.join().success()).isTrue();
+
+        ClobCancelResponse batchCancel = client.cancelOrdersAsync(List.of("0xord-1", "0xord-2")).get(5, TimeUnit.SECONDS);
+        assertThat(batchCancel.canceled()).containsExactly("0xord-1", "0xord-2");
+        assertThat(cancelOrdersBody.get()).isEqualTo("[\"0xord-1\",\"0xord-2\"]");
+
+        ClobCancelResponse globalCancel = client.cancelAllOrdersAsync().get(5, TimeUnit.SECONDS);
+        assertThat(globalCancel.canceled()).containsExactly("0xord-3");
+
+        List<ClobOpenOrder> openOrders = client.getOpenOrders();
+        assertThat(openOrders).hasSize(1);
+        assertThat(openOrders.getFirst().orderId()).isEqualTo("0xopen-1");
+        assertThat(openOrders.getFirst().assetId()).isEqualTo("123456");
+        assertThat(openOrders.getFirst().side()).isEqualTo("BUY");
+        assertThat(openOrders.getFirst().price()).isEqualTo("0.48");
+        assertThat(openOrders.getFirst().originalSize()).isEqualTo("25.0");
+        assertThat(openOrders.getFirst().sizeMatched()).isEqualTo("5.0");
+        assertThat(observedRequests).contains("DELETE /orders", "DELETE /cancel-all", "GET /data/orders");
     }
 
     private PolymarketClobRestClient createClient(int port) {

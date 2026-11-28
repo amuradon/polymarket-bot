@@ -1,5 +1,6 @@
 package cz.polymarket.bot.strategy;
 
+import cz.polymarket.bot.domain.Timeframe;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
@@ -14,6 +15,7 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 @ApplicationScoped
 public class UtterParameciumStrategyConfig {
 
+    private final Timeframe timeframe;
     private final long minTauMs;
     private final long maxTauMs;
     private final long cooldownMs;
@@ -73,6 +75,7 @@ public class UtterParameciumStrategyConfig {
      */
     @Inject
     public UtterParameciumStrategyConfig(
+            @ConfigProperty(name = "polymarket.strategy.utter-paramecium.timeframe", defaultValue = "15m") String timeframeCode,
             @ConfigProperty(name = "polymarket.strategy.utter-paramecium.min-tau-ms", defaultValue = "1000") long minTauMs,
             @ConfigProperty(name = "polymarket.strategy.utter-paramecium.max-tau-ms", defaultValue = "61000") long maxTauMs,
             @ConfigProperty(name = "polymarket.strategy.utter-paramecium.cooldown-ms", defaultValue = "110") long cooldownMs,
@@ -100,8 +103,11 @@ public class UtterParameciumStrategyConfig {
             @ConfigProperty(name = "polymarket.strategy.up-token", defaultValue = "BTC-UP") String upToken,
             @ConfigProperty(name = "polymarket.strategy.down-token", defaultValue = "BTC-DOWN") String downToken) {
 
-        if (minTauMs < 0L || maxTauMs <= minTauMs) {
-            throw new IllegalArgumentException("Invalid tau window: minTauMs must be >= 0 and < maxTauMs");
+        Timeframe parsedTimeframe = Timeframe.fromCode(timeframeCode);
+        long candleDurationMs = parsedTimeframe.getDurationSeconds() * 1_000L;
+        if (minTauMs < 0L || maxTauMs <= minTauMs || maxTauMs >= candleDurationMs) {
+            throw new IllegalArgumentException(
+                    "Invalid tau window: minTauMs must be >= 0 and < maxTauMs < " + candleDurationMs);
         }
         if (minEntryPriceMc <= 0 || maxEntryPriceMc >= 1_000 || minEntryPriceMc > maxEntryPriceMc) {
             throw new IllegalArgumentException("Entry price bounds must be in (0, 1000) with minEntryPriceMc <= maxEntryPriceMc");
@@ -122,6 +128,7 @@ public class UtterParameciumStrategyConfig {
             throw new IllegalArgumentException("Volatility bounds must satisfy 0 < minSigma1sCents <= maxSigma1sCents");
         }
 
+        this.timeframe = parsedTimeframe;
         this.minTauMs = minTauMs;
         this.maxTauMs = maxTauMs;
         this.cooldownMs = Math.max(0L, cooldownMs);
@@ -157,6 +164,7 @@ public class UtterParameciumStrategyConfig {
      */
     public static UtterParameciumStrategyConfig defaultModelV1() {
         return new UtterParameciumStrategyConfig(
+                "15m",
                 1_000L,
                 61_000L,
                 110L,
@@ -184,6 +192,13 @@ public class UtterParameciumStrategyConfig {
                 "BTC-UP",
                 "BTC-DOWN"
         );
+    }
+
+    /**
+     * Candle timeframe configured for this strategy.
+     */
+    public Timeframe timeframe() {
+        return timeframe;
     }
 
     /**

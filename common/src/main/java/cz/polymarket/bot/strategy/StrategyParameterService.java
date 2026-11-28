@@ -1,10 +1,7 @@
-package cz.polymarket.bot.backtest.service;
+package cz.polymarket.bot.strategy;
 
-import cz.polymarket.bot.backtest.data.StrategyMetadata;
-import cz.polymarket.bot.backtest.data.StrategyMetadata.StrategyParameterDescriptor;
 import cz.polymarket.bot.domain.Timeframe;
-import cz.polymarket.bot.strategy.StrategyRegistry;
-import cz.polymarket.bot.strategy.TradingStrategy;
+import cz.polymarket.bot.strategy.StrategyMetadata.StrategyParameterDescriptor;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -16,7 +13,6 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -28,10 +24,12 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Introspects registered {@link TradingStrategy} implementations and their immutable configuration beans
  * to expose parameter metadata for the UI and construct custom-configured isolated strategy instances
- * without modifying {@code common} hot-path code.
+ * across {@code bot} and {@code backtest} runtimes.
  */
 @ApplicationScoped
 public class StrategyParameterService {
+
+    private static final long FIVE_MIN_ADAPTED_MAX_TAU_MS = 285_000L;
 
     private static final Map<String, Set<String>> KEY_PARAMS_BY_STRATEGY = Map.of(
             "OraclePulseLockStrategy", Set.of(
@@ -111,23 +109,65 @@ public class StrategyParameterService {
      * @throws IllegalArgumentException if the strategy is unknown, an override key is unknown, or any value fails validation
      */
     public ConfiguredStrategy instantiateStrategy(String strategyName, Map<String, Object> overrides) {
+        return instantiateStrategy(strategyName, null, overrides);
+    }
+
+    /**
+     * Resolves and instantiates a {@link TradingStrategy} bound to an optional {@link Timeframe}
+     * and configured with optional parameter overrides.
+     *
+     * @param strategyName strategy name resolved via {@link StrategyRegistry}
+     * @param targetTimeframe explicit candle timeframe override ({@code null} preserves config default)
+     * @param overrides optional map of parameter overrides (may be null or empty)
+     * @return configured strategy instance together with complete effective params and applied overrides
+     * @throws IllegalArgumentException if the strategy is unknown, an override key is unknown, or any value fails validation
+     */
+    public ConfiguredStrategy instantiateStrategy(
+            String strategyName,
+            Timeframe targetTimeframe,
+            Map<String, Object> overrides) {
         StrategyIntrospection introspection = resolveIntrospection(strategyName);
-        Map<String, Object> safeOverrides = (overrides == null) ? Map.of() : overrides;
+        Map<String, Object> callerOverrides = (overrides == null) ? Map.of() : overrides;
 
         if (!introspection.configurable()) {
-            if (!safeOverrides.isEmpty()) {
+            if (!callerOverrides.isEmpty()) {
                 throw new IllegalArgumentException(
                         "Strategy '" + introspection.metadata().name() + "' does not expose configurable parameters: "
-                                + safeOverrides.keySet());
+                                + callerOverrides.keySet());
             }
-            return new ConfiguredStrategy(introspection.registeredStrategy(), Map.of(), Map.of());
+            TradingStrategy fresh = introspection.registeredStrategy().createInstance();
+            return new ConfiguredStrategy(fresh != null ? fresh : introspection.registeredStrategy(), Map.of(), Map.of());
         }
 
         Map<String, StrategyParameterSlot> slotByName = introspection.slotByName();
-        for (String key : safeOverrides.keySet()) {
+        for (String key : callerOverrides.keySet()) {
             if (key == null || !slotByName.containsKey(key)) {
                 throw new IllegalArgumentException(
                         "Unknown strategy parameter '" + key + "' for " + introspection.metadata().name());
+            }
+        }
+
+        Map<String, Object> mergedOverrides = new LinkedHashMap<>(callerOverrides);
+        if (targetTimeframe != null) {
+            if (slotByName.containsKey("timeframe")) {
+                mergedOverrides.put("timeframe", targetTimeframe.getCode());
+            } else if (slotByName.containsKey("timeframeCode")) {
+                mergedOverrides.put("timeframeCode", targetTimeframe.getCode());
+            } else if (slotByName.containsKey("timeframeLabel")) {
+                mergedOverrides.put("timeframeLabel", targetTimeframe.getCode());
+            }
+            // Automatically adapt 15m default maxTauMs (< 900s) when running a 5m instance without explicit maxTauMs override
+            if (!callerOverrides.containsKey("maxTauMs") && slotByName.containsKey("maxTauMs")) {
+                StrategyParameterSlot maxTauSlot = slotByName.get("maxTauMs");
+                Object defaultMaxTau = maxTauSlot.descriptor().defaultValue();
+                long candleDurationMs = targetTimeframe.getDurationSeconds() * 1_000L;
+                if (defaultMaxTau instanceof Number num && num.longValue() >= candleDurationMs) {
+                    long adaptedMaxTauMs = Math.min(FIVE_MIN_ADAPTED_MAX_TAU_MS, Math.max(15_000L, candleDurationMs - 15_000L));
+                    mergedOverrides.put("maxTauMs",
+                            (maxTauSlot.javaType() == int.class || maxTauSlot.javaType() == Integer.class)
+                                    ? (int) adaptedMaxTauMs
+                                    : adaptedMaxTauMs);
+                }
             }
         }
 
@@ -140,8 +180,8 @@ public class StrategyParameterService {
             StrategyParameterSlot slot = slots.get(i);
             Object defaultVal = slot.descriptor().defaultValue();
             Object effectiveVal;
-            if (safeOverrides.containsKey(slot.name())) {
-                Object rawOverride = safeOverrides.get(slot.name());
+            if (mergedOverrides.containsKey(slot.name())) {
+                Object rawOverride = mergedOverrides.get(slot.name());
                 if (rawOverride == null) {
                     throw new IllegalArgumentException(
                             "Parameter '" + slot.name() + "' for " + introspection.metadata().name() + " cannot be null");

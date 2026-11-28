@@ -168,6 +168,8 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     private TradingStrategy activeStrategy;
     private OrderExecutionGateway executionGateway;
     private TradeLifecycleListener tradeLifecycleListener;
+    private CollateralReservationGuard collateralReservationGuard;
+    private String collateralInstanceId;
 
     private String symbol;
     private String polyBoltSymbol;
@@ -255,14 +257,32 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     }
 
     private void bindStrategyIndicatorListeners() {
-        this.spotTwapIndicator.clearListeners();
-        this.fastSpotMicroIndicator.clearListeners();
+        detachIndicatorListeners();
         if (this.activeStrategy instanceof SpotTwapListener) {
             this.spotTwapIndicator.addListener(this);
         }
         if (this.activeStrategy instanceof FastSpotMicroListener) {
             this.fastSpotMicroIndicator.addListener(this);
         }
+    }
+
+    /**
+     * Unregisters this engine from shared spot indicators without affecting sibling engines.
+     */
+    public void detachIndicatorListeners() {
+        this.spotTwapIndicator.removeListener(this);
+        this.fastSpotMicroIndicator.removeListener(this);
+    }
+
+    /**
+     * Attaches an optional cross-instance collateral guard for shared {@code LIVE} wallet enforcement.
+     *
+     * @param instanceId unique strategy instance identifier passed to the guard
+     * @param guard shared collateral reservation guard (or {@code null} to disable)
+     */
+    public void setCollateralReservationGuard(String instanceId, CollateralReservationGuard guard) {
+        this.collateralInstanceId = instanceId;
+        this.collateralReservationGuard = guard;
     }
 
     /**
@@ -423,6 +443,9 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         this.cashBalanceUsd = balanceUsd;
         this.realizedEquityUsd = balanceUsd;
         this.reservedBuyUsd = 0.0;
+        if (collateralReservationGuard != null && collateralInstanceId != null) {
+            collateralReservationGuard.releaseAllForInstance(collateralInstanceId);
+        }
         this.reservedSellSharesUp = 0.0;
         this.reservedSellSharesDown = 0.0;
         this.openPositions.clear();
@@ -517,6 +540,9 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         this.openPositions.clear();
         this.activeOrders.clear();
         this.reservedBuyUsd = 0.0;
+        if (collateralReservationGuard != null && collateralInstanceId != null) {
+            collateralReservationGuard.releaseAllForInstance(collateralInstanceId);
+        }
         this.reservedSellSharesUp = 0.0;
         this.reservedSellSharesDown = 0.0;
         double openCost = 0.0;
@@ -603,8 +629,17 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     }
 
     @Override
+    public cz.polymarket.bot.domain.Timeframe getTimeframe() {
+        return activeStrategy.getTimeframe();
+    }
+
+    @Override
     public double getAccountBalanceUsd() {
-        return Math.max(0.0, cashBalanceUsd - reservedBuyUsd);
+        double localAvailable = Math.max(0.0, cashBalanceUsd - reservedBuyUsd);
+        if (collateralReservationGuard != null) {
+            return Math.min(localAvailable, Math.max(0.0, collateralReservationGuard.getAvailableGlobalUsd()));
+        }
+        return localAvailable;
     }
 
     @Override
@@ -1123,6 +1158,26 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                 activeStrategy.onExecutionReport(reject);
                 return;
             }
+            if (collateralReservationGuard != null && collateralInstanceId != null
+                    && !collateralReservationGuard.tryReserveBuyCollateral(collateralInstanceId, requiredCollateralUsd)) {
+                ordersRejected++;
+                if (Log.isDebugEnabled()) {
+                    Log.debugf("Rejected BUY %s: shared wallet available=$%.2f < required=$%.2f",
+                            command.clientOrderId(), collateralReservationGuard.getAvailableGlobalUsd(), requiredCollateralUsd);
+                }
+                ExecutionReport reject = new ExecutionReport(
+                        command.clientOrderId(),
+                        "",
+                        "REJECTED",
+                        BigDecimal.ZERO,
+                        BigDecimal.ZERO,
+                        submitTs,
+                        "Insufficient shared wallet balance",
+                        false
+                );
+                activeStrategy.onExecutionReport(reject);
+                return;
+            }
 
             double pUp = activeStrategy.getLastModelProbabilityUp();
             double marketAsk = resolveCurrentMarketAsk(side, limitPrice);
@@ -1220,12 +1275,21 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         if (activeOrders.isEmpty()) {
             return;
         }
+        List<String> clientOrderIds = new ArrayList<>(activeOrders.size());
+        List<String> clobOrderIds = new ArrayList<>(activeOrders.size());
         for (TrackedOrder tracked : activeOrders.values()) {
             tracked.status = OpenOrder.OrderStatus.PENDING_CANCEL;
+            clientOrderIds.add(tracked.command.clientOrderId());
+            if (!tracked.clobOrderId.isEmpty()) {
+                clobOrderIds.add(tracked.clobOrderId);
+            }
         }
         long ts = currentClockMs > 0L ? currentClockMs : System.currentTimeMillis();
         if (executionGateway != null) {
-            executionGateway.cancelAllOrders(ts);
+            executionGateway.cancelAllOrders(
+                    Collections.unmodifiableList(clientOrderIds),
+                    Collections.unmodifiableList(clobOrderIds),
+                    ts);
         }
     }
 
@@ -1283,13 +1347,20 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                             : (prevRemaining > EPS ? tracked.reservedCollateralUsd * (fillShares / prevRemaining) : tracked.reservedCollateralUsd);
                     releaseUsd = Math.min(tracked.reservedCollateralUsd, Math.max(0.0, releaseUsd));
                     reservedBuyUsd = Math.max(0.0, reservedBuyUsd - releaseUsd);
+                    if (collateralReservationGuard != null && collateralInstanceId != null && releaseUsd > 0.0) {
+                        collateralReservationGuard.releaseBuyCollateral(collateralInstanceId, releaseUsd);
+                    }
                     tracked.reservedCollateralUsd = Math.max(0.0, tracked.reservedCollateralUsd - releaseUsd);
 
                     double sizeUsd = fillShares * executedPrice;
                     double entryFee = (executedPrice > 0.0 && executedPrice < 1.0)
                             ? (fillShares * appliedFeeRate * executedPrice * (1.0 - executedPrice))
                             : 0.0;
-                    cashBalanceUsd = Math.max(0.0, cashBalanceUsd - (sizeUsd + entryFee));
+                    double totalCostUsd = sizeUsd + entryFee;
+                    cashBalanceUsd = Math.max(0.0, cashBalanceUsd - totalCostUsd);
+                    if (collateralReservationGuard != null && collateralInstanceId != null) {
+                        collateralReservationGuard.onBuyFillSettled(collateralInstanceId, totalCostUsd);
+                    }
                     double edge = Math.max(0.0, tracked.modelProbSide - executedPrice);
                     String clobTokenId = tracked.side == TradeDirection.UP
                             ? orderBook.getUpTokenId()
@@ -1578,11 +1649,25 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     private void clearAndCancelActiveOrdersAtBoundary(long boundaryTimestampMs) {
         if (!activeOrders.isEmpty()) {
             if (executionGateway != null) {
-                executionGateway.cancelAllOrders(boundaryTimestampMs);
+                List<String> clientOrderIds = new ArrayList<>(activeOrders.size());
+                List<String> clobOrderIds = new ArrayList<>(activeOrders.size());
+                for (TrackedOrder tracked : activeOrders.values()) {
+                    clientOrderIds.add(tracked.command.clientOrderId());
+                    if (!tracked.clobOrderId.isEmpty()) {
+                        clobOrderIds.add(tracked.clobOrderId);
+                    }
+                }
+                executionGateway.cancelAllOrders(
+                        Collections.unmodifiableList(clientOrderIds),
+                        Collections.unmodifiableList(clobOrderIds),
+                        boundaryTimestampMs);
             }
             activeOrders.clear();
         }
         reservedBuyUsd = 0.0;
+        if (collateralReservationGuard != null && collateralInstanceId != null) {
+            collateralReservationGuard.releaseAllForInstance(collateralInstanceId);
+        }
         reservedSellSharesUp = 0.0;
         reservedSellSharesDown = 0.0;
     }
@@ -1621,7 +1706,11 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
 
     private void releaseTrackedOrderReservations(TrackedOrder tracked) {
         if (tracked.reservedCollateralUsd > 0.0) {
-            reservedBuyUsd = Math.max(0.0, reservedBuyUsd - tracked.reservedCollateralUsd);
+            double released = tracked.reservedCollateralUsd;
+            reservedBuyUsd = Math.max(0.0, reservedBuyUsd - released);
+            if (collateralReservationGuard != null && collateralInstanceId != null) {
+                collateralReservationGuard.releaseBuyCollateral(collateralInstanceId, released);
+            }
             tracked.reservedCollateralUsd = 0.0;
         }
         if (tracked.reservedShares > 0.0) {
@@ -1690,7 +1779,11 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             double payout = closedShares * exitPrice;
             double netPnl = payout - closedSizeUsd - allocatedEntryFee - allocatedExitFee;
 
-            cashBalanceUsd += (payout - allocatedExitFee);
+            double netProceeds = Math.max(0.0, payout - allocatedExitFee);
+            cashBalanceUsd += netProceeds;
+            if (collateralReservationGuard != null && collateralInstanceId != null && netProceeds > 0.0) {
+                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, netProceeds);
+            }
             realizedEquityUsd += netPnl;
             boolean isWin = netPnl > 0.0;
 

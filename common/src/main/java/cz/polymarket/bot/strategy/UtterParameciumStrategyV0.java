@@ -49,7 +49,6 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
     private static final int MAX_MC = 1_000;
     private static final int TICK_STEP_MC = 10;
     private static final long MIN_SIGMA_REM_CENTS = 40L;
-    private static final long CANDLE_DURATION_MS = 900_000L;
     private static final long MAX_TARGET_PRICE_OFFSET_MS = 10_000L;
     private static final long TWAP_WINDOW_MS = 60_000L;
     private static final long BUFFER_RETENTION_MS = 65_000L;
@@ -88,11 +87,13 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
     private boolean hasEmittedSignal = false;
     private boolean balanceRefreshedForMarket = false;
     private boolean orderInFlight = false;
+    private boolean shutdownRequested = false;
     private TradeDirection pendingDirection = TradeDirection.NO_TRADE;
     private int pendingRequestedShares = 0;
     private String pendingClientOrderId = null;
     private long orderSequence = 0L;
     private int lastModelProbUpMc = 500;
+    private final long candleDurationMs;
 
     /**
      * Constructs the V0 baseline strategy snapshot and unwraps any CDI client proxy on {@link Config}.
@@ -107,6 +108,7 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
         this.config = config.getClass() == Config.class
                 ? config
                 : new Config(
+                        config.timeframe().getCode(),
                         config.minTauMs(),
                         config.maxTauMs(),
                         config.cooldownMs(),
@@ -129,6 +131,7 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
                         config.defaultMarketId(),
                         config.upToken(),
                         config.downToken());
+        this.candleDurationMs = this.config.timeframe().getDurationSeconds() * 1_000L;
     }
 
     /**
@@ -209,7 +212,7 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
 
     @Override
     public Timeframe getTimeframe() {
-        return Timeframe.FIFTEEN_MINUTES;
+        return config.timeframe();
     }
 
     @Override
@@ -239,6 +242,7 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
 
     @Override
     public void reset() {
+        shutdownRequested = false;
         chainlinkTwapBuffer.clear();
         spotVolatilityBuffer.clear();
         activeCandleStartMs = 0L;
@@ -274,11 +278,11 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
         if (activeCandleStartMs > 0L && timestampMs >= activeCandleStartMs && timestampMs <= activeCandleEndMs) {
             return;
         }
-        long alignedStartMs = (timestampMs / CANDLE_DURATION_MS) * CANDLE_DURATION_MS;
+        long alignedStartMs = (timestampMs / candleDurationMs) * candleDurationMs;
         if (activeCandleStartMs > 0L && alignedStartMs < activeCandleStartMs) {
             return;
         }
-        long alignedEndMs = alignedStartMs + CANDLE_DURATION_MS;
+        long alignedEndMs = alignedStartMs + candleDurationMs;
         if (alignedStartMs != activeCandleStartMs) {
             if (lastChainlinkTickMs > 0L && (alignedStartMs < lastChainlinkTickMs || alignedStartMs - lastChainlinkTickMs > 120_000L)) {
                 chainlinkTwapBuffer.clear();
@@ -437,7 +441,7 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
      * @param quote current validated order book quote
      */
     private void evaluateEntry(long nowMs, OrderBookQuote quote) {
-        if (context == null || activeCandleEndMs <= 0L || nowMs <= 0L || orderInFlight) {
+        if (shutdownRequested || context == null || activeCandleEndMs <= 0L || nowMs <= 0L || orderInFlight) {
             return;
         }
 
@@ -670,7 +674,7 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
                 clientOrderId,
                 config.defaultMarketId(),
                 token,
-                Timeframe.FIFTEEN_MINUTES,
+                config.timeframe(),
                 "BUY",
                 price,
                 size,
@@ -752,6 +756,7 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
     @ApplicationScoped
     public static class Config {
 
+        private final Timeframe timeframe;
         private final long minTauMs;
         private final long maxTauMs;
         private final long cooldownMs;
@@ -780,6 +785,7 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
          */
         @Inject
         public Config(
+                @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v0.timeframe", defaultValue = "15m") String timeframeCode,
                 @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v0.min-tau-ms", defaultValue = "5000") long minTauMs,
                 @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v0.max-tau-ms", defaultValue = "61000") long maxTauMs,
                 @ConfigProperty(name = "polymarket.strategy.utter-paramecium-v0.cooldown-ms", defaultValue = "250") long cooldownMs,
@@ -803,8 +809,11 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
                 @ConfigProperty(name = "polymarket.strategy.up-token", defaultValue = "BTC-UP") String upToken,
                 @ConfigProperty(name = "polymarket.strategy.down-token", defaultValue = "BTC-DOWN") String downToken) {
 
-            if (minTauMs < 0L || maxTauMs <= minTauMs) {
-                throw new IllegalArgumentException("Invalid tau window: minTauMs must be >= 0 and < maxTauMs");
+            Timeframe parsedTimeframe = Timeframe.fromCode(timeframeCode);
+            long candleDurationMs = parsedTimeframe.getDurationSeconds() * 1_000L;
+            if (minTauMs < 0L || maxTauMs <= minTauMs || maxTauMs >= candleDurationMs) {
+                throw new IllegalArgumentException(
+                        "Invalid tau window: minTauMs must be >= 0 and < maxTauMs < " + candleDurationMs);
             }
             if (minEntryPriceMc <= 0 || maxEntryPriceMc >= 1_000 || minEntryPriceMc > maxEntryPriceMc) {
                 throw new IllegalArgumentException("Entry price bounds must be in (0, 1000) with minEntryPriceMc <= maxEntryPriceMc");
@@ -819,6 +828,7 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
                 throw new IllegalArgumentException("Volatility bounds must satisfy 0 < minSigma1sCents <= maxSigma1sCents");
             }
 
+            this.timeframe = parsedTimeframe;
             this.minTauMs = minTauMs;
             this.maxTauMs = maxTauMs;
             this.cooldownMs = Math.max(0L, cooldownMs);
@@ -850,6 +860,7 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
          */
         public static Config defaultConfig() {
             return new Config(
+                    "15m",
                     5_000L,
                     61_000L,
                     250L,
@@ -873,6 +884,11 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
                     "BTC-UP",
                     "BTC-DOWN"
             );
+        }
+
+        /** Candle timeframe configured for this strategy. */
+        public Timeframe timeframe() {
+            return timeframe;
         }
 
         /** Minimum remaining time to candle expiry in milliseconds. */
@@ -1091,5 +1107,29 @@ public class UtterParameciumStrategyV0 implements TradingStrategy {
             long rawSigma = (runningSumAbsCents * MAD_TO_SIGMA_NUM) / (len * MAD_TO_SIGMA_DEN);
             return Math.clamp(rawSigma, cfg.minSigma1sCents(), cfg.maxSigma1sCents());
         }
+    }
+
+    @Override
+    public void onShutdownRequested() {
+        this.shutdownRequested = true;
+    }
+
+    @Override
+    public void onShutdownCancelled() {
+        this.shutdownRequested = false;
+    }
+
+    @Override
+    public boolean isSafeToRestart() {
+        if (context == null) {
+            return true;
+        }
+        if (orderInFlight || !context.getOpenOrders().isEmpty()) {
+            return false;
+        }
+        double up = context.getOpenShares(TradeDirection.UP);
+        double down = context.getOpenShares(TradeDirection.DOWN);
+        return (up <= 1e-6 && down <= 1e-6)
+                || (up > 1e-6 && down > 1e-6 && Math.abs(up - down) <= 1e-6);
     }
 }

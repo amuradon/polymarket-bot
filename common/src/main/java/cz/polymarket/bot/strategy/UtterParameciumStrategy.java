@@ -82,7 +82,6 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
     private static final int MAX_MC = 1_000;
     private static final int TICK_STEP_MC = 10;
     private static final long MIN_SIGMA_REM_CENTS = 90L;
-    private static final long CANDLE_DURATION_MS = 900_000L;
     private static final long MAX_TARGET_PRICE_OFFSET_MS = 10_000L;
     private static final long TWAP_WINDOW_MS = 60_000L;
     private static final long BUFFER_RETENTION_MS = 130_000L;
@@ -163,6 +162,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
     private boolean hasEmittedSignal = false;
     private boolean balanceRefreshedForMarket = false;
     private boolean orderInFlight = false;
+    private boolean shutdownRequested = false;
     private TradeDirection pendingDirection = TradeDirection.NO_TRADE;
     private TradeDirection firstDirectionalSide = TradeDirection.NO_TRADE;
     private TradeDirection lastDirectionalSide = TradeDirection.NO_TRADE;
@@ -172,6 +172,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
     private String pendingClientOrderId = null;
     private long orderSequence = 0L;
     private int lastModelProbUpMc = 500;
+    private final long candleDurationMs;
 
     /**
      * Constructs {@link UtterParameciumStrategy} with the supplied configuration bean,
@@ -187,6 +188,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
         this.config = config.getClass() == UtterParameciumStrategyConfig.class
                 ? config
                 : new UtterParameciumStrategyConfig(
+                        config.timeframe().getCode(),
                         config.minTauMs(),
                         config.maxTauMs(),
                         config.cooldownMs(),
@@ -213,6 +215,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
                         config.defaultMarketId(),
                         config.upToken(),
                         config.downToken());
+        this.candleDurationMs = this.config.timeframe().getDurationSeconds() * 1_000L;
     }
 
     /**
@@ -322,7 +325,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
 
     @Override
     public Timeframe getTimeframe() {
-        return Timeframe.FIFTEEN_MINUTES;
+        return config.timeframe();
     }
 
     @Override
@@ -353,6 +356,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
 
     @Override
     public void reset() {
+        shutdownRequested = false;
         chainlinkTwapBuffer.clear();
         calcSpotBuffer.clear();
         spotVolatilityBuffer.clear();
@@ -407,11 +411,11 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
         if (activeCandleStartMs > 0L && timestampMs >= activeCandleStartMs && timestampMs <= activeCandleEndMs) {
             return;
         }
-        long alignedStartMs = (timestampMs / CANDLE_DURATION_MS) * CANDLE_DURATION_MS;
+        long alignedStartMs = (timestampMs / candleDurationMs) * candleDurationMs;
         if (activeCandleStartMs > 0L && alignedStartMs < activeCandleStartMs) {
             return;
         }
-        long alignedEndMs = alignedStartMs + CANDLE_DURATION_MS;
+        long alignedEndMs = alignedStartMs + candleDurationMs;
         if (alignedStartMs != activeCandleStartMs) {
             if (lastChainlinkTickMs > 0L && (alignedStartMs < lastChainlinkTickMs || alignedStartMs - lastChainlinkTickMs > 120_000L)) {
                 chainlinkTwapBuffer.clear();
@@ -645,7 +649,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
      * @param quote current validated order book quote
      */
     private void evaluateEntry(long nowMs, OrderBookQuote quote) {
-        if (context == null || activeCandleEndMs <= 0L || nowMs <= 0L || orderInFlight) {
+        if (shutdownRequested || context == null || activeCandleEndMs <= 0L || nowMs <= 0L || orderInFlight) {
             return;
         }
 
@@ -1235,7 +1239,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
                 clientOrderId,
                 config.defaultMarketId(),
                 token,
-                Timeframe.FIFTEEN_MINUTES,
+                config.timeframe(),
                 "BUY",
                 price,
                 size,
@@ -1529,5 +1533,29 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
             long rawSigma = (runningSumAbsCents * MAD_TO_SIGMA_NUM) / (len * MAD_TO_SIGMA_DEN);
             return Math.clamp(rawSigma, cfg.minSigma1sCents(), cfg.maxSigma1sCents());
         }
+    }
+
+    @Override
+    public void onShutdownRequested() {
+        this.shutdownRequested = true;
+    }
+
+    @Override
+    public void onShutdownCancelled() {
+        this.shutdownRequested = false;
+    }
+
+    @Override
+    public boolean isSafeToRestart() {
+        if (context == null) {
+            return true;
+        }
+        if (orderInFlight || !context.getOpenOrders().isEmpty()) {
+            return false;
+        }
+        double up = context.getOpenShares(TradeDirection.UP);
+        double down = context.getOpenShares(TradeDirection.DOWN);
+        return (up <= 1e-6 && down <= 1e-6)
+                || (up > 1e-6 && down > 1e-6 && Math.abs(up - down) <= 1e-6);
     }
 }

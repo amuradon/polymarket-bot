@@ -618,11 +618,13 @@ class UtterParameciumStrategyTest {
         assertThatThrownBy(() -> new UtterParameciumStrategy(null))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new UtterParameciumStrategyConfig(
+                "15m",
                 61_000L, 1_000L, 110L, 250, 970, 200, 590, 22, 30,
                 5, 80, 1_250, 18, 4_500, 760, 2_400, 1_700L, 7_500, 150L, 85L, 3_500L, 120L, 700,
                 "pm-btc-15m", "BTC-UP", "BTC-DOWN"))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new UtterParameciumStrategyConfig(
+                "15m",
                 1_000L, 61_000L, 110L, 250, 970, 200, 590, 22, 1_000,
                 5, 80, 1_250, 18, 4_500, 760, 2_400, 1_700L, 7_500, 150L, 85L, 3_500L, 120L, 700,
                 "pm-btc-15m", "BTC-UP", "BTC-DOWN"))

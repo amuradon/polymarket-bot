@@ -1,5 +1,6 @@
 package cz.polymarket.bot.strategy;
 
+import cz.polymarket.bot.domain.Timeframe;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
@@ -20,6 +21,7 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 @ApplicationScoped
 public class RoundMainstreamStrategyConfig {
 
+    private final Timeframe timeframe;
     private final long minTauMs;
     private final long maxTauMs;
     private final long sameSideCooldownMs;
@@ -95,6 +97,7 @@ public class RoundMainstreamStrategyConfig {
      */
     @Inject
     public RoundMainstreamStrategyConfig(
+            @ConfigProperty(name = "polymarket.strategy.round-mainstream.timeframe", defaultValue = "15m") String timeframeCode,
             @ConfigProperty(name = "polymarket.strategy.round-mainstream.min-tau-ms", defaultValue = "15000") long minTauMs,
             @ConfigProperty(name = "polymarket.strategy.round-mainstream.max-tau-ms", defaultValue = "875000") long maxTauMs,
             @ConfigProperty(name = "polymarket.strategy.round-mainstream.same-side-cooldown-ms", defaultValue = "2400") long sameSideCooldownMs,
@@ -130,8 +133,11 @@ public class RoundMainstreamStrategyConfig {
             @ConfigProperty(name = "polymarket.strategy.up-token", defaultValue = "BTC-UP") String upToken,
             @ConfigProperty(name = "polymarket.strategy.down-token", defaultValue = "BTC-DOWN") String downToken) {
 
-        if (minTauMs < 0L || maxTauMs <= minTauMs || maxTauMs >= 900_000L) {
-            throw new IllegalArgumentException("Invalid tau window: 0 <= minTauMs < maxTauMs < 900000");
+        Timeframe parsedTimeframe = Timeframe.fromCode(timeframeCode);
+        long candleDurationMs = parsedTimeframe.getDurationSeconds() * 1_000L;
+        if (minTauMs < 0L || maxTauMs <= minTauMs || maxTauMs >= candleDurationMs) {
+            throw new IllegalArgumentException(
+                    "Invalid tau window: 0 <= minTauMs < maxTauMs < " + candleDurationMs);
         }
         if (sameSideCooldownMs < 0L || oppositeSideCooldownMs < 0L) {
             throw new IllegalArgumentException("Cooldown durations must be non-negative");
@@ -170,6 +176,7 @@ public class RoundMainstreamStrategyConfig {
             throw new IllegalArgumentException("Sweep sizing scale and convex threshold out of range");
         }
 
+        this.timeframe = parsedTimeframe;
         this.minTauMs = minTauMs;
         this.maxTauMs = maxTauMs;
         this.sameSideCooldownMs = sameSideCooldownMs;
@@ -213,6 +220,7 @@ public class RoundMainstreamStrategyConfig {
      */
     public static RoundMainstreamStrategyConfig defaultModelV1() {
         return new RoundMainstreamStrategyConfig(
+                "15m",
                 15_000L,
                 875_000L,
                 2_400L,
@@ -248,6 +256,11 @@ public class RoundMainstreamStrategyConfig {
                 "BTC-UP",
                 "BTC-DOWN"
         );
+    }
+
+    /** Candle timeframe configured for this strategy. */
+    public Timeframe timeframe() {
+        return timeframe;
     }
 
     /** Minimum remaining time to candle expiry in milliseconds. */

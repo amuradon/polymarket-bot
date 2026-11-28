@@ -1,60 +1,33 @@
 package cz.polymarket.bot.web;
 
-import cz.polymarket.bot.calculator.PerformanceMetrics;
-import cz.polymarket.bot.engine.OpenOrder;
-import cz.polymarket.bot.engine.Position;
-import cz.polymarket.bot.engine.StrategyMode;
-
 import java.util.List;
+import java.util.Map;
 
 /**
- * Unified diagnostic status DTO combining Strategy runtime state, Data Collector status,
- * Paper Trading metrics, active resting maker orders, and 4-core / OS / WebSocket telemetry.
+ * Unified multi-strategy, multi-timeframe dashboard status DTO combining shared {@code LIVE} wallet
+ * guard balances, {@code 5m}/{@code 15m} market snapshots, managed strategy instances, cooperative
+ * restart status, Data Collector status, and 4-core / OS / WebSocket telemetry.
  *
- * @param healthy             overall application health flag
- * @param strategyMode        active {@link StrategyMode} ({@code LIVE}, {@code PAPER}, or {@code OFF})
- * @param strategyName        configured strategy name (e.g. {@code OraclePulseLockStrategy})
- * @param orderType           configured CLOB order time-in-force (e.g. {@code "FAK"})
- * @param orderLatencyMs      configured virtual taker order latency in milliseconds (used in {@code PAPER} mode)
- * @param makerOrderLatencyMs configured virtual maker/cancel order latency in milliseconds (used in {@code PAPER} mode)
- * @param makerFeeRate        configured maker fee rate (negative values model maker rebates)
- * @param activeMarketSlug    currently tracked Polymarket market slug
- * @param yesTokenId          Up (YES) conditional token ID for the active market
- * @param noTokenId           Down (NO) conditional token ID for the active market
- * @param twapOpenPrice       captured 60-second Chainlink TWAP target price for the active candle
- * @param currentSpotPrice    latest observed spot price in USD
- * @param depth1cUp           current effective 1-cent L2 ask depth for UP token in shares
- * @param depth1cDown         current effective 1-cent L2 ask depth for DOWN token in shares
- * @param initialCapital      initial bankroll in USD (CLOB collateral in {@code LIVE}, virtual capital in {@code PAPER})
- * @param currentBalance      current balance in USD
- * @param activePosition      most recent open position, or {@code null}
- * @param openPositions       list of all open positions in the active candle
- * @param openOrders          list of all currently active in-flight or resting orders
- * @param paperMetrics        aggregated paper trading metrics
- * @param collector           Data Collector status snapshot
- * @param telemetry           system, 4-core thread, order execution, and WebSocket stream telemetry snapshot
+ * @param healthy                   overall application health flag
+ * @param symbol                    traded underlying asset symbol (e.g. {@code "BTCUSDT"})
+ * @param liveWalletBalanceUsd      shared live wallet free USDC synced from Polymarket CLOB
+ * @param liveGlobalReservedBuyUsd  aggregate live BUY collateral reserved across concurrent {@code LIVE} instances
+ * @param liveWalletAvailableUsd    remaining unreserved live wallet USDC
+ * @param markets                   active market &amp; book snapshots keyed by timeframe ({@code "5m"}, {@code "15m"})
+ * @param instances                 ordered list of managed strategy instances and their state
+ * @param restartStatus             cooperative restart handshake readiness state
+ * @param collector                 Data Collector status snapshot
+ * @param telemetry                 4-core, ZGC, OS TCP, and WebSocket stream telemetry
  */
 public record StatusDto(
         boolean healthy,
-        StrategyMode strategyMode,
-        String strategyName,
-        String orderType,
-        long orderLatencyMs,
-        long makerOrderLatencyMs,
-        double makerFeeRate,
-        String activeMarketSlug,
-        String yesTokenId,
-        String noTokenId,
-        double twapOpenPrice,
-        double currentSpotPrice,
-        double depth1cUp,
-        double depth1cDown,
-        double initialCapital,
-        double currentBalance,
-        Position activePosition,
-        List<Position> openPositions,
-        List<OpenOrder> openOrders,
-        PerformanceMetrics paperMetrics,
+        String symbol,
+        double liveWalletBalanceUsd,
+        double liveGlobalReservedBuyUsd,
+        double liveWalletAvailableUsd,
+        Map<String, TimeframeMarketStatusDto> markets,
+        List<StrategyInstanceStatusDto> instances,
+        RestartStatusDto restartStatus,
         CollectorStatusDto collector,
         TelemetryDto telemetry
 ) {

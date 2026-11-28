@@ -82,6 +82,7 @@ class RoundMainstreamStrategyTest {
 
         // Invalid tau window (minTauMs >= maxTauMs)
         assertThatThrownBy(() -> new RoundMainstreamStrategyConfig(
+                "15m",
                 500_000L, 100_000L, 3_000L, 2_500L,
                 8, 15, 26, 10, 80, 42, 90,
                 4_500L, 30, 20, 20, 2_100, 1_800, 4_200,
@@ -92,6 +93,7 @@ class RoundMainstreamStrategyTest {
 
         // Invalid order shares (< 5 Polymarket minimum)
         assertThatThrownBy(() -> new RoundMainstreamStrategyConfig(
+                "15m",
                 15_000L, 875_000L, 3_000L, 2_500L,
                 8, 15, 26, 10, 80, 42, 90,
                 4_500L, 30, 20, 20, 2_100, 1_800, 4_200,
@@ -107,6 +109,7 @@ class RoundMainstreamStrategyTest {
         class ProxiedConfig extends RoundMainstreamStrategyConfig {
             ProxiedConfig(RoundMainstreamStrategyConfig delegate) {
                 super(
+                        delegate.timeframe().getCode(),
                         delegate.minTauMs(),
                         delegate.maxTauMs(),
                         delegate.sameSideCooldownMs(),

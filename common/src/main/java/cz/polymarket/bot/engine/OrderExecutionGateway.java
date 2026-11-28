@@ -46,6 +46,9 @@ public interface OrderExecutionGateway {
      *
      * @param timestampMs cancellation request timestamp in epoch milliseconds UTC
      */
-    default void cancelAllOrders(long timestampMs) {
+    default void cancelAllOrders(
+            java.util.List<String> clientOrderIds,
+            java.util.List<String> clobOrderIds,
+            long timestampMs) {
     }
 }

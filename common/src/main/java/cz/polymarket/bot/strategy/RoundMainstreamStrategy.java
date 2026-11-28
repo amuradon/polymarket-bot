@@ -33,7 +33,6 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
 
     private static final int MAX_MC = 1_000;
     private static final int TICK_STEP_MC = 10;
-    private static final long CANDLE_DURATION_MS = 900_000L;
     private static final long TWAP_WINDOW_MS = 60_000L;
     private static final long MAX_TARGET_PRICE_OFFSET_MS = 10_000L;
     private static final long RANGE_5M_WINDOW_MS = 300_000L;
@@ -125,7 +124,9 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
     private int pendingLimitPriceMc = 0;
     private String pendingClientOrderId = null;
     private boolean pendingMarksOffsetHedge = false;
+    private boolean shutdownRequested = false;
     private long orderSequence = 0L;
+    private final long candleDurationMs;
 
     /**
      * Constructs {@link RoundMainstreamStrategy} with the supplied configuration bean,
@@ -141,6 +142,7 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
         this.config = config.getClass() == RoundMainstreamStrategyConfig.class
                 ? config
                 : new RoundMainstreamStrategyConfig(
+                        config.timeframe().getCode(),
                         config.minTauMs(),
                         config.maxTauMs(),
                         config.sameSideCooldownMs(),
@@ -175,6 +177,7 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
                         config.defaultMarketId(),
                         config.upToken(),
                         config.downToken());
+        this.candleDurationMs = this.config.timeframe().getDurationSeconds() * 1_000L;
     }
 
     @Override
@@ -184,12 +187,12 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
 
     @Override
     public long getRequiredClobLookbackMs() {
-        return Math.min(CANDLE_DURATION_MS - 1_000L, config.maxTauMs() + config.sweepWindowMs() + 5_000L);
+        return Math.min(candleDurationMs - 1_000L, config.maxTauMs() + config.sweepWindowMs() + 5_000L);
     }
 
     @Override
     public Timeframe getTimeframe() {
-        return Timeframe.FIFTEEN_MINUTES;
+        return config.timeframe();
     }
 
     @Override
@@ -220,6 +223,7 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
 
     @Override
     public void reset() {
+        shutdownRequested = false;
         chainlinkBuffer.clear();
         calcSpotBuffer.clear();
         volatilityBuffer.clear();
@@ -278,11 +282,11 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
         if (activeCandleStartMs > 0L && timestampMs >= activeCandleStartMs && timestampMs <= activeCandleEndMs) {
             return;
         }
-        long alignedStartMs = (timestampMs / CANDLE_DURATION_MS) * CANDLE_DURATION_MS;
+        long alignedStartMs = (timestampMs / candleDurationMs) * candleDurationMs;
         if (activeCandleStartMs > 0L && alignedStartMs < activeCandleStartMs) {
             return;
         }
-        long alignedEndMs = alignedStartMs + CANDLE_DURATION_MS;
+        long alignedEndMs = alignedStartMs + candleDurationMs;
         if (alignedStartMs != activeCandleStartMs) {
             if (lastChainlinkMs > 0L && (alignedStartMs < lastChainlinkMs || alignedStartMs - lastChainlinkMs > 120_000L)) {
                 chainlinkBuffer.clear();
@@ -533,7 +537,7 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
             int askDownMc,
             int bidDownMc,
             int depthDownSh) {
-        if (context == null || activeCandleEndMs <= 0L || orderInFlight || tradesInMarket >= MAX_ORDERS_PER_MARKET) {
+        if (shutdownRequested || context == null || activeCandleEndMs <= 0L || orderInFlight || tradesInMarket >= MAX_ORDERS_PER_MARKET) {
             return;
         }
 
@@ -912,7 +916,7 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
                 clientOrderId,
                 config.defaultMarketId(),
                 token,
-                Timeframe.FIFTEEN_MINUTES,
+                config.timeframe(),
                 "BUY",
                 price,
                 size,
@@ -1486,5 +1490,29 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
             }
             return false;
         }
+    }
+
+    @Override
+    public void onShutdownRequested() {
+        this.shutdownRequested = true;
+    }
+
+    @Override
+    public void onShutdownCancelled() {
+        this.shutdownRequested = false;
+    }
+
+    @Override
+    public boolean isSafeToRestart() {
+        if (context == null) {
+            return true;
+        }
+        if (orderInFlight || !context.getOpenOrders().isEmpty()) {
+            return false;
+        }
+        double up = context.getOpenShares(TradeDirection.UP);
+        double down = context.getOpenShares(TradeDirection.DOWN);
+        return (up <= 1e-6 && down <= 1e-6)
+                || (up > 1e-6 && down > 1e-6 && Math.abs(up - down) <= 1e-6);
     }
 }

@@ -83,13 +83,13 @@ class CollectorBookTickerEnabledTest {
                         .body("polyBoltRecordsWritten", greaterThanOrEqualTo(2))
                         .body("polymarketRecordsWritten", greaterThanOrEqualTo(6)));
 
-        // /api/health must also return 200 OK in OFF mode while Collector is healthy
+        // /api/health must also return 200 OK with 0 instances while Collector is healthy
         given()
                 .when().get("/api/health")
                 .then()
                 .statusCode(200)
                 .body("healthy", equalTo(true))
-                .body("strategyMode", equalTo("OFF"))
+                .body("activeInstances", equalTo(0))
                 .body("collectorHealthy", equalTo(true))
                 .body("strategyHealthy", equalTo(true));
 
