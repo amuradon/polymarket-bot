@@ -120,18 +120,15 @@ class BacktestEngineHistoricalEc3Test {
                         .filter(r -> "FILLED".equals(r.status()))
                         .findFirst().orElseThrow();
                 assertThat(filled.timestampMs()).isBetween(cStartMs + 25_000L, cStartMs + 26_000L);
-            }
 
-            // 2. CONSERVATIVE_LOWER_BOUND ignores +25s bid sweep (ask=0.52 > 0.48) and fills at +40s when ask=0.48!
-            List<ExecutionReport> lbFillReports = new ArrayList<>();
-            TradingStrategy lbStrategy = createSingleClipMakerStrategy(lbFillReports);
-            try (BacktestHistoryRepository history2 = new BacktestHistoryRepository(
-                    tempDir.resolve("hist2.duckdb"), new ObjectMapper(), calc)) {
+                // 2. CONSERVATIVE_LOWER_BOUND in the SAME DuckDB history file with forceNewRun=false must NOT collide on configHash!
+                List<ExecutionReport> lbFillReports = new ArrayList<>();
+                TradingStrategy lbStrategy = createSingleClipMakerStrategy(lbFillReports);
                 BacktestEngine engineLb = new BacktestEngine(
                         datasetService,
                         new StrategyParameterService(new StrategyRegistry(Map.of(lbStrategy.getName(), lbStrategy))),
                         calc,
-                        history2,
+                        history1,
                         lbStrategy.getName(),
                         TEST_DATE,
                         1_000.0,
@@ -145,9 +142,11 @@ class BacktestEngineHistoricalEc3Test {
                 engineLb.setDefaultHistoricalMakerFillMode(HistoricalMakerFillMode.CONSERVATIVE_LOWER_BOUND);
                 BacktestResult resLb = engineLb.runBacktest(null, new BacktestRunRequest(
                         "LB Run", lbStrategy.getName(), "BTCUSDT", TEST_DATE, TEST_DATE,
-                        false, 1_000.0, 220L, 40L, 0.0, 100L, 50L, 50L, null, true, true),
+                        false, 1_000.0, 220L, 40L, 0.0, 100L, 50L, 50L, null, false, false),
                         BacktestProgressListener.NOOP);
 
+                assertThat(resLb.runId()).isNotEqualTo(resFifo.runId());
+                assertThat(resLb.config().configHash()).isNotEqualTo(resFifo.config().configHash());
                 assertThat(resLb.trades()).hasSize(1);
                 ExecutionReport lbFilled = lbFillReports.stream()
                         .filter(r -> "FILLED".equals(r.status()))

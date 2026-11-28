@@ -85,16 +85,27 @@ class PolymarketRelayerClientContractTest {
         assertThat(PolymarketEip712Signer.isDepositWalletOwner(TEST_SIGNER_EOA, ownerBeaconWallet)).isTrue();
         assertThat(PolymarketEip712Signer.isDepositWalletOwner(TEST_SIGNER_EOA, ownerUupsWallet)).isTrue();
         assertThat(PolymarketEip712Signer.isDepositWalletOwner(TEST_SIGNER_EOA, nonDerivedWallet)).isFalse();
+        assertThat(ownerBeaconWallet).isEqualTo("0xd2C50736787e5eeefA6c2E81496AE56d51D6b7B1");
+        assertThat(ownerUupsWallet).isEqualTo("0xfd5041047Be8C192C725A66228F141196Fa3cF9C");
 
         List<RelayerCall> calls = List.of(PolymarketRelayerClient.encodeRedeemPositionsCall(TEST_CONDITION_ID));
         String ownerSig = signer.signDepositWalletBatch(ownerBeaconWallet, calls, BigInteger.valueOf(7L), 1_800_000_000L);
-        // Direct OWNER signature: 65 bytes = "0x" + 130 hex chars
-        assertThat(ownerSig).startsWith("0x").hasSize(132);
+        // Exact byte-for-byte match with official Polymarket Python SDK (wallet.py + deposit_wallet.py)
+        assertThat(ownerSig).isEqualTo(
+                "0x2e395e1c5859750f847af45361ba5a62744625e42788e7b30918d4ef6618b9da"
+                        + "0a5a5c7cf22234ee4fba8c7fc51930a2d5ce98acb4409a89bd1578e5c12188c31b");
 
         String sessionSig = signer.signDepositWalletBatch(nonDerivedWallet, calls, BigInteger.valueOf(7L), 1_800_000_000L);
-        // SESSION_KEY wrapped signature: 256 bytes = "0x" + 512 hex chars ending in 32-byte 6492...6492 magic
-        assertThat(sessionSig).startsWith("0x").hasSize(514)
-                .endsWith("64926492649264926492649264926492");
+        // SESSION_KEY wrapped signature: 256 bytes = "0x" + 512 hex chars matching official wallet.py
+        assertThat(sessionSig).isEqualTo(
+                "0x0000000000000000000000002c7536e3605d9c16a7a3d7b1898e529396a65c23"
+                        + "0000000000000000000000000000000000000000000000000000000000000000"
+                        + "0000000000000000000000000000000000000000000000000000000000000060"
+                        + "0000000000000000000000000000000000000000000000000000000000000041"
+                        + "fbb993323999acc9530ebbb879e8e08976b7b0fddfcef3d2a27b6e17f6443e6b"
+                        + "56e0d2d0fa2a5cdc5bc988a62ea228d2a20c9bfc8dd8f2be511755f2c22c6674"
+                        + "1b00000000000000000000000000000000000000000000000000000000000000"
+                        + "6492649264926492649264926492649264926492649264926492649264926492");
     }
 
     @Test

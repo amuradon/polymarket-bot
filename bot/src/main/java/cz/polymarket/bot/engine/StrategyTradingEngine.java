@@ -192,6 +192,12 @@ public class StrategyTradingEngine {
         }
     };
     private final Deque<LocalRestFill> pendingWsLocalFills = new ArrayDeque<>(16);
+    private final Map<String, Double> earlyWsTakerDeltas = new LinkedHashMap<>(32, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Double> eldest) {
+            return size() > MAX_LOCAL_REST_FILLS;
+        }
+    };
 
     /**
      * Constructs the multi-strategy, multi-timeframe {@link StrategyTradingEngine}.
@@ -364,9 +370,12 @@ public class StrategyTradingEngine {
                             && tfCtx.lastBoundaryTwapStartSec > 0L
                             && savedInst.activeCandleStartSec() == tfCtx.lastBoundaryTwapStartSec;
 
+                    boolean hasInitializedLiveBalances = savedInst.cashBalanceUsd() > 0.0
+                            || savedInst.realizedEquityUsd() > 0.0
+                            || (savedInst.openPositions() != null && !savedInst.openPositions().isEmpty());
                     if (inst.config.mode() != StrategyMode.OFF && sameActiveCandle) {
                         double restoredBalance = inst.config.mode() == StrategyMode.LIVE
-                                ? (savedInst.cashBalanceUsd() > 0.0 ? savedInst.cashBalanceUsd() : inst.config.allocatedCapitalUsd())
+                                ? (hasInitializedLiveBalances ? Math.max(0.0, savedInst.cashBalanceUsd()) : inst.config.allocatedCapitalUsd())
                                 : paperRepository.getCurrentBalance(inst.config.instanceId(), inst.config.allocatedCapitalUsd());
                         long candleEndSec = savedTf.candleEndSec() > savedTf.candleStartSec()
                                 ? savedTf.candleEndSec()
@@ -390,7 +399,7 @@ public class StrategyTradingEngine {
                     } else if (inst.config.mode() == StrategyMode.LIVE) {
                         double betweenCandleEquity = savedInst.realizedEquityUsd() > 0.0
                                 ? savedInst.realizedEquityUsd()
-                                : (savedInst.cashBalanceUsd() > 0.0 ? savedInst.cashBalanceUsd() : inst.config.allocatedCapitalUsd());
+                                : (hasInitializedLiveBalances ? Math.max(0.0, savedInst.cashBalanceUsd()) : inst.config.allocatedCapitalUsd());
                         inst.coreEngine.restoreAccountBalances(betweenCandleEquity, betweenCandleEquity);
                     }
                     instances.put(inst.config.instanceId(), inst);
@@ -976,6 +985,9 @@ public class StrategyTradingEngine {
                 inst.coreEngine.cancelAllOrders();
                 continue;
             }
+            if (inst.config.mode() == StrategyMode.LIVE && inst.coreEngine.getPendingSettlementUsd() > 1e-6) {
+                continue;
+            }
             inst.coreEngine.setTradingEnabled(false);
             inst.runtimeState = StrategyRuntimeState.WAITING_FOR_RESTART;
             anyChanged = true;
@@ -1385,9 +1397,9 @@ public class StrategyTradingEngine {
             String normOrderId = rawOrderId.toLowerCase(Locale.ROOT);
             if (event.isMaker()) {
                 String status = event.status() != null ? event.status().trim() : "";
+                String tradeId = event.tradeId() != null ? event.tradeId().trim() : "";
+                String dedupKey = (!tradeId.isEmpty() ? tradeId : (event.size() + "@" + event.price())) + ":" + normOrderId;
                 if ("FAILED".equalsIgnoreCase(status)) {
-                    String tradeId = event.tradeId() != null ? event.tradeId().trim() : "";
-                    String dedupKey = (!tradeId.isEmpty() ? tradeId : (event.size() + "@" + event.price())) + ":" + normOrderId;
                     AppliedMakerFillRecord reverted = removeAppliedMakerFill(dedupKey);
                     if (reverted != null) {
                         long ts = recvTimestampMs > 0L ? recvTimestampMs : System.currentTimeMillis();
@@ -1404,6 +1416,9 @@ public class StrategyTradingEngine {
                     } else {
                         applyUserTradeEvent(event);
                     }
+                    continue;
+                }
+                if (hasAppliedMakerFill(dedupKey)) {
                     continue;
                 }
                 OrderOwner owner = !normOrderId.isEmpty() ? liveOrderExecutionManager.resolveOwner(normOrderId) : null;
@@ -1474,6 +1489,10 @@ public class StrategyTradingEngine {
                 "Maker fill via /ws/user (" + status + ")",
                 true
         ), 0L);
+    }
+
+    private synchronized boolean hasAppliedMakerFill(String key) {
+        return appliedMakerFills.containsKey(key);
     }
 
     private synchronized boolean recordAppliedMakerFillIfAbsent(String key, AppliedMakerFillRecord record) {
@@ -1557,11 +1576,30 @@ public class StrategyTradingEngine {
             }
             return;
         }
+        if (!event.isMaker() && event.orderId() != null && !event.orderId().isBlank()) {
+            recordEarlyWsTakerDelta(event.orderId().trim().toLowerCase(Locale.ROOT), signedDeltaUsd);
+        }
         double cur = sharedLiveWalletGuard.getWalletBalanceUsd();
         sharedLiveWalletGuard.syncWalletBalanceUsd(Math.max(0.0, cur + signedDeltaUsd));
     }
 
+    private synchronized void recordEarlyWsTakerDelta(String normOrderId, double signedDeltaUsd) {
+        if (!normOrderId.isEmpty()) {
+            earlyWsTakerDeltas.merge(normOrderId, signedDeltaUsd, Double::sum);
+        }
+    }
+
     private synchronized void recordLocalRestFill(LocalRestFill fill) {
+        String normOrderId = fill.clobOrderId() != null ? fill.clobOrderId().trim().toLowerCase(Locale.ROOT) : "";
+        if (!normOrderId.isEmpty()) {
+            Double earlyWsDelta = earlyWsTakerDeltas.remove(normOrderId);
+            if (earlyWsDelta != null) {
+                // /ws/user Taker MATCHED arrived before HTTP POST /order completed; refund local portion before CoreTradingEngine deducts it
+                double cur = sharedLiveWalletGuard.getWalletBalanceUsd();
+                sharedLiveWalletGuard.syncWalletBalanceUsd(Math.max(0.0, cur - fill.signedDeltaUsd()));
+                return;
+            }
+        }
         while (pendingWsLocalFills.size() >= MAX_LOCAL_REST_FILLS) {
             pendingWsLocalFills.pollFirst();
         }
@@ -3085,26 +3123,14 @@ public class StrategyTradingEngine {
 
         @Override
         public void executeMergePositions(long wholeShares, long timestampMs) {
-            PolymarketMarketInfo info = tfCtx.activeMarketInfo.get();
-            String condId = info != null && info.conditionId() != null ? info.conditionId().trim() : "";
+            long mergeCandleStartSec = inst.coreEngine.getActiveCandleStartSec();
+            String condId = resolveConditionIdForCandle(tfCtx, mergeCandleStartSec);
             if (condId.isEmpty() || !relayerClient.isConfigured()) {
                 deliverSettlementActionToInstance(inst, () -> inst.coreEngine.onLiveMergeCompleted(wholeShares * 1.00, false));
                 return;
             }
-            relayerClient.mergePositionsAsync(condId, wholeShares * 1_000_000L)
-                    .whenComplete((res, ex) -> {
-                        boolean ok = ex == null && res != null && res.confirmed();
-                        if (!ok) {
-                            Log.warnf("[%s] Live MERGE of %d shares on %s did not confirm: %s",
-                                    inst.config.instanceId(), wholeShares, condId,
-                                    ex != null ? ex.getMessage() : (res != null ? res.errorMessage() : "unknown"));
-                        } else {
-                            Log.infof("[%s] Live MERGE confirmed (%d shares -> $%.2f pUSD, tx=%s)",
-                                    inst.config.instanceId(), wholeShares, wholeShares * 1.00, res.transactionHash());
-                        }
-                        deliverSettlementActionToInstance(inst,
-                                () -> inst.coreEngine.onLiveMergeCompleted(wholeShares * 1.00, ok));
-                    });
+            long initialDelayMs = streamsEnabled ? 5_000L : 25L;
+            scheduleMergeAttempt(inst, mergeCandleStartSec, condId, wholeShares, initialDelayMs, 0);
         }
 
         @Override
@@ -3154,12 +3180,57 @@ public class StrategyTradingEngine {
         return "";
     }
 
+    private void scheduleMergeAttempt(
+            ManagedStrategyInstance inst,
+            long mergeCandleStartSec,
+            String conditionId,
+            long wholeShares,
+            long delayMs,
+            int attempt) {
+        double proceedsUsd = wholeShares * 1.00;
+        Runnable trigger = () -> relayerClient.mergePositionsAsync(conditionId, wholeShares * 1_000_000L)
+                .whenComplete((res, ex) -> {
+                    boolean ok = ex == null && res != null && res.confirmed();
+                    if (ok) {
+                        Log.infof("[%s] Live MERGE confirmed (%d shares -> $%.2f pUSD, tx=%s)",
+                                inst.config.instanceId(), wholeShares, proceedsUsd, res.transactionHash());
+                        deliverSettlementActionToInstance(inst,
+                                () -> inst.coreEngine.onLiveMergeCompleted(proceedsUsd, true));
+                    } else if (attempt < 6) {
+                        long retryDelay = streamsEnabled ? 5_000L : 25L;
+                        scheduleMergeAttempt(inst, mergeCandleStartSec, conditionId, wholeShares, retryDelay, attempt + 1);
+                    } else {
+                        Log.warnf("[%s] Live MERGE exhausted retries (%d shares on %s); deferring to post-resolution REDEEM: %s",
+                                inst.config.instanceId(), wholeShares, conditionId,
+                                ex != null ? ex.getMessage() : (res != null ? res.errorMessage() : "unknown"));
+                        deliverSettlementActionToInstance(inst, () -> {
+                            boolean candleAlreadyClosed = mergeCandleStartSec > 0L
+                                    && inst.coreEngine.getActiveCandleStartSec() != mergeCandleStartSec;
+                            if (candleAlreadyClosed) {
+                                inst.coreEngine.reclassifyFailedMergeToPendingRedeem(proceedsUsd);
+                                long redeemDelay = streamsEnabled ? 15_000L : 50L;
+                                scheduleRedeemAttempt(inst, conditionId, proceedsUsd, redeemDelay, 0);
+                            } else {
+                                inst.coreEngine.onLiveMergeCompleted(proceedsUsd, false);
+                            }
+                        });
+                    }
+                });
+
+        if (vertx != null && delayMs > 0L) {
+            vertx.setTimer(delayMs, id -> trigger.run());
+        } else {
+            trigger.run();
+        }
+    }
+
     private void scheduleRedeemAttempt(
             ManagedStrategyInstance inst,
             String conditionId,
             double expectedPayoutUsd,
             long delayMs,
             int attempt) {
+        int maxRedeemRetries = streamsEnabled ? 20 : 8;
         Runnable trigger = () -> relayerClient.redeemPositionsAsync(conditionId)
                 .whenComplete((res, ex) -> {
                     boolean ok = ex == null && res != null && res.confirmed();
@@ -3168,14 +3239,15 @@ public class StrategyTradingEngine {
                                 inst.config.instanceId(), expectedPayoutUsd, conditionId, res.transactionHash());
                         deliverSettlementActionToInstance(inst,
                                 () -> inst.coreEngine.onLiveRedeemCompleted(expectedPayoutUsd));
-                    } else if (attempt < 8) {
-                        long retryDelay = streamsEnabled ? 10_000L : 50L;
+                    } else if (attempt < maxRedeemRetries) {
+                        long retryDelay = streamsEnabled ? (attempt < 8 ? 10_000L : 20_000L) : 50L;
                         scheduleRedeemAttempt(inst, conditionId, expectedPayoutUsd, retryDelay, attempt + 1);
                     } else {
                         Log.warnf("[%s] Live REDEEM exhausted retries for condition %s: %s",
                                 inst.config.instanceId(), conditionId,
                                 ex != null ? ex.getMessage() : (res != null ? res.errorMessage() : "unknown"));
-                        refreshAccountBalance();
+                        deliverSettlementActionToInstance(inst,
+                                () -> inst.coreEngine.onLiveRedeemFailed(expectedPayoutUsd));
                     }
                 });
 

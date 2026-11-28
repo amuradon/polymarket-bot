@@ -349,6 +349,13 @@ public class BacktestEngine {
         String explicitLabel = (request.label() != null && !request.label().isBlank())
                 ? request.label().trim()
                 : null;
+        Map<String, Object> effectiveRunParams = configuredStrategy.effectiveParams();
+        if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO) {
+            Map<String, Object> withFillMode = new LinkedHashMap<>(effectiveRunParams.size() + 1);
+            withFillMode.putAll(effectiveRunParams);
+            withFillMode.put("_historicalMakerFillMode", defaultHistoricalMakerFillMode.name());
+            effectiveRunParams = Collections.unmodifiableMap(withFillMode);
+        }
         String configHash = BacktestRunConfig.computeConfigHash(
                 activeStrategy.getName(),
                 sym,
@@ -359,7 +366,7 @@ public class BacktestEngine {
                 effectiveDelays.binanceDelayMs(),
                 effectiveDelays.krakenDelayMs(),
                 effectiveDelays.coinbaseDelayMs(),
-                configuredStrategy.effectiveParams()
+                effectiveRunParams
         );
 
         boolean forceNew = Boolean.TRUE.equals(request.forceNewRun());
@@ -756,7 +763,7 @@ public class BacktestEngine {
                 effectiveDelays.binanceDelayMs(),
                 effectiveDelays.krakenDelayMs(),
                 effectiveDelays.coinbaseDelayMs(),
-                configuredStrategy.effectiveParams(),
+                effectiveRunParams,
                 configuredStrategy.appliedOverrides()
         );
 

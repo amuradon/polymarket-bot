@@ -568,6 +568,9 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 boolean cleared = order.pendingUntypedLevelCleared;
                 order.clearPendingUntyped();
                 applyUntypedTradeCorrelatedDepletion(order, drop, cleared, reportTs, returnDelayMs);
+                if (order.remainingShares > EPS && order.lastObservedTickDepth < order.queueAhead) {
+                    order.queueAhead = order.lastObservedTickDepth;
+                }
             }
         }
     }
@@ -651,16 +654,25 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 }
 
                 if (untypedHistoricalMode) {
-                    if (depthDrop > EPS) {
-                        if (hasRecentUntypedTradeWithinWindow(bookServerTs)) {
-                            order.clearPendingUntyped();
-                            applyUntypedTradeCorrelatedDepletion(order, depthDrop, levelCleared, reportTs, returnDelayMs);
-                        } else {
+                    double prevQueue = order.queueAhead;
+                    if (depthDrop > EPS && hasRecentUntypedTradeWithinWindow(bookServerTs)) {
+                        order.clearPendingUntyped();
+                        applyUntypedTradeCorrelatedDepletion(order, depthDrop, levelCleared, reportTs, returnDelayMs);
+                        if (order.remainingShares > EPS && currentTickDepth < order.queueAhead) {
+                            order.queueAhead = currentTickDepth;
+                        }
+                    } else {
+                        boolean clamped = false;
+                        if (currentTickDepth < prevQueue) {
+                            order.queueAhead = currentTickDepth;
+                            clamped = true;
+                        }
+                        if (depthDrop > EPS) {
                             order.pendingUntypedServerTsMs = bookServerTs;
-                            order.pendingUntypedPrevQueue = order.queueAhead;
+                            order.pendingUntypedPrevQueue = prevQueue;
                             order.pendingUntypedDepthDrop = depthDrop;
                             order.pendingUntypedLevelCleared = levelCleared;
-                            order.pendingUntypedWasClamped = false;
+                            order.pendingUntypedWasClamped = clamped;
                         }
                     }
                 } else {

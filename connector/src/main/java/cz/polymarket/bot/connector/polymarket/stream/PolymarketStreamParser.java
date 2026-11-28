@@ -1108,6 +1108,12 @@ public class PolymarketStreamParser {
             return;
         }
 
+        boolean enforceOwner = !ownMakerAddress.isEmpty() || !ownApiKey.isEmpty();
+        boolean hasTopOwnerFields = !topLevelOwner.isBlank() || !topLevelMakerAddress.isBlank();
+        boolean topMatchesOwn = !enforceOwner
+                || (!ownApiKey.isEmpty() && ownApiKey.equalsIgnoreCase(topLevelOwner.trim()))
+                || (!ownMakerAddress.isEmpty() && ownMakerAddress.equalsIgnoreCase(topLevelMakerAddress.trim()));
+
         if (!explicitTaker && hadMakerOrdersArray) {
             if (makerEvents != null && !makerEvents.isEmpty()) {
                 for (PolymarketUserTradeEvent rawMaker : makerEvents) {
@@ -1123,16 +1129,14 @@ public class PolymarketStreamParser {
                             true
                     ));
                 }
+                if (!hasTopOwnerFields || !topMatchesOwn || orderId.isBlank()) {
+                    return;
+                }
+            } else if (!topMatchesOwn || orderId.isBlank()) {
                 return;
             }
-            // All maker_orders were foreign; only emit top-level Taker if top-level belongs to our account
-            boolean enforceOwner = !ownMakerAddress.isEmpty() || !ownApiKey.isEmpty();
-            boolean topMatchesOwn = !enforceOwner
-                    || (!ownApiKey.isEmpty() && ownApiKey.equalsIgnoreCase(topLevelOwner.trim()))
-                    || (!ownMakerAddress.isEmpty() && ownMakerAddress.equalsIgnoreCase(topLevelMakerAddress.trim()));
-            if (!topMatchesOwn || orderId.isBlank()) {
-                return;
-            }
+        } else if (!explicitTaker && hasTopOwnerFields && !topMatchesOwn) {
+            return;
         }
 
         out.add(new PolymarketUserTradeEvent(

@@ -112,12 +112,16 @@ class StrategyTradingEngineUserWsMakerTest {
     private final List<ExecutionReport> recordedReports = new CopyOnWriteArrayList<>();
     private final List<String> batchOrderBodies = new CopyOnWriteArrayList<>();
     private final List<String> relayerSubmitBodies = new CopyOnWriteArrayList<>();
+    private final AtomicInteger relayerFailuresRemaining = new AtomicInteger(0);
+    private final AtomicLong relayerSubmitDelayMs = new AtomicLong(0L);
 
     @BeforeEach
     void setUp() throws Exception {
         recordedReports.clear();
         batchOrderBodies.clear();
         relayerSubmitBodies.clear();
+        relayerFailuresRemaining.set(0);
+        relayerSubmitDelayMs.set(0L);
         createdEngines.clear();
         postOrderDelayMs.set(0L);
         customOrderResponseMode.set("EIP712_LIVE");
@@ -180,6 +184,18 @@ class StrategyTradingEngineUserWsMakerTest {
                               "orderID": "%s",
                               "transactionsHashes": ["0xtaker-part"],
                               "status": "live",
+                              "takingAmount": "5",
+                              "makingAmount": "2.5"
+                            }
+                            """.formatted(exactEip712Id);
+                } else if ("FAK_MATCHED_5_AT_50C".equals(mode)) {
+                    respJson = """
+                            {
+                              "success": true,
+                              "errorMsg": "",
+                              "orderID": "%s",
+                              "transactionsHashes": ["0xtaker-fak"],
+                              "status": "matched",
                               "takingAmount": "5",
                               "makingAmount": "2.5"
                             }
@@ -265,9 +281,24 @@ class StrategyTradingEngineUserWsMakerTest {
                 .end("{\"address\":\"%s\",\"nonce\":\"1\"}".formatted(TEST_EOA_ADDRESS)));
         router.post("/submit").handler(ctx -> {
             relayerSubmitBodies.add(ctx.body().asString());
-            ctx.response()
-                    .putHeader("Content-Type", "application/json")
-                    .end("{\"state\":\"STATE_CONFIRMED\",\"transactionID\":\"relayer-tx-1\",\"transactionHash\":\"0xfeedface\"}");
+            int remainingFail = relayerFailuresRemaining.getAndUpdate(v -> v > 0 ? v - 1 : 0);
+            if (remainingFail > 0) {
+                ctx.response().setStatusCode(400)
+                        .putHeader("Content-Type", "application/json")
+                        .end("{\"error\":\"execution reverted: ERC1155: insufficient balance for transfer\"}");
+                return;
+            }
+            String okBody = "{\"state\":\"STATE_CONFIRMED\",\"transactionID\":\"relayer-tx-1\",\"transactionHash\":\"0xfeedface\"}";
+            long delay = relayerSubmitDelayMs.get();
+            if (delay > 0L) {
+                vertx.setTimer(delay, id -> ctx.response()
+                        .putHeader("Content-Type", "application/json")
+                        .end(okBody));
+            } else {
+                ctx.response()
+                        .putHeader("Content-Type", "application/json")
+                        .end(okBody);
+            }
         });
         router.get("/v1/account/transactions/:id").handler(ctx -> ctx.response()
                 .putHeader("Content-Type", "application/json")
@@ -676,24 +707,96 @@ class StrategyTradingEngineUserWsMakerTest {
         assertThat(core.getOpenShares(TradeDirection.UP)).isCloseTo(5.0, within(1e-6));
         assertThat(core.getOpenShares(TradeDirection.DOWN)).isCloseTo(10.0, within(1e-6));
         assertThat(core.getCashBalanceUsd()).isCloseTo(192.95, within(1e-6));
+        assertThat(engine.getSharedLiveWalletGuard().getWalletBalanceUsd()).isCloseTo(192.95, within(1e-6));
 
-        // 2. Trigger mid-candle MERGE of min(5, 10) = 5 paired shares -> +$5.00 pUSD via Relayer!
+        // Subsequent MINED and CONFIRMED echoes after terminal fill cleanup must NEVER double-deduct SharedLiveWalletGuard!
+        for (String statusEcho : List.of("MINED", "CONFIRMED")) {
+            engine.onRawUserFrame("""
+                    {
+                      "event_type": "trade",
+                      "id": "tx-pair-1",
+                      "status": "%s",
+                      "maker_orders": [
+                        {"order_id":"%s","maker_address":"%s","matched_amount":"5","price":"0.47","fee_rate_bps":"0","side":"BUY"},
+                        {"order_id":"%s","maker_address":"%s","matched_amount":"10","price":"0.47","fee_rate_bps":"0","side":"BUY"}
+                      ]
+                    }
+                    """.formatted(statusEcho, upClobId, TEST_MAKER_ADDRESS, downClobId, TEST_MAKER_ADDRESS),
+                    System.currentTimeMillis());
+        }
+        assertThat(engine.getSharedLiveWalletGuard().getWalletBalanceUsd()).isCloseTo(192.95, within(1e-6));
+
+        // 2. Simulate first 2 Relayer /submit calls failing (MATCHED not yet MINED on Polygon), then succeeding on retry!
+        relayerFailuresRemaining.set(2);
         long merged = core.requestMergePairedPositions();
         assertThat(merged).isEqualTo(5L);
-        Awaitility.await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> {
-            assertThat(relayerSubmitBodies).hasSize(1);
+        Awaitility.await().atMost(Duration.ofSeconds(3)).untilAsserted(() -> {
+            assertThat(relayerSubmitBodies).hasSize(3);
             assertThat(core.getCashBalanceUsd()).isCloseTo(197.95, within(1e-6));
             assertThat(engine.getSharedLiveWalletGuard().getWalletBalanceUsd()).isCloseTo(197.95, within(1e-6));
         });
         assertThat(core.getOpenShares(TradeDirection.UP)).isCloseTo(0.0, within(1e-6));
         assertThat(core.getOpenShares(TradeDirection.DOWN)).isCloseTo(5.0, within(1e-6));
 
-        // 3. Resolve candle with DOWN winning -> remaining 5 DOWN shares trigger post-candle REDEEM (+$5.00 pUSD -> $202.95)!
+        // 3. Resolve candle and immediately request cooperative restart: engine must stay STOPPING_FOR_RESTART while REDEEM is pending!
+        relayerSubmitDelayMs.set(250L);
         core.resolveCandle(TradeDirection.DOWN, 89_900.0, System.currentTimeMillis());
-        Awaitility.await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> {
-            assertThat(relayerSubmitBodies).hasSize(2);
+        assertThat(core.getPendingSettlementUsd()).isCloseTo(5.00, within(1e-6));
+        assertThat(engine.prepareRestart().readyForRestart()).isFalse();
+
+        Awaitility.await().atMost(Duration.ofSeconds(3)).untilAsserted(() -> {
+            assertThat(relayerSubmitBodies).hasSize(4);
             assertThat(core.getCashBalanceUsd()).isCloseTo(202.95, within(1e-6));
             assertThat(engine.getSharedLiveWalletGuard().getWalletBalanceUsd()).isCloseTo(202.95, within(1e-6));
+            assertThat(core.getPendingSettlementUsd()).isCloseTo(0.0, within(1e-6));
+            assertThat(engine.getRestartStatus().readyForRestart()).isTrue();
+        });
+    }
+
+    @Test
+    void shouldNotDoubleDeductWalletGuardWhenTakerWsMatchedArrivesBeforeHttpPostResponse() throws Exception {
+        StrategyTradingEngine engine = createEngine();
+        engine.initializeCredentialsAndSigner();
+        engine.syncAccountBalance(100.0);
+
+        String instId = createLiveProbeInstance(engine, 100.0);
+        rotateAndSeedBook(engine, 1795199400L, TOKEN_UP_C1, TOKEN_DOWN_C1);
+        CoreTradingEngine core = engine.getCoreEngine(instId);
+
+        customOrderResponseMode.set("FAK_MATCHED_5_AT_50C");
+        postOrderDelayMs.set(250L);
+        orderReceivedOnServerLatch = new CountDownLatch(1);
+
+        // Submit 5 sh @ $0.50 FAK BUY ($2.50 + $0.0625 taker fee at 5% = $2.5625)
+        core.submitOrder(new OrderCommand(
+                "fak-race-1", "mkt-15m", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                "BUY", BigDecimal.valueOf(0.50), BigDecimal.valueOf(5.0), OrderType.FAK));
+
+        assertThat(orderReceivedOnServerLatch.await(2, TimeUnit.SECONDS)).isTrue();
+        String exactOrderId = lastComputedServerOrderId.get();
+
+        // Deliver /ws/user Taker MATCHED BEFORE HTTP POST /order completes!
+        engine.onRawUserFrame("""
+                {
+                  "event_type": "trade",
+                  "id": "trade-fak-race-1",
+                  "taker_order_id": "%s",
+                  "asset_id": "%s",
+                  "side": "BUY",
+                  "size": "5",
+                  "price": "0.50",
+                  "fee_rate_bps": "500",
+                  "status": "MATCHED",
+                  "trader_side": "TAKER"
+                }
+                """.formatted(exactOrderId, TOKEN_UP_C1), System.currentTimeMillis());
+
+        // Wait for HTTP POST /order response + report delivery
+        Awaitility.await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> {
+            assertThat(core.getOpenShares(TradeDirection.UP)).isCloseTo(5.0, within(1e-6));
+            assertThat(core.getCashBalanceUsd()).isCloseTo(97.4375, within(1e-6));
+            // Must be deducted ONCE ($100.00 - $2.5625 = $97.4375), NOT twice ($94.875)!
+            assertThat(engine.getSharedLiveWalletGuard().getWalletBalanceUsd()).isCloseTo(97.4375, within(1e-6));
         });
     }
 

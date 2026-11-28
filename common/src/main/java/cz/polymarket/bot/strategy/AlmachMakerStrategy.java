@@ -453,7 +453,7 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
 
         double refSpot = !Double.isNaN(lastFastSpotUsd) ? lastFastSpotUsd : lastPbPriceUsd;
         double spot1500 = lookupFastSpotAtOrBefore(nowMs - 1_500L, refSpot);
-        double sig1s = Math.max(0.50, latestSig1sUsd);
+        double sig1s = Math.max(Math.max(1e-4, refSpot * 1e-6), latestSig1sUsd);
         double imp1500Sigma = (refSpot - spot1500) / sig1s;
         double pbLeadSigma = (!Double.isNaN(lastSHatUsd) && !Double.isNaN(lastPbPriceUsd))
                 ? (lastSHatUsd - lastPbPriceUsd) / sig1s
@@ -541,9 +541,8 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
             return 0;
         }
         double zSide = isUp ? lastZTwap : -lastZTwap;
-        int askMc = toCentMc(bestAskSide);
-        int bidMc = toCentMc(bestBidSide);
-        int maxPostOnlyMc = askMc - 10;
+        int bidMc = floorToCentMc(bestBidSide);
+        int maxPostOnlyMc = strictBelowAskCentMc(bestAskSide);
         int minAllowedMc = Math.max(minQuotePriceMc, Math.max(500, minHeldVwapMc));
         if (maxPostOnlyMc < minAllowedMc || bidMc < minAllowedMc) {
             return 0;
@@ -587,9 +586,8 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         if (!nonAdverseImpulse || vwapHeld <= 0.0 || bestAskOpp <= 0.02 || bestBidOpp <= 0.0) {
             return 0;
         }
-        int askMc = toCentMc(bestAskOpp);
-        int bidMc = toCentMc(bestBidOpp);
-        int maxPostOnlyMc = Math.min(bidMc, askMc - 10);
+        int bidMc = floorToCentMc(bestBidOpp);
+        int maxPostOnlyMc = Math.min(bidMc, strictBelowAskCentMc(bestAskOpp));
         if (maxPostOnlyMc < minQuotePriceMc) {
             return 0;
         }
@@ -894,7 +892,7 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         this.lastSHatUsd = sHat;
 
         double tauSec = tauMs * 0.001;
-        double sig1sUsd = Math.max(0.50, latestSig1sUsd);
+        double sig1sUsd = Math.max(Math.max(1e-4, sHat * 1e-6), latestSig1sUsd);
         double projTwap;
         double sigRem;
 
@@ -1067,5 +1065,14 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
 
     private static int toCentMc(double price) {
         return ((int) Math.round(price * 100.0)) * 10;
+    }
+
+    private static int floorToCentMc(double price) {
+        return ((int) Math.floor(price * 100.0 + 1e-9)) * 10;
+    }
+
+    private static int strictBelowAskCentMc(double bestAsk) {
+        int ceilAskMc = (int) Math.ceil(bestAsk * 1_000.0 - 1e-9);
+        return ceilAskMc <= 10 ? 0 : (((ceilAskMc - 1) / 10) * 10);
     }
 }

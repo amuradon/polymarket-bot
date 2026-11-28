@@ -171,4 +171,44 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         assertThat(lbReports).hasSize(2);
         assertThat(lbReports.getLast().status()).isEqualTo("FILLED");
     }
+
+    @Test
+    @DisplayName("Untyped historical mode must clamp queueAhead on pure cancellations so subsequent partial trades fill accurately")
+    void shouldClampQueueAheadOnPureCancelInUntypedHistoricalMode() {
+        PolymarketOrderBook book = createBookWithQueue100At48c(900L, 890L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        List<ExecutionReport> reports = new ArrayList<>();
+        sim.bind(null, (r, ts, rtt) -> reports.add(r));
+
+        // Activate untypedHistoricalMode via an early ec=3 print before our order rests
+        sim.onUntypedLastTradeTimestamp(910L, 920L);
+
+        sim.executeOrder(new OrderCommand(
+                "mk-clamp-untyped", "mkt", "UP-1", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.480"), new BigDecimal("10"), OrderType.GTC_POST_ONLY
+        ), TradeDirection.UP, true, 480, 10.0, 950L);
+        assertThat(reports).hasSize(1);
+
+        // 1) Pure maker cancellation drops 4800 from 100 -> 10 sh (no ec=3) -> queueAhead must clamp to 10 sh without filling!
+        book.tryAcceptServerTimestamp(true, 1_500L);
+        book.applyTickDelta(true, true, 4800, 10.0, 1_512L);
+        sim.onOrderBookMutated(1_512L);
+        assertThat(reports).hasSize(1);
+
+        // 2) Another maker joins behind us (+50 sh -> 60 sh total depth at 4800); our queueAhead remains 10 sh
+        book.tryAcceptServerTimestamp(true, 2_000L);
+        book.applyTickDelta(true, true, 4800, 60.0, 2_012L);
+        sim.onOrderBookMutated(2_012L);
+        assertThat(reports).hasSize(1);
+
+        // 3) Trade of 25 sh (60 -> 35 sh, ec=2 before ec=3) consumes 10 queueAhead + fills all 10 resting shares!
+        book.tryAcceptServerTimestamp(true, 3_000L);
+        book.applyTickDelta(true, true, 4800, 35.0, 3_010L);
+        sim.onOrderBookMutated(3_010L);
+        assertThat(reports).hasSize(1);
+        sim.onUntypedLastTradeTimestamp(3_005L, 3_015L);
+        assertThat(reports).hasSize(2);
+        assertThat(reports.getLast().status()).isEqualTo("FILLED");
+        assertThat(reports.getLast().executedSize().doubleValue()).isCloseTo(10.0, within(1e-9));
+    }
 }

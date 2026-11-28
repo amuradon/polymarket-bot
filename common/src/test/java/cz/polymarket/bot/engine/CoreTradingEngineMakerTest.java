@@ -537,4 +537,80 @@ class CoreTradingEngineMakerTest {
         assertThat(ctx.getOpenShares(TradeDirection.UP)).isCloseTo(6.0, within(1e-9));
         assertThat(ctx.getOpenPositionVwap(TradeDirection.UP)).isCloseTo(0.52, within(1e-9));
     }
+
+    @Test
+    @DisplayName("Should preserve LIVE pending settlement across clock flushes, balance syncs, and failed mid-candle MERGE fallback")
+    void shouldPreserveLivePendingSettlementAndFallbackFailedMergeIntoRedeem() {
+        PolymarketOrderBook book = createBalancedBook(901_000L);
+        RecordingStrategy strategy = new RecordingStrategy();
+        CoreTradingEngine engine = new CoreTradingEngine(
+                book,
+                new SpotTwapIndicator(),
+                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                strategy,
+                "BTC",
+                100.0
+        );
+
+        List<Double> scheduledRedeems = new ArrayList<>();
+        engine.setExecutionGateway(new OrderExecutionGateway() {
+            @Override
+            public void executeOrder(
+                    OrderCommand command, TradeDirection side, boolean isBuy,
+                    int limitPriceMc, double normalizedShares, long submitTimestampMs) {
+                engine.onExecutionReport(new ExecutionReport(
+                        command.clientOrderId(), "0x-" + command.clientOrderId(), "FILLED",
+                        command.price(), BigDecimal.valueOf(normalizedShares), submitTimestampMs, "Filled", true
+                ), submitTimestampMs, 5L);
+            }
+
+            @Override
+            public boolean supportsLivePositionSettlement() {
+                return true;
+            }
+
+            @Override
+            public void scheduleRedeemPositions(long settledCandleStartSec, double expectedPayoutUsd, long resolutionTimestampMs) {
+                scheduledRedeems.add(expectedPayoutUsd);
+            }
+        });
+
+        engine.beginCandleCycle(900L, 1_800L, 70_000.0, "UP-1", "DOWN-1", false);
+        engine.setCurrentClockMs(910_000L);
+
+        // Open 5 UP @ $0.48 ($2.40) and 5 DOWN @ $0.48 ($2.40) -> cash = $95.20
+        strategy.ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "live-up-5", "mkt-1", "UP-1", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.480"), new BigDecimal("5"), OrderType.GTC_POST_ONLY));
+        strategy.ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "live-dn-5", "mkt-1", "DOWN-1", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.480"), new BigDecimal("5"), OrderType.GTC_POST_ONLY));
+        assertThat(engine.getCashBalanceUsd()).isCloseTo(95.20, within(1e-9));
+
+        // Request LIVE MERGE -> pendingSettlementUsd = $5.00, realizedEquity = $100.20
+        assertThat(engine.requestMergePairedPositions()).isEqualTo(5L);
+        assertThat(engine.getPendingSettlementUsd()).isCloseTo(5.00, within(1e-9));
+
+        // Simulate mid-candle LIVE MERGE failure -> unmerged pair stays in pendingSettlementUsd and schedules $5.00 REDEEM at T_end!
+        engine.onLiveMergeCompleted(5.00, false);
+        assertThat(engine.getPendingSettlementUsd()).isCloseTo(5.00, within(1e-9));
+        engine.syncLiveCollateralBalanceUsd(95.20);
+        assertThat(engine.getRealizedEquityUsd()).isCloseTo(100.20, within(1e-9));
+
+        // Resolve candle with empty openPositions -> must still schedule $5.00 REDEEM and keep pendingSettlementUsd = $5.00 across flushes!
+        engine.resolveCandle(TradeDirection.UP, 70_100.0, 1_800_000L);
+        assertThat(scheduledRedeems).containsExactly(5.00);
+        assertThat(engine.getPendingSettlementUsd()).isCloseTo(5.00, within(1e-9));
+
+        // Advancing clock (triggering flushMaturedSettlements) must NOT wipe LIVE pendingSettlementUsd!
+        engine.advanceAndFlushSettlements(1_805_000L);
+        assertThat(engine.getPendingSettlementUsd()).isCloseTo(5.00, within(1e-9));
+        engine.syncLiveCollateralBalanceUsd(95.20);
+        assertThat(engine.getRealizedEquityUsd()).isCloseTo(100.20, within(1e-9));
+
+        // Completing LIVE REDEEM releases $5.00 to cashBalanceUsd ($100.20) and clears pendingSettlementUsd
+        engine.onLiveRedeemCompleted(5.00);
+        assertThat(engine.getPendingSettlementUsd()).isCloseTo(0.0, within(1e-9));
+        assertThat(engine.getCashBalanceUsd()).isCloseTo(100.20, within(1e-9));
+    }
 }

@@ -200,7 +200,10 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     private long[] pendingSettlementReleaseTsMs = new long[16];
     private double[] pendingSettlementAmountsUsd = new double[16];
     private int pendingSettlementCount = 0;
-    private double pendingSettlementUsd = 0.0;
+    private double queuedSettlementUsd = 0.0;
+    private double livePendingMergeUsd = 0.0;
+    private double livePendingRedeemUsd = 0.0;
+    private double unmergedPairedPayoutUsd = 0.0;
     private boolean mergeInFlight = false;
 
     private long currentClockMs = 0L;
@@ -502,7 +505,10 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         this.reservedSellSharesUp = 0.0;
         this.reservedSellSharesDown = 0.0;
         this.pendingSettlementCount = 0;
-        this.pendingSettlementUsd = 0.0;
+        this.queuedSettlementUsd = 0.0;
+        this.livePendingMergeUsd = 0.0;
+        this.livePendingRedeemUsd = 0.0;
+        this.unmergedPairedPayoutUsd = 0.0;
         this.mergeInFlight = false;
         clearOpenPositions();
         clearActiveOrdersMap();
@@ -539,7 +545,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
             Position p = openPositions.get(i);
             openCostWithFees += p.sizeUsd() + p.entryFee();
         }
-        this.realizedEquityUsd = liveFreeCollateralUsd + openCostWithFees;
+        this.realizedEquityUsd = liveFreeCollateralUsd + openCostWithFees + getPendingSettlementUsd();
     }
 
     /**
@@ -786,7 +792,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
 
     @Override
     public double getPendingSettlementUsd() {
-        return pendingSettlementUsd;
+        return queuedSettlementUsd + livePendingMergeUsd + livePendingRedeemUsd + unmergedPairedPayoutUsd;
     }
 
     @Override
@@ -1445,7 +1451,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
 
         if (executionGateway != null && executionGateway.supportsLivePositionSettlement()) {
             mergeInFlight = true;
-            pendingSettlementUsd += payoutUsd;
+            livePendingMergeUsd += payoutUsd;
             executionGateway.executeMergePositions(mergeShares, ts);
         } else {
             enqueueOrReleaseProceeds(ts, mergeSettlementDelayMs, payoutUsd);
@@ -1455,21 +1461,39 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
 
     /**
      * Completes an asynchronous {@code LIVE} {@code mergePositions} Relayer transaction, crediting proceeds
-     * to free {@code cashBalanceUsd} and {@link CollateralReservationGuard}.
+     * to free {@code cashBalanceUsd} and {@link CollateralReservationGuard}, or deferring unmerged paired tokens
+     * into post-resolution {@code REDEEM} settlement if mid-candle merge failed.
      *
      * @param proceedsUsd merged collateral proceeds in USD
      * @param confirmed   {@code true} if confirmed on-chain
      */
     public void onLiveMergeCompleted(double proceedsUsd, boolean confirmed) {
         this.mergeInFlight = false;
-        this.pendingSettlementUsd = Math.max(0.0, this.pendingSettlementUsd - Math.max(0.0, proceedsUsd));
-        if (confirmed && proceedsUsd > 0.0) {
-            this.cashBalanceUsd += proceedsUsd;
+        double cleanProceeds = Math.max(0.0, proceedsUsd);
+        this.livePendingMergeUsd = Math.max(0.0, this.livePendingMergeUsd - cleanProceeds);
+        if (confirmed && cleanProceeds > 0.0) {
+            this.cashBalanceUsd += cleanProceeds;
             if (collateralReservationGuard != null && collateralInstanceId != null) {
-                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, proceedsUsd);
+                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, cleanProceeds);
             }
+        } else if (!confirmed && cleanProceeds > 0.0) {
+            // Unmerged UP + DOWN conditional tokens remain in DepositWallet and pay $1.00/pair upon post-candle REDEEM
+            this.unmergedPairedPayoutUsd += cleanProceeds;
         }
         refreshAccountBalance();
+    }
+
+    /**
+     * Reclassifies an unconfirmed {@code LIVE} {@code MERGE} that exhausted retries after its candle already
+     * resolved into pending {@code REDEEM} payout so {@code redeemPositions} settles the unmerged pair.
+     *
+     * @param proceedsUsd paired payout in USD ({@code wholeShares * 1.00})
+     */
+    public void reclassifyFailedMergeToPendingRedeem(double proceedsUsd) {
+        this.mergeInFlight = false;
+        double cleanProceeds = Math.max(0.0, proceedsUsd);
+        this.livePendingMergeUsd = Math.max(0.0, this.livePendingMergeUsd - cleanProceeds);
+        this.livePendingRedeemUsd += cleanProceeds;
     }
 
     /**
@@ -1479,13 +1503,25 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
      * @param proceedsUsd redeemed winning payout in USD
      */
     public void onLiveRedeemCompleted(double proceedsUsd) {
-        this.pendingSettlementUsd = Math.max(0.0, this.pendingSettlementUsd - Math.max(0.0, proceedsUsd));
-        if (proceedsUsd > 0.0) {
-            this.cashBalanceUsd += proceedsUsd;
+        double cleanProceeds = Math.max(0.0, proceedsUsd);
+        this.livePendingRedeemUsd = Math.max(0.0, this.livePendingRedeemUsd - cleanProceeds);
+        if (cleanProceeds > 0.0) {
+            this.cashBalanceUsd += cleanProceeds;
             if (collateralReservationGuard != null && collateralInstanceId != null) {
-                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, proceedsUsd);
+                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, cleanProceeds);
             }
         }
+        refreshAccountBalance();
+    }
+
+    /**
+     * Clears pending {@code LIVE} {@code REDEEM} accounting if all Relayer redeem retries are exhausted.
+     *
+     * @param expectedPayoutUsd expected payout that failed to confirm via Relayer
+     */
+    public void onLiveRedeemFailed(double expectedPayoutUsd) {
+        double cleanProceeds = Math.max(0.0, expectedPayoutUsd);
+        this.livePendingRedeemUsd = Math.max(0.0, this.livePendingRedeemUsd - cleanProceeds);
         refreshAccountBalance();
     }
 
@@ -1727,7 +1763,18 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
 
         activeStrategy.onCandleResolution(resolvedOutcome);
 
+        double deferredUnmergedPayoutUsd = this.unmergedPairedPayoutUsd;
+        this.unmergedPairedPayoutUsd = 0.0;
+
         if (openPositions.isEmpty()) {
+            if (deferredUnmergedPayoutUsd > EPS && activeCandleStartSec > 0L) {
+                if (executionGateway != null && executionGateway.supportsLivePositionSettlement() && !warmupMode) {
+                    livePendingRedeemUsd += deferredUnmergedPayoutUsd;
+                    executionGateway.scheduleRedeemPositions(activeCandleStartSec, deferredUnmergedPayoutUsd, settlementTimeMs);
+                } else {
+                    enqueueOrReleaseProceeds(settlementTimeMs, redeemSettlementDelayMs, deferredUnmergedPayoutUsd);
+                }
+            }
             if (tradeLifecycleListener != null && !warmupMode && activeCandleStartSec > 0L) {
                 tradeLifecycleListener.onCandleSettled(
                         activeCandleStartSec, resolvedOutcome, List.of(), modelProbUpBeforeReset);
@@ -1736,7 +1783,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         }
 
         List<TradeRecord> settledRecords = new ArrayList<>(openPositions.size());
-        double totalPayoutUsd = 0.0;
+        double totalPayoutUsd = deferredUnmergedPayoutUsd;
         for (Position pos : openPositions) {
             double exitPrice = (pos.side() == resolvedOutcome) ? 1.00 : 0.00;
             double payout = pos.shares() * exitPrice;
@@ -1775,7 +1822,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
                 : settledRecords.getFirst().intervalStartSec();
         if (totalPayoutUsd > EPS) {
             if (executionGateway != null && executionGateway.supportsLivePositionSettlement() && !warmupMode) {
-                pendingSettlementUsd += totalPayoutUsd;
+                livePendingRedeemUsd += totalPayoutUsd;
                 executionGateway.scheduleRedeemPositions(settledCandleSec, totalPayoutUsd, settlementTimeMs);
             } else {
                 enqueueOrReleaseProceeds(settlementTimeMs, redeemSettlementDelayMs, totalPayoutUsd);
@@ -1991,7 +2038,7 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         pendingSettlementReleaseTsMs[pendingSettlementCount] = releaseTsMs;
         pendingSettlementAmountsUsd[pendingSettlementCount] = amountUsd;
         pendingSettlementCount++;
-        pendingSettlementUsd += amountUsd;
+        queuedSettlementUsd += amountUsd;
         if (tradeLifecycleListener != null && !warmupMode) {
             tradeLifecycleListener.onDelayedSettlementScheduled(releaseTsMs);
         }
@@ -1999,22 +2046,21 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
 
     private void flushMaturedSettlements() {
         int writeIdx = 0;
+        double remainingQueuedUsd = 0.0;
         for (int i = 0; i < pendingSettlementCount; i++) {
             long relTs = pendingSettlementReleaseTsMs[i];
             double amt = pendingSettlementAmountsUsd[i];
             if (currentClockMs >= relTs) {
                 cashBalanceUsd += amt;
-                pendingSettlementUsd = Math.max(0.0, pendingSettlementUsd - amt);
             } else {
                 pendingSettlementReleaseTsMs[writeIdx] = relTs;
                 pendingSettlementAmountsUsd[writeIdx] = amt;
+                remainingQueuedUsd += amt;
                 writeIdx++;
             }
         }
         pendingSettlementCount = writeIdx;
-        if (pendingSettlementCount == 0) {
-            pendingSettlementUsd = mergeInFlight ? pendingSettlementUsd : 0.0;
-        }
+        queuedSettlementUsd = writeIdx > 0 ? remainingQueuedUsd : 0.0;
     }
 
     private record MergedLegSummary(double costUsd, double feeUsd, long earliestEntryTsMs, long intervalStartSec) {
@@ -2083,6 +2129,16 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
 
     private void abandonOpenPositionsWithoutSettlement() {
         clearAndCancelActiveOrdersAtBoundary(currentClockMs);
+        double deferredUnmergedPayoutUsd = this.unmergedPairedPayoutUsd;
+        this.unmergedPairedPayoutUsd = 0.0;
+        if (deferredUnmergedPayoutUsd > EPS && activeCandleStartSec > 0L) {
+            if (executionGateway != null && executionGateway.supportsLivePositionSettlement() && !warmupMode) {
+                livePendingRedeemUsd += deferredUnmergedPayoutUsd;
+                executionGateway.scheduleRedeemPositions(activeCandleStartSec, deferredUnmergedPayoutUsd, currentClockMs);
+            } else {
+                enqueueOrReleaseProceeds(currentClockMs, redeemSettlementDelayMs, deferredUnmergedPayoutUsd);
+            }
+        }
         if (!openPositions.isEmpty()) {
             // Refund reserved cost basis to cashBalanceUsd since trade was neither settled nor recorded
             for (Position pos : openPositions) {
