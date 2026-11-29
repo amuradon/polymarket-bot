@@ -46,6 +46,10 @@ Only the internal dependencies listed under **Allowed Internal Deps** are permit
   - Follow Red-Green-Refactor TDD using **100% deterministic synthetic test fixtures** (never live/production data).
   - Pass all affected Unit, `@QuarkusTest` Component, REST/WebSocket, and UI tests (`0` failures).
   - Stage relevant changes and run local `git commit` once verified — **NEVER execute `git push`**.
+- **Mandatory Independent Code Review (`code-reviewer`)**:
+  - Before any `git commit` or final handoff of code/config/infra changes, invoke the `code-reviewer` subagent (`TypeName: "code-reviewer"`, `Model: "pro"`) to audit the current diff in a clean context.
+  - Resolve all `BLOCKER` and `MAJOR` findings and re-run `code-reviewer` until it returns `VERDICT: APPROVED`.
+  - **Only `code-reviewer` records the review stamp**: upon `VERDICT: APPROVED`, `code-reviewer` itself runs `python3 .agents/hooks/review-gate.py --mark` for the current diff hash (enforced on `git commit` by `.agents/hooks.json`). The main agent MUST NEVER run `--mark` directly.
 
 ---
 
