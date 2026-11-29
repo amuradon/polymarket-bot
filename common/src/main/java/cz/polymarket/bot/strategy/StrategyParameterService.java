@@ -33,8 +33,8 @@ public class StrategyParameterService {
 
     private static final Map<String, Set<String>> KEY_PARAMS_BY_STRATEGY = Map.of(
             "AlmachMakerStrategy", Set.of(
-                    "minTauMs", "maxTauMs", "baseClipShares", "maxClipShares", "maxUnpairedSharesPerSide",
-                    "clipEquityFraction", "maxUnpairedEquityFraction", "entryEdgeMargin", "maxPairCostSum", "cancelShieldSpotMoveUsd"
+                    "minTauMs", "maxClipShares", "maxUnpairedSharesPerSide", "clipEquityFraction", "maxUnpairedEquityFraction",
+                    "minFreshUnpairedPrice", "entryEdgeMargin", "maxPairCostSum", "maxScratchPairCostSum", "cancelShieldSpotMoveUsd"
             ),
             "OraclePulseLockStrategy", Set.of(
                     "minTauMs", "maxTauMs", "minModelProb", "minLogitEdgePre60", "minLogitEdgeLate",
