@@ -38,8 +38,6 @@ import cz.polymarket.bot.engine.LiveOrderExecutionManager.CompletedExecution;
 import cz.polymarket.bot.engine.LiveOrderExecutionManager.LiveExecutionTask;
 import cz.polymarket.bot.engine.LiveOrderExecutionManager.LocalRestFill;
 import cz.polymarket.bot.engine.LiveOrderExecutionManager.OrderOwner;
-import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
-import cz.polymarket.bot.indicators.SpotTwapIndicator;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor.MonitoredThreadSpec;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor.SystemTelemetrySnapshot;

@@ -35,7 +35,7 @@ public class StrategyParameterService {
             "AlmachMakerStrategy", Set.of(
                     "minTauMs", "maxTauMs", "pre60MaxUnpairedShares", "maxUnpairedSharesPerSide",
                     "freshClipEquityFraction", "clipEquityFraction", "maxPre60EntryPrice",
-                    "entryEdgeMargin", "minPairFairEdge", "takerSweepBrakeShares"
+                    "entryEdgeMargin", "minPairFairEdge", "minLockInEdge"
             ),
             "OraclePulseLockStrategy", Set.of(
                     "minTauMs", "maxTauMs", "minModelProb", "minLogitEdgePre60", "minLogitEdgeLate",
