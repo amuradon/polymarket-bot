@@ -84,8 +84,10 @@ class CoreTradingEngineMakerTest {
         RecordingStrategy strategy = new RecordingStrategy();
         CoreTradingEngine engine = new CoreTradingEngine(
                 book,
-                new SpotTwapIndicator(),
-                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                List.of(
+                        new SpotTwapIndicator(),
+                        new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults())
+                ),
                 strategy,
                 "BTC",
                 1_000.0
@@ -152,8 +154,10 @@ class CoreTradingEngineMakerTest {
         RecordingStrategy strategy = new RecordingStrategy();
         CoreTradingEngine engine = new CoreTradingEngine(
                 book,
-                new SpotTwapIndicator(),
-                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                List.of(
+                        new SpotTwapIndicator(),
+                        new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults())
+                ),
                 strategy,
                 "BTC",
                 1_000.0
@@ -201,8 +205,10 @@ class CoreTradingEngineMakerTest {
         RecordingStrategy strategy = new RecordingStrategy();
         CoreTradingEngine engine = new CoreTradingEngine(
                 book,
-                new SpotTwapIndicator(),
-                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                List.of(
+                        new SpotTwapIndicator(),
+                        new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults())
+                ),
                 strategy,
                 "BTC",
                 1_000.0
@@ -253,8 +259,10 @@ class CoreTradingEngineMakerTest {
         RecordingStrategy strategy = new RecordingStrategy();
         CoreTradingEngine engine = new CoreTradingEngine(
                 book,
-                new SpotTwapIndicator(),
-                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                List.of(
+                        new SpotTwapIndicator(),
+                        new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults())
+                ),
                 strategy,
                 "BTC",
                 100.0
@@ -341,8 +349,10 @@ class CoreTradingEngineMakerTest {
         RecordingStrategy strategy = new RecordingStrategy();
         CoreTradingEngine engine = new CoreTradingEngine(
                 book,
-                new SpotTwapIndicator(),
-                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                List.of(
+                        new SpotTwapIndicator(),
+                        new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults())
+                ),
                 strategy,
                 "BTC",
                 500.0
@@ -400,8 +410,10 @@ class CoreTradingEngineMakerTest {
         RecordingStrategy strategy = new RecordingStrategy();
         CoreTradingEngine engine = new CoreTradingEngine(
                 book,
-                new SpotTwapIndicator(),
-                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                List.of(
+                        new SpotTwapIndicator(),
+                        new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults())
+                ),
                 strategy,
                 "BTC",
                 100.0
@@ -478,8 +490,10 @@ class CoreTradingEngineMakerTest {
 
         CoreTradingEngine engine = new CoreTradingEngine(
                 book,
-                new SpotTwapIndicator(),
-                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                List.of(
+                        new SpotTwapIndicator(),
+                        new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults())
+                ),
                 makerStrategy,
                 "BTC",
                 500.0
@@ -545,8 +559,10 @@ class CoreTradingEngineMakerTest {
         RecordingStrategy strategy = new RecordingStrategy();
         CoreTradingEngine engine = new CoreTradingEngine(
                 book,
-                new SpotTwapIndicator(),
-                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                List.of(
+                        new SpotTwapIndicator(),
+                        new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults())
+                ),
                 strategy,
                 "BTC",
                 100.0

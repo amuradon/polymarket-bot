@@ -2644,8 +2644,7 @@ public class StrategyTradingEngine {
 
         CoreTradingEngine core = new CoreTradingEngine(
                 instanceBook,
-                spotStreamProcessor.getIndicator(),
-                spotStreamProcessor.getFastSpotMicroIndicator(),
+                spotStreamProcessor.getIndicators(),
                 strategy,
                 symbol,
                 startingBalance

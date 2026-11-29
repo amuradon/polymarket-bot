@@ -33,6 +33,7 @@ class SpotTwapProcessorTest {
     private ObjectMapper objectMapper;
     private SpotTwapIndicator indicator;
     private FastSpotMicroIndicator fastIndicator;
+    private cz.polymarket.bot.indicators.SpotVolatilityIndicator volIndicator;
     private SpotTwapProcessor processor;
 
     @BeforeEach
@@ -40,16 +41,17 @@ class SpotTwapProcessorTest {
         objectMapper = new ObjectMapper();
         indicator = new SpotTwapIndicator();
         fastIndicator = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
-        processor = new SpotTwapProcessor(objectMapper, indicator, fastIndicator, "BTCUSDT");
+        volIndicator = new cz.polymarket.bot.indicators.SpotVolatilityIndicator(fastIndicator);
+        processor = new SpotTwapProcessor(objectMapper, List.of(indicator, fastIndicator, volIndicator), "BTCUSDT");
     }
 
     @Test
     void shouldValidateConstructorArguments() {
-        assertThatThrownBy(() -> new SpotTwapProcessor(null, indicator, fastIndicator, "BTCUSDT"))
+        assertThatThrownBy(() -> new SpotTwapProcessor(null, List.of(indicator, fastIndicator), "BTCUSDT"))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new SpotTwapProcessor(objectMapper, null, fastIndicator, "BTCUSDT"))
+        assertThatThrownBy(() -> new SpotTwapProcessor(objectMapper, (List<cz.polymarket.bot.indicators.Indicator<?>>) null, "BTCUSDT"))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new SpotTwapProcessor(objectMapper, indicator, null, "BTCUSDT"))
+        assertThatThrownBy(() -> new SpotTwapProcessor(objectMapper, List.of(), "BTCUSDT"))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -342,5 +344,21 @@ class SpotTwapProcessorTest {
         assertThat(fastIndicator.getLastFastDirectUsd()).isNaN();
         assertThat(fastIndicator.getLastAssetTimestampMs()).isEqualTo(-1L);
         assertThat(fastIndicator.getUsdtUsdEma()).isEqualTo(1.0);
+
+        // 4. Only SpotVolatilityIndicatorListener registered -> cascades into FastSpotMicroIndicator automatically!
+        indicator.clearListeners();
+        processor.reset();
+        List<Double> sigmas = new ArrayList<>();
+        volIndicator.addListener((ts, sym, sig1sUsd, rangeUsd, whipsawUsd) -> sigmas.add(sig1sUsd));
+        assertThat(volIndicator.hasListeners()).isTrue();
+        assertThat(fastIndicator.hasListeners()).isTrue();
+        assertThat(indicator.hasListeners()).isFalse();
+
+        processor.processCoinbaseFrame("BTCUSD", coinbaseTrade, 4_000L);
+        processor.processKrakenFrame("BTCUSD", krakenTrade, 6_500L);
+
+        assertThat(sigmas).hasSize(2);
+        assertThat(volIndicator.getLastSigma1sUsd()).isPositive();
+        assertThat(indicator.getLastSpotPriceUsd()).isNaN();
     }
 }

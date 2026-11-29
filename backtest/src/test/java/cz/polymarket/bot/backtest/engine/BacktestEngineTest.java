@@ -798,10 +798,14 @@ class BacktestEngineTest {
             OraclePulseLockStrategyConfig cfg = OraclePulseLockStrategyConfig.defaults();
             OraclePulseLockStrategy paperStrategy = new OraclePulseLockStrategy(cfg);
             PolymarketOrderBook paperBook = new PolymarketOrderBook();
+            FastSpotMicroIndicator paperFastMicro = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
             CoreTradingEngine paperEngine = new CoreTradingEngine(
                     paperBook,
-                    new SpotTwapIndicator(),
-                    new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                    List.of(
+                            new SpotTwapIndicator(),
+                            paperFastMicro,
+                            new cz.polymarket.bot.indicators.SpotVolatilityIndicator(paperFastMicro)
+                    ),
                     paperStrategy,
                     "BTCUSDT",
                     10_000.0

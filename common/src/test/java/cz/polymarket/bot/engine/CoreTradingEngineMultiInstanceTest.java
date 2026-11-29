@@ -48,9 +48,9 @@ class CoreTradingEngineMultiInstanceTest {
         Strategy15m strategyB = new Strategy15m(twapTicksB);
 
         CoreTradingEngine engineA = new CoreTradingEngine(
-                new PolymarketOrderBook(), twap, fastMicro, strategyA, "BTC", 1000.0);
+                new PolymarketOrderBook(), List.of(twap, fastMicro), strategyA, "BTC", 1000.0);
         CoreTradingEngine engineB = new CoreTradingEngine(
-                new PolymarketOrderBook(), twap, fastMicro, strategyB, "BTC", 1000.0);
+                new PolymarketOrderBook(), List.of(twap, fastMicro), strategyB, "BTC", 1000.0);
 
         assertThat(engineA.getTimeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
         assertThat(engineB.getTimeframe()).isEqualTo(Timeframe.FIFTEEN_MINUTES);
@@ -85,9 +85,9 @@ class CoreTradingEngineMultiInstanceTest {
         NoopGateway gatewayB = new NoopGateway();
 
         CoreTradingEngine engineA = new CoreTradingEngine(
-                new PolymarketOrderBook(), twap, fastMicro, new PassiveStrategy("A", Timeframe.FIVE_MINUTES), "BTC", 100.0);
+                new PolymarketOrderBook(), List.of(twap, fastMicro), new PassiveStrategy("A", Timeframe.FIVE_MINUTES), "BTC", 100.0);
         CoreTradingEngine engineB = new CoreTradingEngine(
-                new PolymarketOrderBook(), twap, fastMicro, new PassiveStrategy("B", Timeframe.FIFTEEN_MINUTES), "BTC", 100.0);
+                new PolymarketOrderBook(), List.of(twap, fastMicro), new PassiveStrategy("B", Timeframe.FIFTEEN_MINUTES), "BTC", 100.0);
         engineA.setExecutionGateway(gatewayA);
         engineB.setExecutionGateway(gatewayB);
         engineA.setCollateralReservationGuard("inst-a", sharedGuard);

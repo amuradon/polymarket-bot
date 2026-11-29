@@ -277,7 +277,10 @@ class StrategyTradingEngineTest {
         SpotTwapIndicator spotTwapIndicator = new SpotTwapIndicator();
         FastSpotMicroIndicator fastSpotMicroIndicator =
                 new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
-        spotStreamProcessor = new SpotTwapProcessor(objectMapper, spotTwapIndicator, fastSpotMicroIndicator, "BTCUSDT");
+        cz.polymarket.bot.indicators.SpotVolatilityIndicator spotVolatilityIndicator =
+                new cz.polymarket.bot.indicators.SpotVolatilityIndicator(fastSpotMicroIndicator);
+        spotStreamProcessor = new SpotTwapProcessor(
+                objectMapper, List.of(spotTwapIndicator, fastSpotMicroIndicator, spotVolatilityIndicator), "BTCUSDT");
     }
 
     @AfterEach

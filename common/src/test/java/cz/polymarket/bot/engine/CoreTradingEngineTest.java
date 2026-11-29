@@ -66,8 +66,10 @@ class CoreTradingEngineTest {
 
         CoreTradingEngine engine = new CoreTradingEngine(
                 book,
-                new SpotTwapIndicator(SpotTwapIndicatorConfig.defaults()),
-                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                List.of(
+                        new SpotTwapIndicator(SpotTwapIndicatorConfig.defaults()),
+                        new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults())
+                ),
                 probeStrategy,
                 "BTC",
                 1_000.0
@@ -142,8 +144,10 @@ class CoreTradingEngineTest {
 
         CoreTradingEngine engine = new CoreTradingEngine(
                 book,
-                new SpotTwapIndicator(SpotTwapIndicatorConfig.defaults()),
-                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                List.of(
+                        new SpotTwapIndicator(SpotTwapIndicatorConfig.defaults()),
+                        new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults())
+                ),
                 spyStrategy,
                 "BTC",
                 60.0 // Tight $60 initial capital!
@@ -224,8 +228,10 @@ class CoreTradingEngineTest {
 
         CoreTradingEngine engine = new CoreTradingEngine(
                 book,
-                new SpotTwapIndicator(SpotTwapIndicatorConfig.defaults()),
-                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                List.of(
+                        new SpotTwapIndicator(SpotTwapIndicatorConfig.defaults()),
+                        new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults())
+                ),
                 collectorStrategy,
                 "BTC",
                 1_000.0

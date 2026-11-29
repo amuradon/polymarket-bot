@@ -9,32 +9,35 @@ import cz.polymarket.bot.connector.polymarket.PolymarketMarketInfo;
 import cz.polymarket.bot.connector.polymarket.stream.PolymarketStreamParser;
 import cz.polymarket.bot.connector.ws.TimestampedFrame;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
-import cz.polymarket.bot.indicators.FastSpotMicroListener;
-import cz.polymarket.bot.indicators.SpotTwapIndicator;
-import cz.polymarket.bot.indicators.SpotTwapListener;
+import cz.polymarket.bot.indicators.Indicator;
+import cz.polymarket.bot.indicators.SpotFeedIndicator;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 /**
  * Shared zero-allocation CDI bean that streams live Binance Spot ({@code aggTrades}),
  * Kraken Spot ({@code trade} updates for {@code USDT/USD} and {@code <ASSET>/USD}), and
  * Coinbase Spot ({@code matches} for {@code <ASSET>-USD}) WebSocket frames in a single JSON pass
- * into {@link SpotTwapIndicator} and {@link FastSpotMicroIndicator}, dispatching updates to
- * registered {@link SpotTwapListener} and {@link FastSpotMicroListener} instances.
+ * into all active {@link SpotFeedIndicator}s, cascading updates automatically through any derived
+ * {@code Indicator-over-Indicator} layers (such as {@code SpotVolatilityIndicator}).
  */
 @ApplicationScoped
 public class SpotTwapProcessor {
 
     private final ObjectMapper objectMapper;
-    private final SpotTwapIndicator spotTwapIndicator;
-    private final FastSpotMicroIndicator fastSpotMicroIndicator;
+    private final List<Indicator<?>> indicators;
+    private final SpotFeedIndicator<?>[] spotFeedIndicators;
+    private final boolean[] activeFeedFlags;
     private final String cryptoSymbol;
 
     private double[] scratchKrakenPrices = new double[32];
@@ -43,55 +46,116 @@ public class SpotTwapProcessor {
     private boolean[] scratchKrakenIsBuy = new boolean[32];
 
     /**
-     * Constructs the multi-exchange spot stream processor CDI bean.
+     * CDI constructor dynamically discovering all {@link Indicator} beans registered in the container.
      *
-     * @param objectMapper           shared Jackson {@link ObjectMapper} used to create streaming {@link JsonParser} instances
-     * @param spotTwapIndicator      indicator aggregating Binance, Coinbase, and Kraken spot trades for 60s TWAP
-     * @param fastSpotMicroIndicator indicator computing low-latency direct-USD micro-VWAP, signed OFI, and 3-venue sync
-     * @param symbol                 configured trading asset symbol (e.g. {@code "BTCUSDT"}, {@code "ETHUSDT"})
+     * @param objectMapper       shared Jackson {@link ObjectMapper} used to create streaming {@link JsonParser} instances
+     * @param indicatorInstances discovered primary and derived {@link Indicator} CDI beans
+     * @param symbol             configured trading asset symbol (e.g. {@code "BTCUSDT"}, {@code "ETHUSDT"})
      */
     @Inject
     public SpotTwapProcessor(
             ObjectMapper objectMapper,
-            SpotTwapIndicator spotTwapIndicator,
-            FastSpotMicroIndicator fastSpotMicroIndicator,
+            Instance<Indicator<?>> indicatorInstances,
             @ConfigProperty(name = "polymarket.trading.symbol", defaultValue = "BTCUSDT")
+            String symbol) {
+        this(objectMapper, collectIndicators(indicatorInstances), symbol);
+    }
+
+    /**
+     * Programmatic constructor accepting an explicit list of primary and derived {@link Indicator} instances.
+     *
+     * @param objectMapper shared Jackson {@link ObjectMapper}
+     * @param indicators   non-empty list of market indicators
+     * @param symbol       configured trading asset symbol (e.g. {@code "BTCUSDT"})
+     */
+    public SpotTwapProcessor(
+            ObjectMapper objectMapper,
+            List<? extends Indicator<?>> indicators,
             String symbol) {
         if (objectMapper == null) {
             throw new IllegalArgumentException("objectMapper cannot be null");
         }
-        if (spotTwapIndicator == null) {
-            throw new IllegalArgumentException("spotTwapIndicator cannot be null");
+        if (indicators == null || indicators.isEmpty()) {
+            throw new IllegalArgumentException("indicators cannot be null or empty");
         }
-        if (fastSpotMicroIndicator == null) {
-            throw new IllegalArgumentException("fastSpotMicroIndicator cannot be null");
+        List<Indicator<?>> copy = new ArrayList<>(indicators.size());
+        List<SpotFeedIndicator<?>> feeds = new ArrayList<>(indicators.size());
+        for (int i = 0, n = indicators.size(); i < n; i++) {
+            Indicator<?> ind = indicators.get(i);
+            if (ind == null) {
+                throw new IllegalArgumentException("indicators cannot contain null elements");
+            }
+            copy.add(ind);
+            if (ind instanceof SpotFeedIndicator<?> feed) {
+                if (ind instanceof FastSpotMicroIndicator) {
+                    feeds.addFirst(feed);
+                } else {
+                    feeds.add(feed);
+                }
+            }
         }
         this.objectMapper = objectMapper;
-        this.spotTwapIndicator = spotTwapIndicator;
-        this.fastSpotMicroIndicator = fastSpotMicroIndicator;
+        this.indicators = Collections.unmodifiableList(copy);
+        this.spotFeedIndicators = feeds.toArray(SpotFeedIndicator<?>[]::new);
+        this.activeFeedFlags = new boolean[this.spotFeedIndicators.length];
         this.cryptoSymbol = PolymarketMarketInfo.normalizePolyBoltSymbol(symbol);
     }
 
-    /**
-     * Returns the underlying {@link SpotTwapIndicator}.
-     */
-    public SpotTwapIndicator getIndicator() {
-        return spotTwapIndicator;
+    private static List<Indicator<?>> collectIndicators(Instance<Indicator<?>> indicatorInstances) {
+        if (indicatorInstances == null) {
+            throw new IllegalArgumentException("indicatorInstances cannot be null");
+        }
+        List<Indicator<?>> list = new ArrayList<>();
+        for (Indicator<?> ind : indicatorInstances) {
+            list.add(ind);
+        }
+        return list;
+    }
+
+    /** Returns the immutable list of all primary and derived indicators managed by this processor. */
+    public List<Indicator<?>> getIndicators() {
+        return indicators;
     }
 
     /**
-     * Returns the underlying {@link FastSpotMicroIndicator}.
+     * Resolves a managed indicator by its class token, or {@code null} if absent.
+     *
+     * @param indicatorType target indicator class
+     * @param <I>           indicator type
+     * @return matching indicator instance, or {@code null}
      */
-    public FastSpotMicroIndicator getFastSpotMicroIndicator() {
-        return fastSpotMicroIndicator;
+    public <I extends Indicator<?>> I getIndicator(Class<I> indicatorType) {
+        if (indicatorType == null) {
+            return null;
+        }
+        for (int i = 0, n = indicators.size(); i < n; i++) {
+            Indicator<?> ind = indicators.get(i);
+            if (indicatorType.isInstance(ind)) {
+                return indicatorType.cast(ind);
+            }
+        }
+        return null;
     }
 
     /**
-     * Resets both underlying spot indicators.
+     * Resets all managed primary and derived spot indicators.
      */
     public void reset() {
-        spotTwapIndicator.reset();
-        fastSpotMicroIndicator.reset();
+        for (int i = 0, n = indicators.size(); i < n; i++) {
+            indicators.get(i).reset();
+        }
+    }
+
+    private boolean snapshotActiveFeeds() {
+        boolean anyActive = false;
+        for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
+            boolean active = spotFeedIndicators[i].hasListeners();
+            activeFeedFlags[i] = active;
+            if (active) {
+                anyActive = true;
+            }
+        }
+        return anyActive;
     }
 
     /**
@@ -133,15 +197,13 @@ public class SpotTwapProcessor {
                 || recvTimestampMs <= 0L) {
             return;
         }
-        boolean spotTwapActive = spotTwapIndicator.hasListeners();
-        boolean fastSpotActive = fastSpotMicroIndicator.hasListeners();
-        if (!spotTwapActive && !fastSpotActive) {
+        if (!snapshotActiveFeeds()) {
             return;
         }
-        if (!applyBinanceAggTradeBytes(rawUtf8Bytes, recvTimestampMs, spotTwapActive, fastSpotActive)) {
+        if (!applyBinanceAggTradeBytes(rawUtf8Bytes, recvTimestampMs)) {
             return;
         }
-        notifyActiveIndicators(recvTimestampMs, spotTwapActive, fastSpotActive);
+        notifyActiveIndicators(recvTimestampMs);
     }
 
     /**
@@ -155,9 +217,7 @@ public class SpotTwapProcessor {
         if (batch == null || batch.isEmpty()) {
             return;
         }
-        boolean spotTwapActive = spotTwapIndicator.hasListeners();
-        boolean fastSpotActive = fastSpotMicroIndicator.hasListeners();
-        if (!spotTwapActive && !fastSpotActive) {
+        if (!snapshotActiveFeeds()) {
             return;
         }
         boolean anyApplied = false;
@@ -173,7 +233,7 @@ public class SpotTwapProcessor {
             if (rawBytes == null || rawBytes.length == 0 || recvTs <= 0L) {
                 continue;
             }
-            if (applyBinanceAggTradeBytes(rawBytes, recvTs, spotTwapActive, fastSpotActive)) {
+            if (applyBinanceAggTradeBytes(rawBytes, recvTs)) {
                 anyApplied = true;
                 if (recvTs > latestRecvTs) {
                     latestRecvTs = recvTs;
@@ -182,15 +242,13 @@ public class SpotTwapProcessor {
         }
 
         if (anyApplied) {
-            notifyActiveIndicators(latestRecvTs, spotTwapActive, fastSpotActive);
+            notifyActiveIndicators(latestRecvTs);
         }
     }
 
     private boolean applyBinanceAggTradeBytes(
             byte[] rawUtf8Bytes,
-            long recvTimestampMs,
-            boolean spotTwapActive,
-            boolean fastSpotActive) {
+            long recvTimestampMs) {
         try (JsonParser parser = objectMapper.createParser(rawUtf8Bytes)) {
             if (parser.nextToken() != JsonToken.START_OBJECT) {
                 return false;
@@ -221,11 +279,10 @@ public class SpotTwapProcessor {
             if (price <= 0.0 || Double.isNaN(price)) {
                 return false;
             }
-            if (fastSpotActive) {
-                fastSpotMicroIndicator.onBinanceUsdtTrade(recvTimestampMs, price, quantity, isTakerBuy);
-            }
-            if (spotTwapActive) {
-                spotTwapIndicator.onBinanceUsdtTrade(recvTimestampMs, price, quantity);
+            for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
+                if (activeFeedFlags[i]) {
+                    spotFeedIndicators[i].ingestBinanceUsdtTrade(recvTimestampMs, price, quantity, isTakerBuy);
+                }
             }
             return true;
         } catch (Exception e) {
@@ -269,9 +326,7 @@ public class SpotTwapProcessor {
         if (rawUtf8Bytes == null || rawUtf8Bytes.length == 0 || recvTimestampMs <= 0L) {
             return;
         }
-        boolean spotTwapActive = spotTwapIndicator.hasListeners();
-        boolean fastSpotActive = fastSpotMicroIndicator.hasListeners();
-        if (!spotTwapActive && !fastSpotActive) {
+        if (!snapshotActiveFeeds()) {
             return;
         }
         boolean defaultUsdtUsd = isUsdtUsdSymbol(streamSymbol);
@@ -321,29 +376,29 @@ public class SpotTwapProcessor {
             }
 
             boolean updatedAssetSpot = false;
+            int feedCount = spotFeedIndicators.length;
             for (int i = 0; i < tradeCount; i++) {
                 double price = scratchKrakenPrices[i];
                 double qty = scratchKrakenQtys[i];
                 if (scratchKrakenIsUsdt[i]) {
-                    if (spotTwapActive) {
-                        spotTwapIndicator.onUsdtUsdTrade(recvTimestampMs, price);
-                    }
-                    if (fastSpotActive) {
-                        fastSpotMicroIndicator.onUsdtUsdTrade(recvTimestampMs, price);
+                    for (int f = 0; f < feedCount; f++) {
+                        if (activeFeedFlags[f]) {
+                            spotFeedIndicators[f].ingestUsdtUsdTrade(recvTimestampMs, price);
+                        }
                     }
                 } else {
-                    if (spotTwapActive) {
-                        spotTwapIndicator.onKrakenUsdTrade(recvTimestampMs, price, qty);
-                    }
-                    if (fastSpotActive) {
-                        fastSpotMicroIndicator.onKrakenUsdTrade(recvTimestampMs, price, qty, scratchKrakenIsBuy[i]);
+                    boolean isBuy = scratchKrakenIsBuy[i];
+                    for (int f = 0; f < feedCount; f++) {
+                        if (activeFeedFlags[f]) {
+                            spotFeedIndicators[f].ingestKrakenUsdTrade(recvTimestampMs, price, qty, isBuy);
+                        }
                     }
                     updatedAssetSpot = true;
                 }
             }
 
             if (updatedAssetSpot) {
-                notifyActiveIndicators(recvTimestampMs, spotTwapActive, fastSpotActive);
+                notifyActiveIndicators(recvTimestampMs);
             }
         } catch (Exception e) {
             Log.warnf("Failed to parse Kraken Spot trade frame: %s", e.getMessage());
@@ -455,9 +510,7 @@ public class SpotTwapProcessor {
         if (rawUtf8Bytes == null || rawUtf8Bytes.length == 0 || recvTimestampMs <= 0L) {
             return;
         }
-        boolean spotTwapActive = spotTwapIndicator.hasListeners();
-        boolean fastSpotActive = fastSpotMicroIndicator.hasListeners();
-        if (!spotTwapActive && !fastSpotActive) {
+        if (!snapshotActiveFeeds()) {
             return;
         }
         try (JsonParser parser = objectMapper.createParser(rawUtf8Bytes)) {
@@ -503,37 +556,32 @@ public class SpotTwapProcessor {
             if (!isMatchType || price <= 0.0 || Double.isNaN(price)) {
                 return;
             }
-            if (spotTwapActive) {
-                spotTwapIndicator.onCoinbaseUsdTrade(recvTimestampMs, price, size);
+            for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
+                if (activeFeedFlags[i]) {
+                    spotFeedIndicators[i].ingestCoinbaseUsdTrade(recvTimestampMs, price, size, isTakerBuy);
+                }
             }
-            if (fastSpotActive) {
-                fastSpotMicroIndicator.onCoinbaseUsdTrade(recvTimestampMs, price, size, isTakerBuy);
-            }
-            notifyActiveIndicators(recvTimestampMs, spotTwapActive, fastSpotActive);
+            notifyActiveIndicators(recvTimestampMs);
         } catch (Exception e) {
             Log.warnf("Failed to parse Coinbase Spot match frame: %s", e.getMessage());
         }
     }
 
-    private void notifyActiveIndicators(long recvTimestampMs, boolean spotTwapActive, boolean fastSpotActive) {
+    private void notifyActiveIndicators(long recvTimestampMs) {
         long effectiveTsMs = recvTimestampMs;
-        if (spotTwapActive) {
-            long ts = spotTwapIndicator.getLastAssetTimestampMs();
-            if (ts > effectiveTsMs) {
-                effectiveTsMs = ts;
+        int n = spotFeedIndicators.length;
+        for (int i = 0; i < n; i++) {
+            if (activeFeedFlags[i]) {
+                long ts = spotFeedIndicators[i].getLastAssetTimestampMs();
+                if (ts > effectiveTsMs) {
+                    effectiveTsMs = ts;
+                }
             }
         }
-        if (fastSpotActive) {
-            long ts = fastSpotMicroIndicator.getLastAssetTimestampMs();
-            if (ts > effectiveTsMs) {
-                effectiveTsMs = ts;
+        for (int i = 0; i < n; i++) {
+            if (activeFeedFlags[i]) {
+                spotFeedIndicators[i].notifyListeners(effectiveTsMs, cryptoSymbol);
             }
-        }
-        if (spotTwapActive) {
-            spotTwapIndicator.notifyListeners(effectiveTsMs, cryptoSymbol);
-        }
-        if (fastSpotActive) {
-            fastSpotMicroIndicator.notifyListeners(effectiveTsMs, cryptoSymbol);
         }
     }
 }

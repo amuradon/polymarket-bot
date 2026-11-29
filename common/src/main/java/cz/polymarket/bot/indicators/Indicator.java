@@ -24,6 +24,43 @@ public interface Indicator<L> {
     }
 
     /**
+     * Returns the listener interface type notified by this indicator.
+     *
+     * @return non-null listener class token
+     */
+    Class<L> getListenerType();
+
+    /**
+     * Registers {@code candidate} as a listener if it implements {@link #getListenerType()}.
+     *
+     * @param candidate potential listener instance
+     * @return {@code true} if {@code candidate} matched {@link #getListenerType()} and was registered
+     */
+    default boolean tryAddListener(Object candidate) {
+        Class<L> type = getListenerType();
+        if (candidate != null && type.isInstance(candidate)) {
+            addListener(type.cast(candidate));
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Unregisters {@code candidate} if it implements {@link #getListenerType()}.
+     *
+     * @param candidate potential listener instance
+     * @return {@code true} if {@code candidate} matched {@link #getListenerType()}
+     */
+    default boolean tryRemoveListener(Object candidate) {
+        Class<L> type = getListenerType();
+        if (candidate != null && type.isInstance(candidate)) {
+            removeListener(type.cast(candidate));
+            return true;
+        }
+        return false;
+    }
+
+    /**
      * Returns an immutable, deterministically ordered map of all algorithm parameters
      * governing this indicator's output values.
      *

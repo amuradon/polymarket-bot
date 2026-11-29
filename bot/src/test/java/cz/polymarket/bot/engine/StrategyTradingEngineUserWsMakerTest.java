@@ -315,9 +315,16 @@ class StrategyTradingEngineUserWsMakerTest {
                 marketWsRuntime, "ws://localhost:" + port + "/kraken/ws/v2", 1000L, 10000L);
         coinbaseConnector = new CoinbaseStreamConnector(
                 marketWsRuntime, "ws://localhost:" + port + "/coinbase/ws", 1000L, 10000L);
+        FastSpotMicroIndicator fastSpotMicroIndicator =
+                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
         spotStreamProcessor = new SpotTwapProcessor(
-                objectMapper, new SpotTwapIndicator(),
-                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()), "BTCUSDT");
+                objectMapper,
+                List.of(
+                        new SpotTwapIndicator(),
+                        fastSpotMicroIndicator,
+                        new cz.polymarket.bot.indicators.SpotVolatilityIndicator(fastSpotMicroIndicator)
+                ),
+                "BTCUSDT");
     }
 
     @AfterEach

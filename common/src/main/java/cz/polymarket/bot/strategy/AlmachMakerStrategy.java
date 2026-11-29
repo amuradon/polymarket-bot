@@ -3,6 +3,7 @@ package cz.polymarket.bot.strategy;
 import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
+import cz.polymarket.bot.indicators.SpotVolatilityIndicatorListener;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -12,60 +13,74 @@ import java.util.List;
 
 /**
  * Four-layer passive {@code GTC_POST_ONLY} {@code BUY}-only Maker &amp; Pair-Arbitrage strategy
- * ({@code AlmachMakerStrategy} / {@code almach++}) for Polymarket binary Up/Down markets.
+ * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 4) for Polymarket binary Up/Down markets.
  * <p>
- * Reconstructs the whole-candle mechanics of the reference {@code almach} Maker wallet ({@code 0x3725...ad88}):
+ * Architecture:
  * <ol>
- *   <li><b>Layer 1 — Basis-Debiased {@code 50 ms} CEX-Nowcast &amp; Hybrid 60s TWAP Integral</b>:
- *       Prices binary outcomes purely from basis-anchored {@code 50 ms} Coinbase/Kraken Direct-USD spot
- *       ({@code relBasisEma} against PolyBolt {@code crypto.price}), {@code 1s} 3-venue signed OFI, and
- *       {@code 500 ms} synchronized impulse, transitioning into the exact Roll-Out / Roll-In 60s TWAP integral
- *       inside {@code tau <= 60s} without gluing fair value to lagging CLOB mid-prices.</li>
- *   <li><b>Layer 2 — Asymmetric Inventory Scaling, {@code Arb-Lock MERGE} &amp; Directional CEX Flip</b>:
- *       Enters flat markets with smaller passive clips ({@code freshClipEquityFraction}) at {@code <= bestBid}
- *       (resting up to {@code 4c} deeper to catch retail sweeps), scales confirmed winners ({@code 2_ADD_SAME_SIDE})
- *       with linear inventory skew up to {@code 500 sh}, pairs opposite legs strictly below {@code $1.00}
- *       ({@code VWAP_held + p_opp <= 0.985} with {@code >= 1.6c} CEX edge, never {@code <= $0.05}), and executes
- *       decisive directional CEX reversals ({@code |Delta Q| + clip}) that auto-recycle collateral via {@code MERGE}.</li>
- *   <li><b>Layer 3 — Proactive {@code 50 ms} CEX Quoting &amp; Cancel Shield</b>:
- *       Cancels exposed unpaired bids immediately on adverse Direct-USD impulses while filtering extreme whipsaws.</li>
- *   <li><b>Layer 4 — Dynamic Account-Equity Sizing &amp; Cooperative Restart</b>:
- *       Scales clip and per-candle risk smoothly with total account equity while honoring {@code baseClipShares >= 5}.</li>
+ *   <li><b>Layer 1 — Cross-Candle Volatility ({@link SpotVolatilityIndicatorListener}), Basis-Debiased
+ *       {@code 50 ms} CEX-Nowcast &amp; Hybrid 60s TWAP Integral</b>:
+ *       Receives continuous cross-candle {@code sigma1sUsd} and {@code 180s} {@code rollingWhipsawUsd}
+ *       from {@code SpotVolatilityIndicator} (eliminating candle-rollover volatility amnesia), prices binary
+ *       outcomes purely from basis-anchored Direct-USD spot + 3-venue OFI + 500ms sync, and transitions smoothly
+ *       into the exact Roll-Out / Roll-In 60s TWAP integral inside {@code tau <= 60s}.</li>
+ *   <li><b>Layer 2a — Pre-Lock Pair-Harvesting ({@code tau > 60s})</b>:
+ *       Caps instantaneous net unpaired exposure to a single clip ({@code pre60MaxUnpairedShares},
+ *       {@code pre60MaxUnpairedEquityFraction}) in {@code [$0.40..$0.56]} while recycling unlimited paired
+ *       volume via {@code MERGE}, guarded by a configurable CLOB Taker-Sweep brake, CLOB disagreement guard,
+ *       and asymmetric {@code Pair-Escape} ({@code 0.4c}) vs. {@code Winner-Hold} ({@code 2.6c}) pairing.</li>
+ *   <li><b>Layer 2b — 60s TWAP Lock-In &amp; Winner-Scaling ({@code tau <= 60s})</b>:
+ *       Unlocks full {@code almach} {@code 500 sh} capacity ({@code [$0.54..$0.94]}) driven by {@code z_TWAP},
+ *       stepping up to {@code +3c} inside wide late spreads ({@code < bestAsk}) and reversing losing pre-60s clips.</li>
+ *   <li><b>Layer 3 — {@code 50 ms} CEX Cancel Shield &amp; Dynamic Account-Equity Sizing</b>:
+ *       Cancels exposed bids immediately on adverse Direct-USD moves (TWAP-weighted inside final 60s).</li>
  * </ol>
  */
 @ApplicationScoped
-public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListener {
+public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListener, SpotVolatilityIndicatorListener {
 
     private static final int MAX_MC = 1_000;
     private static final int MAX_CACHED_SHARES = 1_024;
     private static final long TWAP_WINDOW_MS = 60_000L;
+    private static final long PRE_LOCK_WINDOW_MS = 180_000L;
+    private static final long NORMAL_LOCK_IN_MIN_TAU_MS = 10_000L;
     private static final long PAIRING_MIN_TAU_MS = 3_000L;
-    private static final long PRE60_SAME_SIDE_ADD_COOLDOWN_MS = 500L;
-    private static final long LOCK_IN_SAME_SIDE_ADD_COOLDOWN_MS = 150L;
-    private static final long LOCK_IN_REQUOTE_COOLDOWN_MS = 250L;
+    private static final long PRE60_SAME_SIDE_ADD_COOLDOWN_MS = 4_000L;
+    private static final long LOCK_IN_SAME_SIDE_ADD_COOLDOWN_MS = 120L;
+    private static final long LOCK_IN_REQUOTE_COOLDOWN_MS = 120L;
+    private static final long PRE60_CANCEL_SHIELD_COOLDOWN_MS = 1_500L;
+    private static final long LOCK_IN_CANCEL_SHIELD_COOLDOWN_MS = 350L;
     private static final long PROACTIVE_CEX_EVAL_INTERVAL_MS = 100L;
     private static final long BASIS_MATCH_MAX_LAG_MS = 5_000L;
     private static final long MAX_TARGET_OFFSET_MS = 10_000L;
     private static final int MAX_FLIPS_PER_CANDLE = 1;
     private static final int MAX_FRESH_BID_OFFSET_MC = 40;
+    private static final int MAX_LOCK_IN_BID_OFFSET_MC = 60;
     private static final int MAX_PAIR_BID_OFFSET_MC = 180;
+    private static final int MAX_LOCK_IN_SPREAD_STEP_MC = 30;
+    private static final int LOCK_IN_MIN_UNPAIRED_MC = 540;
+    private static final int MODERATE_LOCK_IN_CAP_MC = 880;
 
     private static final double BASIS_EMA_ALPHA = 0.12;
     private static final double FV_REFRESH_SIGMA_MULT = 0.07;
     private static final double PROACTIVE_CEX_MOVE_SIGMA_MULT = 0.35;
     private static final double STEP_INSIDE_CEX_LEAD_SIGMA_MULT = 1.00;
     private static final double STEP_INSIDE_MIN_OFI = 0.12;
-    private static final double MIN_UNPAIRED_FAIR_PROB = 0.495;
-    private static final double ADD_WINNER_MIN_PROB = 0.530;
+    private static final double MIN_UNPAIRED_FAIR_PROB = 0.496;
+    private static final double PRE_LOCK_MIN_FAIR_PROB = 0.525;
+    private static final double PRE_LOCK_EXTRA_EDGE = 0.010;
+    private static final double MAX_PRE60_CLOB_DISAGREEMENT = 0.065;
+    private static final double ADD_WINNER_MIN_PROB = 0.535;
     private static final double ADD_WINNER_MIN_GAIN_OVER_VWAP = 0.015;
-    private static final double FLIP_MIN_PROB = 0.555;
-    private static final double FLIP_EXTRA_EDGE = 0.006;
-    private static final double PAIR_KEEP_EDGE = 0.004;
+    private static final double LOCK_IN_FLIP_MIN_Z = 1.25;
+    private static final double LOCK_IN_FLIP_MIN_PROB = 0.780;
+    private static final double FLIP_EXTRA_EDGE = 0.004;
+    private static final double PAIR_ESCAPE_MIN_OPP_PROB = 0.460;
+    private static final double LOCK_IN_HOLD_WINNER_Z = 1.15;
+    private static final double PAIR_KEEP_EDGE = 0.002;
     private static final double MAX_WHIPSAW_RANGE_BPS = 48.0;
-    private static final double MAX_BOOK_SPREAD = 0.12;
-    private static final double FOUR_LN_2 = 2.772588722239781;
-    private static final double ALPHA_VOL_FAST_2S = 1.0 - Math.exp(-2.0 / 30.0);
-    private static final double ALPHA_VOL_SLOW_2S = 1.0 - Math.exp(-2.0 / 240.0);
+    private static final double MAX_PRE60_BOOK_SPREAD = 0.10;
+    private static final double MAX_LOCK_IN_BOOK_SPREAD = 0.16;
+    private static final double MAX_SINGLE_WIPE_SHARES = 600.0;
 
     private static final int FM_RING_CAP = 8_192;
     private static final int FM_RING_MASK = FM_RING_CAP - 1;
@@ -92,6 +107,10 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
     private final int minFreshUnpairedMc;
     private final int maxPre60EntryPriceMc;
     private final int maxFreshEntryPriceMc;
+    private final boolean sweepBrakeEnabled;
+    private final double sweepBrakeThresholdShares;
+    private final double invSweepWindowMs;
+    private final long sweepCooldownMs;
 
     private final long[] fmRingTs = new long[FM_RING_CAP];
     private final double[] fmRingPx = new double[FM_RING_CAP];
@@ -136,15 +155,10 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
     private long roHiSeq = 1L;
     private long riLoSeq = 1L;
 
-    // Realized volatility & intra-candle range state
-    private long lastVolBucket2s = -1L;
-    private double prevVolSpotUsd = Double.NaN;
-    private double var1sFast;
-    private double var1sSlow;
-    private double candleOpenSpotUsd = Double.NaN;
-    private double candleHighSpotUsd = 0.0;
-    private double candleLowSpotUsd = Double.MAX_VALUE;
-    private double latestSig1sUsd = 5.5;
+    // Cross-candle volatility & whipsaw state delivered by SpotVolatilityIndicator (never cleared at candle rollover)
+    private double latestSig1sUsd = 6.5;
+    private double latestRollingRangeUsd = 0.0;
+    private double latestRollingWhipsawUsd = 0.0;
 
     // Fair-value caching & latest CLOB quote state
     private long lastFvComputeMs = -1_000L;
@@ -164,7 +178,23 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
     private double lastZTwap = 0.0;
     private double lastBankedSigma = 0.0;
 
-    // Per-candle directional flip & resting order tracking (1 passive order slot per side, zero hot-path allocations)
+    // CLOB Taker-Sweep brake state (per active 15m market orderbook)
+    private int prevBestBidTickUp = -1;
+    private double prevBestBidDepthUp = 0.0;
+    private double sweepAccumUpShares = 0.0;
+    private long lastSweepUpdateUpMs = -1L;
+    private long sweepBrakeUntilUpMs = -1L;
+
+    private int prevBestBidTickDown = -1;
+    private double prevBestBidDepthDown = 0.0;
+    private double sweepAccumDownShares = 0.0;
+    private long lastSweepUpdateDownMs = -1L;
+    private long sweepBrakeUntilDownMs = -1L;
+
+    private long cancelShieldUntilUpMs = -1L;
+    private long cancelShieldUntilDownMs = -1L;
+
+    // Per-candle directional reversal & resting order tracking (1 passive order slot per side, zero hot-path allocations)
     private int lastNetInventorySign = 0;
     private int flipsInCandle = 0;
 
@@ -206,6 +236,10 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         this.minFreshUnpairedMc = Math.max(this.minQuotePriceMc, (int) Math.round(unwrapped.minFreshUnpairedPrice() * 1_000.0));
         this.maxPre60EntryPriceMc = Math.min(960, (int) Math.round(unwrapped.maxPre60EntryPrice() * 1_000.0));
         this.maxFreshEntryPriceMc = Math.min(960, (int) Math.round(unwrapped.maxFreshEntryPrice() * 1_000.0));
+        this.sweepBrakeEnabled = unwrapped.takerSweepBrakeShares() > 0.0;
+        this.sweepBrakeThresholdShares = unwrapped.takerSweepBrakeShares();
+        this.invSweepWindowMs = 1.0 / unwrapped.takerSweepWindowMs();
+        this.sweepCooldownMs = unwrapped.takerSweepCooldownMs();
         reset();
     }
 
@@ -241,20 +275,23 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         }
         this.context = context;
         if (Log.isInfoEnabled()) {
-            Log.infof("Initialized %s (clip=[%d..%d sh, fresh=%.2f%% / add=%.2f%% eq], maxUnpaired=[%d sh, %.2f%% eq], pre60=[%.2f..%.2f], pair=[%.3f, edge=%.3f], entryEdge=%.3f/%.3f)",
+            Log.infof("Initialized %s (clip=[%d..%d sh, fresh=%.2f%% / lock=%.2f%% eq], pre60Cap=[%d sh, %.2f%% eq, %.2f..%.2f], lockCap=[%d sh, %.2f%% eq, <=%.2f], pair=[%.3f, esc=%.3f / hold=%.3f], sweepBrake=%.0f sh)",
                     getName(),
                     config.baseClipShares(),
                     config.maxClipShares(),
                     config.freshClipEquityFraction() * 100.0,
                     config.clipEquityFraction() * 100.0,
-                    config.maxUnpairedSharesPerSide(),
-                    config.maxUnpairedEquityFraction() * 100.0,
+                    config.pre60MaxUnpairedShares(),
+                    config.pre60MaxUnpairedEquityFraction() * 100.0,
                     config.minFreshUnpairedPrice(),
                     config.maxPre60EntryPrice(),
+                    config.maxUnpairedSharesPerSide(),
+                    config.maxUnpairedEquityFraction() * 100.0,
+                    config.maxFreshEntryPrice(),
                     config.maxPairCostSum(),
                     config.minPairFairEdge(),
-                    config.entryEdgeMargin(),
-                    config.keepEdgeMargin());
+                    config.winnerHoldPairEdge(),
+                    config.takerSweepBrakeShares());
         }
     }
 
@@ -288,7 +325,7 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         lastTwap60ReceiptMs = 0L;
         lastTwap60SourceMs = 0L;
         lastTwap60PriceUsd = Double.NaN;
-        resetVolatilityState();
+        resetVolatilityFallbackState();
         resetMarketState();
     }
 
@@ -324,6 +361,24 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
     }
 
     @Override
+    public void onSpotVolatility(
+            long timestampMs,
+            String symbol,
+            double sigma1sUsd,
+            double rollingRangeUsd,
+            double rollingWhipsawUsd) {
+        if (Double.isFinite(sigma1sUsd) && sigma1sUsd > 0.0) {
+            this.latestSig1sUsd = sigma1sUsd;
+        }
+        if (Double.isFinite(rollingRangeUsd) && rollingRangeUsd >= 0.0) {
+            this.latestRollingRangeUsd = rollingRangeUsd;
+        }
+        if (Double.isFinite(rollingWhipsawUsd) && rollingWhipsawUsd >= 0.0) {
+            this.latestRollingWhipsawUsd = rollingWhipsawUsd;
+        }
+    }
+
+    @Override
     public void onFastSpotMicro(
             long timestampMs,
             String symbol,
@@ -343,7 +398,6 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         lastSyncMove500Usd = syncMove500Usd;
 
         recordFastSpotSample(timestampMs, fastDirectUsd);
-        updateVolatility2s(timestampMs, fastDirectUsd);
 
         double sigFloorUsd = Math.max(1e-6, Math.max(fastDirectUsd * minSigma1sRatio, latestSig1sUsd));
         boolean spotMovedMeaningfully = Double.isNaN(lastFvFastSpotUsd)
@@ -355,7 +409,7 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
 
         // Layer 3a: Immediate 50ms CEX Cancel Shield & end-of-candle cutoff BEFORE waiting for CLOB update
         enforceEndWindowCutoff(timestampMs);
-        enforceCancelShield(fastDirectUsd, syncMove500Usd);
+        enforceCancelShield(timestampMs, fastDirectUsd, syncMove500Usd);
 
         // Layer 3b: Proactive 50ms CEX quoting when Direct-USD leads stale CLOB quotes
         if (lastQuoteTsMs > 0L && (timestampMs - lastQuoteTsMs) <= config.maxQuoteAgeMs()) {
@@ -410,12 +464,9 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
             pbRingSrcMs[slot] = srcMs;
             pbRingCsum[slot] = pbRunningSum;
         }
-        if (lastFastSpotMs <= 0L || (timestampMs - lastFastSpotMs) > 2_500L) {
-            updateVolatility2s(timestampMs, lastPbPriceUsd);
-        }
         updateFairValueModel(timestampMs, true);
         enforceEndWindowCutoff(timestampMs);
-        enforceCancelShield(Double.isNaN(lastFastSpotUsd) ? price : lastFastSpotUsd, lastSyncMove500Usd);
+        enforceCancelShield(timestampMs, Double.isNaN(lastFastSpotUsd) ? price : lastFastSpotUsd, lastSyncMove500Usd);
     }
 
     @Override
@@ -471,6 +522,11 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         double askUp = quote.bestAskUp();
         double bidDown = quote.bestBidDown();
         double askDown = quote.bestAskDown();
+
+        if (sweepBrakeEnabled) {
+            updateSweepBrakeFromBook(nowMs, bidUp, bidDown);
+        }
+
         boolean bboUnchanged = Double.compare(bidUp, lastBestBidUp) == 0
                 && Double.compare(askUp, lastBestAskUp) == 0
                 && Double.compare(bidDown, lastBestBidDown) == 0
@@ -485,7 +541,7 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         if (bboUnchanged
                 && (nowMs - lastBookEvalMs) < 200L
                 && activeCandleEndMs > 0L
-                && (activeCandleEndMs - nowMs) >= config.minTauMs()) {
+                && (activeCandleEndMs - nowMs) >= NORMAL_LOCK_IN_MIN_TAU_MS) {
             return;
         }
         lastBookEvalMs = nowMs;
@@ -513,8 +569,12 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         long reportTs = report.timestampMs();
 
         if (cid.equals(restingUpOrderId)) {
+            boolean wasPairing = restingUpIsPairing;
             if (isFill && reportTs > 0L) {
                 lastUpFillMs = reportTs;
+                if (sweepBrakeEnabled && !wasPairing && execShares > 0) {
+                    recordSweepShares(true, reportTs, execShares);
+                }
             }
             if (terminal) {
                 clearRestingUpSlot();
@@ -524,8 +584,12 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
                 cancelPendingUp = false;
             }
         } else if (cid.equals(restingDownOrderId)) {
+            boolean wasPairing = restingDownIsPairing;
             if (isFill && reportTs > 0L) {
                 lastDownFillMs = reportTs;
+                if (sweepBrakeEnabled && !wasPairing && execShares > 0) {
+                    recordSweepShares(false, reportTs, execShares);
+                }
             }
             if (terminal) {
                 clearRestingDownSlot();
@@ -563,6 +627,62 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         clearRestingDownSlot();
     }
 
+    private void updateSweepBrakeFromBook(long nowMs, double bidUp, double bidDown) {
+        int curUpTick = bidUp > 0.0 ? (int) Math.round(bidUp * 10_000.0) : -1;
+        double curUpDepth = curUpTick > 0 ? context.getRestingDepthAtTick(TradeDirection.UP, true, curUpTick) : 0.0;
+        if (prevBestBidTickUp > 0 && curUpTick > 0 && curUpTick < prevBestBidTickUp) {
+            double wiped = Math.min(MAX_SINGLE_WIPE_SHARES, Math.max(0.0, prevBestBidDepthUp));
+            if (wiped > 0.0) {
+                recordSweepShares(true, nowMs, wiped);
+                if (nowMs < sweepBrakeUntilUpMs
+                        && (prevBestBidTickUp - curUpTick) >= 200
+                        && !restingUpOrderId.isEmpty()
+                        && !restingUpIsPairing) {
+                    cancelSideIfResting(true);
+                }
+            }
+        }
+        prevBestBidTickUp = curUpTick;
+        prevBestBidDepthUp = curUpDepth;
+
+        int curDownTick = bidDown > 0.0 ? (int) Math.round(bidDown * 10_000.0) : -1;
+        double curDownDepth = curDownTick > 0 ? context.getRestingDepthAtTick(TradeDirection.DOWN, true, curDownTick) : 0.0;
+        if (prevBestBidTickDown > 0 && curDownTick > 0 && curDownTick < prevBestBidTickDown) {
+            double wiped = Math.min(MAX_SINGLE_WIPE_SHARES, Math.max(0.0, prevBestBidDepthDown));
+            if (wiped > 0.0) {
+                recordSweepShares(false, nowMs, wiped);
+                if (nowMs < sweepBrakeUntilDownMs
+                        && (prevBestBidTickDown - curDownTick) >= 200
+                        && !restingDownOrderId.isEmpty()
+                        && !restingDownIsPairing) {
+                    cancelSideIfResting(false);
+                }
+            }
+        }
+        prevBestBidTickDown = curDownTick;
+        prevBestBidDepthDown = curDownDepth;
+    }
+
+    private void recordSweepShares(boolean isUp, long tsMs, double shares) {
+        if (isUp) {
+            long dt = lastSweepUpdateUpMs > 0L ? Math.max(0L, tsMs - lastSweepUpdateUpMs) : 0L;
+            double decay = dt <= 0L ? 1.0 : (dt >= 25_000L ? 0.0 : Math.exp(-dt * invSweepWindowMs));
+            sweepAccumUpShares = sweepAccumUpShares * decay + shares;
+            lastSweepUpdateUpMs = Math.max(lastSweepUpdateUpMs, tsMs);
+            if (sweepAccumUpShares >= sweepBrakeThresholdShares) {
+                sweepBrakeUntilUpMs = Math.max(sweepBrakeUntilUpMs, tsMs + sweepCooldownMs);
+            }
+        } else {
+            long dt = lastSweepUpdateDownMs > 0L ? Math.max(0L, tsMs - lastSweepUpdateDownMs) : 0L;
+            double decay = dt <= 0L ? 1.0 : (dt >= 25_000L ? 0.0 : Math.exp(-dt * invSweepWindowMs));
+            sweepAccumDownShares = sweepAccumDownShares * decay + shares;
+            lastSweepUpdateDownMs = Math.max(lastSweepUpdateDownMs, tsMs);
+            if (sweepAccumDownShares >= sweepBrakeThresholdShares) {
+                sweepBrakeUntilDownMs = Math.max(sweepBrakeUntilDownMs, tsMs + sweepCooldownMs);
+            }
+        }
+    }
+
     private void evaluateQuotingAndMerge(long nowMs) {
         if (context == null || evaluatingQuotes) {
             return;
@@ -584,7 +704,11 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
                 lastNetInventorySign = deltaQ > 0.0 ? 1 : -1;
             }
 
-            if (tauMs < PAIRING_MIN_TAU_MS || (tauMs < config.minTauMs() && absDeltaQ < 0.5)) {
+            long effFreshCutoffMs = Math.abs(lastZTwap) >= 2.2
+                    ? config.minTauMs()
+                    : Math.max(config.minTauMs(), NORMAL_LOCK_IN_MIN_TAU_MS);
+
+            if (tauMs < PAIRING_MIN_TAU_MS || (tauMs < effFreshCutoffMs && absDeltaQ < 0.5)) {
                 cancelSideIfResting(true);
                 cancelSideIfResting(false);
                 return;
@@ -601,34 +725,43 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
             double pUp = lastModelProbUp;
             double pDown = 1.0 - pUp;
             boolean isLockIn = tauMs <= TWAP_WINDOW_MS;
-            boolean allowFreshUnpaired = tauMs >= config.minTauMs();
+            boolean isPreLock = !isLockIn && tauMs <= PRE_LOCK_WINDOW_MS;
+            boolean allowFreshUnpaired = tauMs >= effFreshCutoffMs;
             long sameSideCooldownMs = isLockIn ? LOCK_IN_SAME_SIDE_ADD_COOLDOWN_MS : PRE60_SAME_SIDE_ADD_COOLDOWN_MS;
+            int effMaxUnpairedShares = isLockIn ? config.maxUnpairedSharesPerSide() : config.pre60MaxUnpairedShares();
 
             double sHatRef = !Double.isNaN(lastSHatUsd)
                     ? lastSHatUsd
                     : (!Double.isNaN(lastFastSpotUsd) ? lastFastSpotUsd : lastPbPriceUsd);
             double rawSpot = !Double.isNaN(lastFastSpotUsd) ? lastFastSpotUsd : lastPbPriceUsd;
-            double sig1s = Math.max(Math.max(1e-4, sHatRef * 1e-6), latestSig1sUsd);
+            double sig1s = Math.max(Math.max(1e-4, sHatRef * minSigma1sRatio), latestSig1sUsd);
             double spot1500 = lookupFastSpotAtOrBefore(nowMs - 1_500L, rawSpot);
             double imp1500Sigma = (rawSpot - spot1500) / sig1s;
             boolean toxicVolRegime = !isLockIn && sHatRef > 0.0 && (sig1s / sHatRef) > maxToxicSigma1sRatio;
-            boolean whipsawRegime = false;
-            if (!isLockIn && sHatRef > 0.0 && candleHighSpotUsd > candleLowSpotUsd && candleLowSpotUsd < Double.MAX_VALUE) {
-                double whipsawUsd = Math.max(0.0, (candleHighSpotUsd - candleLowSpotUsd) - Math.abs(sHatRef - targetTwapOpenUsd));
-                whipsawRegime = (whipsawUsd / sHatRef) * 10_000.0 > MAX_WHIPSAW_RANGE_BPS;
-            }
+            boolean whipsawRegime = !isLockIn
+                    && sHatRef > 0.0
+                    && (latestRollingWhipsawUsd / sHatRef) * 10_000.0 > MAX_WHIPSAW_RANGE_BPS;
             boolean calmSync = Math.abs(lastSyncMove500Usd) < config.maxCalmSyncMoveUsd();
 
+            boolean upSweepBraked = (sweepBrakeEnabled
+                    && nowMs < sweepBrakeUntilUpMs
+                    && !(isLockIn && lastBankedSigma >= 1.8))
+                    || nowMs < cancelShieldUntilUpMs;
+            boolean downSweepBraked = (sweepBrakeEnabled
+                    && nowMs < sweepBrakeUntilDownMs
+                    && !(isLockIn && lastBankedSigma <= -1.8))
+                    || nowMs < cancelShieldUntilDownMs;
+
             double reqStepLeadUsd = STEP_INSIDE_CEX_LEAD_SIGMA_MULT * sig1s;
-            boolean canStepInsideUp = (isLockIn && lastBankedSigma >= 1.0)
+            boolean canStepInsideUp = (isLockIn && (lastZTwap >= 1.10 || lastBankedSigma >= 0.90))
                     || (lastCexLeadUsd >= reqStepLeadUsd && lastSignedOfi1s >= STEP_INSIDE_MIN_OFI);
-            boolean canStepInsideDown = (isLockIn && lastBankedSigma <= -1.0)
+            boolean canStepInsideDown = (isLockIn && (lastZTwap <= -1.10 || lastBankedSigma <= -0.90))
                     || (lastCexLeadUsd <= -reqStepLeadUsd && lastSignedOfi1s <= -STEP_INSIDE_MIN_OFI);
 
             double vwapUp = openUp > 1e-6 ? context.getOpenPositionVwap(TradeDirection.UP) : 0.0;
             double vwapDown = openDown > 1e-6 ? context.getOpenPositionVwap(TradeDirection.DOWN) : 0.0;
             double equityUsd = estimateTotalEquityUsd(openUp, vwapUp, openDown, vwapDown);
-            double maxUnpairedUsd = computeMaxUnpairedRiskUsd(equityUsd);
+            double effMaxUnpairedUsd = computeMaxUnpairedRiskUsd(equityUsd, isLockIn);
 
             int desiredUpMc = 0;
             int desiredUpShares = 0;
@@ -638,55 +771,64 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
             int desiredDownShares = 0;
             boolean desiredDownPairing = false;
 
+            int baseMinFloorMc = isLockIn ? Math.max(minQuotePriceMc, LOCK_IN_MIN_UNPAIRED_MC) : minFreshUnpairedMc;
+
             if (absDeltaQ < 0.5) {
-                // 1_FRESH_ENTRY (Delta Q == 0): smaller initial clip at <= bestBid (up to 4c deeper to catch sweeps)
-                if (allowFreshUnpaired && calmSync && !toxicVolRegime && !whipsawRegime) {
+                // 1_FRESH_ENTRY (Delta Q == 0)
+                if (allowFreshUnpaired && (calmSync || (isLockIn && Math.abs(lastBankedSigma) >= 1.4))
+                        && !toxicVolRegime && !whipsawRegime) {
                     boolean canEnterUp = flipsInCandle < MAX_FLIPS_PER_CANDLE || lastNetInventorySign >= 0;
+                    boolean upStrongLock = isLockIn && (lastZTwap >= 1.15 || lastBankedSigma >= 0.85);
+                    boolean upCooldownOk = !restingUpOrderId.isEmpty()
+                            || (nowMs - lastUpFillMs) >= (isLockIn ? LOCK_IN_SAME_SIDE_ADD_COOLDOWN_MS : 350L);
                     boolean upFlowOk = canEnterUp
-                            && (nowMs - lastUpFillMs) >= 300L
-                            && lastSignedOfi1s >= -0.25
-                            && imp1500Sigma >= -0.70;
+                            && !upSweepBraked
+                            && upCooldownOk
+                            && (upStrongLock || (lastSignedOfi1s >= -0.20 && imp1500Sigma >= -0.65));
                     desiredUpMc = computeFreshOrAddBidMc(
-                            true, pUp, lastBestBidUp, lastBestAskUp, 0.0, minFreshUnpairedMc, isLockIn, upFlowOk, canStepInsideUp);
+                            true, pUp, lastBestBidUp, lastBestAskUp, 0.0, baseMinFloorMc, isLockIn, isPreLock, upFlowOk, canStepInsideUp);
                     if (desiredUpMc > 0) {
-                        desiredUpShares = computeClipShares(equityUsd, desiredUpMc, pUp - (desiredUpMc * 1e-3), true, isLockIn);
+                        desiredUpShares = computeClipShares(
+                                equityUsd, desiredUpMc, pUp - (desiredUpMc * 1e-3), lastZTwap, lastBankedSigma, true, isLockIn, effMaxUnpairedShares, effMaxUnpairedUsd);
                     }
 
                     boolean canEnterDown = flipsInCandle < MAX_FLIPS_PER_CANDLE || lastNetInventorySign <= 0;
+                    boolean downStrongLock = isLockIn && (lastZTwap <= -1.15 || lastBankedSigma <= -0.85);
+                    boolean downCooldownOk = !restingDownOrderId.isEmpty()
+                            || (nowMs - lastDownFillMs) >= (isLockIn ? LOCK_IN_SAME_SIDE_ADD_COOLDOWN_MS : 350L);
                     boolean downFlowOk = canEnterDown
-                            && (nowMs - lastDownFillMs) >= 300L
-                            && lastSignedOfi1s <= 0.25
-                            && imp1500Sigma <= 0.70;
+                            && !downSweepBraked
+                            && downCooldownOk
+                            && (downStrongLock || (lastSignedOfi1s <= 0.20 && imp1500Sigma <= 0.65));
                     desiredDownMc = computeFreshOrAddBidMc(
-                            false, pDown, lastBestBidDown, lastBestAskDown, 0.0, minFreshUnpairedMc, isLockIn, downFlowOk, canStepInsideDown);
+                            false, pDown, lastBestBidDown, lastBestAskDown, 0.0, baseMinFloorMc, isLockIn, isPreLock, downFlowOk, canStepInsideDown);
                     if (desiredDownMc > 0) {
-                        desiredDownShares = computeClipShares(equityUsd, desiredDownMc, pDown - (desiredDownMc * 1e-3), true, isLockIn);
+                        desiredDownShares = computeClipShares(
+                                equityUsd, desiredDownMc, pDown - (desiredDownMc * 1e-3), -lastZTwap, -lastBankedSigma, true, isLockIn, effMaxUnpairedShares, effMaxUnpairedUsd);
                     }
                 }
             } else if (deltaQ > 0.0) {
                 // Held UP (Delta Q > 0):
                 int arbDownMc = computeArbPairingBidMc(
-                        pDown, vwapUp, lastBestBidDown, lastBestAskDown, canStepInsideDown);
-                boolean arbNearTouchDown = arbDownMc > 0
-                        && (floorToCentMc(lastBestBidDown) - arbDownMc) <= 20;
+                        pDown, lastZTwap, vwapUp, lastBestBidDown, lastBestAskDown, isLockIn, canStepInsideDown);
 
-                if (!arbNearTouchDown
+                // Inside 60s TWAP Lock-In: if opposite DOWN has locked in strongly against a small pre-60s UP clip,
+                // reverse onto winning DOWN (|Delta Q| burns via $1.00 MERGE + net Lock-In residual)!
+                if (isLockIn
+                        && arbDownMc == 0
                         && allowFreshUnpaired
                         && flipsInCandle < MAX_FLIPS_PER_CANDLE
-                        && calmSync
-                        && !toxicVolRegime
-                        && !whipsawRegime
-                        && pDown >= FLIP_MIN_PROB
-                        && sHatRef < targetTwapOpenUsd
-                        && lastSignedOfi1s <= -0.08
-                        && imp1500Sigma <= 0.0) {
-                    // (b) almach Directional CEX Flip: when market has broken past Arb-Lock with strong CEX reversal,
-                    //     quote |Delta Q| + clip on DOWN (auto-burning |Delta Q| via $1.00 MERGE + flipping residual)!
+                        && !downSweepBraked
+                        && (-lastZTwap) >= LOCK_IN_FLIP_MIN_Z
+                        && pDown >= LOCK_IN_FLIP_MIN_PROB) {
                     int flipDownMc = computeFreshOrAddBidMc(
-                            false, pDown, lastBestBidDown, lastBestAskDown, FLIP_EXTRA_EDGE, minFreshUnpairedMc, isLockIn, true, canStepInsideDown);
+                            false, pDown, lastBestBidDown, lastBestAskDown, FLIP_EXTRA_EDGE,
+                            LOCK_IN_MIN_UNPAIRED_MC, true, false, true, canStepInsideDown);
                     if (flipDownMc > 0) {
-                        int addClip = computeClipShares(equityUsd, flipDownMc, pDown - (flipDownMc * 1e-3), false, isLockIn);
-                        int maxNewNetSh = (int) Math.floor(maxUnpairedUsd / (flipDownMc * 1e-3));
+                        int addClip = computeClipShares(
+                                equityUsd, flipDownMc, pDown - (flipDownMc * 1e-3), -lastZTwap, -lastBankedSigma,
+                                false, true, config.maxUnpairedSharesPerSide(), effMaxUnpairedUsd);
+                        int maxNewNetSh = (int) Math.floor(effMaxUnpairedUsd / (flipDownMc * 1e-3));
                         int netFlipSh = Math.min(addClip, Math.min(maxNewNetSh, config.maxUnpairedSharesPerSide()));
                         int totalFlipSh = Math.min(config.maxUnpairedSharesPerSide(), (int) Math.round(absDeltaQ) + Math.max(0, netFlipSh));
                         if (totalFlipSh >= config.baseClipShares()) {
@@ -697,39 +839,43 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
                     }
                 }
                 if (desiredDownMc == 0 && arbDownMc > 0) {
-                    // (a) 4_OPP_PAIRING (Arb-Lock MERGE <= 0.985 with >= 1.6c CEX edge)
+                    // 4_OPP_PAIRING (Asymmetric Escape 0.4c vs. Winner-Hold 2.6c, strictly <= 0.985)
                     desiredDownMc = arbDownMc;
                     int pairQty = Math.min(config.maxUnpairedSharesPerSide(), (int) Math.round(absDeltaQ));
                     desiredDownShares = Math.max(config.baseClipShares(), pairQty);
                     desiredDownPairing = true;
                 }
 
-                // 2_ADD_SAME_SIDE (50% of almach volume): scale into CEX-profitable UP with linear inventory skew!
+                // 2_ADD_SAME_SIDE: bounded to 1-clip cap in pre-60s, unlocked up to 500 sh inside 60s TWAP Lock-In!
                 double unpairedCostUsd = absDeltaQ * vwapUp;
-                int addFloorMc = Math.max(minFreshUnpairedMc, Math.max(minQuotePriceMc, floorToCentMc(vwapUp) - 10));
-                boolean upMomentumOk = (isLockIn && lastBankedSigma >= 1.2)
-                        ? (lastSignedOfi1s >= -0.05)
-                        : (lastSignedOfi1s >= 0.05 && imp1500Sigma >= -0.15);
+                int addFloorMc = Math.max(baseMinFloorMc, Math.max(minQuotePriceMc, floorToCentMc(vwapUp) - 10));
+                boolean upDirAligned = isLockIn ? (lastZTwap >= config.minLockInZTwap()) : (sHatRef >= targetTwapOpenUsd);
+                boolean upStrongLock = isLockIn && (lastZTwap >= 1.15 || lastBankedSigma >= 0.85);
+                boolean upMomentumOk = upStrongLock || (lastSignedOfi1s >= 0.05 && imp1500Sigma >= -0.15);
+                boolean upCooldownOk = !restingUpOrderId.isEmpty() || (nowMs - lastUpFillMs) >= sameSideCooldownMs;
                 if (allowFreshUnpaired
-                        && calmSync
+                        && (!upSweepBraked || (!restingUpOrderId.isEmpty() && nowMs >= cancelShieldUntilUpMs))
+                        && (calmSync || upStrongLock)
                         && !toxicVolRegime
                         && !whipsawRegime
-                        && (nowMs - lastUpFillMs) >= sameSideCooldownMs
+                        && upCooldownOk
                         && pUp >= Math.max(ADD_WINNER_MIN_PROB, vwapUp + ADD_WINNER_MIN_GAIN_OVER_VWAP)
-                        && sHatRef >= targetTwapOpenUsd
-                        && absDeltaQ + config.baseClipShares() <= config.maxUnpairedSharesPerSide() + 1e-6
-                        && unpairedCostUsd + 1e-6 < maxUnpairedUsd
+                        && upDirAligned
+                        && absDeltaQ + config.baseClipShares() <= effMaxUnpairedShares + 1e-6
+                        && unpairedCostUsd + 1e-6 < effMaxUnpairedUsd
                         && upMomentumOk) {
                     double invFrac = Math.min(1.0, Math.max(
-                            absDeltaQ / config.maxUnpairedSharesPerSide(),
-                            maxUnpairedUsd > 0.0 ? (unpairedCostUsd / maxUnpairedUsd) : 0.0));
+                            absDeltaQ / effMaxUnpairedShares,
+                            effMaxUnpairedUsd > 0.0 ? (unpairedCostUsd / effMaxUnpairedUsd) : 0.0));
                     double skew = config.inventorySkewGamma() * invFrac;
                     desiredUpMc = computeFreshOrAddBidMc(
-                            true, pUp, lastBestBidUp, lastBestAskUp, skew, addFloorMc, isLockIn, true, canStepInsideUp);
+                            true, pUp, lastBestBidUp, lastBestAskUp, skew, addFloorMc, isLockIn, isPreLock, true, canStepInsideUp);
                     if (desiredUpMc > 0) {
-                        int rawClip = computeClipShares(equityUsd, desiredUpMc, pUp - (desiredUpMc * 1e-3), false, isLockIn);
-                        int remRiskSh = (int) Math.floor((maxUnpairedUsd - unpairedCostUsd) / (desiredUpMc * 1e-3));
-                        int remCapSh = config.maxUnpairedSharesPerSide() - (int) Math.round(absDeltaQ);
+                        int rawClip = computeClipShares(
+                                equityUsd, desiredUpMc, pUp - (desiredUpMc * 1e-3), lastZTwap, lastBankedSigma,
+                                false, isLockIn, effMaxUnpairedShares, effMaxUnpairedUsd);
+                        int remRiskSh = (int) Math.floor((effMaxUnpairedUsd - unpairedCostUsd) / (desiredUpMc * 1e-3));
+                        int remCapSh = effMaxUnpairedShares - (int) Math.round(absDeltaQ);
                         int addSh = Math.min(rawClip, Math.min(remRiskSh, remCapSh));
                         if (addSh >= config.baseClipShares()) {
                             desiredUpShares = addSh;
@@ -741,26 +887,23 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
             } else {
                 // Held DOWN (Delta Q < 0):
                 int arbUpMc = computeArbPairingBidMc(
-                        pUp, vwapDown, lastBestBidUp, lastBestAskUp, canStepInsideUp);
-                boolean arbNearTouchUp = arbUpMc > 0
-                        && (floorToCentMc(lastBestBidUp) - arbUpMc) <= 20;
+                        pUp, -lastZTwap, vwapDown, lastBestBidUp, lastBestAskUp, isLockIn, canStepInsideUp);
 
-                if (!arbNearTouchUp
+                if (isLockIn
+                        && arbUpMc == 0
                         && allowFreshUnpaired
                         && flipsInCandle < MAX_FLIPS_PER_CANDLE
-                        && calmSync
-                        && !toxicVolRegime
-                        && !whipsawRegime
-                        && pUp >= FLIP_MIN_PROB
-                        && sHatRef > targetTwapOpenUsd
-                        && lastSignedOfi1s >= 0.08
-                        && imp1500Sigma >= 0.0) {
-                    // (b) almach Directional CEX Flip onto winning UP
+                        && !upSweepBraked
+                        && lastZTwap >= LOCK_IN_FLIP_MIN_Z
+                        && pUp >= LOCK_IN_FLIP_MIN_PROB) {
                     int flipUpMc = computeFreshOrAddBidMc(
-                            true, pUp, lastBestBidUp, lastBestAskUp, FLIP_EXTRA_EDGE, minFreshUnpairedMc, isLockIn, true, canStepInsideUp);
+                            true, pUp, lastBestBidUp, lastBestAskUp, FLIP_EXTRA_EDGE,
+                            LOCK_IN_MIN_UNPAIRED_MC, true, false, true, canStepInsideUp);
                     if (flipUpMc > 0) {
-                        int addClip = computeClipShares(equityUsd, flipUpMc, pUp - (flipUpMc * 1e-3), false, isLockIn);
-                        int maxNewNetSh = (int) Math.floor(maxUnpairedUsd / (flipUpMc * 1e-3));
+                        int addClip = computeClipShares(
+                                equityUsd, flipUpMc, pUp - (flipUpMc * 1e-3), lastZTwap, lastBankedSigma,
+                                false, true, config.maxUnpairedSharesPerSide(), effMaxUnpairedUsd);
+                        int maxNewNetSh = (int) Math.floor(effMaxUnpairedUsd / (flipUpMc * 1e-3));
                         int netFlipSh = Math.min(addClip, Math.min(maxNewNetSh, config.maxUnpairedSharesPerSide()));
                         int totalFlipSh = Math.min(config.maxUnpairedSharesPerSide(), (int) Math.round(absDeltaQ) + Math.max(0, netFlipSh));
                         if (totalFlipSh >= config.baseClipShares()) {
@@ -771,39 +914,42 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
                     }
                 }
                 if (desiredUpMc == 0 && arbUpMc > 0) {
-                    // (a) 4_OPP_PAIRING (Arb-Lock MERGE <= 0.985 with >= 1.6c CEX edge)
                     desiredUpMc = arbUpMc;
                     int pairQty = Math.min(config.maxUnpairedSharesPerSide(), (int) Math.round(absDeltaQ));
                     desiredUpShares = Math.max(config.baseClipShares(), pairQty);
                     desiredUpPairing = true;
                 }
 
-                // 2_ADD_SAME_SIDE: scale into CEX-profitable DOWN with linear inventory skew!
+                // 2_ADD_SAME_SIDE on DOWN
                 double unpairedCostUsd = absDeltaQ * vwapDown;
-                int addFloorMc = Math.max(minFreshUnpairedMc, Math.max(minQuotePriceMc, floorToCentMc(vwapDown) - 10));
-                boolean downMomentumOk = (isLockIn && lastBankedSigma <= -1.2)
-                        ? (lastSignedOfi1s <= 0.05)
-                        : (lastSignedOfi1s <= -0.05 && imp1500Sigma <= 0.15);
+                int addFloorMc = Math.max(baseMinFloorMc, Math.max(minQuotePriceMc, floorToCentMc(vwapDown) - 10));
+                boolean downDirAligned = isLockIn ? ((-lastZTwap) >= config.minLockInZTwap()) : (sHatRef <= targetTwapOpenUsd);
+                boolean downStrongLock = isLockIn && (lastZTwap <= -1.15 || lastBankedSigma <= -0.85);
+                boolean downMomentumOk = downStrongLock || (lastSignedOfi1s <= -0.05 && imp1500Sigma <= 0.15);
+                boolean downCooldownOk = !restingDownOrderId.isEmpty() || (nowMs - lastDownFillMs) >= sameSideCooldownMs;
                 if (allowFreshUnpaired
-                        && calmSync
+                        && (!downSweepBraked || (!restingDownOrderId.isEmpty() && nowMs >= cancelShieldUntilDownMs))
+                        && (calmSync || downStrongLock)
                         && !toxicVolRegime
                         && !whipsawRegime
-                        && (nowMs - lastDownFillMs) >= sameSideCooldownMs
+                        && downCooldownOk
                         && pDown >= Math.max(ADD_WINNER_MIN_PROB, vwapDown + ADD_WINNER_MIN_GAIN_OVER_VWAP)
-                        && sHatRef <= targetTwapOpenUsd
-                        && absDeltaQ + config.baseClipShares() <= config.maxUnpairedSharesPerSide() + 1e-6
-                        && unpairedCostUsd + 1e-6 < maxUnpairedUsd
+                        && downDirAligned
+                        && absDeltaQ + config.baseClipShares() <= effMaxUnpairedShares + 1e-6
+                        && unpairedCostUsd + 1e-6 < effMaxUnpairedUsd
                         && downMomentumOk) {
                     double invFrac = Math.min(1.0, Math.max(
-                            absDeltaQ / config.maxUnpairedSharesPerSide(),
-                            maxUnpairedUsd > 0.0 ? (unpairedCostUsd / maxUnpairedUsd) : 0.0));
+                            absDeltaQ / effMaxUnpairedShares,
+                            effMaxUnpairedUsd > 0.0 ? (unpairedCostUsd / effMaxUnpairedUsd) : 0.0));
                     double skew = config.inventorySkewGamma() * invFrac;
                     desiredDownMc = computeFreshOrAddBidMc(
-                            false, pDown, lastBestBidDown, lastBestAskDown, skew, addFloorMc, isLockIn, true, canStepInsideDown);
+                            false, pDown, lastBestBidDown, lastBestAskDown, skew, addFloorMc, isLockIn, isPreLock, true, canStepInsideDown);
                     if (desiredDownMc > 0) {
-                        int rawClip = computeClipShares(equityUsd, desiredDownMc, pDown - (desiredDownMc * 1e-3), false, isLockIn);
-                        int remRiskSh = (int) Math.floor((maxUnpairedUsd - unpairedCostUsd) / (desiredDownMc * 1e-3));
-                        int remCapSh = config.maxUnpairedSharesPerSide() - (int) Math.round(absDeltaQ);
+                        int rawClip = computeClipShares(
+                                equityUsd, desiredDownMc, pDown - (desiredDownMc * 1e-3), -lastZTwap, -lastBankedSigma,
+                                false, isLockIn, effMaxUnpairedShares, effMaxUnpairedUsd);
+                        int remRiskSh = (int) Math.floor((effMaxUnpairedUsd - unpairedCostUsd) / (desiredDownMc * 1e-3));
+                        int remCapSh = effMaxUnpairedShares - (int) Math.round(absDeltaQ);
                         int addSh = Math.min(rawClip, Math.min(remRiskSh, remCapSh));
                         if (addSh >= config.baseClipShares()) {
                             desiredDownShares = addSh;
@@ -841,36 +987,47 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         return Math.max(0.0, available + reserved + pendingSettle + openCost);
     }
 
-    private double computeMaxUnpairedRiskUsd(double equityUsd) {
-        double minFloorUsd = config.baseClipShares() * 3.0 * 0.85;
-        if (config.maxUnpairedEquityFraction() <= 0.0) {
-            return config.maxUnpairedSharesPerSide() * 1.0;
+    private double computeMaxUnpairedRiskUsd(double equityUsd, boolean isLockIn) {
+        double frac = isLockIn ? config.maxUnpairedEquityFraction() : config.pre60MaxUnpairedEquityFraction();
+        int capSh = isLockIn ? config.maxUnpairedSharesPerSide() : config.pre60MaxUnpairedShares();
+        double minFloorUsd = config.baseClipShares() * (isLockIn ? 3.0 * 0.94 : 2.0 * 0.56);
+        if (frac <= 0.0) {
+            return capSh * 1.0;
         }
-        return Math.max(minFloorUsd, equityUsd * config.maxUnpairedEquityFraction());
+        return Math.max(minFloorUsd, equityUsd * frac);
     }
 
     private int computeClipShares(
             double equityUsd,
             int priceMc,
             double edge,
+            double zSide,
+            double bankedSide,
             boolean isFreshFlatEntry,
-            boolean isLockIn) {
-        double baseFrac = (isFreshFlatEntry && !isLockIn)
-                ? config.freshClipEquityFraction()
-                : config.clipEquityFraction();
+            boolean isLockIn,
+            int sideShareCap,
+            double maxUnpairedUsd) {
+        double baseFrac = isLockIn
+                ? config.clipEquityFraction()
+                : (isFreshFlatEntry ? config.freshClipEquityFraction() : config.clipEquityFraction());
         if (baseFrac <= 0.0 || priceMc <= 0) {
             return config.baseClipShares();
         }
         double price = priceMc * 1e-3;
         double convictionMult = 1.0;
-        if (isLockIn && Math.abs(lastBankedSigma) >= 1.25) {
-            convictionMult = 1.45;
-        } else if (edge >= 0.045) {
-            convictionMult = 1.25;
+        if (isLockIn) {
+            if (zSide >= 2.2 && bankedSide >= 1.4) {
+                convictionMult = 2.30;
+            } else if (zSide >= 1.40 || bankedSide >= 1.0) {
+                convictionMult = 1.60;
+            }
+        } else if (edge >= 0.040) {
+            convictionMult = 1.15;
         }
-        double targetNotionalUsd = equityUsd * baseFrac * convictionMult;
-        int rawShares = (int) Math.floor(targetNotionalUsd / price);
-        return Math.clamp(rawShares, config.baseClipShares(), config.maxClipShares());
+        double targetNotionalUsd = Math.min(maxUnpairedUsd, equityUsd * baseFrac * convictionMult);
+        int rawShares = (int) Math.floor((targetNotionalUsd + 1e-6) / price);
+        int upperCap = Math.min(config.maxClipShares(), sideShareCap);
+        return Math.clamp(rawShares, config.baseClipShares(), Math.max(config.baseClipShares(), upperCap));
     }
 
     private int computeFreshOrAddBidMc(
@@ -881,15 +1038,27 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
             double extraSkewMargin,
             int minFloorMc,
             boolean isLockIn,
+            boolean isPreLock,
             boolean flowPermits,
             boolean canStepInsideSpread) {
+        double maxAllowedSpread = isLockIn ? MAX_LOCK_IN_BOOK_SPREAD : MAX_PRE60_BOOK_SPREAD;
+        double reqMinProb = isPreLock ? PRE_LOCK_MIN_FAIR_PROB : MIN_UNPAIRED_FAIR_PROB;
         if (!flowPermits
-                || fairProbSide < MIN_UNPAIRED_FAIR_PROB
+                || fairProbSide < reqMinProb
                 || bestAskSide <= 0.02
                 || bestBidSide <= 0.0
-                || (bestAskSide - bestBidSide) > MAX_BOOK_SPREAD) {
+                || (bestAskSide - bestBidSide) > maxAllowedSpread) {
             return 0;
         }
+
+        // CLOB Disagreement Guard in pre-60s: avoid fading strong multi-minute CLOB momentum breakouts
+        if (!isLockIn) {
+            double midSide = 0.5 * (bestBidSide + bestAskSide);
+            if ((fairProbSide - midSide) > MAX_PRE60_CLOB_DISAGREEMENT) {
+                return 0;
+            }
+        }
+
         double zSide = isUp ? lastZTwap : -lastZTwap;
         int bidMc = floorToCentMc(bestBidSide);
         int maxPostOnlyMc = strictBelowAskCentMc(bestAskSide);
@@ -900,25 +1069,32 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
 
         double reqMargin;
         int capMc;
+        int maxBidOffsetMc;
+        int maxSpreadStepMc;
         if (isLockIn) {
             if (zSide < config.minLockInZTwap()) {
                 return 0;
             }
             double bankedSide = isUp ? lastBankedSigma : -lastBankedSigma;
-            double baseLockEdge = bankedSide >= 1.4 ? Math.max(0.016, config.minLockInEdge() - 0.006) : config.minLockInEdge();
+            double baseLockEdge = bankedSide >= 1.4 ? Math.max(0.015, config.minLockInEdge() - 0.004) : config.minLockInEdge();
             reqMargin = baseLockEdge + extraSkewMargin;
-            capMc = (zSide >= 1.8 || bankedSide >= 1.4)
-                    ? Math.max(maxFreshEntryPriceMc, 920)
-                    : maxFreshEntryPriceMc;
+            capMc = (zSide >= 2.2 || bankedSide >= 1.5)
+                    ? maxFreshEntryPriceMc
+                    : Math.min(maxFreshEntryPriceMc, MODERATE_LOCK_IN_CAP_MC);
+            maxBidOffsetMc = MAX_LOCK_IN_BID_OFFSET_MC;
+            maxSpreadStepMc = canStepInsideSpread ? MAX_LOCK_IN_SPREAD_STEP_MC : 0;
         } else {
-            reqMargin = config.entryEdgeMargin() + extraSkewMargin;
+            double preLockAdd = isPreLock ? PRE_LOCK_EXTRA_EDGE : 0.0;
+            reqMargin = config.entryEdgeMargin() + preLockAdd + extraSkewMargin;
             capMc = maxPre60EntryPriceMc;
+            maxBidOffsetMc = MAX_FRESH_BID_OFFSET_MC;
+            maxSpreadStepMc = canStepInsideSpread ? 10 : 0;
         }
 
         int fairFloorCentMc = ((int) Math.floor((fairProbSide - reqMargin) * 100.0 + 1e-9)) * 10;
-        int spreadStepCapMc = canStepInsideSpread ? Math.min(maxPostOnlyMc, bidMc + 10) : Math.min(maxPostOnlyMc, bidMc);
+        int spreadStepCapMc = Math.min(maxPostOnlyMc, bidMc + maxSpreadStepMc);
         int targetMc = Math.min(spreadStepCapMc, Math.min(capMc, fairFloorCentMc));
-        if (targetMc < minAllowedMc || (bidMc - targetMc) > MAX_FRESH_BID_OFFSET_MC) {
+        if (targetMc < minAllowedMc || (bidMc - targetMc) > maxBidOffsetMc) {
             return 0;
         }
         return targetMc;
@@ -926,11 +1102,17 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
 
     private int computeArbPairingBidMc(
             double fairProbOpp,
+            double zHeld,
             double vwapHeld,
             double bestBidOpp,
             double bestAskOpp,
+            boolean isLockIn,
             boolean canStepInsideOpp) {
         if (vwapHeld <= 0.0 || bestAskOpp <= 0.02 || bestBidOpp <= 0.0) {
+            return 0;
+        }
+        // Hold confirmed TWAP Lock-In winners to $1.00 REDEEM rather than cutting them off
+        if (isLockIn && zHeld >= LOCK_IN_HOLD_WINNER_Z) {
             return 0;
         }
         int bidMc = floorToCentMc(bestBidOpp);
@@ -939,11 +1121,14 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
             return 0;
         }
 
+        double reqFairEdge = fairProbOpp >= PAIR_ESCAPE_MIN_OPP_PROB
+                ? config.minPairFairEdge()
+                : config.winnerHoldPairEdge();
         int maxPostOnlyMc = canStepInsideOpp
                 ? Math.min(bidMc + 10, strictAskCapMc)
                 : Math.min(bidMc, strictAskCapMc);
         int maxPairMc = ((int) Math.floor((config.maxPairCostSum() - vwapHeld) * 100.0 + 1e-9)) * 10;
-        int maxFairPairMc = ((int) Math.floor((fairProbOpp - config.minPairFairEdge()) * 100.0 + 1e-9)) * 10;
+        int maxFairPairMc = ((int) Math.floor((fairProbOpp - reqFairEdge) * 100.0 + 1e-9)) * 10;
         int pairTargetMc = Math.min(maxPostOnlyMc, Math.min(maxPairMc, maxFairPairMc));
         if (pairTargetMc >= minQuotePriceMc && pairTargetMc <= 940 && (bidMc - pairTargetMc) <= MAX_PAIR_BID_OFFSET_MC) {
             return pairTargetMc;
@@ -992,9 +1177,13 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
                     && ((desiredUpMc - restingUpPriceMc) >= 20 || desiredUpPairing || modeChangedUp || isLockIn
                     || desiredUpMc > floorToCentMc(lastBestBidUp))
                     && (modeChangedUp || (nowMs - lastQuoteSubmitUpMs) >= upCooldownMs);
-            boolean sizeMismatch = (desiredUpPairing || modeChangedUp)
+            boolean lockInReload = isLockIn
+                    && effDesiredUpSh >= Math.max(config.baseClipShares() * 2, restingUpShares * 4)
+                    && (nowMs - lastQuoteSubmitUpMs) >= LOCK_IN_REQUOTE_COOLDOWN_MS;
+            boolean sizeMismatch = ((desiredUpPairing || modeChangedUp)
                     && effDesiredUpSh >= config.baseClipShares()
-                    && Math.abs(effDesiredUpSh - restingUpShares) >= config.baseClipShares();
+                    && Math.abs(effDesiredUpSh - restingUpShares) >= config.baseClipShares())
+                    || lockInReload;
             if (mustLower || canStepUp || sizeMismatch) {
                 cancelSideIfResting(true);
                 if (restingUpOrderId.isEmpty()) {
@@ -1027,9 +1216,13 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
                     && ((desiredDownMc - restingDownPriceMc) >= 20 || desiredDownPairing || modeChangedDown || isLockIn
                     || desiredDownMc > floorToCentMc(lastBestBidDown))
                     && (modeChangedDown || (nowMs - lastQuoteSubmitDownMs) >= downCooldownMs);
-            boolean sizeMismatch = (desiredDownPairing || modeChangedDown)
+            boolean lockInReload = isLockIn
+                    && effDesiredDownSh >= Math.max(config.baseClipShares() * 2, restingDownShares * 4)
+                    && (nowMs - lastQuoteSubmitDownMs) >= LOCK_IN_REQUOTE_COOLDOWN_MS;
+            boolean sizeMismatch = ((desiredDownPairing || modeChangedDown)
                     && effDesiredDownSh >= config.baseClipShares()
-                    && Math.abs(effDesiredDownSh - restingDownShares) >= config.baseClipShares();
+                    && Math.abs(effDesiredDownSh - restingDownShares) >= config.baseClipShares())
+                    || lockInReload;
             if (mustLower || canStepUp || sizeMismatch) {
                 cancelSideIfResting(false);
                 if (restingDownOrderId.isEmpty()) {
@@ -1145,7 +1338,10 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
             return;
         }
         long tauMs = activeCandleEndMs - nowMs;
-        if (tauMs >= config.minTauMs()) {
+        long effFreshCutoffMs = Math.abs(lastZTwap) >= 2.2
+                ? config.minTauMs()
+                : Math.max(config.minTauMs(), NORMAL_LOCK_IN_MIN_TAU_MS);
+        if (tauMs >= effFreshCutoffMs) {
             return;
         }
         double absDeltaQ = Math.abs(context.getOpenShares(TradeDirection.UP) - context.getOpenShares(TradeDirection.DOWN));
@@ -1155,12 +1351,17 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         }
     }
 
-    private void enforceCancelShield(double currentDirectSpotUsd, double syncMove500Usd) {
+    private void enforceCancelShield(long nowMs, double currentDirectSpotUsd, double syncMove500Usd) {
         if (context == null) {
             return;
         }
         double pUp = lastModelProbUp;
         double pDown = Double.isFinite(pUp) ? (1.0 - pUp) : Double.NaN;
+        double tauSec = activeCandleEndMs > 0L ? Math.max(1.0, (activeCandleEndMs - nowMs) * 0.001) : 900.0;
+        boolean isLockIn = tauSec <= 60.0;
+        double effSpotShieldUsd = isLockIn
+                ? config.cancelShieldSpotMoveUsd() * Math.max(1.0, 60.0 / Math.max(10.0, tauSec))
+                : config.cancelShieldSpotMoveUsd();
 
         if (!restingUpOrderId.isEmpty() && !cancelPendingUp) {
             double restPx = restingUpPriceMc * 1e-3;
@@ -1172,10 +1373,14 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
                 }
             } else {
                 boolean spotDrop = !Double.isNaN(spotAtQuoteUpUsd)
-                        && (spotAtQuoteUpUsd - currentDirectSpotUsd) >= config.cancelShieldSpotMoveUsd();
-                boolean syncDrop = syncMove500Usd <= -config.cancelShieldSpotMoveUsd();
+                        && (spotAtQuoteUpUsd - currentDirectSpotUsd) >= effSpotShieldUsd;
+                boolean syncDrop = syncMove500Usd <= -effSpotShieldUsd;
                 boolean edgeGone = Double.isFinite(pUp) && (pUp - restPx) < config.keepEdgeMargin();
                 if (spotDrop || syncDrop || edgeGone) {
+                    if (spotDrop || syncDrop) {
+                        long cd = isLockIn ? LOCK_IN_CANCEL_SHIELD_COOLDOWN_MS : PRE60_CANCEL_SHIELD_COOLDOWN_MS;
+                        cancelShieldUntilUpMs = Math.max(cancelShieldUntilUpMs, nowMs + cd);
+                    }
                     cancelSideIfResting(true);
                 }
             }
@@ -1190,10 +1395,14 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
                 }
             } else {
                 boolean spotJump = !Double.isNaN(spotAtQuoteDownUsd)
-                        && (currentDirectSpotUsd - spotAtQuoteDownUsd) >= config.cancelShieldSpotMoveUsd();
-                boolean syncJump = syncMove500Usd >= config.cancelShieldSpotMoveUsd();
+                        && (currentDirectSpotUsd - spotAtQuoteDownUsd) >= effSpotShieldUsd;
+                boolean syncJump = syncMove500Usd >= effSpotShieldUsd;
                 boolean edgeGone = Double.isFinite(pDown) && (pDown - restPx) < config.keepEdgeMargin();
                 if (spotJump || syncJump || edgeGone) {
+                    if (spotJump || syncJump) {
+                        long cd = isLockIn ? LOCK_IN_CANCEL_SHIELD_COOLDOWN_MS : PRE60_CANCEL_SHIELD_COOLDOWN_MS;
+                        cancelShieldUntilDownMs = Math.max(cancelShieldUntilDownMs, nowMs + cd);
+                    }
                     cancelSideIfResting(false);
                 }
             }
@@ -1288,7 +1497,7 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
                 lastTwap60ReceiptMs = 0L;
                 lastTwap60SourceMs = 0L;
                 lastTwap60PriceUsd = Double.NaN;
-                resetVolatilityState();
+                resetVolatilityFallbackState();
             }
             activeCandleStartMs = alignedStartMs;
             activeCandleEndMs = alignedStartMs + candleDurationMs;
@@ -1302,27 +1511,16 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
             nextCandleStartMs = 0L;
             nextCandleTargetUsd = 0.0;
             resetMarketState();
-            if (!Double.isNaN(lastFastSpotUsd) && lastFastSpotUsd > 0.0) {
-                candleOpenSpotUsd = lastFastSpotUsd;
-                candleHighSpotUsd = lastFastSpotUsd;
-                candleLowSpotUsd = lastFastSpotUsd;
-            }
         }
     }
 
-    private void resetVolatilityState() {
-        lastVolBucket2s = -1L;
-        prevVolSpotUsd = Double.NaN;
-        double initSig = Math.max(minSigma1sRatio, 0.70e-4);
-        var1sFast = initSig * initSig;
-        var1sSlow = initSig * initSig;
-        latestSig1sUsd = 5.5;
+    private void resetVolatilityFallbackState() {
+        latestSig1sUsd = 6.5;
+        latestRollingRangeUsd = 0.0;
+        latestRollingWhipsawUsd = 0.0;
     }
 
     private void resetMarketState() {
-        candleOpenSpotUsd = Double.NaN;
-        candleHighSpotUsd = 0.0;
-        candleLowSpotUsd = Double.MAX_VALUE;
         long minValidSeq = Math.max(1L, pbTotalSeq - (PB_RING_CAP - 4));
         roLoSeq = minValidSeq;
         roHiSeq = minValidSeq;
@@ -1344,6 +1542,18 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         lastCexLeadUsd = 0.0;
         lastZTwap = 0.0;
         lastBankedSigma = 0.0;
+        prevBestBidTickUp = -1;
+        prevBestBidDepthUp = 0.0;
+        sweepAccumUpShares = 0.0;
+        lastSweepUpdateUpMs = -1L;
+        sweepBrakeUntilUpMs = -1L;
+        prevBestBidTickDown = -1;
+        prevBestBidDepthDown = 0.0;
+        sweepAccumDownShares = 0.0;
+        lastSweepUpdateDownMs = -1L;
+        sweepBrakeUntilDownMs = -1L;
+        cancelShieldUntilUpMs = -1L;
+        cancelShieldUntilDownMs = -1L;
         lastNetInventorySign = 0;
         flipsInCandle = 0;
         lastUpFillMs = -10_000L;
@@ -1557,59 +1767,15 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         return ans;
     }
 
-    private void updateVolatility2s(long timestampMs, double spotUsd) {
-        boolean extremaUpdated = false;
-        if (timestampMs >= activeCandleStartMs) {
-            if (Double.isNaN(candleOpenSpotUsd)) {
-                candleOpenSpotUsd = spotUsd;
-                extremaUpdated = true;
-            }
-            if (spotUsd > candleHighSpotUsd) {
-                candleHighSpotUsd = spotUsd;
-                extremaUpdated = true;
-            }
-            if (spotUsd < candleLowSpotUsd) {
-                candleLowSpotUsd = spotUsd;
-                extremaUpdated = true;
-            }
-        }
-        long b2s = timestampMs / 2_000L;
-        boolean bucketAdvanced = b2s > lastVolBucket2s;
-        if (bucketAdvanced) {
-            if (!Double.isNaN(prevVolSpotUsd) && prevVolSpotUsd > 0.0 && lastVolBucket2s >= 0L) {
-                double dtSec = Math.max(2.0, (b2s - lastVolBucket2s) * 2.0);
-                double r = Math.clamp((spotUsd - prevVolSpotUsd) / prevVolSpotUsd, -0.0045, 0.0045);
-                double v1s = (r * r) / dtSec;
-                var1sFast += ALPHA_VOL_FAST_2S * (v1s - var1sFast);
-                var1sSlow += ALPHA_VOL_SLOW_2S * (v1s - var1sSlow);
-            }
-            prevVolSpotUsd = spotUsd;
-            lastVolBucket2s = b2s;
-        }
-        if (!bucketAdvanced && !extremaUpdated) {
-            return;
-        }
-        double vBlend = 0.55 * var1sFast + 0.45 * var1sSlow;
-        double vPark = 0.0;
-        if (timestampMs >= activeCandleStartMs && candleHighSpotUsd > candleLowSpotUsd && candleLowSpotUsd > 0.0) {
-            double elapSec = Math.max(30.0, (timestampMs - activeCandleStartMs) * 0.001);
-            double rawHl = Math.log(candleHighSpotUsd / candleLowSpotUsd);
-            double netDrift = (!Double.isNaN(candleOpenSpotUsd) && candleOpenSpotUsd > 0.0)
-                    ? Math.abs(Math.log(spotUsd / candleOpenSpotUsd))
-                    : 0.0;
-            double adjHl = Math.max(0.0, rawHl - 0.80 * netDrift);
-            vPark = (adjHl * adjHl) / (FOUR_LN_2 * elapSec);
-        }
-        double sigRatio = Math.max(minSigma1sRatio, Math.sqrt(Math.max(vBlend, 0.70 * vPark)));
-        latestSig1sUsd = spotUsd * sigRatio;
+    private static int floorToCentMc(double price) {
+        return Math.clamp(((int) Math.floor(price * 100.0 + 1e-9)) * 10, 0, 990);
     }
 
-    private static int floorToCentMc(double price) {
-        return ((int) Math.floor(price * 100.0 + 1e-9)) * 10;
+    private static int ceilToCentMc(double price) {
+        return Math.clamp(((int) Math.ceil(price * 100.0 - 1e-9)) * 10, 10, 990);
     }
 
     private static int strictBelowAskCentMc(double bestAsk) {
-        int ceilAskMc = (int) Math.ceil(bestAsk * 1_000.0 - 1e-9);
-        return ceilAskMc <= 10 ? 0 : (((ceilAskMc - 1) / 10) * 10);
+        return Math.max(0, ceilToCentMc(bestAsk) - 10);
     }
 }

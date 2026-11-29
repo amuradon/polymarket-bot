@@ -23,7 +23,7 @@ import java.util.Map;
  * without heap allocations on the hot path.
  */
 @ApplicationScoped
-public class SpotTwapIndicator implements Indicator<SpotTwapListener> {
+public class SpotTwapIndicator implements SpotFeedIndicator<SpotTwapListener> {
 
     /** Canonical indicator name used for cache paths and metadata descriptors. */
     public static final String INDICATOR_NAME = "SpotTwapIndicator";
@@ -181,6 +181,11 @@ public class SpotTwapIndicator implements Indicator<SpotTwapListener> {
     @Override
     public String getName() {
         return INDICATOR_NAME;
+    }
+
+    @Override
+    public Class<SpotTwapListener> getListenerType() {
+        return SpotTwapListener.class;
     }
 
     @Override
@@ -561,9 +566,30 @@ public class SpotTwapIndicator implements Indicator<SpotTwapListener> {
         return lastTwap60sPriceUsd;
     }
 
+    @Override
+    public void ingestUsdtUsdTrade(long timestampMs, double usdtUsdPrice) {
+        onUsdtUsdTrade(timestampMs, usdtUsdPrice);
+    }
+
+    @Override
+    public void ingestBinanceUsdtTrade(long timestampMs, double usdtPrice, double quantity, boolean isTakerBuy) {
+        onBinanceUsdtTrade(timestampMs, usdtPrice, quantity);
+    }
+
+    @Override
+    public void ingestCoinbaseUsdTrade(long timestampMs, double usdPrice, double quantity, boolean isTakerBuy) {
+        onCoinbaseUsdTrade(timestampMs, usdPrice, quantity);
+    }
+
+    @Override
+    public void ingestKrakenUsdTrade(long timestampMs, double usdPrice, double quantity, boolean isTakerBuy) {
+        onKrakenUsdTrade(timestampMs, usdPrice, quantity);
+    }
+
     /**
      * Returns the monotonic effective asset trade timestamp in milliseconds UTC, or {@code -1} if no trade has been processed.
      */
+    @Override
     public long getLastAssetTimestampMs() {
         return lastAssetTimestampMs;
     }

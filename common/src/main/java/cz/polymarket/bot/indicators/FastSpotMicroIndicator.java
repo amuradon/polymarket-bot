@@ -25,7 +25,7 @@ import java.util.Map;
  * </ol>
  */
 @ApplicationScoped
-public class FastSpotMicroIndicator implements Indicator<FastSpotMicroListener> {
+public class FastSpotMicroIndicator implements SpotFeedIndicator<FastSpotMicroListener> {
 
     /** Canonical indicator name used for cache directories and metadata descriptors. */
     public static final String INDICATOR_NAME = "FastSpotMicroIndicator";
@@ -101,6 +101,11 @@ public class FastSpotMicroIndicator implements Indicator<FastSpotMicroListener> 
     @Override
     public String getName() {
         return INDICATOR_NAME;
+    }
+
+    @Override
+    public Class<FastSpotMicroListener> getListenerType() {
+        return FastSpotMicroListener.class;
     }
 
     @Override
@@ -377,7 +382,28 @@ public class FastSpotMicroIndicator implements Indicator<FastSpotMicroListener> 
         return lastSyncMove500Usd;
     }
 
+    @Override
+    public void ingestUsdtUsdTrade(long timestampMs, double usdtUsdPrice) {
+        onUsdtUsdTrade(timestampMs, usdtUsdPrice);
+    }
+
+    @Override
+    public void ingestBinanceUsdtTrade(long timestampMs, double usdtPrice, double quantity, boolean isTakerBuy) {
+        onBinanceUsdtTrade(timestampMs, usdtPrice, quantity, isTakerBuy);
+    }
+
+    @Override
+    public void ingestCoinbaseUsdTrade(long timestampMs, double usdPrice, double quantity, boolean isTakerBuy) {
+        onCoinbaseUsdTrade(timestampMs, usdPrice, quantity, isTakerBuy);
+    }
+
+    @Override
+    public void ingestKrakenUsdTrade(long timestampMs, double usdPrice, double quantity, boolean isTakerBuy) {
+        onKrakenUsdTrade(timestampMs, usdPrice, quantity, isTakerBuy);
+    }
+
     /** Returns the effective timestamp of the last processed asset trade in ms UTC, or {@code -1}. */
+    @Override
     public long getLastAssetTimestampMs() {
         return lastAssetTimestampMs;
     }

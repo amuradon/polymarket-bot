@@ -5,8 +5,10 @@ import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
-import cz.polymarket.bot.indicators.SpotTwapIndicator;
+import cz.polymarket.bot.indicators.Indicator;
+import cz.polymarket.bot.indicators.SpotFeedIndicator;
 import cz.polymarket.bot.indicators.SpotTwapListener;
+import cz.polymarket.bot.indicators.SpotVolatilityIndicatorListener;
 import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.ExecutionRouter;
@@ -37,7 +39,8 @@ import java.util.Map;
  *   <li>Level 2 {@link PolymarketOrderBook} quote freshness gating ({@code maxQuoteAgeMs}),
  *       executable-state deduplication ({@link OrderBookQuote#hasSameExecutableState(OrderBookQuote)}),
  *       and zero-allocation on-demand L2 VWAP sweep queries ({@link StrategyContext}),</li>
- *   <li>Direct multi-exchange spot ingestion into {@link SpotTwapIndicator} and {@link FastSpotMicroIndicator}
+ *   <li>Direct multi-exchange spot ingestion into a dynamic {@link List} of {@link Indicator} instances
+ *       (both primary {@link SpotFeedIndicator}s and derived {@code Indicator-over-Indicator} layers)
  *       without bucket coalescing or timestamp distortion,</li>
  *   <li>Monotonic PolyBolt {@code price.crypto} and {@code price.crypto.twap} filtering and continuous
  *       15-minute candle rollover/settlement <b>without</b> resetting cross-candle strategy state,</li>
@@ -46,7 +49,12 @@ import java.util.Map;
  *       true strategy {@code modelProbability} capture, and {@link TradeRecord} generation.</li>
  * </ul>
  */
-public class CoreTradingEngine implements StrategyContext, ExecutionRouter, SpotTwapListener, FastSpotMicroListener {
+public class CoreTradingEngine implements
+        StrategyContext,
+        ExecutionRouter,
+        SpotTwapListener,
+        FastSpotMicroListener,
+        SpotVolatilityIndicatorListener {
 
     /** Polymarket CLOB minimum marketable {@code BUY} order share count. */
     public static final long MIN_CLOB_BUY_SHARES = 5L;
@@ -177,8 +185,8 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     }
 
     private final PolymarketOrderBook orderBook;
-    private final SpotTwapIndicator spotTwapIndicator;
-    private final FastSpotMicroIndicator fastSpotMicroIndicator;
+    private final List<Indicator<?>> indicators;
+    private final SpotFeedIndicator<?>[] spotFeedIndicators;
     private TradingStrategy activeStrategy;
     private OrderExecutionGateway executionGateway;
     private TradeLifecycleListener tradeLifecycleListener;
@@ -246,30 +254,25 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     private long maxOrderRttMs = 0L;
 
     /**
-     * Constructs a {@link CoreTradingEngine} around the supplied orderbook, indicators, and active strategy.
+     * Constructs a {@link CoreTradingEngine} around the supplied orderbook, dynamic indicator list, and active strategy.
      *
-     * @param orderBook              canonical L2 orderbook
-     * @param spotTwapIndicator      multi-exchange 60s USD TWAP indicator
-     * @param fastSpotMicroIndicator 50ms direct-USD microstructure indicator
-     * @param activeStrategy         active trading strategy
-     * @param symbol                 asset symbol (e.g. {@code "BTC"})
-     * @param initialBalanceUsd      starting account collateral balance in USD
+     * @param orderBook         canonical L2 orderbook
+     * @param indicators        ordered list of primary and derived market indicators
+     * @param activeStrategy    active trading strategy
+     * @param symbol            asset symbol (e.g. {@code "BTC"})
+     * @param initialBalanceUsd starting account collateral balance in USD
      */
     public CoreTradingEngine(
             PolymarketOrderBook orderBook,
-            SpotTwapIndicator spotTwapIndicator,
-            FastSpotMicroIndicator fastSpotMicroIndicator,
+            List<? extends Indicator<?>> indicators,
             TradingStrategy activeStrategy,
             String symbol,
             double initialBalanceUsd) {
         if (orderBook == null) {
             throw new IllegalArgumentException("orderBook cannot be null");
         }
-        if (spotTwapIndicator == null) {
-            throw new IllegalArgumentException("spotTwapIndicator cannot be null");
-        }
-        if (fastSpotMicroIndicator == null) {
-            throw new IllegalArgumentException("fastSpotMicroIndicator cannot be null");
+        if (indicators == null) {
+            throw new IllegalArgumentException("indicators cannot be null");
         }
         if (activeStrategy == null) {
             throw new IllegalArgumentException("activeStrategy cannot be null");
@@ -277,9 +280,25 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         if (!Double.isFinite(initialBalanceUsd) || initialBalanceUsd < 0.0) {
             throw new IllegalArgumentException("initialBalanceUsd must be finite and non-negative");
         }
+        List<Indicator<?>> copy = new ArrayList<>(indicators.size());
+        List<SpotFeedIndicator<?>> feeds = new ArrayList<>(indicators.size());
+        for (int i = 0, n = indicators.size(); i < n; i++) {
+            Indicator<?> ind = indicators.get(i);
+            if (ind == null) {
+                throw new IllegalArgumentException("indicators cannot contain null elements");
+            }
+            copy.add(ind);
+            if (ind instanceof SpotFeedIndicator<?> feed) {
+                if (ind instanceof FastSpotMicroIndicator) {
+                    feeds.addFirst(feed);
+                } else {
+                    feeds.add(feed);
+                }
+            }
+        }
         this.orderBook = orderBook;
-        this.spotTwapIndicator = spotTwapIndicator;
-        this.fastSpotMicroIndicator = fastSpotMicroIndicator;
+        this.indicators = Collections.unmodifiableList(copy);
+        this.spotFeedIndicators = feeds.toArray(SpotFeedIndicator<?>[]::new);
         this.activeStrategy = activeStrategy;
         setSymbol(symbol);
         this.cashBalanceUsd = initialBalanceUsd;
@@ -291,20 +310,36 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
 
     private void bindStrategyIndicatorListeners() {
         detachIndicatorListeners();
-        if (this.activeStrategy instanceof SpotTwapListener) {
-            this.spotTwapIndicator.addListener(this);
+        // Pass 1: Bind derived (non-feed) indicators first so upstream subscriptions precede direct strategy listeners
+        for (int i = 0, n = indicators.size(); i < n; i++) {
+            Indicator<?> ind = indicators.get(i);
+            if (!(ind instanceof SpotFeedIndicator<?>) && ind.getListenerType().isInstance(this.activeStrategy)) {
+                if (!ind.tryAddListener(this)) {
+                    ind.tryAddListener(this.activeStrategy);
+                }
+            }
         }
-        if (this.activeStrategy instanceof FastSpotMicroListener) {
-            this.fastSpotMicroIndicator.addListener(this);
+        // Pass 2: Bind primary spot-feed indicators
+        for (int i = 0, n = indicators.size(); i < n; i++) {
+            Indicator<?> ind = indicators.get(i);
+            if (ind instanceof SpotFeedIndicator<?> && ind.getListenerType().isInstance(this.activeStrategy)) {
+                if (!ind.tryAddListener(this)) {
+                    ind.tryAddListener(this.activeStrategy);
+                }
+            }
         }
     }
 
     /**
-     * Unregisters this engine from shared spot indicators without affecting sibling engines.
+     * Unregisters this engine (and its active strategy, if directly bound) from all configured indicators
+     * without affecting sibling engines.
      */
     public void detachIndicatorListeners() {
-        this.spotTwapIndicator.removeListener(this);
-        this.fastSpotMicroIndicator.removeListener(this);
+        for (int i = 0, n = indicators.size(); i < n; i++) {
+            Indicator<?> ind = indicators.get(i);
+            ind.tryRemoveListener(this);
+            ind.tryRemoveListener(this.activeStrategy);
+        }
     }
 
     /**
@@ -344,14 +379,29 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         return orderBook;
     }
 
-    /** Returns the 60s USD spot TWAP indicator owned by this engine. */
-    public SpotTwapIndicator getSpotTwapIndicator() {
-        return spotTwapIndicator;
+    /** Returns the immutable list of indicators bound to this engine. */
+    public List<Indicator<?>> getIndicators() {
+        return indicators;
     }
 
-    /** Returns the 50ms direct-USD microstructure indicator owned by this engine. */
-    public FastSpotMicroIndicator getFastSpotMicroIndicator() {
-        return fastSpotMicroIndicator;
+    /**
+     * Resolves a configured indicator by type, or {@code null} if not present.
+     *
+     * @param indicatorType target indicator class
+     * @param <I>           indicator type
+     * @return matching indicator instance, or {@code null}
+     */
+    public <I extends Indicator<?>> I getIndicator(Class<I> indicatorType) {
+        if (indicatorType == null) {
+            return null;
+        }
+        for (int i = 0, n = indicators.size(); i < n; i++) {
+            Indicator<?> ind = indicators.get(i);
+            if (indicatorType.isInstance(ind)) {
+                return indicatorType.cast(ind);
+            }
+        }
+        return null;
     }
 
     /** Returns the currently active {@link TradingStrategy}. */
@@ -516,8 +566,9 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         invalidateLatestDispatchedQuote();
         if (resetIndicators) {
             this.orderBook.clear();
-            this.spotTwapIndicator.reset();
-            this.fastSpotMicroIndicator.reset();
+            for (int i = 0, n = indicators.size(); i < n; i++) {
+                indicators.get(i).reset();
+            }
             this.lastPolyBoltPriceOracleTsMs = -1L;
             this.lastPolyBoltTwapOracleTsMs = -1L;
             this.activeCandleStartSec = 0L;
@@ -837,23 +888,23 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
     }
 
     /**
-     * Ingests a Kraken Spot {@code USDT/USD} peg trade into both spot indicators.
+     * Ingests a Kraken Spot {@code USDT/USD} peg trade into all active {@link SpotFeedIndicator}s.
      *
      * @param arrivalTimestampMs effective arrival timestamp in milliseconds UTC
      * @param usdtUsdPrice       trade price
      */
     public void onKrakenUsdtUsdTrade(long arrivalTimestampMs, double usdtUsdPrice) {
         advanceClock(arrivalTimestampMs);
-        if (spotTwapIndicator.hasListeners()) {
-            spotTwapIndicator.onUsdtUsdTrade(arrivalTimestampMs, usdtUsdPrice);
-        }
-        if (fastSpotMicroIndicator.hasListeners()) {
-            fastSpotMicroIndicator.onUsdtUsdTrade(arrivalTimestampMs, usdtUsdPrice);
+        for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
+            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
+            if (feed.hasListeners()) {
+                feed.ingestUsdtUsdTrade(arrivalTimestampMs, usdtUsdPrice);
+            }
         }
     }
 
     /**
-     * Ingests a Binance Spot {@code <ASSET>USDT} trade directly into active spot indicators and dispatches updates.
+     * Ingests a Binance Spot {@code <ASSET>USDT} trade directly into active {@link SpotFeedIndicator}s and dispatches updates.
      *
      * @param arrivalTimestampMs effective arrival timestamp in milliseconds UTC
      * @param usdtPrice          trade price in USDT
@@ -862,18 +913,17 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
      */
     public void onBinanceUsdtTrade(long arrivalTimestampMs, double usdtPrice, double quantity, boolean isTakerBuy) {
         advanceClock(arrivalTimestampMs);
-        if (spotTwapIndicator.hasListeners()) {
-            spotTwapIndicator.onBinanceUsdtTrade(arrivalTimestampMs, usdtPrice, quantity);
-            spotTwapIndicator.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
-        }
-        if (fastSpotMicroIndicator.hasListeners()) {
-            fastSpotMicroIndicator.onBinanceUsdtTrade(arrivalTimestampMs, usdtPrice, quantity, isTakerBuy);
-            fastSpotMicroIndicator.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
+        for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
+            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
+            if (feed.hasListeners()) {
+                feed.ingestBinanceUsdtTrade(arrivalTimestampMs, usdtPrice, quantity, isTakerBuy);
+                feed.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
+            }
         }
     }
 
     /**
-     * Ingests a Coinbase Spot {@code <ASSET>USD} trade directly into active spot indicators and dispatches updates.
+     * Ingests a Coinbase Spot {@code <ASSET>USD} trade directly into active {@link SpotFeedIndicator}s and dispatches updates.
      *
      * @param arrivalTimestampMs effective arrival timestamp in milliseconds UTC
      * @param usdPrice           trade price in USD
@@ -882,18 +932,17 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
      */
     public void onCoinbaseUsdTrade(long arrivalTimestampMs, double usdPrice, double quantity, boolean isTakerBuy) {
         advanceClock(arrivalTimestampMs);
-        if (spotTwapIndicator.hasListeners()) {
-            spotTwapIndicator.onCoinbaseUsdTrade(arrivalTimestampMs, usdPrice, quantity);
-            spotTwapIndicator.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
-        }
-        if (fastSpotMicroIndicator.hasListeners()) {
-            fastSpotMicroIndicator.onCoinbaseUsdTrade(arrivalTimestampMs, usdPrice, quantity, isTakerBuy);
-            fastSpotMicroIndicator.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
+        for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
+            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
+            if (feed.hasListeners()) {
+                feed.ingestCoinbaseUsdTrade(arrivalTimestampMs, usdPrice, quantity, isTakerBuy);
+                feed.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
+            }
         }
     }
 
     /**
-     * Ingests a Kraken Spot {@code <ASSET>USD} trade directly into active spot indicators and dispatches updates.
+     * Ingests a Kraken Spot {@code <ASSET>USD} trade directly into active {@link SpotFeedIndicator}s and dispatches updates.
      *
      * @param arrivalTimestampMs effective arrival timestamp in milliseconds UTC
      * @param usdPrice           trade price in USD
@@ -902,13 +951,12 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
      */
     public void onKrakenUsdTrade(long arrivalTimestampMs, double usdPrice, double quantity, boolean isTakerBuy) {
         advanceClock(arrivalTimestampMs);
-        if (spotTwapIndicator.hasListeners()) {
-            spotTwapIndicator.onKrakenUsdTrade(arrivalTimestampMs, usdPrice, quantity);
-            spotTwapIndicator.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
-        }
-        if (fastSpotMicroIndicator.hasListeners()) {
-            fastSpotMicroIndicator.onKrakenUsdTrade(arrivalTimestampMs, usdPrice, quantity, isTakerBuy);
-            fastSpotMicroIndicator.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
+        for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
+            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
+            if (feed.hasListeners()) {
+                feed.ingestKrakenUsdTrade(arrivalTimestampMs, usdPrice, quantity, isTakerBuy);
+                feed.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
+            }
         }
     }
 
@@ -936,6 +984,20 @@ public class CoreTradingEngine implements StrategyContext, ExecutionRouter, Spot
         if (activeStrategy instanceof FastSpotMicroListener listener) {
             listener.onFastSpotMicro(
                     timestampMs, symbolArg != null ? symbolArg : polyBoltSymbol, fastDirectUsd, signedOfi1s, syncMove500Usd);
+        }
+    }
+
+    @Override
+    public void onSpotVolatility(
+            long timestampMs,
+            String symbolArg,
+            double sigma1sUsd,
+            double rollingRangeUsd,
+            double rollingWhipsawUsd) {
+        advanceClock(timestampMs);
+        if (activeStrategy instanceof SpotVolatilityIndicatorListener listener) {
+            listener.onSpotVolatility(
+                    timestampMs, symbolArg != null ? symbolArg : polyBoltSymbol, sigma1sUsd, rollingRangeUsd, rollingWhipsawUsd);
         }
     }
 

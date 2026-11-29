@@ -23,9 +23,10 @@ import cz.polymarket.bot.engine.SimulatedClobExecutionEngine.HistoricalMakerFill
 import org.eclipse.microprofile.config.ConfigProvider;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
-import cz.polymarket.bot.indicators.FastSpotMicroListener;
+import cz.polymarket.bot.indicators.Indicator;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
-import cz.polymarket.bot.indicators.SpotTwapListener;
+import cz.polymarket.bot.indicators.SpotVolatilityIndicator;
+import cz.polymarket.bot.indicators.SpotVolatilityIndicatorConfig;
 import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import cz.polymarket.bot.strategy.TradeDirection;
 import cz.polymarket.bot.strategy.TradingStrategy;
@@ -466,18 +467,30 @@ public class BacktestEngine {
         }
         listener.onDiscovered(marketsByDay.size(), remainingMarketCount);
 
-        boolean needsSpot = (activeStrategy instanceof SpotTwapListener)
-                || (activeStrategy instanceof FastSpotMicroListener);
         long clobLookbackMs = activeStrategy.getRequiredClobLookbackMs();
 
         PolymarketOrderBook orderBook = new PolymarketOrderBook();
         SpotTwapIndicator spotTwapIndicator = new SpotTwapIndicator();
         FastSpotMicroIndicator fastSpotMicroIndicator = new FastSpotMicroIndicator(
                 FastSpotMicroIndicatorConfig.defaults());
-        CoreTradingEngine coreEngine = new CoreTradingEngine(
-                orderBook,
+        SpotVolatilityIndicator spotVolatilityIndicator = new SpotVolatilityIndicator(
+                SpotVolatilityIndicatorConfig.defaults(),
+                fastSpotMicroIndicator);
+        List<Indicator<?>> indicators = List.of(
                 spotTwapIndicator,
                 fastSpotMicroIndicator,
+                spotVolatilityIndicator
+        );
+        boolean needsSpot = false;
+        for (int i = 0, n = indicators.size(); i < n; i++) {
+            if (indicators.get(i).getListenerType().isInstance(activeStrategy)) {
+                needsSpot = true;
+                break;
+            }
+        }
+        CoreTradingEngine coreEngine = new CoreTradingEngine(
+                orderBook,
+                indicators,
                 activeStrategy,
                 sym,
                 startingBalance
