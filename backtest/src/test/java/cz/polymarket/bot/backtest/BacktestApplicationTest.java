@@ -105,7 +105,9 @@ class BacktestApplicationTest {
                 10000.0,
                 220L,
                 40L,
-                0.0
+                0.0,
+                true,
+                Optional.empty()
         );
 
         int exitCode = batchApp.run();
@@ -114,6 +116,7 @@ class BacktestApplicationTest {
         ArgumentCaptor<BacktestRunRequest> captor = ArgumentCaptor.forClass(BacktestRunRequest.class);
         verify(mockEngine).runBacktest(isNull(), captor.capture(), any());
         BacktestRunRequest req = captor.getValue();
+        assertThat(req.label()).isNull();
         assertThat(req.strategyName()).isEqualTo("UtterParameciumStrategy");
         assertThat(req.symbol()).isEqualTo("BTCUSDT");
         assertThat(req.startDate()).isEqualTo("2026-10-12");
@@ -122,15 +125,16 @@ class BacktestApplicationTest {
         assertThat(req.orderGatewayDelayMs()).isEqualTo(220L);
         assertThat(req.makerOrderLatencyMs()).isEqualTo(40L);
         assertThat(req.makerFeeRate()).isEqualTo(0.0);
+        assertThat(req.forceNewRun()).isTrue();
     }
 
     @Test
-    @DisplayName("Batch mode should pass custom strategy, capital, from, to, and gateway delay overrides to BacktestEngine")
+    @DisplayName("Batch mode should pass custom strategy, capital, from, to, label, forceNewRun, and gateway delay overrides to BacktestEngine")
     void shouldRunBacktestWithCustomParametersInBatchMode() {
         BacktestEngine mockEngine = Mockito.mock(BacktestEngine.class);
         BacktestResult expectedResult = new BacktestResult(
                 "run-custom",
-                "UtterParameciumStrategy (2026-10-15 .. 2026-10-20)",
+                "Iter 1 Test",
                 "UtterParameciumStrategy",
                 "BTCUSDT",
                 Instant.now(),
@@ -157,7 +161,9 @@ class BacktestApplicationTest {
                 25000.0,
                 250L,
                 25L,
-                -0.01
+                -0.01,
+                false,
+                Optional.of("  Iter 1 Test  ")
         );
 
         int exitCode = batchApp.run();
@@ -166,12 +172,14 @@ class BacktestApplicationTest {
         ArgumentCaptor<BacktestRunRequest> captor = ArgumentCaptor.forClass(BacktestRunRequest.class);
         verify(mockEngine).runBacktest(isNull(), captor.capture(), any());
         BacktestRunRequest req = captor.getValue();
+        assertThat(req.label()).isEqualTo("Iter 1 Test");
         assertThat(req.startDate()).isEqualTo("2026-10-15");
         assertThat(req.endDate()).isEqualTo("2026-10-20");
         assertThat(req.initialCapital()).isEqualTo(25000.0);
         assertThat(req.orderGatewayDelayMs()).isEqualTo(250L);
         assertThat(req.makerOrderLatencyMs()).isEqualTo(25L);
         assertThat(req.makerFeeRate()).isEqualTo(-0.01);
+        assertThat(req.forceNewRun()).isFalse();
     }
 
     @Test
@@ -191,7 +199,9 @@ class BacktestApplicationTest {
                 10000.0,
                 220L,
                 40L,
-                0.0
+                0.0,
+                true,
+                Optional.empty()
         );
 
         int exitCode = batchApp.run();

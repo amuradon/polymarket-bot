@@ -8,9 +8,9 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 /**
  * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++}).
  * <p>
- * Defaults use conservative sizing ({@code baseClipShares = 5}, {@code maxUnpairedSharesPerSide = 15},
- * {@code minMergeShares = 5}) suitable for initial {@code PAPER} and small-clip {@code LIVE} validation,
- * while exposing full parameterization for scaling up via UI/REST or backtest sweeps.
+ * Combines dynamic account-equity sizing ({@code clipEquityFraction}, {@code maxUnpairedEquityFraction})
+ * bounded by {@code [baseClipShares, maxClipShares]} so the same configuration scales smoothly from
+ * small {@code 5 sh} {@code LIVE} pilot accounts up to full {@code $10,000+} capital allocations.
  */
 @ApplicationScoped
 public class AlmachMakerStrategyConfig {
@@ -21,20 +21,23 @@ public class AlmachMakerStrategyConfig {
     private final long maxQuoteAgeMs;
     private final long requoteCooldownMs;
     private final int baseClipShares;
+    private final int maxClipShares;
     private final int maxUnpairedSharesPerSide;
     private final int minMergeShares;
+    private final double clipEquityFraction;
+    private final double maxUnpairedEquityFraction;
     private final double minQuotePrice;
     private final double maxFreshEntryPrice;
     private final double entryEdgeMargin;
+    private final double keepEdgeMargin;
     private final double inventorySkewGamma;
     private final double maxPairCostSum;
     private final double minPairFairEdge;
-    private final double minEntryZScore;
     private final double minLockInZTwap;
     private final double minLockInEdge;
     private final double maxCalmSyncMoveUsd;
+    private final double maxToxicSigma1sBps;
     private final double cancelShieldSpotMoveUsd;
-    private final double cancelShieldMinEdge;
     private final double spotLeadBeta;
     private final double sigmaFloorLockInUsd;
     private final double minSigma1sBps;
@@ -47,86 +50,95 @@ public class AlmachMakerStrategyConfig {
     /**
      * Constructs an {@link AlmachMakerStrategyConfig} with MicroProfile properties and fail-fast validation.
      *
-     * @param timeframeCode            candle timeframe code (default {@code "15m"})
-     * @param minTauMs                 minimum remaining candle time in ms before cancelling resting quotes (default {@code 15000})
-     * @param maxTauMs                 maximum remaining candle time in ms to begin passive quoting (default {@code 870000})
-     * @param maxQuoteAgeMs            maximum allowed orderbook quote age in ms (default {@code 5000})
-     * @param requoteCooldownMs        minimum interval between upward requotes in ms (default {@code 1500})
-     * @param baseClipShares           passive BUY clip size in whole shares, {@code >= 5} (default {@code 5})
-     * @param maxUnpairedSharesPerSide maximum net unpaired inventory per side in shares (default {@code 15})
-     * @param minMergeShares           minimum paired {@code min(Q_Up, Q_Down)} shares triggering {@code MERGE} (default {@code 5})
-     * @param minQuotePrice            strict lower bound on passive quote price; {@code > 0.05} bans lottery traps (default {@code 0.06})
-     * @param maxFreshEntryPrice       maximum passive price for fresh unpaired entries outside deep lock-in (default {@code 0.85})
-     * @param entryEdgeMargin          required fair-value margin {@code P* - bid} for fresh pre-60s entry (default {@code 0.075})
-     * @param inventorySkewGamma       linear inventory skew penalty when adding to held side (default {@code 0.035})
-     * @param maxPairCostSum           maximum combined cost {@code VWAP_held + p_opp} for {@code MERGE} lock (default {@code 0.985})
-     * @param minPairFairEdge          minimum conservative fair-value edge {@code P*_opp - p_opp} on pairing leg (default {@code 0.015})
-     * @param minEntryZScore           minimum directional z-score required for fresh unpaired entry outside lock-in (default {@code 0.95})
-     * @param minLockInZTwap           minimum {@code |z_TWAP|} inside final 60s TWAP lock-in window (default {@code 0.90})
-     * @param minLockInEdge            minimum fair-value edge inside final 60s TWAP lock-in window (default {@code 0.045})
-     * @param maxCalmSyncMoveUsd       maximum 500ms CEX impulse magnitude for fresh passive entry in USD (default {@code 12.0})
-     * @param cancelShieldSpotMoveUsd  50ms adverse CEX spot move triggering immediate cancel in USD (default {@code 10.0})
-     * @param cancelShieldMinEdge      minimum remaining fair-value cushion above resting bid before cancel (default {@code 0.005})
-     * @param spotLeadBeta             Chainlink nowcast beta on 50ms Direct-USD spot lead (default {@code 0.84})
-     * @param sigmaFloorLockInUsd      oracle basis/roll-out floor inside 60s TWAP lock-in in USD (default {@code 0.55})
-     * @param minSigma1sBps            minimum 1-second volatility floor in basis points (default {@code 0.32})
-     * @param ofiLogitWeight           log-odds weight on 1s 3-venue signed OFI (default {@code 0.25})
-     * @param syncLogitWeight          log-odds weight on normalized 500ms CEX impulse (default {@code 0.12})
-     * @param defaultMarketId          logical market identifier (default {@code "pm-btc-15m"})
-     * @param upToken                  logical UP token identifier (default {@code "BTC-UP"})
-     * @param downToken                logical DOWN token identifier (default {@code "BTC-DOWN"})
+     * @param timeframeCode             candle timeframe code (default {@code "15m"})
+     * @param minTauMs                  minimum remaining candle time in ms for fresh unpaired entries (default {@code 10000})
+     * @param maxTauMs                  maximum remaining candle time in ms to begin passive quoting (default {@code 885000})
+     * @param maxQuoteAgeMs             maximum allowed orderbook quote age in ms (default {@code 5000})
+     * @param requoteCooldownMs         minimum interval between pre-60s upward requotes in ms (default {@code 1000})
+     * @param baseClipShares            minimum passive BUY clip floor in whole shares, {@code >= 5} (default {@code 5})
+     * @param maxClipShares             maximum single passive BUY clip ceiling in whole shares (default {@code 250})
+     * @param maxUnpairedSharesPerSide  hard ceiling on net unpaired inventory per side in shares (default {@code 650})
+     * @param minMergeShares            minimum paired {@code min(Q_Up, Q_Down)} shares triggering {@code MERGE} (default {@code 5})
+     * @param clipEquityFraction        target passive clip notional as a fraction of total account equity (default {@code 0.0085})
+     * @param maxUnpairedEquityFraction maximum net unpaired directional cost as a fraction of account equity (default {@code 0.038})
+     * @param minQuotePrice             strict whole-candle lower bound on passive quote price; {@code > 0.05} (default {@code 0.06})
+     * @param maxFreshEntryPrice        maximum passive price for fresh unpaired entries outside lock-in (default {@code 0.85})
+     * @param entryEdgeMargin           required fair-value margin {@code P* - bid} for fresh pre-60s entry (default {@code 0.022})
+     * @param keepEdgeMargin            minimum fair-value cushion {@code P* - restingBid} to retain queue priority (default {@code 0.012})
+     * @param inventorySkewGamma        linear inventory skew penalty at full unpaired cap when adding to held side (default {@code 0.030})
+     * @param maxPairCostSum            maximum combined cost {@code VWAP_held + p_opp} for {@code MERGE} lock (default {@code 0.985})
+     * @param minPairFairEdge           minimum fair-value margin {@code P*_opp - p_opp} on pairing leg (default {@code 0.005})
+     * @param minLockInZTwap            minimum {@code |z_TWAP|} inside final 60s TWAP lock-in window (default {@code 0.45})
+     * @param minLockInEdge             required fair-value margin inside final 60s TWAP lock-in window (default {@code 0.024})
+     * @param maxCalmSyncMoveUsd        maximum 500ms CEX shock magnitude allowing fresh passive entry in USD (default {@code 16.0})
+     * @param maxToxicSigma1sBps        maximum 1-second volatility in bps allowing fresh pre-60s passive entry (default {@code 3.50})
+     * @param cancelShieldSpotMoveUsd   50ms adverse CEX spot move triggering immediate cancel on unpaired bids (default {@code 10.0})
+     * @param spotLeadBeta              Chainlink nowcast beta on 50ms Direct-USD spot lead (default {@code 0.84})
+     * @param sigmaFloorLockInUsd       oracle basis/roll-out floor inside 60s TWAP lock-in in USD (default {@code 0.55})
+     * @param minSigma1sBps             calibrated 1-second volatility floor in basis points (default {@code 0.85})
+     * @param ofiLogitWeight            log-odds weight on 1s 3-venue signed OFI (default {@code 0.22})
+     * @param syncLogitWeight           log-odds weight on normalized 500ms CEX impulse (default {@code 0.10})
+     * @param defaultMarketId           logical market identifier (default {@code "pm-btc-15m"})
+     * @param upToken                   logical UP token identifier (default {@code "BTC-UP"})
+     * @param downToken                 logical DOWN token identifier (default {@code "BTC-DOWN"})
      */
     @Inject
     public AlmachMakerStrategyConfig(
             @ConfigProperty(name = "polymarket.strategy.almach-maker.timeframe", defaultValue = "15m")
             String timeframeCode,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-tau-ms", defaultValue = "15000")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-tau-ms", defaultValue = "10000")
             long minTauMs,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-tau-ms", defaultValue = "870000")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-tau-ms", defaultValue = "885000")
             long maxTauMs,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.max-quote-age-ms", defaultValue = "5000")
             long maxQuoteAgeMs,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.requote-cooldown-ms", defaultValue = "1500")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.requote-cooldown-ms", defaultValue = "1000")
             long requoteCooldownMs,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.base-clip-shares", defaultValue = "5")
             int baseClipShares,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-unpaired-shares-per-side", defaultValue = "15")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-clip-shares", defaultValue = "250")
+            int maxClipShares,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-unpaired-shares-per-side", defaultValue = "650")
             int maxUnpairedSharesPerSide,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.min-merge-shares", defaultValue = "5")
             int minMergeShares,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.clip-equity-fraction", defaultValue = "0.0085")
+            double clipEquityFraction,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-unpaired-equity-fraction", defaultValue = "0.038")
+            double maxUnpairedEquityFraction,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.min-quote-price", defaultValue = "0.06")
             double minQuotePrice,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.max-fresh-entry-price", defaultValue = "0.85")
             double maxFreshEntryPrice,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.entry-edge-margin", defaultValue = "0.075")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.entry-edge-margin", defaultValue = "0.022")
             double entryEdgeMargin,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.inventory-skew-gamma", defaultValue = "0.035")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.keep-edge-margin", defaultValue = "0.012")
+            double keepEdgeMargin,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.inventory-skew-gamma", defaultValue = "0.030")
             double inventorySkewGamma,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.max-pair-cost-sum", defaultValue = "0.985")
             double maxPairCostSum,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-pair-fair-edge", defaultValue = "0.015")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-pair-fair-edge", defaultValue = "0.005")
             double minPairFairEdge,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-entry-z-score", defaultValue = "0.95")
-            double minEntryZScore,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-lock-in-z-twap", defaultValue = "0.90")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-lock-in-z-twap", defaultValue = "0.45")
             double minLockInZTwap,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-lock-in-edge", defaultValue = "0.045")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-lock-in-edge", defaultValue = "0.024")
             double minLockInEdge,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-calm-sync-move-usd", defaultValue = "12.0")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-calm-sync-move-usd", defaultValue = "16.0")
             double maxCalmSyncMoveUsd,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-toxic-sigma-1s-bps", defaultValue = "3.50")
+            double maxToxicSigma1sBps,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.cancel-shield-spot-move-usd", defaultValue = "10.0")
             double cancelShieldSpotMoveUsd,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.cancel-shield-min-edge", defaultValue = "0.005")
-            double cancelShieldMinEdge,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.spot-lead-beta", defaultValue = "0.84")
             double spotLeadBeta,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.sigma-floor-lock-in-usd", defaultValue = "0.55")
             double sigmaFloorLockInUsd,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-sigma-1s-bps", defaultValue = "0.32")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-sigma-1s-bps", defaultValue = "0.85")
             double minSigma1sBps,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.ofi-logit-weight", defaultValue = "0.25")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.ofi-logit-weight", defaultValue = "0.22")
             double ofiLogitWeight,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.sync-logit-weight", defaultValue = "0.12")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.sync-logit-weight", defaultValue = "0.10")
             double syncLogitWeight,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.default-market-id", defaultValue = "pm-btc-15m")
             String defaultMarketId,
@@ -140,14 +152,26 @@ public class AlmachMakerStrategyConfig {
             throw new IllegalArgumentException(
                     "Invalid tau window [" + minTauMs + ", " + maxTauMs + "] for candle duration " + candleMs + " ms");
         }
-        if (baseClipShares < 5 || baseClipShares > 500) {
-            throw new IllegalArgumentException("baseClipShares must be in [5, 500], got " + baseClipShares);
+        if (baseClipShares < 5 || baseClipShares > 1_000) {
+            throw new IllegalArgumentException("baseClipShares must be in [5, 1000], got " + baseClipShares);
+        }
+        if (maxClipShares < baseClipShares || maxClipShares > 1_000) {
+            throw new IllegalArgumentException(
+                    "maxClipShares must be in [" + baseClipShares + ", 1000], got " + maxClipShares);
         }
         if (maxUnpairedSharesPerSide < baseClipShares) {
             throw new IllegalArgumentException("maxUnpairedSharesPerSide must be >= baseClipShares");
         }
         if (minMergeShares < 1) {
             throw new IllegalArgumentException("minMergeShares must be >= 1");
+        }
+        if (!Double.isFinite(clipEquityFraction) || clipEquityFraction < 0.0 || clipEquityFraction > 0.50) {
+            throw new IllegalArgumentException("clipEquityFraction must be in [0.0, 0.50]");
+        }
+        if (!Double.isFinite(maxUnpairedEquityFraction)
+                || maxUnpairedEquityFraction < 0.0
+                || maxUnpairedEquityFraction > 1.00) {
+            throw new IllegalArgumentException("maxUnpairedEquityFraction must be in [0.0, 1.00]");
         }
         if (!Double.isFinite(minQuotePrice) || minQuotePrice <= 0.05 || minQuotePrice >= maxFreshEntryPrice) {
             throw new IllegalArgumentException("minQuotePrice must be > 0.05 and < maxFreshEntryPrice");
@@ -161,6 +185,21 @@ public class AlmachMakerStrategyConfig {
         if (!Double.isFinite(cancelShieldSpotMoveUsd) || cancelShieldSpotMoveUsd <= 0.0) {
             throw new IllegalArgumentException("cancelShieldSpotMoveUsd must be > 0");
         }
+        if (!Double.isFinite(entryEdgeMargin)
+                || !Double.isFinite(keepEdgeMargin)
+                || !Double.isFinite(inventorySkewGamma)
+                || !Double.isFinite(minPairFairEdge)
+                || !Double.isFinite(minLockInZTwap)
+                || !Double.isFinite(minLockInEdge)
+                || !Double.isFinite(maxCalmSyncMoveUsd)
+                || !Double.isFinite(maxToxicSigma1sBps)
+                || !Double.isFinite(spotLeadBeta)
+                || !Double.isFinite(sigmaFloorLockInUsd)
+                || !Double.isFinite(minSigma1sBps)
+                || !Double.isFinite(ofiLogitWeight)
+                || !Double.isFinite(syncLogitWeight)) {
+            throw new IllegalArgumentException("All numeric AlmachMakerStrategyConfig parameters must be finite");
+        }
 
         this.timeframe = tf;
         this.minTauMs = minTauMs;
@@ -168,23 +207,26 @@ public class AlmachMakerStrategyConfig {
         this.maxQuoteAgeMs = Math.max(200L, maxQuoteAgeMs);
         this.requoteCooldownMs = Math.max(0L, requoteCooldownMs);
         this.baseClipShares = baseClipShares;
+        this.maxClipShares = maxClipShares;
         this.maxUnpairedSharesPerSide = maxUnpairedSharesPerSide;
         this.minMergeShares = minMergeShares;
+        this.clipEquityFraction = clipEquityFraction;
+        this.maxUnpairedEquityFraction = maxUnpairedEquityFraction;
         this.minQuotePrice = minQuotePrice;
         this.maxFreshEntryPrice = maxFreshEntryPrice;
         this.entryEdgeMargin = entryEdgeMargin;
+        this.keepEdgeMargin = Math.min(entryEdgeMargin, Math.max(0.0, keepEdgeMargin));
         this.inventorySkewGamma = Math.max(0.0, inventorySkewGamma);
         this.maxPairCostSum = maxPairCostSum;
         this.minPairFairEdge = minPairFairEdge;
-        this.minEntryZScore = Math.max(0.0, minEntryZScore);
         this.minLockInZTwap = Math.max(0.0, minLockInZTwap);
         this.minLockInEdge = minLockInEdge;
         this.maxCalmSyncMoveUsd = Math.max(0.5, maxCalmSyncMoveUsd);
+        this.maxToxicSigma1sBps = Math.max(0.5, maxToxicSigma1sBps);
         this.cancelShieldSpotMoveUsd = cancelShieldSpotMoveUsd;
-        this.cancelShieldMinEdge = cancelShieldMinEdge;
         this.spotLeadBeta = spotLeadBeta;
         this.sigmaFloorLockInUsd = Math.max(0.1, sigmaFloorLockInUsd);
-        this.minSigma1sBps = Math.max(0.05, minSigma1sBps);
+        this.minSigma1sBps = Math.max(0.10, minSigma1sBps);
         this.ofiLogitWeight = ofiLogitWeight;
         this.syncLogitWeight = syncLogitWeight;
         this.defaultMarketId = (defaultMarketId != null && !defaultMarketId.isBlank()) ? defaultMarketId.trim() : "pm-btc-15m";
@@ -192,34 +234,37 @@ public class AlmachMakerStrategyConfig {
         this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "BTC-DOWN";
     }
 
-    /** Returns the default conservative {@code almach++} configuration ({@code 5 sh} clip). */
+    /** Returns the default calibrated {@code almach++} configuration. */
     public static AlmachMakerStrategyConfig defaults() {
         return new AlmachMakerStrategyConfig(
                 "15m",
-                15_000L,
-                870_000L,
+                10_000L,
+                885_000L,
                 5_000L,
-                1_500L,
+                1_000L,
                 5,
-                15,
+                250,
+                650,
                 5,
+                0.0085,
+                0.038,
                 0.06,
                 0.85,
-                0.075,
-                0.035,
+                0.022,
+                0.012,
+                0.030,
                 0.985,
-                0.015,
-                0.95,
-                0.90,
-                0.045,
-                12.0,
-                10.0,
                 0.005,
+                0.45,
+                0.024,
+                16.0,
+                3.50,
+                10.0,
                 0.84,
                 0.55,
-                0.32,
-                0.25,
-                0.12,
+                0.85,
+                0.22,
+                0.10,
                 "pm-btc-15m",
                 "BTC-UP",
                 "BTC-DOWN"
@@ -240,20 +285,23 @@ public class AlmachMakerStrategyConfig {
                 config.maxQuoteAgeMs(),
                 config.requoteCooldownMs(),
                 config.baseClipShares(),
+                config.maxClipShares(),
                 config.maxUnpairedSharesPerSide(),
                 config.minMergeShares(),
+                config.clipEquityFraction(),
+                config.maxUnpairedEquityFraction(),
                 config.minQuotePrice(),
                 config.maxFreshEntryPrice(),
                 config.entryEdgeMargin(),
+                config.keepEdgeMargin(),
                 config.inventorySkewGamma(),
                 config.maxPairCostSum(),
                 config.minPairFairEdge(),
-                config.minEntryZScore(),
                 config.minLockInZTwap(),
                 config.minLockInEdge(),
                 config.maxCalmSyncMoveUsd(),
+                config.maxToxicSigma1sBps(),
                 config.cancelShieldSpotMoveUsd(),
-                config.cancelShieldMinEdge(),
                 config.spotLeadBeta(),
                 config.sigmaFloorLockInUsd(),
                 config.minSigma1sBps(),
@@ -272,20 +320,23 @@ public class AlmachMakerStrategyConfig {
     public long maxQuoteAgeMs() { return maxQuoteAgeMs; }
     public long requoteCooldownMs() { return requoteCooldownMs; }
     public int baseClipShares() { return baseClipShares; }
+    public int maxClipShares() { return maxClipShares; }
     public int maxUnpairedSharesPerSide() { return maxUnpairedSharesPerSide; }
     public int minMergeShares() { return minMergeShares; }
+    public double clipEquityFraction() { return clipEquityFraction; }
+    public double maxUnpairedEquityFraction() { return maxUnpairedEquityFraction; }
     public double minQuotePrice() { return minQuotePrice; }
     public double maxFreshEntryPrice() { return maxFreshEntryPrice; }
     public double entryEdgeMargin() { return entryEdgeMargin; }
+    public double keepEdgeMargin() { return keepEdgeMargin; }
     public double inventorySkewGamma() { return inventorySkewGamma; }
     public double maxPairCostSum() { return maxPairCostSum; }
     public double minPairFairEdge() { return minPairFairEdge; }
-    public double minEntryZScore() { return minEntryZScore; }
     public double minLockInZTwap() { return minLockInZTwap; }
     public double minLockInEdge() { return minLockInEdge; }
     public double maxCalmSyncMoveUsd() { return maxCalmSyncMoveUsd; }
+    public double maxToxicSigma1sBps() { return maxToxicSigma1sBps; }
     public double cancelShieldSpotMoveUsd() { return cancelShieldSpotMoveUsd; }
-    public double cancelShieldMinEdge() { return cancelShieldMinEdge; }
     public double spotLeadBeta() { return spotLeadBeta; }
     public double sigmaFloorLockInUsd() { return sigmaFloorLockInUsd; }
     public double minSigma1sBps() { return minSigma1sBps; }

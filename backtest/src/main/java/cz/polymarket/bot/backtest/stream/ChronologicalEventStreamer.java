@@ -48,6 +48,10 @@ public class ChronologicalEventStreamer implements AutoCloseable {
     private static final double[] EMPTY_DOUBLES = new double[0];
     private static final long BOUNDARY_TWAP_OFFSET_MS = 10_000L;
     private static final long FAST_SNAPSHOT_LOOKBACK_MS = 30_000L;
+    private static final int CLOB_RING_SLOTS = 4;
+    private static final int CLOB_RING_MASK = CLOB_RING_SLOTS - 1;
+    private static final int INITIAL_CLOB_LEVEL_CAP = 128;
+    private static final int JDBC_STREAM_FETCH_SIZE = 8_192;
 
     private final DuckDbSessionManager duckDbSessionManager;
     private final PriorityQueue<BacktestEvent> queue = new PriorityQueue<>(16);
@@ -76,10 +80,11 @@ public class ChronologicalEventStreamer implements AutoCloseable {
     private double laSize;
     private boolean laSizeNull;
 
-    private boolean[] scratchUpFlags = new boolean[128];
-    private boolean[] scratchBidFlags = new boolean[128];
-    private int[] scratchTicks = new int[128];
-    private double[] scratchSizes = new double[128];
+    private final boolean[][] ringUpFlags = new boolean[CLOB_RING_SLOTS][INITIAL_CLOB_LEVEL_CAP];
+    private final boolean[][] ringBidFlags = new boolean[CLOB_RING_SLOTS][INITIAL_CLOB_LEVEL_CAP];
+    private final int[][] ringTicks = new int[CLOB_RING_SLOTS][INITIAL_CLOB_LEVEL_CAP];
+    private final double[][] ringSizes = new double[CLOB_RING_SLOTS][INITIAL_CLOB_LEVEL_CAP];
+    private int clobRingSlotCursor = 0;
 
     // Zero-copy PolyBolt event array slice cursor over [sliceStartMs, sliceEndMs)
     private BacktestEvent[] activeDailyEvents = EMPTY_EVENTS;
@@ -769,15 +774,16 @@ public class ChronologicalEventStreamer implements AutoCloseable {
         return true;
     }
 
-    private void ensureScratchCapacity(int required) {
-        if (required <= scratchTicks.length) {
+    private void ensureRingSlotCapacity(int slot, int required) {
+        int curCap = ringTicks[slot].length;
+        if (required <= curCap) {
             return;
         }
-        int newCap = Math.max(required, scratchTicks.length << 1);
-        scratchUpFlags = Arrays.copyOf(scratchUpFlags, newCap);
-        scratchBidFlags = Arrays.copyOf(scratchBidFlags, newCap);
-        scratchTicks = Arrays.copyOf(scratchTicks, newCap);
-        scratchSizes = Arrays.copyOf(scratchSizes, newCap);
+        int newCap = Math.max(required, curCap << 1);
+        ringUpFlags[slot] = Arrays.copyOf(ringUpFlags[slot], newCap);
+        ringBidFlags[slot] = Arrays.copyOf(ringBidFlags[slot], newCap);
+        ringTicks[slot] = Arrays.copyOf(ringTicks[slot], newCap);
+        ringSizes[slot] = Arrays.copyOf(ringSizes[slot], newCap);
     }
 
     private void advanceClobCursor() {
@@ -796,6 +802,11 @@ public class ChronologicalEventStreamer implements AutoCloseable {
             long frameId = laFrameId;
             byte eventCode = laEventCode;
             boolean bookIsUp = !laIsUpNull && laIsUp;
+            int slot = (clobRingSlotCursor++) & CLOB_RING_MASK;
+            boolean[] slotUp = ringUpFlags[slot];
+            boolean[] slotBid = ringBidFlags[slot];
+            int[] slotTick = ringTicks[slot];
+            double[] slotSize = ringSizes[slot];
             int levelCount = 0;
 
             while (hasLookaheadClobRow
@@ -808,11 +819,17 @@ public class ChronologicalEventStreamer implements AutoCloseable {
                 boolean isTradeEvent = (eventCode == BacktestEvent.PolymarketClobFrameEvent.EVENT_LAST_TRADE);
                 if ((isLevelEvent && !laIsUpNull && !laIsBidNull && !laTickNull && !laSizeNull)
                         || (isTradeEvent && !laIsUpNull && !laTickNull && !laSizeNull)) {
-                    ensureScratchCapacity(levelCount + 1);
-                    scratchUpFlags[levelCount] = laIsUp;
-                    scratchBidFlags[levelCount] = !laIsBidNull && laIsBid;
-                    scratchTicks[levelCount] = laTick;
-                    scratchSizes[levelCount] = laSize;
+                    if (levelCount >= slotTick.length) {
+                        ensureRingSlotCapacity(slot, levelCount + 1);
+                        slotUp = ringUpFlags[slot];
+                        slotBid = ringBidFlags[slot];
+                        slotTick = ringTicks[slot];
+                        slotSize = ringSizes[slot];
+                    }
+                    slotUp[levelCount] = laIsUp;
+                    slotBid[levelCount] = !laIsBidNull && laIsBid;
+                    slotTick[levelCount] = laTick;
+                    slotSize[levelCount] = laSize;
                     levelCount++;
                 }
                 readNextClobRowIntoLookahead();
@@ -825,10 +842,10 @@ public class ChronologicalEventStreamer implements AutoCloseable {
                     eventCode,
                     bookIsUp,
                     levelCount,
-                    levelCount == 0 ? EMPTY_BOOLEANS : Arrays.copyOf(scratchUpFlags, levelCount),
-                    levelCount == 0 ? EMPTY_BOOLEANS : Arrays.copyOf(scratchBidFlags, levelCount),
-                    levelCount == 0 ? EMPTY_INTS : Arrays.copyOf(scratchTicks, levelCount),
-                    levelCount == 0 ? EMPTY_DOUBLES : Arrays.copyOf(scratchSizes, levelCount)
+                    levelCount == 0 ? EMPTY_BOOLEANS : slotUp,
+                    levelCount == 0 ? EMPTY_BOOLEANS : slotBid,
+                    levelCount == 0 ? EMPTY_INTS : slotTick,
+                    levelCount == 0 ? EMPTY_DOUBLES : slotSize
             );
             return;
         } catch (SQLException e) {
@@ -1146,14 +1163,26 @@ public class ChronologicalEventStreamer implements AutoCloseable {
         if (clobConnection == null || clobConnection.isClosed()) {
             clobConnection = duckDbSessionManager.openSession();
         }
-        return clobConnection.createStatement();
+        Statement stmt = clobConnection.createStatement();
+        configureStreamFetchSize(stmt);
+        return stmt;
     }
 
     private Statement getOrCreateSpotStatement() throws SQLException {
         if (spotConnection == null || spotConnection.isClosed()) {
             spotConnection = duckDbSessionManager.openSession();
         }
-        return spotConnection.createStatement();
+        Statement stmt = spotConnection.createStatement();
+        configureStreamFetchSize(stmt);
+        return stmt;
+    }
+
+    private static void configureStreamFetchSize(Statement stmt) {
+        try {
+            stmt.setFetchSize(JDBC_STREAM_FETCH_SIZE);
+        } catch (SQLException ignored) {
+            // DuckDB JDBC drivers that ignore custom fetchSize fall back to default vector batching
+        }
     }
 
     @Override

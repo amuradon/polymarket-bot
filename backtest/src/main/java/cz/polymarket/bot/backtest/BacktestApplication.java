@@ -42,6 +42,8 @@ public class BacktestApplication implements QuarkusApplication {
     private final long orderGatewayDelayMs;
     private final long makerOrderLatencyMs;
     private final double makerFeeRate;
+    private final boolean forceNewRun;
+    private final Optional<String> label;
 
     /**
      * Constructs a new {@link BacktestApplication} with injected engine and native Quarkus configuration properties.
@@ -56,6 +58,8 @@ public class BacktestApplication implements QuarkusApplication {
      * @param orderGatewayDelayMs simulated Polymarket CLOB taker order gateway round-trip delay in milliseconds (default {@code 220})
      * @param makerOrderLatencyMs simulated Polymarket CLOB maker placement &amp; cancel delay in milliseconds (default {@code 40})
      * @param makerFeeRate        simulated maker fee rate (default {@code 0.0})
+     * @param forceNewRun         {@code true} to execute a fresh isolated run bypassing {@code configHash} run merging (default {@code true})
+     * @param label               optional human-readable label stored with the persisted run
      */
     @Inject
     public BacktestApplication(
@@ -77,7 +81,11 @@ public class BacktestApplication implements QuarkusApplication {
             @ConfigProperty(name = "polymarket.backtest.maker-order-latency-ms", defaultValue = "40")
             long makerOrderLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
-            double makerFeeRate) {
+            double makerFeeRate,
+            @ConfigProperty(name = "polymarket.backtest.force-new-run", defaultValue = "true")
+            boolean forceNewRun,
+            @ConfigProperty(name = "polymarket.backtest.label")
+            Optional<String> label) {
         if (backtestEngine == null) {
             Log.fatal("Fatal initialization error in BacktestApplication: backtestEngine must not be null");
             throw new IllegalArgumentException("backtestEngine must not be null");
@@ -92,6 +100,8 @@ public class BacktestApplication implements QuarkusApplication {
         this.orderGatewayDelayMs = orderGatewayDelayMs;
         this.makerOrderLatencyMs = makerOrderLatencyMs;
         this.makerFeeRate = makerFeeRate;
+        this.forceNewRun = forceNewRun;
+        this.label = label != null ? label : Optional.empty();
     }
 
     void onStart(@Observes StartupEvent event) {
@@ -120,15 +130,20 @@ public class BacktestApplication implements QuarkusApplication {
                 .filter(s -> !s.isBlank())
                 .map(String::trim)
                 .orElseGet(() -> LocalDate.now(ZoneOffset.UTC).toString());
+        String resolvedLabel = label
+                .filter(s -> !s.isBlank())
+                .map(String::trim)
+                .orElse(null);
 
         if (Log.isInfoEnabled()) {
-            Log.infof("Executing startup batch backtest: strategy=%s, symbol=%s, from=%s, to=%s, capital=%.2f",
-                    strategyName, symbol, startDate, resolvedEndDate, initialCapital);
+            Log.infof("Executing startup batch backtest: strategy=%s, symbol=%s, from=%s, to=%s, capital=%.2f, forceNewRun=%s, label=%s",
+                    strategyName, symbol, startDate, resolvedEndDate, initialCapital, forceNewRun,
+                    resolvedLabel != null ? resolvedLabel : "<auto>");
         }
 
         try {
             BacktestRunRequest request = new BacktestRunRequest(
-                    null,
+                    resolvedLabel,
                     strategyName,
                     symbol,
                     startDate,
@@ -142,7 +157,7 @@ public class BacktestApplication implements QuarkusApplication {
                     null,
                     null,
                     null,
-                    false,
+                    forceNewRun,
                     false
             );
             BacktestResult result = backtestEngine.runBacktest(null, request, BacktestProgressListener.NOOP);

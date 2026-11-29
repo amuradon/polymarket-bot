@@ -18,11 +18,12 @@ import static org.assertj.core.api.Assertions.within;
 /**
  * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++}):
  * <ul>
- *   <li>Conservative {@code 5 sh} {@code GTC_POST_ONLY} quoting &amp; {@code StrategyParameterService} introspection</li>
- *   <li>Strict ban on {@code <= $0.05} lottery quotes and {@code > $0.88} fresh unpaired quotes</li>
- *   <li>{@code 50 ms} CEX Cancel Shield firing immediately inside {@code onFastSpotMicro}</li>
+ *   <li>Small-account {@code 5 sh} {@code GTC_POST_ONLY} floor, {@code +1c} spread stepping, &amp; {@code StrategyParameterService} introspection</li>
+ *   <li>Two-sided balanced quoting + dynamic account-equity scaling on {@code $10,000} capital</li>
+ *   <li>Strict ban on {@code <= $0.05} lottery quotes and {@code > $0.85} fresh unpaired quotes</li>
+ *   <li>{@code 50 ms} CEX Cancel Shield firing immediately inside {@code onFastSpotMicro} while preserving risk-reducing {@code MERGE} pairing bids</li>
  *   <li>Opposite-side pair lock ({@code VWAP_held + p_opp <= 0.985}) + automatic mid-candle {@code MERGE} &amp; {@code 5s}/{@code 31s} settlement delays</li>
- *   <li>{@code tau < 15s} resting order cleanup and cooperative restart ({@code onShutdownRequested} / {@code isSafeToRestart})</li>
+ *   <li>{@code tau < minTauMs} resting order cleanup and cooperative restart ({@code onShutdownRequested} / {@code isSafeToRestart})</li>
  * </ul>
  */
 class AlmachMakerStrategyTest {
@@ -39,6 +40,7 @@ class AlmachMakerStrategyTest {
         StrategyMetadata meta = paramService.getStrategyMetadata("AlmachMakerStrategy");
         assertThat(meta.name()).isEqualTo("AlmachMakerStrategy");
         assertThat(meta.parameters()).anyMatch(p -> "baseClipShares".equals(p.name()) && Integer.valueOf(5).equals(p.defaultValue()));
+        assertThat(meta.parameters()).anyMatch(p -> "clipEquityFraction".equals(p.name()));
 
         PolymarketOrderBook book = new PolymarketOrderBook();
         CoreTradingEngine engine = createEngine(book, defaultStrategy, 100.0);
@@ -47,8 +49,8 @@ class AlmachMakerStrategyTest {
         engine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
         engine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
 
-        // 1. Sub-$0.05 Down bid ($0.04 / $0.05) and >$0.88 Up bid ($0.95 / $0.96) when spot jumped +$200:
-        //    BOTH sides must be strictly skipped (Down <= $0.05 lottery ban; Up > $0.88 fresh cap)!
+        // 1. Sub-$0.05 Down bid ($0.04 / $0.05) and >$0.85 Up bid ($0.95 / $0.96) when spot jumped +$200:
+        //    BOTH sides must be strictly skipped (Down <= $0.05 lottery ban; Up > $0.85 fresh cap)!
         long t1 = cStartMs + 60_000L;
         engine.onPolyBoltCryptoPrice(t1, "btcusd", "chainlink", 90_200.0, t1);
         engine.onFastSpotMicro(t1, "btcusd", 90_200.0, 0.0, 0.0);
@@ -57,7 +59,7 @@ class AlmachMakerStrategyTest {
         assertThat(engine.getOpenOrderCount()).isZero();
 
         // 2. Stabilized favored UP regime (spot settles around 90,140 vs target 90,000, UP 0.68/0.71, DOWN 0.29/0.32):
-        //    Places 5-share GTC_POST_ONLY order ONLY on favored UP side (never catching OTM DOWN)!
+        //    Steps +1c inside the 3c UP spread ($0.69 < $0.71) with 5-share floor on $100 account, skipping OTM DOWN against positive OFI!
         long t2Warm = cStartMs + 118_000L;
         engine.onPolyBoltCryptoPrice(t2Warm, "btcusd", "chainlink", 90_138.0, t2Warm);
         engine.onFastSpotMicro(t2Warm, "btcusd", 90_138.0, 0.10, 0.0);
@@ -72,7 +74,34 @@ class AlmachMakerStrategyTest {
             assertThat(o.side()).isEqualTo(TradeDirection.UP);
             assertThat(o.orderType()).isEqualTo(OrderType.GTC_POST_ONLY);
             assertThat(o.originalShares()).isEqualTo(5.0);
-            assertThat(o.limitPrice()).isBetween(0.50, 0.72);
+            assertThat(o.limitPrice()).isBetween(0.68, 0.70);
+        });
+    }
+
+    @Test
+    void shouldQuoteBothSidesInBalancedMarketAndScaleClipWithTenThousandDollarEquity() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        AlmachMakerStrategy strategy = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        CoreTradingEngine engine = createEngine(book, strategy, 10_000.0);
+
+        long cStartSec = 1_795_199_400L;
+        long cStartMs = cStartSec * 1_000L;
+        engine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        engine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+
+        long tOpen = cStartMs + 30_000L;
+        engine.onPolyBoltCryptoPrice(tOpen, "btcusd", "chainlink", 90_000.0, tOpen);
+        engine.onFastSpotMicro(tOpen, "btcusd", 90_000.0, 0.0, 0.0);
+        setBook(book, tOpen, 4900, 5000, 5000, 5100);
+        engine.onOrderBookUpdated(tOpen);
+
+        // Both UP and DOWN passive bids are placed around $0.47, scaled dynamically (~180 shares on $10,000 equity)
+        assertThat(engine.getOpenOrderCount()).isEqualTo(2);
+        assertThat(engine.getOpenOrders()).anyMatch(o -> o.side() == TradeDirection.UP && o.originalShares() >= 150.0);
+        assertThat(engine.getOpenOrders()).anyMatch(o -> o.side() == TradeDirection.DOWN && o.originalShares() >= 150.0);
+        assertThat(engine.getOpenOrders()).allSatisfy(o -> {
+            assertThat(o.orderType()).isEqualTo(OrderType.GTC_POST_ONLY);
+            assertThat(o.limitPrice()).isCloseTo(0.47, within(0.011));
         });
     }
 
@@ -111,6 +140,7 @@ class AlmachMakerStrategyTest {
         engine.setMergeSettlementDelayMs(CoreTradingEngine.DEFAULT_MERGE_SETTLEMENT_DELAY_MS);
         SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
         sim.bind((ts, act) -> act.run(), engine::onExecutionReport);
+        engine.setMergeSettlementDelayMs(CoreTradingEngine.DEFAULT_MERGE_SETTLEMENT_DELAY_MS);
         engine.setExecutionGateway(sim);
 
         long cStartSec = 1_795_199_400L;
@@ -118,11 +148,11 @@ class AlmachMakerStrategyTest {
         engine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
         engine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
 
-        // Step 1: Quote UP 5 sh @ $0.68 and fill passively via last_trade_price cross
+        // Step 1: Quote UP 5 sh @ $0.68..$0.69 and fill passively via last_trade_price cross
         long t1 = cStartMs + 100_000L;
         engine.onPolyBoltCryptoPrice(t1, "btcusd", "chainlink", 90_140.0, t1);
         engine.onFastSpotMicro(t1, "btcusd", 90_140.0, 0.20, 1.0);
-        setBook(book, t1, 6800, 7100, 2900, 3200);
+        setBook(book, t1, 6800, 6900, 3100, 3200);
         engine.onOrderBookUpdated(t1);
         assertThat(engine.getOpenOrders()).anyMatch(o -> o.side() == TradeDirection.UP);
 
@@ -134,16 +164,19 @@ class AlmachMakerStrategyTest {
         double upVwap = engine.getOpenPositionVwap(TradeDirection.UP);
         assertThat(upVwap).isLessThanOrEqualTo(0.68);
 
-        // Step 2a: If DOWN is $0.45 (0.68 + 0.45 = $1.13 > 0.985), Almach MUST NOT post a guaranteed-loss merge!
+        // Step 2a: Even when DOWN bestBid jumps to $0.45 ($0.68 + $0.45 = $1.13 > 0.985), Almach caps any resting
+        //          DOWN pairing bid strictly at <= $0.30 (0.985 - 0.68 = 0.305 -> $0.30), NEVER posting a loss merge!
         long tTooExpensive = tFillUp + 2_000L;
         engine.onPolyBoltCryptoPrice(tTooExpensive, "btcusd", "chainlink", 89_985.0, tTooExpensive);
         engine.onFastSpotMicro(tTooExpensive, "btcusd", 89_985.0, -0.15, -2.0);
         setBook(book, tTooExpensive, 5100, 5500, 4500, 4900);
         engine.onOrderBookUpdated(tTooExpensive);
-        assertThat(engine.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.DOWN);
+        assertThat(engine.getOpenOrders())
+                .filteredOn(o -> o.side() == TradeDirection.DOWN)
+                .allSatisfy(o -> assertThat(upVwap + o.limitPrice()).isLessThanOrEqualTo(0.985 + 1e-6));
 
-        // Step 2b: DOWN bid is $0.28 while BTC mean-reverts ($89,985) so conservative DOWN fair value >= 0.295:
-        //          upVwap ($0.68) + downBid ($0.28) = $0.96 <= 0.985 -> Almach quotes DOWN 5 sh pairing leg!
+        // Step 2b: DOWN bid is $0.28 while BTC mean-reverts ($89,985) so DOWN fair value >= 0.30:
+        //          upVwap ($0.68) + downBid ($0.29..$0.30) <= 0.985 -> Almach pairing leg fills on sweep!
         long t2 = tFillUp + 4_000L;
         engine.onPolyBoltCryptoPrice(t2, "btcusd", "chainlink", 89_985.0, t2);
         engine.onFastSpotMicro(t2, "btcusd", 89_985.0, -0.15, -2.0);
@@ -162,7 +195,7 @@ class AlmachMakerStrategyTest {
         List<TradeRecord> history = engine.getCompletedTradesHistory();
         assertThat(history).hasSize(1);
         assertThat(history.getFirst().exitReason()).isEqualTo("Paired Merge ($1.00)");
-        assertThat(history.getFirst().netPnl()).isGreaterThan(0.15); // >= 5 * $0.04 = $0.20 risk-free profit!
+        assertThat(history.getFirst().netPnl()).isGreaterThan(0.07);
 
         // Proceeds ($5.00) are held in pendingSettlementUsd for 5,000ms before unlocking into cashBalanceUsd
         assertThat(engine.getPendingSettlementUsd()).isCloseTo(5.0, within(1e-6));
@@ -176,7 +209,7 @@ class AlmachMakerStrategyTest {
     }
 
     @Test
-    void shouldCancelRestingOrdersInsideFinal15SecondsAndSupportCooperativeRestart() {
+    void shouldCancelRestingOrdersInsideFinalCutoffAndSupportCooperativeRestart() {
         PolymarketOrderBook book = new PolymarketOrderBook();
         AlmachMakerStrategy strategy = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
         CoreTradingEngine engine = createEngine(book, strategy, 100.0);
@@ -195,8 +228,8 @@ class AlmachMakerStrategyTest {
         assertThat(engine.getOpenOrderCount()).isGreaterThan(0);
         assertThat(strategy.isSafeToRestart()).isFalse();
 
-        // Enter tau < 15s (cEndMs - 10_000ms) -> resting quotes cancelled automatically!
-        long tEndZone = cEndMs - 10_000L;
+        // Enter tau < minTauMs (cEndMs - 5_000ms) -> resting fresh quotes cancelled automatically!
+        long tEndZone = cEndMs - 5_000L;
         setBook(book, tEndZone, 6800, 7100, 2900, 3200);
         engine.onOrderBookUpdated(tEndZone);
         assertThat(engine.getOpenOrderCount()).isZero();
@@ -214,6 +247,73 @@ class AlmachMakerStrategyTest {
         assertThat(engine.getOpenOrderCount()).isZero();
     }
 
+    @Test
+    void shouldRetainPairingOrderWithoutChurnOnTightCollateralAndPartialFillsAndCancelBelow3sCutoff() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        AlmachMakerStrategy strategy = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        // Tight $15.00 capital: opening 20 sh UP @ $0.47 ($9.40) leaves only $5.60 free cash (~11 sh affordable @ $0.47)
+        CoreTradingEngine engine = new CoreTradingEngine(
+                book,
+                new SpotTwapIndicator(),
+                new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                strategy,
+                "BTCUSDT",
+                15.0
+        );
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        sim.bind((ts, act) -> act.run(), engine::onExecutionReport);
+        engine.setMergeSettlementDelayMs(CoreTradingEngine.DEFAULT_MERGE_SETTLEMENT_DELAY_MS);
+        engine.setExecutionGateway(sim);
+
+        long cStartSec = 1_795_199_400L;
+        long cStartMs = cStartSec * 1_000L;
+        long cEndMs = (cStartSec + 900L) * 1_000L;
+        engine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        engine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+
+        // Seed 20 shares UP @ $0.47 while spot is $89,975 (pDown ~0.54, so DOWN pairing bid caps at $0.48 = bid + 1c)
+        long t1 = cStartMs + 60_000L;
+        engine.onPolyBoltCryptoPrice(t1, "btcusd", "chainlink", 89_975.0, t1);
+        engine.onFastSpotMicro(t1, "btcusd", 89_975.0, 0.0, 0.0);
+        setBook(book, t1, 4700, 5000, 4700, 5000);
+        engine.setCurrentClockMs(t1);
+        engine.submitOrder(new OrderCommand(
+                "seed-up-20", "pm-btc-15m", UP_TOKEN, strategy.getTimeframe(),
+                "BUY", java.math.BigDecimal.valueOf(0.47), java.math.BigDecimal.valueOf(20), OrderType.GTC_POST_ONLY));
+        sim.onLastTrade(true, false, 4700, 150.0, t1 + 10L);
+        assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(20.0, within(1e-6));
+
+        // Trigger pairing quote: desired shares = 20, but free cash ($5.60) clamps order to 11 shares @ $0.48
+        long tPair = t1 + 200L;
+        engine.onOrderBookUpdated(tPair);
+        String initialDownCid = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.DOWN)
+                .findFirst()
+                .orElseThrow()
+                .clientOrderId();
+        long submittedAfterFirstQuote = engine.getOrdersSubmitted();
+
+        // Subsequent CEX ticks (including +$12 UP move > $10 shield threshold while pDown ~0.51 >= $0.48) must NOT churn/cancel!
+        engine.onFastSpotMicro(tPair + 150L, "btcusd", 89_976.0, 0.0, 0.5);
+        engine.onFastSpotMicro(tPair + 300L, "btcusd", 89_987.0, 0.05, 11.0);
+        assertThat(engine.getOrdersSubmitted()).isEqualTo(submittedAfterFirstQuote);
+        assertThat(engine.getOpenOrders()).anyMatch(o -> initialDownCid.equals(o.clientOrderId()));
+
+        // Partial fill of 5 shares at $0.48 (stepped +1c with queueAhead=0 -> merges 5 UP + 5 DOWN -> 15 UP left, 6 DOWN resting)!
+        long tPartial = tPair + 500L;
+        engine.setCurrentClockMs(tPartial);
+        sim.onLastTrade(false, false, 4800, 5.0, tPartial);
+        assertThat(engine.getOpenOrders())
+                .filteredOn(o -> initialDownCid.equals(o.clientOrderId()))
+                .singleElement()
+                .satisfies(o -> assertThat(o.remainingShares()).isCloseTo(6.0, within(1e-6)));
+
+        // Inside final 3s cutoff (cEndMs - 2_000ms < PAIRING_MIN_TAU_MS), pairing order MUST be cancelled cleanly!
+        long tFinal2s = cEndMs - 2_000L;
+        engine.onFastSpotMicro(tFinal2s, "btcusd", 90_005.0, 0.0, 0.0);
+        assertThat(engine.getOpenOrderCount()).isZero();
+    }
+
     private static CoreTradingEngine createEngine(
             PolymarketOrderBook book,
             AlmachMakerStrategy strategy,
@@ -228,6 +328,7 @@ class AlmachMakerStrategyTest {
         );
         SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
         sim.bind((ts, act) -> act.run(), engine::onExecutionReport);
+        engine.setMergeSettlementDelayMs(CoreTradingEngine.DEFAULT_MERGE_SETTLEMENT_DELAY_MS);
         engine.setExecutionGateway(sim);
         return engine;
     }

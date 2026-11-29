@@ -69,6 +69,10 @@ public sealed interface BacktestEvent extends Comparable<BacktestEvent> {
     /**
      * Typed Polymarket CLOB WebSocket frame ({@code book}, {@code price_change}, {@code last_trade_price},
      * or {@code bbo_hint}) grouped by monotonic {@code frame_id} from the compact 10-column CLOB Parquet archive.
+     * <p>
+     * Note: When streamed via {@link ChronologicalEventStreamer}, level arrays ({@code isUpFlags},
+     * {@code isBidFlags}, {@code ticks}, {@code sizes}) are backed by a 4-slot reusable ring buffer and
+     * must be consumed within at most 3 subsequent CLOB frame advances (without retaining array references).
      *
      * @param timestampMs       local EC2 receipt timestamp ({@code ts}) in milliseconds UTC
      * @param serverTimestampMs exchange server timestamp ({@code server_ts}) in milliseconds UTC
