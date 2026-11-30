@@ -20,11 +20,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 /**
- * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 8):
+ * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 9):
  * <ul>
  *   <li>Parameter introspection, fail-fast config validation (including {@code minSigma1sBps = 0.80} and
- *       {@code pre60MaxUnpairedShares = 0} pure {@code tau <= 60s} mode), {@code [$0.38..$0.55]} Pair-Harvesting cap,
- *       and CLOB Disagreement Guard</li>
+ *       default {@code pre60MaxUnpairedShares = 0} pure {@code tau <= 60s} mode), {@code [$0.38..$0.55]} Pair-Harvesting
+ *       cap when enabled, and CLOB Disagreement Guard</li>
  *   <li>{@code $0.49} {@code bestBid} joining at {@code 50/50}, {@code lastNetInventorySign} reset across
  *       {@code 2+} {@code MERGE} cycles, {@code < 5 sh} dust non-hedging, and two-tier {@code Profit <= $0.990}
  *       + {@code Adverse-Breakout Escape <= $1.030} pairing</li>
@@ -51,6 +51,7 @@ class AlmachMakerStrategyTest {
         StrategyMetadata meta = paramService.getStrategyMetadata("AlmachMakerStrategy");
         assertThat(meta.name()).isEqualTo("AlmachMakerStrategy");
         assertThat(meta.parameters()).anyMatch(p -> "minSigma1sBps".equals(p.name()) && Double.valueOf(0.80).equals(p.defaultValue()));
+        assertThat(meta.parameters()).anyMatch(p -> "pre60MaxUnpairedShares".equals(p.name()) && Integer.valueOf(0).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "maxPre60EntryPrice".equals(p.name()) && Double.valueOf(0.55).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "maxFreshEntryPrice".equals(p.name()) && Double.valueOf(0.96).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "maxPairCostSum".equals(p.name()) && Double.valueOf(0.990).equals(p.defaultValue()));
@@ -64,8 +65,9 @@ class AlmachMakerStrategyTest {
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("maxEscapePairCostSum", 0.980)))
                 .isInstanceOf(IllegalArgumentException.class);
 
+        AlmachMakerStrategy pre60Strategy = strategyWithPre60Cap(140);
         PolymarketOrderBook book = new PolymarketOrderBook();
-        CoreTradingEngine engine = createFixture(book, defaultStrategy, 100.0).engine();
+        CoreTradingEngine engine = createFixture(book, pre60Strategy, 100.0).engine();
         long cStartSec = 1_795_199_400L;
         long cStartMs = cStartSec * 1_000L;
         engine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
@@ -120,7 +122,7 @@ class AlmachMakerStrategyTest {
     @Test
     void shouldJoin49CentBestBidResetSignAcrossMultipleMergesIgnoreDustStubsAndExecuteTwoTierEscapeMerge() {
         PolymarketOrderBook book = new PolymarketOrderBook();
-        AlmachMakerStrategy strategy = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        AlmachMakerStrategy strategy = strategyWithPre60Cap(140);
         EngineFixture fx = createFixture(book, strategy, 10_000.0);
         CoreTradingEngine engine = fx.engine();
         SimulatedClobExecutionEngine sim = fx.sim();
@@ -235,7 +237,7 @@ class AlmachMakerStrategyTest {
     @Test
     void shouldPreserveSpotVolatilityIndicatorWhipsawProtectionAcrossCandleRollover() {
         PolymarketOrderBook book = new PolymarketOrderBook();
-        AlmachMakerStrategy strategy = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        AlmachMakerStrategy strategy = strategyWithPre60Cap(140);
         CoreTradingEngine engine = createFixture(book, strategy, 1_000.0).engine();
 
         long c1StartSec = 1_795_199_400L;
@@ -355,14 +357,14 @@ class AlmachMakerStrategyTest {
         StrategyParameterService paramService = new StrategyParameterService(
                 new StrategyRegistry(Map.of(defaultStrategy.getName(), defaultStrategy)));
 
-        // Bug B3: pre60MaxUnpairedShares = 0 is valid (pure tau <= 60s mode), while 1..4 (< baseClipShares) fails fast
+        // Bug B3 & Iteration 9 default: AlmachMakerStrategyConfig.defaults() runs pure tau <= 60s (pre60MaxUnpairedShares = 0),
+        // while 1..4 (< baseClipShares) fails fast
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("pre60MaxUnpairedShares", 3)))
                 .isInstanceOf(IllegalArgumentException.class);
-        AlmachMakerStrategy pureLockStrategy = (AlmachMakerStrategy) paramService.instantiateStrategy(
-                "AlmachMakerStrategy", Map.of("pre60MaxUnpairedShares", 0)).strategy();
+        assertThat(defaultStrategy.getConfig().pre60MaxUnpairedShares()).isZero();
 
         PolymarketOrderBook book = new PolymarketOrderBook();
-        EngineFixture fx = createFixture(book, pureLockStrategy, 10_000.0);
+        EngineFixture fx = createFixture(book, defaultStrategy, 10_000.0);
         CoreTradingEngine engine = fx.engine();
         SimulatedClobExecutionEngine sim = fx.sim();
 
@@ -438,7 +440,7 @@ class AlmachMakerStrategyTest {
     @Test
     void shouldUnblockLockInReversalRescueAndEnforcePre60AndTauWeightedCancelShield() {
         PolymarketOrderBook book = new PolymarketOrderBook();
-        AlmachMakerStrategy strategy = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        AlmachMakerStrategy strategy = strategyWithPre60Cap(140);
         EngineFixture fx = createFixture(book, strategy, 10_000.0);
         CoreTradingEngine engine = fx.engine();
         SimulatedClobExecutionEngine sim = fx.sim();
@@ -515,6 +517,14 @@ class AlmachMakerStrategyTest {
         // -$45 crash (>= $40 shield): cancelled immediately!
         engine.onCoinbaseUsdTrade(t15 + 700L, 90_075.0, 1.0, false);
         assertThat(engine.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.UP);
+    }
+
+    private static AlmachMakerStrategy strategyWithPre60Cap(int pre60MaxUnpairedShares) {
+        AlmachMakerStrategy base = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        StrategyParameterService svc = new StrategyParameterService(
+                new StrategyRegistry(Map.of(base.getName(), base)));
+        return (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy", Map.of("pre60MaxUnpairedShares", pre60MaxUnpairedShares)).strategy();
     }
 
     private static EngineFixture createFixture(

@@ -13,7 +13,7 @@ import java.util.List;
 
 /**
  * Four-layer passive {@code GTC_POST_ONLY} {@code BUY}-only Maker &amp; Pair-Arbitrage strategy
- * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 8) for Polymarket binary Up/Down markets.
+ * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 9) for Polymarket binary Up/Down markets.
  * <p>
  * Architecture:
  * <ol>
@@ -22,12 +22,12 @@ import java.util.List;
  *       Tracks cross-candle realized volatility ({@code >= 0.80 bps} floor) and {@code 180s} whipsaw excursion via
  *       {@link SpotVolatilityIndicatorListener}, forbids fresh unpaired entries below {@code P* = 0.500},
  *       and blends smoothly into the exact Roll-Out / Roll-In 60s TWAP integral inside {@code tau <= 60s}.</li>
- *   <li><b>Layer 2a — Clean Pair-Harvesting ({@code [$0.38..$0.55]}) &amp; Two-Tier {@code Profit / Escape MERGE}</b>:
- *       Quotes {@code 1.0c}-margin passive clips at {@code bestBid} with single-clip net unpaired cap
- *       ({@code <= 140 sh}), resets directional sign cleanly on {@code $1.00 MERGE}, skips {@code < 5 sh}
- *       dust hedging, locks fast {@code Profit-Merge <= $0.990} ({@code 0.5c} edge), and scratches reversed
- *       positions via sunk-cost-free {@code Adverse-Breakout Escape <= $1.030} when CEX confirms {@code >= 2.2c}
- *       edge on the opposite side.</li>
+ *   <li><b>Layer 2a — Optional Pre-60s Pair-Harvesting ({@code pre60MaxUnpairedShares = 0} by default) &amp;
+ *       Two-Tier {@code Profit / Escape MERGE}</b>:
+ *       Defaults to {@code pre60MaxUnpairedShares = 0} (preserving 100% equity for {@code tau <= 60s}); when enabled
+ *       ({@code > 0}), quotes {@code [$0.38..$0.55]} passive clips at {@code bestBid}, resets directional sign cleanly
+ *       on {@code $1.00 MERGE}, skips {@code < 5 sh} dust hedging, locks {@code Profit-Merge <= $0.990}, and scratches
+ *       reversed clips via sunk-cost-free {@code Adverse-Breakout Escape <= $1.030}.</li>
  *   <li><b>Layer 2b — High-Conviction 60s TWAP Lock-In ({@code tau <= 60s}, {@code [$0.72..$0.96]}, {@code 500 sh})</b>:
  *       Eliminates negative-EV {@code < $0.72} Lock-In quotes, activates strictly inside the actual 60s Chainlink
  *       settlement TWAP window ({@code tau <= 60s}), holds confirmed winners to {@code $1.00 REDEEM}, rescues

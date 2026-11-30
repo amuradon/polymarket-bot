@@ -6,12 +6,12 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
- * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 8).
+ * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 9).
  * <p>
- * Combines calibrated cross-candle volatility ({@code minSigma1sBps = 0.80}), two-tier passive
- * {@code GTC_POST_ONLY} {@code BUY}-only Pair-Harvesting ({@code Profit-Merge <= 0.990} plus sunk-cost-free
- * {@code Adverse-Breakout Escape <= 1.030}), and {@code tau <= 60s} High-Conviction TWAP Lock-In
- * scaling across {@code [$0.72 .. $0.96]} up to {@code 500} shares.
+ * Combines calibrated cross-candle volatility ({@code minSigma1sBps = 0.80}), pure {@code tau <= 60s} default
+ * focus ({@code pre60MaxUnpairedShares = 0}) with optional two-tier passive {@code GTC_POST_ONLY} {@code BUY}-only
+ * Pair-Harvesting ({@code Profit-Merge <= 0.990} plus sunk-cost-free {@code Adverse-Breakout Escape <= 1.030}),
+ * and {@code tau <= 60s} High-Conviction TWAP Lock-In scaling across {@code [$0.72 .. $0.96]} up to {@code 500} shares.
  */
 @ApplicationScoped
 public class AlmachMakerStrategyConfig {
@@ -65,7 +65,7 @@ public class AlmachMakerStrategyConfig {
      * @param requoteCooldownMs              minimum interval between pre-lock upward requotes in ms (default {@code 900})
      * @param baseClipShares                 minimum passive BUY clip floor in whole shares, {@code >= 5} (default {@code 5})
      * @param maxClipShares                  maximum single passive BUY clip ceiling in whole shares (default {@code 500})
-     * @param pre60MaxUnpairedShares         net unpaired share cap per side in Pair-Harvesting mode, or {@code 0} to disable (default {@code 140})
+     * @param pre60MaxUnpairedShares         net unpaired share cap per side in Pair-Harvesting mode, or {@code 0} to disable (default {@code 0})
      * @param maxUnpairedSharesPerSide       hard ceiling on net unpaired inventory per side in Lock-In mode (default {@code 500})
      * @param minMergeShares                 minimum paired {@code min(Q_Up, Q_Down)} shares triggering {@code MERGE} (default {@code 5})
      * @param freshClipEquityFraction        initial passive clip notional as a fraction of equity when flat in pre-lock (default {@code 0.0065})
@@ -113,7 +113,7 @@ public class AlmachMakerStrategyConfig {
             int baseClipShares,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.max-clip-shares", defaultValue = "500")
             int maxClipShares,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.pre60-max-unpaired-shares", defaultValue = "140")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.pre60-max-unpaired-shares", defaultValue = "0")
             int pre60MaxUnpairedShares,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.max-unpaired-shares-per-side", defaultValue = "500")
             int maxUnpairedSharesPerSide,
@@ -324,7 +324,7 @@ public class AlmachMakerStrategyConfig {
         this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "BTC-DOWN";
     }
 
-    /** Returns the default calibrated {@code almach++} Iteration 8 configuration. */
+    /** Returns the default calibrated {@code almach++} Iteration 9 configuration. */
     public static AlmachMakerStrategyConfig defaults() {
         return new AlmachMakerStrategyConfig(
                 "15m",
@@ -334,7 +334,7 @@ public class AlmachMakerStrategyConfig {
                 900L,
                 5,
                 500,
-                140,
+                0,
                 500,
                 5,
                 0.0065,
