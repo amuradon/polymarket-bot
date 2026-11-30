@@ -20,10 +20,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 /**
- * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 7):
+ * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 8):
  * <ul>
- *   <li>Parameter introspection, fail-fast config validation (including {@code pre60MaxUnpairedShares = 0} pure
- *       {@code tau <= 60s} mode), {@code [$0.38..$0.55]} Pair-Harvesting cap, and CLOB Disagreement Guard</li>
+ *   <li>Parameter introspection, fail-fast config validation (including {@code minSigma1sBps = 0.80} and
+ *       {@code pre60MaxUnpairedShares = 0} pure {@code tau <= 60s} mode), {@code [$0.38..$0.55]} Pair-Harvesting cap,
+ *       and CLOB Disagreement Guard</li>
  *   <li>{@code $0.49} {@code bestBid} joining at {@code 50/50}, {@code lastNetInventorySign} reset across
  *       {@code 2+} {@code MERGE} cycles, {@code < 5 sh} dust non-hedging, and two-tier {@code Profit <= $0.990}
  *       + {@code Adverse-Breakout Escape <= $1.030} pairing</li>
@@ -49,7 +50,7 @@ class AlmachMakerStrategyTest {
 
         StrategyMetadata meta = paramService.getStrategyMetadata("AlmachMakerStrategy");
         assertThat(meta.name()).isEqualTo("AlmachMakerStrategy");
-        assertThat(meta.parameters()).anyMatch(p -> "minSigma1sBps".equals(p.name()) && Double.valueOf(0.28).equals(p.defaultValue()));
+        assertThat(meta.parameters()).anyMatch(p -> "minSigma1sBps".equals(p.name()) && Double.valueOf(0.80).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "maxPre60EntryPrice".equals(p.name()) && Double.valueOf(0.55).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "maxFreshEntryPrice".equals(p.name()) && Double.valueOf(0.96).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "maxPairCostSum".equals(p.name()) && Double.valueOf(0.990).equals(p.defaultValue()));
@@ -98,12 +99,12 @@ class AlmachMakerStrategyTest {
         assertThat(engine.getOpenOrders()).anyMatch(o -> o.side() == TradeDirection.DOWN);
         engine.getOpenOrders().forEach(o -> engine.cancelOrder(o.clientOrderId()));
 
-        // 3. Pair-Harvesting cap at $0.55 (t = +120s, UP book $0.56/$0.58, CEX +$18 -> pUp ~ 0.60):
-        //    quotes UP capped strictly at $0.55 (never paying retail $0.56..$0.65 premium in tau > 105s!)
+        // 3. Pair-Harvesting cap at $0.55 (t = +120s, UP book $0.56/$0.58, CEX +$50 -> pUp ~ 0.60):
+        //    quotes UP capped strictly at $0.55 (never paying retail $0.56..$0.65 premium in tau > 60s!)
         long tCap = cStartMs + 120_000L;
-        engine.onPolyBoltCryptoPrice(tCap, "btcusd", "chainlink", 90_018.0, tCap);
-        engine.onCoinbaseUsdTrade(tCap, 90_018.0, 0.4, true);
-        engine.onCoinbaseUsdTrade(tCap + 600L, 90_018.0, 0.4, true);
+        engine.onPolyBoltCryptoPrice(tCap, "btcusd", "chainlink", 90_050.0, tCap);
+        engine.onCoinbaseUsdTrade(tCap, 90_050.0, 0.4, true);
+        engine.onCoinbaseUsdTrade(tCap + 600L, 90_050.0, 0.4, true);
         setBook(book, tCap + 600L, 5600, 5800, 4200, 4400);
         engine.onOrderBookUpdated(tCap + 600L);
 

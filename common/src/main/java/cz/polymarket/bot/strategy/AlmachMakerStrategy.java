@@ -13,13 +13,13 @@ import java.util.List;
 
 /**
  * Four-layer passive {@code GTC_POST_ONLY} {@code BUY}-only Maker &amp; Pair-Arbitrage strategy
- * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 6) for Polymarket binary Up/Down markets.
+ * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 8) for Polymarket binary Up/Down markets.
  * <p>
  * Architecture:
  * <ol>
- *   <li><b>Layer 1 — Adaptive Cross-Candle Volatility ({@code minSigma1sBps = 0.28}), Basis-Debiased
+ *   <li><b>Layer 1 — Calibrated Cross-Candle Volatility ({@code minSigma1sBps = 0.80}), Basis-Debiased
  *       {@code 50 ms} CEX-Nowcast &amp; Hybrid 60s TWAP Integral</b>:
- *       Tracks both quiet ({@code ~0.28..0.45 bps}) and active ({@code ~0.70..3.50 bps}) regimes via
+ *       Tracks cross-candle realized volatility ({@code >= 0.80 bps} floor) and {@code 180s} whipsaw excursion via
  *       {@link SpotVolatilityIndicatorListener}, forbids fresh unpaired entries below {@code P* = 0.500},
  *       and blends smoothly into the exact Roll-Out / Roll-In 60s TWAP integral inside {@code tau <= 60s}.</li>
  *   <li><b>Layer 2a — Clean Pair-Harvesting ({@code [$0.38..$0.55]}) &amp; Two-Tier {@code Profit / Escape MERGE}</b>:

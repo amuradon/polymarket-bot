@@ -6,9 +6,9 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
- * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 6).
+ * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 8).
  * <p>
- * Combines calibrated cross-candle volatility ({@code minSigma1sBps = 0.28}), two-tier passive
+ * Combines calibrated cross-candle volatility ({@code minSigma1sBps = 0.80}), two-tier passive
  * {@code GTC_POST_ONLY} {@code BUY}-only Pair-Harvesting ({@code Profit-Merge <= 0.990} plus sunk-cost-free
  * {@code Adverse-Breakout Escape <= 1.030}), and {@code tau <= 60s} High-Conviction TWAP Lock-In
  * scaling across {@code [$0.72 .. $0.96]} up to {@code 500} shares.
@@ -90,7 +90,7 @@ public class AlmachMakerStrategyConfig {
      * @param cancelShieldSpotMoveUsd        50ms adverse CEX spot move triggering immediate cancel on unpaired bids (default {@code 10.0})
      * @param spotLeadBeta                   Chainlink nowcast beta on basis-adjusted 50ms Direct-USD spot lead (default {@code 0.90})
      * @param sigmaFloorLockInUsd            oracle basis/roll-out floor inside 60s TWAP lock-in in USD (default {@code 0.55})
-     * @param minSigma1sBps                  calibrated 1-second volatility floor in basis points (default {@code 0.28})
+     * @param minSigma1sBps                  calibrated 1-second volatility floor in basis points (default {@code 0.80})
      * @param ofiLogitWeight                 log-odds weight on 1s 3-venue signed OFI (default {@code 0.22})
      * @param syncLogitWeight                log-odds weight on normalized 500ms CEX impulse (default {@code 0.10})
      * @param defaultMarketId                logical market identifier (default {@code "pm-btc-15m"})
@@ -163,7 +163,7 @@ public class AlmachMakerStrategyConfig {
             double spotLeadBeta,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.sigma-floor-lock-in-usd", defaultValue = "0.55")
             double sigmaFloorLockInUsd,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-sigma-1s-bps", defaultValue = "0.28")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-sigma-1s-bps", defaultValue = "0.80")
             double minSigma1sBps,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.ofi-logit-weight", defaultValue = "0.22")
             double ofiLogitWeight,
@@ -324,7 +324,7 @@ public class AlmachMakerStrategyConfig {
         this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "BTC-DOWN";
     }
 
-    /** Returns the default calibrated {@code almach++} Iteration 6 configuration. */
+    /** Returns the default calibrated {@code almach++} Iteration 8 configuration. */
     public static AlmachMakerStrategyConfig defaults() {
         return new AlmachMakerStrategyConfig(
                 "15m",
@@ -359,7 +359,7 @@ public class AlmachMakerStrategyConfig {
                 10.0,
                 0.90,
                 0.55,
-                0.28,
+                0.80,
                 0.22,
                 0.10,
                 "pm-btc-15m",
@@ -433,7 +433,7 @@ public class AlmachMakerStrategyConfig {
     public int baseClipShares() { return baseClipShares; }
     /** Returns the maximum single passive BUY clip ceiling in whole shares. */
     public int maxClipShares() { return maxClipShares; }
-    /** Returns the net unpaired share ceiling per side in Pair-Harvesting mode. */
+    /** Returns the net unpaired share ceiling per side in Pair-Harvesting mode ({@code 0} disables pre-60s unpaired entries). */
     public int pre60MaxUnpairedShares() { return pre60MaxUnpairedShares; }
     /** Returns the hard ceiling on net unpaired inventory per side in Lock-In mode. */
     public int maxUnpairedSharesPerSide() { return maxUnpairedSharesPerSide; }
