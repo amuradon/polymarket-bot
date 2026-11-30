@@ -10,7 +10,7 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
  * <p>
  * Combines calibrated cross-candle volatility ({@code minSigma1sBps = 0.28}), two-tier passive
  * {@code GTC_POST_ONLY} {@code BUY}-only Pair-Harvesting ({@code Profit-Merge <= 0.990} plus sunk-cost-free
- * {@code Adverse-Breakout Escape <= 1.030}), and extended {@code tau <= 105s} High-Conviction Lock-In
+ * {@code Adverse-Breakout Escape <= 1.030}), and {@code tau <= 60s} High-Conviction TWAP Lock-In
  * scaling across {@code [$0.72 .. $0.96]} up to {@code 500} shares.
  */
 @ApplicationScoped
@@ -65,7 +65,7 @@ public class AlmachMakerStrategyConfig {
      * @param requoteCooldownMs              minimum interval between pre-lock upward requotes in ms (default {@code 900})
      * @param baseClipShares                 minimum passive BUY clip floor in whole shares, {@code >= 5} (default {@code 5})
      * @param maxClipShares                  maximum single passive BUY clip ceiling in whole shares (default {@code 500})
-     * @param pre60MaxUnpairedShares         net unpaired share cap per side in Pair-Harvesting mode (default {@code 140})
+     * @param pre60MaxUnpairedShares         net unpaired share cap per side in Pair-Harvesting mode, or {@code 0} to disable (default {@code 140})
      * @param maxUnpairedSharesPerSide       hard ceiling on net unpaired inventory per side in Lock-In mode (default {@code 500})
      * @param minMergeShares                 minimum paired {@code min(Q_Up, Q_Down)} shares triggering {@code MERGE} (default {@code 5})
      * @param freshClipEquityFraction        initial passive clip notional as a fraction of equity when flat in pre-lock (default {@code 0.0065})
@@ -194,9 +194,14 @@ public class AlmachMakerStrategyConfig {
             throw new IllegalArgumentException(
                     "maxClipShares must be in [" + baseClipShares + ", 1000], got " + maxClipShares);
         }
-        if (pre60MaxUnpairedShares < baseClipShares || pre60MaxUnpairedShares > maxUnpairedSharesPerSide) {
+        if (maxUnpairedSharesPerSide < baseClipShares || maxUnpairedSharesPerSide > 1_000) {
             throw new IllegalArgumentException(
-                    "pre60MaxUnpairedShares must be in [baseClipShares, maxUnpairedSharesPerSide]");
+                    "maxUnpairedSharesPerSide must be in [" + baseClipShares + ", 1000], got " + maxUnpairedSharesPerSide);
+        }
+        if (pre60MaxUnpairedShares != 0
+                && (pre60MaxUnpairedShares < baseClipShares || pre60MaxUnpairedShares > maxUnpairedSharesPerSide)) {
+            throw new IllegalArgumentException(
+                    "pre60MaxUnpairedShares must be 0 or in [baseClipShares, maxUnpairedSharesPerSide]");
         }
         if (minMergeShares < 1) {
             throw new IllegalArgumentException("minMergeShares must be >= 1");
