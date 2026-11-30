@@ -13,7 +13,7 @@ import java.util.List;
 
 /**
  * Four-layer passive {@code GTC_POST_ONLY} {@code BUY}-only Maker &amp; Pair-Arbitrage strategy
- * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 9) for Polymarket binary Up/Down markets.
+ * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 10) for Polymarket binary Up/Down markets.
  * <p>
  * Architecture:
  * <ol>
@@ -28,7 +28,8 @@ import java.util.List;
  *       ({@code > 0}), quotes {@code [$0.38..$0.55]} passive clips at {@code bestBid}, resets directional sign cleanly
  *       on {@code $1.00 MERGE}, skips {@code < 5 sh} dust hedging, locks {@code Profit-Merge <= $0.990}, and scratches
  *       reversed clips via sunk-cost-free {@code Adverse-Breakout Escape <= $1.030}.</li>
- *   <li><b>Layer 2b — High-Conviction 60s TWAP Lock-In ({@code tau <= 60s}, {@code [$0.72..$0.96]}, {@code 500 sh})</b>:
+ *   <li><b>Layer 2b — High-Conviction 60s TWAP Lock-In ({@code tau <= 60s}, {@code minLockInZTwap = 0.65},
+ *       {@code [$0.72..$0.96]}, {@code 500 sh})</b>:
  *       Eliminates negative-EV {@code < $0.72} Lock-In quotes, activates strictly inside the actual 60s Chainlink
  *       settlement TWAP window ({@code tau <= 60s}), holds confirmed winners to {@code $1.00 REDEEM}, rescues
  *       reversed positions via sunk-cost-free {@code Lock-In Reversal}, and scales up to {@code 500 sh}
@@ -689,7 +690,7 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
 
             if (roundedAbsDeltaQ < config.baseClipShares()) {
                 // 1_FRESH_ENTRY (flat or < 5 sh partial-fill dust stub — never ping-pong dust into losing side!)
-                if (allowFreshUnpaired) {
+                if (allowFreshUnpaired && (isFinalLockIn || config.pre60MaxUnpairedShares() > 0)) {
                     boolean upStrongLock = isFinalLockIn && (lastZTwap >= 1.10 || lastBankedSigma >= 0.80);
                     boolean upRegimeOk = isFinalLockIn
                             ? (calmSync || upStrongLock)

@@ -20,11 +20,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 /**
- * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 9):
+ * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 10):
  * <ul>
- *   <li>Parameter introspection, fail-fast config validation (including {@code minSigma1sBps = 0.80} and
- *       default {@code pre60MaxUnpairedShares = 0} pure {@code tau <= 60s} mode), {@code [$0.38..$0.55]} Pair-Harvesting
- *       cap when enabled, and CLOB Disagreement Guard</li>
+ *   <li>Parameter introspection, fail-fast config validation (including {@code minSigma1sBps = 0.80},
+ *       default {@code pre60MaxUnpairedShares = 0} pure {@code tau <= 60s} mode, and {@code minLockInZTwap = 0.65}),
+ *       {@code [$0.38..$0.55]} Pair-Harvesting cap when enabled, and CLOB Disagreement Guard</li>
  *   <li>{@code $0.49} {@code bestBid} joining at {@code 50/50}, {@code lastNetInventorySign} reset across
  *       {@code 2+} {@code MERGE} cycles, {@code < 5 sh} dust non-hedging, and two-tier {@code Profit <= $0.990}
  *       + {@code Adverse-Breakout Escape <= $1.030} pairing</li>
@@ -57,7 +57,7 @@ class AlmachMakerStrategyTest {
         assertThat(meta.parameters()).anyMatch(p -> "maxPairCostSum".equals(p.name()) && Double.valueOf(0.990).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "maxEscapePairCostSum".equals(p.name()) && Double.valueOf(1.030).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "escapePairFairEdge".equals(p.name()) && Double.valueOf(0.022).equals(p.defaultValue()));
-        assertThat(meta.parameters()).anyMatch(p -> "minLockInZTwap".equals(p.name()) && Double.valueOf(1.05).equals(p.defaultValue()));
+        assertThat(meta.parameters()).anyMatch(p -> "minLockInZTwap".equals(p.name()) && Double.valueOf(0.65).equals(p.defaultValue()));
 
         // Fail-fast validation on negative minLockInEdge and invalid maxEscapePairCostSum < maxPairCostSum
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("minLockInEdge", -0.005)))

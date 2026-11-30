@@ -6,12 +6,13 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
- * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 9).
+ * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 10).
  * <p>
  * Combines calibrated cross-candle volatility ({@code minSigma1sBps = 0.80}), pure {@code tau <= 60s} default
  * focus ({@code pre60MaxUnpairedShares = 0}) with optional two-tier passive {@code GTC_POST_ONLY} {@code BUY}-only
  * Pair-Harvesting ({@code Profit-Merge <= 0.990} plus sunk-cost-free {@code Adverse-Breakout Escape <= 1.030}),
- * and {@code tau <= 60s} High-Conviction TWAP Lock-In scaling across {@code [$0.72 .. $0.96]} up to {@code 500} shares.
+ * and calibrated {@code tau <= 60s} High-Conviction TWAP Lock-In ({@code minLockInZTwap = 0.65}) scaling across
+ * {@code [$0.72 .. $0.96]} up to {@code 500} shares.
  */
 @ApplicationScoped
 public class AlmachMakerStrategyConfig {
@@ -83,7 +84,7 @@ public class AlmachMakerStrategyConfig {
      * @param maxEscapePairCostSum           maximum combined cost {@code VWAP_held + p_opp} for Tier-2 {@code Escape-Merge} (default {@code 1.030})
      * @param minPairFairEdge                minimum CEX fair-value margin {@code P*_CEX(opp) - p_opp} for Tier-1 pairing (default {@code 0.005})
      * @param escapePairFairEdge             required CEX fair-value margin {@code P*_CEX(opp) - p_opp} for Tier-2 escape pairing (default {@code 0.022})
-     * @param minLockInZTwap                 minimum {@code |z_TWAP|} inside final 60s TWAP Lock-In window (default {@code 1.05})
+     * @param minLockInZTwap                 minimum {@code |z_TWAP|} inside final 60s TWAP Lock-In window (default {@code 0.65})
      * @param minLockInEdge                  required fair-value margin inside final 60s TWAP Lock-In window (default {@code 0.014})
      * @param maxCalmSyncMoveUsd             maximum 500ms CEX shock magnitude allowing fresh passive entry in USD (default {@code 15.0})
      * @param maxToxicSigma1sBps             maximum 1-second volatility in bps allowing fresh pre-lock passive entry (default {@code 3.50})
@@ -149,7 +150,7 @@ public class AlmachMakerStrategyConfig {
             double minPairFairEdge,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.escape-pair-fair-edge", defaultValue = "0.022")
             double escapePairFairEdge,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-lock-in-z-twap", defaultValue = "1.05")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-lock-in-z-twap", defaultValue = "0.65")
             double minLockInZTwap,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.min-lock-in-edge", defaultValue = "0.014")
             double minLockInEdge,
@@ -324,7 +325,7 @@ public class AlmachMakerStrategyConfig {
         this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "BTC-DOWN";
     }
 
-    /** Returns the default calibrated {@code almach++} Iteration 9 configuration. */
+    /** Returns the default calibrated {@code almach++} Iteration 10 configuration. */
     public static AlmachMakerStrategyConfig defaults() {
         return new AlmachMakerStrategyConfig(
                 "15m",
@@ -352,7 +353,7 @@ public class AlmachMakerStrategyConfig {
                 1.030,
                 0.005,
                 0.022,
-                1.05,
+                0.65,
                 0.014,
                 15.0,
                 3.50,
