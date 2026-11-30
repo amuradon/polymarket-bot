@@ -78,6 +78,13 @@ class SpotVolatilityIndicatorTest {
         Sample afterExpiry = last.get();
         assertThat(afterExpiry.range()).isLessThan(1.0);
         assertThat(afterExpiry.whipsaw()).isLessThan(1.0);
+
+        // After prolonged calm spot, sigma1s decays down toward the 0.28 bps floor (~$2.52 on $90k, well below old 0.80 bps = $7.20!)
+        for (long t = candleEndMs + 250_000L; t <= candleEndMs + 1_200_000L; t += 10_000L) {
+            feedDirect(micro, t, 90_025.0);
+        }
+        Sample calmSteadyState = last.get();
+        assertThat(calmSteadyState.sig1s()).isBetween(2.40, 3.20);
     }
 
     @Test
@@ -85,13 +92,13 @@ class SpotVolatilityIndicatorTest {
         assertThatThrownBy(() -> new SpotVolatilityIndicator(null))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new SpotVolatilityIndicatorConfig(
-                100L, 30.0, 240.0, 0.0045, 0.55, 30_000L, 6, 0.80, 0.45, 0.80))
+                100L, 30.0, 240.0, 0.0045, 0.55, 30_000L, 6, 0.80, 0.45, 0.28))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new SpotVolatilityIndicatorConfig(
-                2_000L, 30.0, 10.0, 0.0045, 0.55, 30_000L, 6, 0.80, 0.45, 0.80))
+                2_000L, 30.0, 10.0, 0.0045, 0.55, 30_000L, 6, 0.80, 0.45, 0.28))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new SpotVolatilityIndicatorConfig(
-                2_000L, 30.0, 240.0, 0.0045, 0.55, 30_000L, 1, 0.80, 0.45, 0.80))
+                2_000L, 30.0, 240.0, 0.0045, 0.55, 30_000L, 1, 0.80, 0.45, 0.28))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 

@@ -41,7 +41,7 @@ public class SpotVolatilityIndicatorConfig {
      * @param rollingBucketCount     number of circular sub-buckets forming the rolling window (default {@code 6}, i.e. {@code 180s})
      * @param parkinsonDriftDiscount fraction of net directional drift subtracted from High/Low log range in {@code [0, 1]} (default {@code 0.80})
      * @param parkinsonBlendWeight   weight on drift-adjusted Parkinson variance floor in {@code [0, 1]} (default {@code 0.45})
-     * @param minSigma1sBps          minimum baseline 1-second volatility floor in basis points (default {@code 0.80})
+     * @param minSigma1sBps          minimum baseline 1-second volatility floor in basis points (default {@code 0.28})
      */
     @Inject
     public SpotVolatilityIndicatorConfig(
@@ -63,7 +63,7 @@ public class SpotVolatilityIndicatorConfig {
             double parkinsonDriftDiscount,
             @ConfigProperty(name = "polymarket.indicator.spot-volatility.parkinson-blend-weight", defaultValue = "0.45")
             double parkinsonBlendWeight,
-            @ConfigProperty(name = "polymarket.indicator.spot-volatility.min-sigma-1s-bps", defaultValue = "0.80")
+            @ConfigProperty(name = "polymarket.indicator.spot-volatility.min-sigma-1s-bps", defaultValue = "0.28")
             double minSigma1sBps) {
         if (returnBucketMs < 250L) {
             throw new IllegalArgumentException("returnBucketMs must be >= 250, got " + returnBucketMs);
@@ -135,7 +135,7 @@ public class SpotVolatilityIndicatorConfig {
                 6,
                 0.80,
                 0.45,
-                0.80
+                0.28
         );
     }
 
