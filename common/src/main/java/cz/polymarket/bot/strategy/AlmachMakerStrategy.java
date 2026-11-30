@@ -13,7 +13,7 @@ import java.util.List;
 
 /**
  * Four-layer passive {@code GTC_POST_ONLY} {@code BUY}-only Maker &amp; Pair-Arbitrage strategy
- * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 10) for Polymarket binary Up/Down markets.
+ * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 11) for Polymarket binary Up/Down markets.
  * <p>
  * Architecture:
  * <ol>
@@ -29,11 +29,11 @@ import java.util.List;
  *       on {@code $1.00 MERGE}, skips {@code < 5 sh} dust hedging, locks {@code Profit-Merge <= $0.990}, and scratches
  *       reversed clips via sunk-cost-free {@code Adverse-Breakout Escape <= $1.030}.</li>
  *   <li><b>Layer 2b — High-Conviction 60s TWAP Lock-In ({@code tau <= 60s}, {@code minLockInZTwap = 0.65},
- *       {@code [$0.72..$0.96]}, {@code 500 sh})</b>:
+ *       {@code [$0.72..$0.96]}, {@code 1000 sh} cap / {@code 500 sh} clip)</b>:
  *       Eliminates negative-EV {@code < $0.72} Lock-In quotes, activates strictly inside the actual 60s Chainlink
  *       settlement TWAP window ({@code tau <= 60s}), holds confirmed winners to {@code $1.00 REDEEM}, rescues
- *       reversed positions via sunk-cost-free {@code Lock-In Reversal}, and scales up to {@code 500 sh}
- *       (up to {@code $0.96} when {@code |z_TWAP| >= 2.2}).</li>
+ *       reversed positions via sunk-cost-free {@code Lock-In Reversal}, and scales up to {@code 1000 sh}
+ *       (within {@code maxUnpairedEquityFraction}, up to {@code $0.96} when {@code |z_TWAP| >= 2.2}).</li>
  *   <li><b>Layer 3 — {@code 50 ms} CEX Cancel Shield &amp; Re-Entry Cooldown</b>:
  *       Cancels exposed unpaired and Tier-2 escape bids immediately on adverse Direct-USD moves (TWAP-weighted
  *       inside final 60s) with re-entry cooldown so proactive quoting never re-posts into an active CEX dump.</li>
