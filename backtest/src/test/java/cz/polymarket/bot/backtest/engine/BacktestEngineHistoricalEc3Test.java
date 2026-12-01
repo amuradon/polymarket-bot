@@ -12,6 +12,9 @@ import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
 import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.engine.SimulatedClobExecutionEngine.HistoricalMakerFillMode;
+import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
+import cz.polymarket.bot.indicators.SpotTwapIndicatorConfig;
+import cz.polymarket.bot.indicators.SpotVolatilityIndicatorConfig;
 import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.OrderCommand;
 import cz.polymarket.bot.strategy.OrderType;
@@ -99,6 +102,9 @@ class BacktestEngineHistoricalEc3Test {
                         new StrategyParameterService(new StrategyRegistry(Map.of(probeStrategy.getName(), probeStrategy))),
                         calc,
                         history1,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
                         probeStrategy.getName(),
                         TEST_DATE,
                         1_000.0,
@@ -129,6 +135,9 @@ class BacktestEngineHistoricalEc3Test {
                         new StrategyParameterService(new StrategyRegistry(Map.of(lbStrategy.getName(), lbStrategy))),
                         calc,
                         history1,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
                         lbStrategy.getName(),
                         TEST_DATE,
                         1_000.0,

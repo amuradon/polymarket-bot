@@ -23,10 +23,14 @@ import cz.polymarket.bot.engine.SimulatedClobExecutionEngine.HistoricalMakerFill
 import org.eclipse.microprofile.config.ConfigProvider;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
+import cz.polymarket.bot.indicators.FastSpotMicroListener;
 import cz.polymarket.bot.indicators.Indicator;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
+import cz.polymarket.bot.indicators.SpotTwapIndicatorConfig;
+import cz.polymarket.bot.indicators.SpotTwapListener;
 import cz.polymarket.bot.indicators.SpotVolatilityIndicator;
 import cz.polymarket.bot.indicators.SpotVolatilityIndicatorConfig;
+import cz.polymarket.bot.indicators.SpotVolatilityIndicatorListener;
 import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import cz.polymarket.bot.strategy.TradeDirection;
 import cz.polymarket.bot.strategy.TradingStrategy;
@@ -49,6 +53,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -81,6 +86,9 @@ public class BacktestEngine {
     private final StrategyParameterService strategyParameterService;
     private final PerformanceMetricsCalculator metricsCalculator;
     private final BacktestHistoryRepository historyRepository;
+    private final SpotTwapIndicatorConfig spotTwapIndicatorConfig;
+    private final FastSpotMicroIndicatorConfig fastSpotMicroIndicatorConfig;
+    private final SpotVolatilityIndicatorConfig spotVolatilityIndicatorConfig;
     private final String defaultStrategy;
     private final String defaultStartDate;
     private final double defaultCapital;
@@ -91,21 +99,25 @@ public class BacktestEngine {
     private HistoricalMakerFillMode defaultHistoricalMakerFillMode;
 
     /**
-     * Primary constructor injecting all backtest engine dependencies and default simulation configuration.
+     * Primary constructor injecting all backtest engine dependencies, shared indicator configurations,
+     * and default simulation configuration.
      *
-     * @param datasetService             collector Parquet dataset discovery and path resolution service
-     * @param strategyParameterService   service resolving and instantiating configured strategies
-     * @param metricsCalculator          performance metrics calculation service
-     * @param historyRepository          persistent DuckDB history repository
-     * @param defaultStrategy            default trading strategy name configured in application properties
-     * @param defaultStartDate           default inclusive start date ({@code yyyy-MM-dd}) configured in application properties
-     * @param defaultCapital             default initial trading balance in USD
-     * @param defaultOrderGatewayDelayMs default Polymarket CLOB taker order gateway round-trip delay in ms (default {@code 220})
-     * @param defaultMakerOrderLatencyMs default Polymarket CLOB maker placement &amp; cancel delay in ms (default {@code 40})
-     * @param defaultMakerFeeRate        default maker fee rate (default {@code 0.0})
-     * @param binanceDelayMs             default simulated one-way feed delay for Binance in ms (default {@code 100})
-     * @param krakenDelayMs              default simulated one-way feed delay for Kraken in ms (default {@code 50})
-     * @param coinbaseDelayMs            default simulated one-way feed delay for Coinbase in ms (default {@code 50})
+     * @param datasetService                collector Parquet dataset discovery and path resolution service
+     * @param strategyParameterService      service resolving and instantiating configured strategies
+     * @param metricsCalculator             performance metrics calculation service
+     * @param historyRepository             persistent DuckDB history repository
+     * @param spotTwapIndicatorConfig       shared {@link SpotTwapIndicator} configuration
+     * @param fastSpotMicroIndicatorConfig  shared {@link FastSpotMicroIndicator} configuration
+     * @param spotVolatilityIndicatorConfig shared {@link SpotVolatilityIndicator} configuration
+     * @param defaultStrategy               default trading strategy name configured in application properties
+     * @param defaultStartDate              default inclusive start date ({@code yyyy-MM-dd}) configured in application properties
+     * @param defaultCapital                default initial trading balance in USD
+     * @param defaultOrderGatewayDelayMs    default Polymarket CLOB taker order gateway round-trip delay in ms (default {@code 220})
+     * @param defaultMakerOrderLatencyMs    default Polymarket CLOB maker placement &amp; cancel delay in ms (default {@code 40})
+     * @param defaultMakerFeeRate           default maker fee rate (default {@code 0.0})
+     * @param binanceDelayMs                default simulated one-way feed delay for Binance in ms (default {@code 100})
+     * @param krakenDelayMs                 default simulated one-way feed delay for Kraken in ms (default {@code 50})
+     * @param coinbaseDelayMs               default simulated one-way feed delay for Coinbase in ms (default {@code 50})
      */
     @Inject
     public BacktestEngine(
@@ -113,6 +125,9 @@ public class BacktestEngine {
             StrategyParameterService strategyParameterService,
             PerformanceMetricsCalculator metricsCalculator,
             BacktestHistoryRepository historyRepository,
+            SpotTwapIndicatorConfig spotTwapIndicatorConfig,
+            FastSpotMicroIndicatorConfig fastSpotMicroIndicatorConfig,
+            SpotVolatilityIndicatorConfig spotVolatilityIndicatorConfig,
             @ConfigProperty(name = "polymarket.backtest.strategy", defaultValue = "OraclePulseLockStrategy")
             String defaultStrategy,
             @ConfigProperty(name = "polymarket.backtest.from", defaultValue = "2026-10-12")
@@ -147,6 +162,18 @@ public class BacktestEngine {
             Log.fatal("Fatal initialization error in BacktestEngine: historyRepository cannot be null");
             throw new IllegalArgumentException("historyRepository cannot be null");
         }
+        if (spotTwapIndicatorConfig == null) {
+            Log.fatal("Fatal initialization error in BacktestEngine: spotTwapIndicatorConfig cannot be null");
+            throw new IllegalArgumentException("spotTwapIndicatorConfig cannot be null");
+        }
+        if (fastSpotMicroIndicatorConfig == null) {
+            Log.fatal("Fatal initialization error in BacktestEngine: fastSpotMicroIndicatorConfig cannot be null");
+            throw new IllegalArgumentException("fastSpotMicroIndicatorConfig cannot be null");
+        }
+        if (spotVolatilityIndicatorConfig == null) {
+            Log.fatal("Fatal initialization error in BacktestEngine: spotVolatilityIndicatorConfig cannot be null");
+            throw new IllegalArgumentException("spotVolatilityIndicatorConfig cannot be null");
+        }
         if (defaultOrderGatewayDelayMs < 0L) {
             Log.fatal("Fatal initialization error in BacktestEngine: defaultOrderGatewayDelayMs must be non-negative");
             throw new IllegalArgumentException("defaultOrderGatewayDelayMs must be non-negative");
@@ -164,6 +191,9 @@ public class BacktestEngine {
         this.strategyParameterService = strategyParameterService;
         this.metricsCalculator = metricsCalculator;
         this.historyRepository = historyRepository;
+        this.spotTwapIndicatorConfig = SpotTwapIndicatorConfig.unwrap(spotTwapIndicatorConfig);
+        this.fastSpotMicroIndicatorConfig = FastSpotMicroIndicatorConfig.unwrap(fastSpotMicroIndicatorConfig);
+        this.spotVolatilityIndicatorConfig = SpotVolatilityIndicatorConfig.unwrap(spotVolatilityIndicatorConfig);
         this.defaultStrategy = (defaultStrategy != null && !defaultStrategy.isBlank())
                 ? defaultStrategy.trim()
                 : "OraclePulseLockStrategy";
@@ -350,12 +380,19 @@ public class BacktestEngine {
         String explicitLabel = (request.label() != null && !request.label().isBlank())
                 ? request.label().trim()
                 : null;
+        Map<String, Object> indicatorOverrides = collectActiveIndicatorOverrides(activeStrategy);
         Map<String, Object> effectiveRunParams = configuredStrategy.effectiveParams();
-        if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO) {
-            Map<String, Object> withFillMode = new LinkedHashMap<>(effectiveRunParams.size() + 1);
-            withFillMode.putAll(effectiveRunParams);
-            withFillMode.put("_historicalMakerFillMode", defaultHistoricalMakerFillMode.name());
-            effectiveRunParams = Collections.unmodifiableMap(withFillMode);
+        Map<String, Object> effectiveAppliedOverrides = configuredStrategy.appliedOverrides();
+        if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO
+                || !indicatorOverrides.isEmpty()) {
+            Map<String, Object> mergedParams = new LinkedHashMap<>(
+                    effectiveRunParams.size() + indicatorOverrides.size() + 1);
+            mergedParams.putAll(effectiveRunParams);
+            if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO) {
+                mergedParams.put("_historicalMakerFillMode", defaultHistoricalMakerFillMode.name());
+            }
+            mergedParams.putAll(indicatorOverrides);
+            effectiveRunParams = Collections.unmodifiableMap(mergedParams);
         }
         String configHash = BacktestRunConfig.computeConfigHash(
                 activeStrategy.getName(),
@@ -470,11 +507,10 @@ public class BacktestEngine {
         long clobLookbackMs = activeStrategy.getRequiredClobLookbackMs();
 
         PolymarketOrderBook orderBook = new PolymarketOrderBook();
-        SpotTwapIndicator spotTwapIndicator = new SpotTwapIndicator();
-        FastSpotMicroIndicator fastSpotMicroIndicator = new FastSpotMicroIndicator(
-                FastSpotMicroIndicatorConfig.defaults());
+        SpotTwapIndicator spotTwapIndicator = new SpotTwapIndicator(spotTwapIndicatorConfig);
+        FastSpotMicroIndicator fastSpotMicroIndicator = new FastSpotMicroIndicator(fastSpotMicroIndicatorConfig);
         SpotVolatilityIndicator spotVolatilityIndicator = new SpotVolatilityIndicator(
-                SpotVolatilityIndicatorConfig.defaults(),
+                spotVolatilityIndicatorConfig,
                 fastSpotMicroIndicator);
         List<Indicator<?>> indicators = List.of(
                 spotTwapIndicator,
@@ -777,7 +813,7 @@ public class BacktestEngine {
                 effectiveDelays.krakenDelayMs(),
                 effectiveDelays.coinbaseDelayMs(),
                 effectiveRunParams,
-                configuredStrategy.appliedOverrides()
+                effectiveAppliedOverrides
         );
 
         if (merging) {
@@ -1024,6 +1060,46 @@ public class BacktestEngine {
             applied = true;
         }
         return applied;
+    }
+
+    private Map<String, Object> collectActiveIndicatorOverrides(TradingStrategy activeStrategy) {
+        Map<String, Object> diffs = new LinkedHashMap<>();
+        if (activeStrategy instanceof SpotTwapListener) {
+            appendConfigDiffs(
+                    diffs,
+                    SpotTwapIndicator.INDICATOR_NAME,
+                    spotTwapIndicatorConfig.toParameterMap(),
+                    SpotTwapIndicatorConfig.defaults().toParameterMap());
+        }
+        if (activeStrategy instanceof FastSpotMicroListener
+                || activeStrategy instanceof SpotVolatilityIndicatorListener) {
+            appendConfigDiffs(
+                    diffs,
+                    FastSpotMicroIndicator.INDICATOR_NAME,
+                    fastSpotMicroIndicatorConfig.toParameterMap(),
+                    FastSpotMicroIndicatorConfig.defaults().toParameterMap());
+        }
+        if (activeStrategy instanceof SpotVolatilityIndicatorListener) {
+            appendConfigDiffs(
+                    diffs,
+                    SpotVolatilityIndicator.INDICATOR_NAME,
+                    spotVolatilityIndicatorConfig.toParameterMap(),
+                    SpotVolatilityIndicatorConfig.defaults().toParameterMap());
+        }
+        return diffs;
+    }
+
+    private static void appendConfigDiffs(
+            Map<String, Object> target,
+            String indicatorName,
+            Map<String, Object> actual,
+            Map<String, Object> defaults) {
+        for (Map.Entry<String, Object> entry : actual.entrySet()) {
+            Object defVal = defaults.get(entry.getKey());
+            if (!Objects.equals(entry.getValue(), defVal)) {
+                target.put("_indicator." + indicatorName + "." + entry.getKey(), entry.getValue());
+            }
+        }
     }
 
     private static HistoricalMakerFillMode resolveConfiguredHistoricalMakerFillMode() {

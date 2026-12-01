@@ -20,7 +20,10 @@ import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
+import cz.polymarket.bot.indicators.SpotTwapIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotTwapListener;
+import cz.polymarket.bot.indicators.SpotVolatilityIndicatorConfig;
+import cz.polymarket.bot.indicators.SpotVolatilityIndicatorListener;
 import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.OrderCommand;
@@ -214,6 +217,9 @@ class BacktestEngineTest {
                 new StrategyParameterService(strategyRegistry),
                 metricsCalculator,
                 historyRepository,
+                SpotTwapIndicatorConfig.defaults(),
+                FastSpotMicroIndicatorConfig.defaults(),
+                SpotVolatilityIndicatorConfig.defaults(),
                 "OraclePulseLockStrategy",
                 "2026-08-01",
                 10000.0,
@@ -346,6 +352,9 @@ class BacktestEngineTest {
                         new StrategyParameterService(localRegistry),
                         localCalc,
                         localHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
                         "UtterParameciumStrategy",
                         "2026-08-01",
                         10000.0,
@@ -487,6 +496,9 @@ class BacktestEngineTest {
                         new StrategyParameterService(registry),
                         eqCalc,
                         eqHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
                         "UtterParameciumStrategy",
                         "2026-08-01",
                         10000.0,
@@ -634,6 +646,9 @@ class BacktestEngineTest {
                         new StrategyParameterService(localRegistry),
                         localCalc,
                         localHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
                         stateful.getName(),
                         curDate,
                         10000.0,
@@ -736,6 +751,9 @@ class BacktestEngineTest {
                         new StrategyParameterService(new StrategyRegistry(Map.of(sniper.getName(), sniper))),
                         calc,
                         localHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
                         sniper.getName(),
                         curDate,
                         10000.0,
@@ -963,6 +981,9 @@ class BacktestEngineTest {
                         new StrategyParameterService(new StrategyRegistry(Map.of(btStrategy.getName(), btStrategy))),
                         calc,
                         localHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
                         btStrategy.getName(),
                         curDate,
                         10_000.0,
@@ -1060,36 +1081,61 @@ class BacktestEngineTest {
         StrategyParameterService paramService = new StrategyParameterService(new StrategyRegistry(Map.of()));
         PerformanceMetricsCalculator calc = new PerformanceMetricsCalculator();
 
+        SpotTwapIndicatorConfig stCfg = SpotTwapIndicatorConfig.defaults();
+        FastSpotMicroIndicatorConfig fmCfg = FastSpotMicroIndicatorConfig.defaults();
+        SpotVolatilityIndicatorConfig svCfg = SpotVolatilityIndicatorConfig.defaults();
+
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository,
+                localDataset, paramService, calc, historyRepository, null, fmCfg, svCfg,
+                "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L,
+                40L, 0.0, 100L, 50L, 50L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("spotTwapIndicatorConfig");
+
+        assertThatThrownBy(() -> new BacktestEngine(
+                localDataset, paramService, calc, historyRepository, stCfg, null, svCfg,
+                "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L,
+                40L, 0.0, 100L, 50L, 50L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fastSpotMicroIndicatorConfig");
+
+        assertThatThrownBy(() -> new BacktestEngine(
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, null,
+                "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L,
+                40L, 0.0, 100L, 50L, 50L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("spotVolatilityIndicatorConfig");
+
+        assertThatThrownBy(() -> new BacktestEngine(
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, -1L,
                 40L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultOrderGatewayDelayMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository,
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L,
                 -1L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultMakerOrderLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository,
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L,
                 40L, 0.0, -1L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("binanceDelayMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository,
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L,
                 40L, 0.0, 100L, -1L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("krakenDelayMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository,
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L,
                 40L, 0.0, 100L, 50L, -1L))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -1269,6 +1315,9 @@ class BacktestEngineTest {
                         new StrategyParameterService(new StrategyRegistry(Map.of(makerStrategy.getName(), makerStrategy))),
                         calc,
                         localHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
                         makerStrategy.getName(),
                         curDate,
                         10_000.0,
@@ -1293,6 +1342,221 @@ class BacktestEngineTest {
                 // Negative maker fee rebate: 20 * (-0.02) * 0.48 * 0.52 = -0.09984
                 assertThat(trade.feeUsd()).isCloseTo(-0.09984, within(1e-6));
                 assertThat(trade.netPnl()).isCloseTo(20.0 * (1.0 - 0.48) + 0.09984, within(1e-5));
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Should propagate custom indicator configs into multi-venue simulation, isolate configHash, and omit inactive overrides")
+    void shouldPropagateCustomIndicatorConfigsIntoSimulationAndIsolateConfigHash(@TempDir Path tempDir) throws Exception {
+        try (DuckDbSessionManager localDuckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
+            Path collectorDir = tempDir.resolve("collector_ind");
+            CollectorParquetDatasetService localDataset =
+                    new CollectorParquetDatasetService(collectorDir.toString(), localDuckDb);
+
+            String curDate = "2026-08-01";
+            long c1Start = BASE_START;
+            long c1Ms = c1Start * 1000L;
+            long c2Ms = (c1Start + 900L) * 1000L;
+
+            Path pmFile = localDataset.getPolymarket15mFile("BTCUSDT", c1Start);
+            Path twapFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", curDate);
+            Path binanceFile = localDataset.getBinanceSpotAggTradesFile("BTCUSDT", curDate);
+            Path coinbaseFile = localDataset.getCoinbaseSpotTradesFile("BTCUSDT", curDate);
+            Path krakenFile = localDataset.getKrakenSpotTradesFile("BTCUSDT", curDate);
+            Files.createDirectories(pmFile.getParent());
+            Files.createDirectories(twapFile.getParent());
+            Files.createDirectories(binanceFile.getParent());
+            Files.createDirectories(coinbaseFile.getParent());
+            Files.createDirectories(krakenFile.getParent());
+
+            try (Connection conn = localDuckDb.openSession();
+                 Statement stmt = conn.createStatement()) {
+                TypedClobParquetTestHelper.writeParquet(stmt, pmFile, List.of(
+                        ClobRow.discovered(c1Ms - 5_000L, "101", "102"),
+                        ClobRow.bookLevel(c1Ms + 10_000L, c1Ms + 9_990L, 1, true, true, 4900, 100.0),
+                        ClobRow.bookLevel(c1Ms + 10_000L, c1Ms + 9_990L, 1, true, false, 5100, 100.0)
+                ));
+
+                String normTwap = twapFile.toAbsolutePath().toString().replace('\\', '/');
+                stmt.execute("COPY (SELECT * FROM (VALUES "
+                        + "(" + c1Ms + "::UBIGINT, 1::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60000.0::DOUBLE, '60000.0'::VARCHAR, 60::INT, " + c1Ms + "::UBIGINT), "
+                        + "(" + c2Ms + "::UBIGINT, 2::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60100.0::DOUBLE, '60100.0'::VARCHAR, 60::INT, " + c2Ms + "::UBIGINT)"
+                        + ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
+
+                String normBinance = binanceFile.toAbsolutePath().toString().replace('\\', '/');
+                stmt.execute("COPY (SELECT * FROM (VALUES "
+                        + "(NULL::UBIGINT, 1::BIGINT, 'BTCUSDT'::VARCHAR, 60000.0::DOUBLE, 1.0::DOUBLE, 1::BIGINT, 1::BIGINT, " + (c1Ms + 1_000L) + "::UBIGINT, false::BOOLEAN, true::BOOLEAN)"
+                        + ") AS t(event_time, aggregate_trade_id, symbol, price, quantity, first_trade_id, last_trade_id, trade_time, is_buyer_maker, is_best_match)) TO '" + normBinance + "' (FORMAT PARQUET)");
+
+                String normCoinbase = coinbaseFile.toAbsolutePath().toString().replace('\\', '/');
+                stmt.execute("COPY (SELECT * FROM (VALUES "
+                        + "(1::BIGINT, 'BTC-USD'::VARCHAR, 60020.0::DOUBLE, 1.0::DOUBLE, 'sell'::VARCHAR, " + (c1Ms + 1_100L) + "::UBIGINT)"
+                        + ") AS t(trade_id, symbol, price, qty, side, trade_timestamp)) TO '" + normCoinbase + "' (FORMAT PARQUET)");
+
+                String normKraken = krakenFile.toAbsolutePath().toString().replace('\\', '/');
+                stmt.execute("COPY (SELECT * FROM (VALUES "
+                        + "(1::BIGINT, 'XBT/USD'::VARCHAR, 60030.0::DOUBLE, 1.0::DOUBLE, 'buy'::VARCHAR, " + (c1Ms + 1_200L) + "::UBIGINT)"
+                        + ") AS t(trade_id, symbol, price, qty, side, trade_timestamp)) TO '" + normKraken + "' (FORMAT PARQUET)");
+            }
+
+            class IndicatorProbeStrategy implements TradingStrategy, SpotTwapListener, FastSpotMicroListener, SpotVolatilityIndicatorListener {
+                double lastTwapAggSpot = Double.NaN;
+                double lastFastDirectSpot = Double.NaN;
+                double lastSigma1s = Double.NaN;
+
+                @Override
+                public String getName() {
+                    return "IndicatorProbeStrategy";
+                }
+
+                @Override
+                public void init(StrategyContext context) {
+                }
+
+                @Override
+                public void reset() {
+                }
+
+                @Override
+                public void onOrderBookQuote(OrderBookQuote quote) {
+                }
+
+                @Override
+                public void onExecutionReport(ExecutionReport report) {
+                }
+
+                @Override
+                public void onSpotTwap(long timestampMs, String symbol, double spotPrice, double twap60sPrice) {
+                    this.lastTwapAggSpot = spotPrice;
+                }
+
+                @Override
+                public void onFastSpotMicro(long timestampMs, String symbol, double directSpotPriceUsd, double signedOfi1s, double syncMove500msUsd) {
+                    this.lastFastDirectSpot = directSpotPriceUsd;
+                }
+
+                @Override
+                public void onSpotVolatility(long timestampMs, String symbol, double sigma1sUsd, double rollingRangeUsd, double rollingWhipsawUsd) {
+                    this.lastSigma1s = sigma1sUsd;
+                }
+            }
+
+            TradingStrategy nonSpotStrategy = new TradingStrategy() {
+                @Override
+                public String getName() {
+                    return "NonSpotProbeStrategy";
+                }
+
+                @Override
+                public void init(StrategyContext context) {
+                }
+
+                @Override
+                public void reset() {
+                }
+
+                @Override
+                public void onOrderBookQuote(OrderBookQuote quote) {
+                }
+
+                @Override
+                public void onExecutionReport(ExecutionReport report) {
+                }
+            };
+
+            IndicatorProbeStrategy defaultProbe = new IndicatorProbeStrategy();
+            IndicatorProbeStrategy customProbe = new IndicatorProbeStrategy();
+            PerformanceMetricsCalculator calc = new PerformanceMetricsCalculator();
+
+            SpotTwapIndicatorConfig customTwapCfg = new SpotTwapIndicatorConfig(
+                    0.20, 0.55, 0.25, 5_000.0, 50.0, 10_000.0, 5_000.0,
+                    300_000L, 0.0001, 1.00, 0.00, 0.0010, 60_000L, 65_000L, 1_800_000L);
+            FastSpotMicroIndicatorConfig customFastCfg = new FastSpotMicroIndicatorConfig(
+                    0.25, 0.75, 1.00, 1.00, 1.00, 0.50, 0.20, 0.30,
+                    5_000.0, 40.0, 1_000.0, 6_400.0, 500.0, 1_500.0, 30_000L, 25L, 65_000L, 1_800_000L);
+            SpotVolatilityIndicatorConfig customVolCfg = new SpotVolatilityIndicatorConfig(
+                    2_000L, 30.0, 240.0, 0.0045, 0.55, 30_000L, 6, 0.80, 0.45, 2.50);
+
+            try (BacktestHistoryRepository sharedHistory = new BacktestHistoryRepository(
+                    tempDir.resolve("history_ind_cfg.duckdb"), new ObjectMapper(), calc)) {
+                BacktestEngine defaultEngine = new BacktestEngine(
+                        localDataset,
+                        new StrategyParameterService(new StrategyRegistry(Map.of(
+                                defaultProbe.getName(), defaultProbe,
+                                nonSpotStrategy.getName(), nonSpotStrategy))),
+                        calc,
+                        sharedHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
+                        defaultProbe.getName(),
+                        curDate,
+                        10_000.0,
+                        220L,
+                        40L,
+                        0.0,
+                        0L,
+                        0L,
+                        0L);
+                BacktestEngine customEngine = new BacktestEngine(
+                        localDataset,
+                        new StrategyParameterService(new StrategyRegistry(Map.of(
+                                customProbe.getName(), customProbe,
+                                nonSpotStrategy.getName(), nonSpotStrategy))),
+                        calc,
+                        sharedHistory,
+                        customTwapCfg,
+                        customFastCfg,
+                        customVolCfg,
+                        customProbe.getName(),
+                        curDate,
+                        10_000.0,
+                        220L,
+                        40L,
+                        0.0,
+                        0L,
+                        0L,
+                        0L);
+
+                BacktestRunRequest probeReq = new BacktestRunRequest(
+                        null, defaultProbe.getName(), "BTCUSDT", curDate, curDate,
+                        false, 10_000.0, 220L, 40L, 0.0, 0L, 0L, 0L, null, false, false);
+                BacktestResult defRes = defaultEngine.runBacktest(null, probeReq, BacktestProgressListener.NOOP);
+                BacktestResult custRes = customEngine.runBacktest(null, probeReq, BacktestProgressListener.NOOP);
+
+                // Verify genuine multi-venue indicator propagation into simulation callbacks:
+                assertThat(defaultProbe.lastTwapAggSpot).isCloseTo(60_014.1, within(0.5));
+                assertThat(customProbe.lastTwapAggSpot).isCloseTo(60_018.5, within(0.5));
+
+                assertThat(defaultProbe.lastFastDirectSpot).isCloseTo(60_023.0, within(0.5));
+                assertThat(customProbe.lastFastDirectSpot).isCloseTo(60_027.5, within(0.5));
+
+                assertThat(defaultProbe.lastSigma1s).isLessThan(5.0);
+                assertThat(customProbe.lastSigma1s).isGreaterThan(14.5);
+
+                // Verify configHash isolation while keeping strategyOverrides UI-clean:
+                assertThat(defRes.config().configHash()).isNotEqualTo(custRes.config().configHash());
+                assertThat(custRes.mergedIntoExisting()).isFalse();
+                assertThat(custRes.config().strategyOverrides()).isEmpty();
+                assertThat(custRes.config().strategyParams())
+                        .containsEntry("_indicator.SpotTwapIndicator.binanceBaseWeight", 0.20)
+                        .containsEntry("_indicator.SpotTwapIndicator.coinbaseBaseWeight", 0.55)
+                        .containsEntry("_indicator.SpotTwapIndicator.krakenBaseWeight", 0.25)
+                        .containsEntry("_indicator.SpotTwapIndicator.baseWeightShare", 1.00)
+                        .containsEntry("_indicator.SpotTwapIndicator.volumeWeightShare", 0.00)
+                        .containsEntry("_indicator.SpotTwapIndicator.microVwapTauMs", 50.0)
+                        .containsEntry("_indicator.FastSpotMicroIndicator.coinbaseDirectWeight", 0.25)
+                        .containsEntry("_indicator.FastSpotMicroIndicator.krakenDirectWeight", 0.75)
+                        .containsEntry("_indicator.SpotVolatilityIndicator.minSigma1sBps", 2.50);
+
+                // Verify non-spot strategies do not include unused indicator keys in strategyParams:
+                BacktestRunRequest nonSpotReq = new BacktestRunRequest(
+                        null, nonSpotStrategy.getName(), "BTCUSDT", curDate, curDate,
+                        false, 10_000.0, 220L, 40L, 0.0, 0L, 0L, 0L, null, false, false);
+                BacktestResult nonSpotRes = customEngine.runBacktest(null, nonSpotReq, BacktestProgressListener.NOOP);
+                assertThat(nonSpotRes.config().strategyParams().keySet())
+                        .noneMatch(k -> k.startsWith("_indicator."));
             }
         }
     }
