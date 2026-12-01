@@ -64,13 +64,22 @@ class AlmachMakerStrategyTest {
         assertThat(meta.parameters()).anyMatch(p -> "minLockInEdge".equals(p.name()) && Double.valueOf(0.018).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "calcTwapWeight".equals(p.name()) && Double.valueOf(0.25).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "requireCalcTwapConfirm".equals(p.name()) && Boolean.TRUE.equals(p.defaultValue()));
+        assertThat(meta.parameters()).anyMatch(p -> "clobImbalanceLogitWeight".equals(p.name())
+                && Double.valueOf(0.0).equals(p.defaultValue())
+                && "Signal & Edge".equals(p.group()));
 
-        // Fail-fast validation on negative minLockInEdge, out-of-range calcTwapWeight, maxUnpairedSharesPerSide > 1000, and invalid maxEscapePairCostSum < maxPairCostSum
+        // Fail-fast validation on negative minLockInEdge, out-of-range calcTwapWeight / clobImbalanceLogitWeight, maxUnpairedSharesPerSide > 1000, and invalid maxEscapePairCostSum < maxPairCostSum
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("minLockInEdge", -0.005)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("calcTwapWeight", 1.05)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("calcTwapWeight", -0.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("clobImbalanceLogitWeight", -0.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("clobImbalanceLogitWeight", 5.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("clobImbalanceLogitWeight", Double.NaN)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("maxUnpairedSharesPerSide", 1_001)))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -745,6 +754,72 @@ class AlmachMakerStrategyTest {
 
         assertThat(uncEngine.getOpenOrders()).anyMatch(o -> o.side() == TradeDirection.UP);
         assertThat(confEngine.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.UP);
+    }
+
+    @Test
+    void shouldSkewLockInQuotesByClobPeerOrderbookImbalanceAndWakeImmediatelyOnAskWall() {
+        AlmachMakerStrategy base = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        StrategyParameterService svc = new StrategyParameterService(
+                new StrategyRegistry(Map.of(base.getName(), base)));
+
+        AlmachMakerStrategy obiOff = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy", Map.of("clobImbalanceLogitWeight", 0.0)).strategy();
+        AlmachMakerStrategy obiOn = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy", Map.of("clobImbalanceLogitWeight", 0.25)).strategy();
+
+        long cStartSec = 1_795_199_400L;
+        long cStartMs = cStartSec * 1_000L;
+        long cEndMs = (cStartSec + 900L) * 1_000L;
+
+        PolymarketOrderBook offBook = new PolymarketOrderBook();
+        CoreTradingEngine offEngine = createFixture(offBook, obiOff, 10_000.0).engine();
+        PolymarketOrderBook onBook = new PolymarketOrderBook();
+        CoreTradingEngine onEngine = createFixture(onBook, obiOn, 10_000.0).engine();
+
+        offEngine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        offEngine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+        onEngine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        onEngine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+
+        for (long ts = cEndMs - 95_000L; ts <= cEndMs - 30_000L; ts += 1_000L) {
+            offEngine.onCoinbaseUsdTrade(ts, 90_009.5, 0.5, true);
+            offEngine.onBinanceUsdtTrade(ts, 90_009.5, 0.5, true);
+            offEngine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_009.5, ts - 50L);
+            onEngine.onCoinbaseUsdTrade(ts, 90_009.5, 0.5, true);
+            onEngine.onBinanceUsdtTrade(ts, 90_009.5, 0.5, true);
+            onEngine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_009.5, ts - 50L);
+        }
+        long tEval = cEndMs - 30_000L;
+        offEngine.onPolyBoltCryptoTwap60s(tEval, "btcusd", "chainlink", 90_009.5, 60, tEval - 1_200L);
+        onEngine.onPolyBoltCryptoTwap60s(tEval, "btcusd", "chainlink", 90_009.5, 60, tEval - 1_200L);
+
+        // 1. Strong bid support wall (600 sh @ $0.81 vs 5 sh @ $0.83 -> OBI_UP > +0.90) lifts obiOn fair prob & bid above obiOff!
+        offBook.clearSideForSnapshot(true);
+        offBook.setSnapshotLevel(true, true, 8100, 600.0);
+        offBook.setSnapshotLevel(true, false, 8300, 5.0);
+        offBook.finishBookSnapshot(true, tEval);
+        offEngine.onOrderBookUpdated(tEval);
+
+        onBook.clearSideForSnapshot(true);
+        onBook.setSnapshotLevel(true, true, 8100, 600.0);
+        onBook.setSnapshotLevel(true, false, 8300, 5.0);
+        onBook.finishBookSnapshot(true, tEval);
+        onEngine.onOrderBookUpdated(tEval);
+
+        assertThat(obiOn.getLastModelProbabilityUp()).isGreaterThan(obiOff.getLastModelProbabilityUp() + 0.02);
+        double offBidPx = offEngine.getOpenOrders().getFirst().limitPrice();
+        double onBidPxBeforeWall = onEngine.getOpenOrders().getFirst().limitPrice();
+        assertThat(onBidPxBeforeWall).isGreaterThan(offBidPx);
+
+        // 2. Within 40 ms (< 200 ms bboUnchanged throttle!) with SAME BBO ($0.81 / $0.83), bid depth collapses to 5 sh
+        //    and a 900-share ask wall lands at $0.83 (OBI flips from +0.91 to -0.94): obiOn must wake immediately and lower/cancel!
+        long tWall = tEval + 40L;
+        onBook.applyTickDelta(true, true, 8100, 5.0, tWall);
+        onBook.applyTickDelta(true, false, 8300, 900.0, tWall);
+        onEngine.onOrderBookUpdated(tWall);
+
+        assertThat(obiOn.getLastModelProbabilityUp()).isLessThan(obiOff.getLastModelProbabilityUp() - 0.02);
+        assertThat(onEngine.getOpenOrders().getFirst().limitPrice()).isLessThan(onBidPxBeforeWall);
     }
 
     private static AlmachMakerStrategy strategyWithPre60Cap(int pre60MaxUnpairedShares) {

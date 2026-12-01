@@ -364,7 +364,7 @@ class StrategyTradingEngineTest {
         ));
         paperCore.submitOrder(new OrderCommand(
                 "paper-maker-5m", "mkt-5m", "BTC-UP", Timeframe.FIVE_MINUTES,
-                "BUY", BigDecimal.valueOf(0.47), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY
+                "BUY", BigDecimal.valueOf(0.49), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY
         ));
         paperCore.submitOrder(new OrderCommand(
                 "paper-fak-5m", "mkt-5m", "BTC-UP", Timeframe.FIVE_MINUTES,
@@ -376,6 +376,11 @@ class StrategyTradingEngineTest {
         assertThat(submitElapsedMs).isLessThan(200L);
         assertThat(paperCore.getOpenPositions()).hasSize(1);
         assertThat(paperCore.getOpenOrders()).hasSize(1);
+        // PAPER book has W_bid = 100 (UP @ 0.49) + 50 (mirrored DOWN ask 100 @ 0.52 => UP bid @ 0.48, w=0.5) = 150,
+        // and W_ask = 30 (remaining UP @ 0.51) + 50 (mirrored DOWN bid 100 @ 0.48 => UP ask @ 0.52, w=0.5) = 80:
+        // paperGw.isSimulated() == true must NOT subtract our 10 simulated resting shares @ 0.49 from the 100 peer shares!
+        assertThat(paperCore.computePeerBookImbalance(cz.polymarket.bot.strategy.TradeDirection.UP, 300, 100.0, 25.0))
+                .isCloseTo((150.0 - 80.0) / (150.0 + 80.0 + 25.0), org.assertj.core.api.Assertions.within(1e-9));
         // Raw 5m book still has 50 ask shares untouched even though 5m PAPER depleted 20 on paper book
         assertThat(engine.getMarketStatuses().get("5m").depth1cUp()).isEqualTo(50.0);
 

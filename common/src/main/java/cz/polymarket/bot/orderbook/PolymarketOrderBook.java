@@ -702,6 +702,145 @@ public class PolymarketOrderBook {
     }
 
     /**
+     * Zero-allocation callback supplying the strategy's own acknowledged resting share quantity mapped
+     * onto the canonical {@code UP} token orderbook frame, used in {@code LIVE} trading to prevent
+     * self-spoofing when public {@code /ws/market} snapshots include our own resting maker quotes.
+     */
+    @FunctionalInterface
+    public interface OwnDepthLookup {
+        /**
+         * Returns the strategy's own resting shares at {@code upTick} on the {@code UP} bid or ask side.
+         *
+         * @param isUpBid {@code true} for {@code UP} bid (or mirrored {@code DOWN} ask), {@code false} for {@code UP} ask (or mirrored {@code DOWN} bid)
+         * @param upTick  canonical {@code UP} 1-bps price tick in {@code [0, 10_000]}
+         * @return own resting shares at {@code upTick} ({@code >= 0.0})
+         */
+        double getOwnRestingSharesOnUpBook(boolean isUpBid, int upTick);
+    }
+
+    /**
+     * Computes the regularized, distance-decayed Level 2 peer orderbook imbalance in {@code (-1.0, +1.0)}
+     * for the requested outcome token with zero heap allocations.
+     * <p>
+     * Scans active 64-bit tick bitmasks across both explicit and binary-complementary sides
+     * ({@code P_up + P_down = 1.0}) within {@code windowTicks} of the peer best bid and peer best ask,
+     * capturing {@code 1-bps}, {@code 10-bps}, and {@code 100-bps} sub-cent levels without double-counting
+     * mirrored frames. Weights each level at tick distance {@code d >= 0} from peer BBO by the hyperbolic
+     * kernel {@code 1 / (1 + d / decayTicks)} and regularizes the denominator by {@code priorShares}:
+     * {@code (W_bid - W_ask) / (W_bid + W_ask + priorShares)}.
+     *
+     * @param isUp             {@code true} for {@code UP} perspective, {@code false} for {@code DOWN} perspective ({@code -OBI_UP})
+     * @param windowTicks      lookback depth window in 1-bps ticks around peer BBO (e.g. {@code 300} = {@code $0.03})
+     * @param decayTicks       hyperbolic half-weight distance scale in 1-bps ticks (e.g. {@code 100.0} = {@code $0.01})
+     * @param priorShares      positive share prior regularizing thin/empty books (e.g. {@code 25.0})
+     * @param ownUpDepthLookup optional live own-order depth subtractor (pass {@code null} in {@code PAPER}/{@code BACKTEST})
+     * @return distance-decayed peer L2 orderbook imbalance in {@code (-1.0, +1.0)}, or {@code 0.0} when empty
+     */
+    public double computeDecayedBookImbalance(
+            boolean isUp,
+            int windowTicks,
+            double decayTicks,
+            double priorShares,
+            OwnDepthLookup ownUpDepthLookup) {
+        if (windowTicks < 0 || !Double.isFinite(decayTicks) || decayTicks <= 0.0
+                || !Double.isFinite(priorShares) || priorShares <= 0.0) {
+            return 0.0;
+        }
+        double invDecayTicks = 1.0 / decayTicks;
+
+        int peerBestUpBid = -1;
+        int curBid = MAX_TICK;
+        while (curBid >= 0) {
+            int tExp = findNextBidFrom(curBid, upBids, upBidMask, upBidsConsumed);
+            int ctComp = findNextAskFrom(MAX_TICK - curBid, downAsks, downAskMask, downAsksConsumed);
+            int tComp = ctComp <= MAX_TICK ? (MAX_TICK - ctComp) : -1;
+            int t = Math.max(tExp, tComp);
+            if (t < 0) {
+                break;
+            }
+            if (getPeerUpDepthAtTick(true, t, ownUpDepthLookup) > EPS) {
+                peerBestUpBid = t;
+                break;
+            }
+            curBid = t - 1;
+        }
+
+        double weightedUpBid = 0.0;
+        if (peerBestUpBid >= 0) {
+            int minBidTick = Math.max(0, peerBestUpBid - windowTicks);
+            curBid = peerBestUpBid;
+            while (curBid >= minBidTick) {
+                int tExp = findNextBidFrom(curBid, upBids, upBidMask, upBidsConsumed);
+                int ctComp = findNextAskFrom(MAX_TICK - curBid, downAsks, downAskMask, downAsksConsumed);
+                int tComp = ctComp <= MAX_TICK ? (MAX_TICK - ctComp) : -1;
+                int t = Math.max(tExp, tComp);
+                if (t < minBidTick) {
+                    break;
+                }
+                double peerSh = getPeerUpDepthAtTick(true, t, ownUpDepthLookup);
+                if (peerSh > EPS) {
+                    double dist = peerBestUpBid - t;
+                    weightedUpBid += peerSh / (1.0 + dist * invDecayTicks);
+                }
+                curBid = t - 1;
+            }
+        }
+
+        int peerBestUpAsk = MAX_TICK + 1;
+        int curAsk = 0;
+        while (curAsk <= MAX_TICK) {
+            int tExp = findNextAskFrom(curAsk, upAsks, upAskMask, upAsksConsumed);
+            int ctComp = findNextBidFrom(MAX_TICK - curAsk, downBids, downBidMask, downBidsConsumed);
+            int tComp = ctComp >= 0 ? (MAX_TICK - ctComp) : (MAX_TICK + 1);
+            int t = Math.min(tExp, tComp);
+            if (t > MAX_TICK) {
+                break;
+            }
+            if (getPeerUpDepthAtTick(false, t, ownUpDepthLookup) > EPS) {
+                peerBestUpAsk = t;
+                break;
+            }
+            curAsk = t + 1;
+        }
+
+        double weightedUpAsk = 0.0;
+        if (peerBestUpAsk <= MAX_TICK) {
+            int maxAskTick = Math.min(MAX_TICK, peerBestUpAsk + windowTicks);
+            curAsk = peerBestUpAsk;
+            while (curAsk <= maxAskTick) {
+                int tExp = findNextAskFrom(curAsk, upAsks, upAskMask, upAsksConsumed);
+                int ctComp = findNextBidFrom(MAX_TICK - curAsk, downBids, downBidMask, downBidsConsumed);
+                int tComp = ctComp >= 0 ? (MAX_TICK - ctComp) : (MAX_TICK + 1);
+                int t = Math.min(tExp, tComp);
+                if (t > maxAskTick) {
+                    break;
+                }
+                double peerSh = getPeerUpDepthAtTick(false, t, ownUpDepthLookup);
+                if (peerSh > EPS) {
+                    double dist = t - peerBestUpAsk;
+                    weightedUpAsk += peerSh / (1.0 + dist * invDecayTicks);
+                }
+                curAsk = t + 1;
+            }
+        }
+
+        if (weightedUpBid <= EPS && weightedUpAsk <= EPS) {
+            return 0.0;
+        }
+        double obiUp = (weightedUpBid - weightedUpAsk) / (weightedUpBid + weightedUpAsk + priorShares);
+        return isUp ? obiUp : -obiUp;
+    }
+
+    private double getPeerUpDepthAtTick(boolean isUpBid, int upTick, OwnDepthLookup ownUpDepthLookup) {
+        double raw = getRestingDepthAtTick(true, isUpBid, upTick);
+        if (raw <= EPS || ownUpDepthLookup == null) {
+            return raw;
+        }
+        double own = ownUpDepthLookup.getOwnRestingSharesOnUpBook(isUpBid, upTick);
+        return own > 0.0 ? Math.max(0.0, raw - own) : raw;
+    }
+
+    /**
      * Calculates cumulative effective liquidity depth within 1 cent of best ask for UP
      * (falling back symmetrically to DOWN bids when explicit UP asks are empty).
      *

@@ -629,4 +629,102 @@ class CoreTradingEngineMakerTest {
         assertThat(engine.getPendingSettlementUsd()).isCloseTo(0.0, within(1e-9));
         assertThat(engine.getCashBalanceUsd()).isCloseTo(100.20, within(1e-9));
     }
+
+    @Test
+    @DisplayName("Should subtract own resting quotes on LIVE gateway so computePeerBookImbalance matches PAPER/BACKTEST exactly")
+    void shouldNeutralizeOwnRestingOrdersInComputePeerBookImbalanceOnLiveGateway() {
+        // 1. Simulated gateway (PAPER / BACKTEST): book contains ONLY peer liquidity (UP bid @ $0.80 = 40 sh, UP ask @ $0.83 = 120 sh)
+        PolymarketOrderBook simBook = new PolymarketOrderBook();
+        simBook.setMarketTokenIds("UP-1", "DOWN-1");
+        simBook.applyTickDelta(true, true, 8000, 40.0, 1_000L);
+        simBook.applyTickDelta(true, false, 8300, 120.0, 1_000L);
+
+        RecordingStrategy simStrat = new RecordingStrategy();
+        CoreTradingEngine simEngine = new CoreTradingEngine(
+                simBook, List.of(new SpotTwapIndicator()), simStrat, "BTC", 1_000.0);
+        SimulatedClobExecutionEngine simGateway = new SimulatedClobExecutionEngine(simBook, 0L, 0L);
+        simGateway.bind((ts, act) -> act.run(), simEngine::onExecutionReport);
+        simEngine.setExecutionGateway(simGateway);
+        simEngine.beginCandleCycle(900L, 1_800L, 70_000.0, "UP-1", "DOWN-1", false);
+        simEngine.setCurrentClockMs(905_000L);
+
+        // Submit stepped-inside BUY 100 UP @ $0.81 and pairing BUY 50 DOWN @ $0.17 (mirrored UP ask @ $0.83)
+        simStrat.ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "sim-u", "mkt-1", "UP-1", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.810"), new BigDecimal("100"), OrderType.GTC_POST_ONLY));
+        simStrat.ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "sim-d", "mkt-1", "DOWN-1", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.170"), new BigDecimal("50"), OrderType.GTC_POST_ONLY));
+
+        double expectedSimObiUp = simStrat.ctx.computePeerBookImbalance(TradeDirection.UP, 300, 100.0, 25.0);
+
+        // 2. LIVE gateway: public /ws/market feed INCLUDES our own 100 sh @ $0.81 UP bid and 50 sh @ $0.17 DOWN bid (+$0.83 UP ask -> 170 sh)!
+        PolymarketOrderBook liveBook = new PolymarketOrderBook();
+        liveBook.setMarketTokenIds("UP-1", "DOWN-1");
+        liveBook.applyTickDelta(true, true, 8000, 40.0, 1_000L);
+        liveBook.applyTickDelta(true, true, 8100, 100.0, 1_005L);
+        liveBook.applyTickDelta(true, false, 8300, 170.0, 1_005L);
+        liveBook.applyTickDelta(false, true, 1700, 170.0, 1_005L);
+
+        RecordingStrategy liveStrat = new RecordingStrategy();
+        CoreTradingEngine liveEngine = new CoreTradingEngine(
+                liveBook, List.of(new SpotTwapIndicator()), liveStrat, "BTC", 1_000.0);
+        liveEngine.setExecutionGateway((command, side, isBuy, limitPriceMc, normalizedShares, submitTs) ->
+                liveEngine.onExecutionReport(new ExecutionReport(
+                        command.clientOrderId(), "0x-" + command.clientOrderId(), "NEW",
+                        command.price(), BigDecimal.ZERO, submitTs, "Resting", true), submitTs, 5L));
+        liveEngine.beginCandleCycle(900L, 1_800L, 70_000.0, "UP-1", "DOWN-1", false);
+        liveEngine.setCurrentClockMs(905_000L);
+
+        liveStrat.ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "live-u", "mkt-1", "UP-1", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.810"), new BigDecimal("100"), OrderType.GTC_POST_ONLY));
+        liveStrat.ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "live-d", "mkt-1", "DOWN-1", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.170"), new BigDecimal("50"), OrderType.GTC_POST_ONLY));
+
+        double liveObiUp = liveStrat.ctx.computePeerBookImbalance(TradeDirection.UP, 300, 100.0, 25.0);
+        double liveObiDown = liveStrat.ctx.computePeerBookImbalance(TradeDirection.DOWN, 300, 100.0, 25.0);
+
+        assertThat(liveObiUp).isCloseTo(expectedSimObiUp, within(1e-12));
+        assertThat(liveObiDown).isCloseTo(-expectedSimObiUp, within(1e-12));
+
+        // 3. Wrapped PAPER gateway (delegating wrapper with isSimulated() == true, matching StrategyTradingEngine PAPER mode):
+        //    private paper book holds ONLY peer liquidity, so own simulated resting orders must NOT be subtracted!
+        PolymarketOrderBook paperBook = new PolymarketOrderBook();
+        paperBook.setMarketTokenIds("UP-1", "DOWN-1");
+        paperBook.applyTickDelta(true, true, 8000, 40.0, 1_000L);
+        paperBook.applyTickDelta(true, false, 8300, 120.0, 1_000L);
+
+        RecordingStrategy paperStrat = new RecordingStrategy();
+        CoreTradingEngine paperEngine = new CoreTradingEngine(
+                paperBook, List.of(new SpotTwapIndicator()), paperStrat, "BTC", 1_000.0);
+        SimulatedClobExecutionEngine paperSim = new SimulatedClobExecutionEngine(paperBook, 0L, 0L);
+        paperSim.bind((ts, act) -> act.run(), paperEngine::onExecutionReport);
+        paperEngine.setExecutionGateway(new OrderExecutionGateway() {
+            @Override
+            public boolean isSimulated() {
+                return true;
+            }
+
+            @Override
+            public void executeOrder(
+                    OrderCommand command, TradeDirection side, boolean isBuy,
+                    int limitPriceMc, double normalizedShares, long submitTs) {
+                paperSim.executeOrder(command, side, isBuy, limitPriceMc, normalizedShares, submitTs);
+            }
+        });
+        paperEngine.beginCandleCycle(900L, 1_800L, 70_000.0, "UP-1", "DOWN-1", false);
+        paperEngine.setCurrentClockMs(905_000L);
+
+        paperStrat.ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "paper-u", "mkt-1", "UP-1", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.800"), new BigDecimal("25"), OrderType.GTC_POST_ONLY));
+        paperStrat.ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                "paper-d", "mkt-1", "DOWN-1", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.170"), new BigDecimal("50"), OrderType.GTC_POST_ONLY));
+
+        assertThat(paperStrat.ctx.computePeerBookImbalance(TradeDirection.UP, 300, 100.0, 25.0))
+                .isCloseTo(expectedSimObiUp, within(1e-12));
+    }
 }

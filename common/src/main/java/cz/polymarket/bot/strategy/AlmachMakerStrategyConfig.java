@@ -6,11 +6,12 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
- * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 13).
+ * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 15).
  * <p>
  * Combines calibrated cross-candle volatility ({@code minSigma1sBps = 0.80}), pure {@code tau <= 60s} default
  * focus ({@code pre60MaxUnpairedShares = 0}) with optional two-tier passive {@code GTC_POST_ONLY} {@code BUY}-only
  * Pair-Harvesting ({@code Profit-Merge <= 0.990} plus sunk-cost-free {@code Adverse-Breakout Escape <= 1.030}),
+ * optional CLOB L2 peer orderbook imbalance log-odds skew ({@code clobImbalanceLogitWeight = 0.0} default),
  * and calibrated {@code tau <= 60s} High-Conviction TWAP Lock-In ({@code minLockInZTwap = 0.65},
  * {@code minLockInEdge = 0.018}, {@code calcTwapWeight = 0.25}, {@code requireCalcTwapConfirm = true})
  * scaling across {@code [$0.72 .. $0.96]} up to {@code 1000} shares ({@code 500}-share per-clip cap).
@@ -55,6 +56,7 @@ public class AlmachMakerStrategyConfig {
     private final double syncLogitWeight;
     private final double calcTwapWeight;
     private final boolean requireCalcTwapConfirm;
+    private final double clobImbalanceLogitWeight;
     private final String defaultMarketId;
     private final String upToken;
     private final String downToken;
@@ -99,6 +101,7 @@ public class AlmachMakerStrategyConfig {
      * @param syncLogitWeight                log-odds weight on normalized 500ms CEX impulse (default {@code 0.10})
      * @param calcTwapWeight                 blend weight in {@code [0.0, 1.0]} on lead-aligned {@code SpotTwapIndicator} 60s TWAP projection (default {@code 0.25})
      * @param requireCalcTwapConfirm         whether Lock-In entries must also satisfy {@code minLockInZTwap} on the calculated CEX 60s TWAP model (default {@code true})
+     * @param clobImbalanceLogitWeight       log-odds weight in {@code [0.0, 5.0]} on distance-decayed Polymarket CLOB L2 peer orderbook imbalance (default {@code 0.0})
      * @param defaultMarketId                logical market identifier (default {@code "pm-btc-15m"})
      * @param upToken                        logical UP token identifier (default {@code "BTC-UP"})
      * @param downToken                      logical DOWN token identifier (default {@code "BTC-DOWN"})
@@ -179,6 +182,8 @@ public class AlmachMakerStrategyConfig {
             double calcTwapWeight,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.require-calc-twap-confirm", defaultValue = "true")
             boolean requireCalcTwapConfirm,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.clob-imbalance-logit-weight", defaultValue = "0.0")
+            double clobImbalanceLogitWeight,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.default-market-id", defaultValue = "pm-btc-15m")
             String defaultMarketId,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.up-token", defaultValue = "BTC-UP")
@@ -273,11 +278,16 @@ public class AlmachMakerStrategyConfig {
                 || !Double.isFinite(minSigma1sBps)
                 || !Double.isFinite(ofiLogitWeight)
                 || !Double.isFinite(syncLogitWeight)
-                || !Double.isFinite(calcTwapWeight)) {
+                || !Double.isFinite(calcTwapWeight)
+                || !Double.isFinite(clobImbalanceLogitWeight)) {
             throw new IllegalArgumentException("All numeric AlmachMakerStrategyConfig parameters must be finite");
         }
         if (calcTwapWeight < 0.0 || calcTwapWeight > 1.0) {
             throw new IllegalArgumentException("calcTwapWeight must be in [0.0, 1.0], got " + calcTwapWeight);
+        }
+        if (clobImbalanceLogitWeight < 0.0 || clobImbalanceLogitWeight > 5.0) {
+            throw new IllegalArgumentException(
+                    "clobImbalanceLogitWeight must be in [0.0, 5.0], got " + clobImbalanceLogitWeight);
         }
         if (keepEdgeMargin < 0.0 || keepEdgeMargin > entryEdgeMargin) {
             throw new IllegalArgumentException("keepEdgeMargin must be in [0.0, entryEdgeMargin]");
@@ -335,6 +345,7 @@ public class AlmachMakerStrategyConfig {
         this.syncLogitWeight = syncLogitWeight;
         this.calcTwapWeight = calcTwapWeight;
         this.requireCalcTwapConfirm = requireCalcTwapConfirm;
+        this.clobImbalanceLogitWeight = clobImbalanceLogitWeight;
         this.defaultMarketId = (defaultMarketId != null && !defaultMarketId.isBlank()) ? defaultMarketId.trim() : "pm-btc-15m";
         this.upToken = (upToken != null && !upToken.isBlank()) ? upToken.trim() : "BTC-UP";
         this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "BTC-DOWN";
@@ -380,6 +391,7 @@ public class AlmachMakerStrategyConfig {
                 0.10,
                 0.25,
                 true,
+                0.0,
                 "pm-btc-15m",
                 "BTC-UP",
                 "BTC-DOWN"
@@ -431,6 +443,7 @@ public class AlmachMakerStrategyConfig {
                         config.syncLogitWeight(),
                         config.calcTwapWeight(),
                         config.requireCalcTwapConfirm(),
+                        config.clobImbalanceLogitWeight(),
                         config.defaultMarketId(),
                         config.upToken(),
                         config.downToken()
@@ -513,6 +526,8 @@ public class AlmachMakerStrategyConfig {
     public double calcTwapWeight() { return calcTwapWeight; }
     /** Returns {@code true} when Lock-In entries must also satisfy {@code minLockInZTwap} on the calculated CEX 60s TWAP model. */
     public boolean requireCalcTwapConfirm() { return requireCalcTwapConfirm; }
+    /** Returns the log-odds weight in {@code [0.0, 5.0]} applied to distance-decayed Polymarket CLOB L2 peer orderbook imbalance. */
+    public double clobImbalanceLogitWeight() { return clobImbalanceLogitWeight; }
     /** Returns the default logical market identifier. */
     public String defaultMarketId() { return defaultMarketId; }
     /** Returns the logical UP outcome token identifier. */

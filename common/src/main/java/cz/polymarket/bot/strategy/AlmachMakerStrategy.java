@@ -14,17 +14,18 @@ import java.util.List;
 
 /**
  * Four-layer passive {@code GTC_POST_ONLY} {@code BUY}-only Maker &amp; Pair-Arbitrage strategy
- * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 13) for Polymarket binary Up/Down markets.
+ * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 15) for Polymarket binary Up/Down markets.
  * <p>
  * Architecture:
  * <ol>
  *   <li><b>Layer 1 — Calibrated Cross-Candle Volatility ({@code minSigma1sBps = 0.80}), Basis-Debiased
- *       {@code 50 ms} CEX-Nowcast, Lead-Aligned {@code SpotTwapIndicator} &amp; Hybrid 60s TWAP Integral</b>:
+ *       {@code 50 ms} CEX-Nowcast, Lead-Aligned {@code SpotTwapIndicator}, Optional CLOB L2 Peer Imbalance &amp; Hybrid 60s TWAP Integral</b>:
  *       Tracks cross-candle realized volatility ({@code >= 0.80 bps} floor) and {@code 180s} whipsaw excursion via
  *       {@link SpotVolatilityIndicatorListener}, forbids fresh unpaired entries below {@code P* = 0.500},
- *       and inside {@code tau <= 60s} combines PolyBolt {@code price.crypto.twap} with a de-biased,
- *       {@code 4.0s}-lead-aligned {@link SpotTwapListener} 60s TWAP integral ({@code calcTwapWeight = 0.25},
- *       {@code requireCalcTwapConfirm = true}).</li>
+ *       supports optional zero-allocation CLOB L2 peer orderbook imbalance log-odds adjustment
+ *       ({@code clobImbalanceLogitWeight}, default {@code 0.0}), and inside {@code tau <= 60s} combines
+ *       PolyBolt {@code price.crypto.twap} with a de-biased, {@code 4.0s}-lead-aligned {@link SpotTwapListener}
+ *       60s TWAP integral ({@code calcTwapWeight = 0.25}, {@code requireCalcTwapConfirm = true}).</li>
  *   <li><b>Layer 2a — Optional Pre-60s Pair-Harvesting ({@code pre60MaxUnpairedShares = 0} by default) &amp;
  *       Two-Tier {@code Profit / Escape MERGE}</b>:
  *       Defaults to {@code pre60MaxUnpairedShares = 0} (preserving 100% equity for {@code tau <= 60s}); when enabled
@@ -93,6 +94,10 @@ public class AlmachMakerStrategy
     private static final double MAX_PRE60_BOOK_SPREAD = 0.10;
     private static final double MAX_LOCK_IN_BOOK_SPREAD = 0.18;
     private static final double CALC_TWAP_BASIS_SIGMA_USD = 0.74;
+    private static final int CLOB_OBI_WINDOW_TICKS = 300;
+    private static final double CLOB_OBI_DECAY_TICKS = 100.0;
+    private static final double CLOB_OBI_PRIOR_SHARES = 25.0;
+    private static final double CLOB_OBI_RESTING_WAKE_DELTA = 0.25;
 
     private static final int FM_RING_CAP = 8_192;
     private static final int FM_RING_MASK = FM_RING_CAP - 1;
@@ -122,6 +127,7 @@ public class AlmachMakerStrategy
     private final int maxPre60EntryPriceMc;
     private final int maxFreshEntryPriceMc;
     private final boolean useCalcTwap;
+    private final boolean useClobImbalance;
 
     private final long[] fmRingTs = new long[FM_RING_CAP];
     private final double[] fmRingPx = new double[FM_RING_CAP];
@@ -187,6 +193,11 @@ public class AlmachMakerStrategy
     private double lastFvTwap60Usd = Double.NaN;
     private double lastFvCalcSpotUsd = Double.NaN;
     private double lastFvCalcTwap60Usd = Double.NaN;
+    private double lastFvClobImbalanceUp = 0.0;
+
+    private long lastObiMutationVersion = -1L;
+    private double lastClobImbalanceUp = 0.0;
+    private double lastBookEvalObiUp = 0.0;
 
     private long lastQuoteTsMs = 0L;
     private long lastBookEvalMs = -1_000L;
@@ -247,6 +258,7 @@ public class AlmachMakerStrategy
         this.maxPre60EntryPriceMc = Math.min(970, (int) Math.round(unwrapped.maxPre60EntryPrice() * 1_000.0));
         this.maxFreshEntryPriceMc = Math.min(970, (int) Math.round(unwrapped.maxFreshEntryPrice() * 1_000.0));
         this.useCalcTwap = unwrapped.calcTwapWeight() > 0.0 || unwrapped.requireCalcTwapConfirm();
+        this.useClobImbalance = unwrapped.clobImbalanceLogitWeight() > 0.0;
         reset();
     }
 
@@ -589,13 +601,22 @@ public class AlmachMakerStrategy
         lastBestBidDown = bidDown;
         lastBestAskDown = askDown;
 
+        boolean obiShiftedWithRestingQuote = false;
+        if (bboUnchanged && useClobImbalance && (!restingUpOrderId.isEmpty() || !restingDownOrderId.isEmpty())) {
+            refreshClobImbalanceIfNeeded();
+            obiShiftedWithRestingQuote = Math.abs(lastClobImbalanceUp - lastBookEvalObiUp) >= CLOB_OBI_RESTING_WAKE_DELTA;
+        }
+
         if (bboUnchanged
+                && !obiShiftedWithRestingQuote
                 && (nowMs - lastBookEvalMs) < 200L
                 && activeCandleEndMs > 0L
                 && (activeCandleEndMs - nowMs) >= NORMAL_LOCK_IN_MIN_TAU_MS) {
             return;
         }
         lastBookEvalMs = nowMs;
+        refreshClobImbalanceIfNeeded();
+        lastBookEvalObiUp = lastClobImbalanceUp;
         updateFairValueModel(nowMs, false);
         evaluateQuotingAndMerge(nowMs);
     }
@@ -1599,6 +1620,10 @@ public class AlmachMakerStrategy
         lastFvTwap60Usd = Double.NaN;
         lastFvCalcSpotUsd = Double.NaN;
         lastFvCalcTwap60Usd = Double.NaN;
+        lastFvClobImbalanceUp = 0.0;
+        lastObiMutationVersion = -1L;
+        lastClobImbalanceUp = 0.0;
+        lastBookEvalObiUp = 0.0;
         lastProactiveEvalMs = 0L;
         lastProactiveEvalSpotUsd = Double.NaN;
         lastQuoteTsMs = 0L;
@@ -1624,6 +1649,18 @@ public class AlmachMakerStrategy
         clearRestingDownSlot();
     }
 
+    private void refreshClobImbalanceIfNeeded() {
+        if (!useClobImbalance || context == null) {
+            return;
+        }
+        long mutVer = context.getOrderBookMutationVersion();
+        if (mutVer != lastObiMutationVersion) {
+            lastObiMutationVersion = mutVer;
+            lastClobImbalanceUp = context.computePeerBookImbalance(
+                    TradeDirection.UP, CLOB_OBI_WINDOW_TICKS, CLOB_OBI_DECAY_TICKS, CLOB_OBI_PRIOR_SHARES);
+        }
+    }
+
     private void updateFairValueModel(long nowMs, boolean forceRefresh) {
         if (activeCandleEndMs <= 0L || targetTwapOpenUsd <= 0.0) {
             return;
@@ -1637,6 +1674,7 @@ public class AlmachMakerStrategy
         if (!hasFast && !hasPb) {
             return;
         }
+        refreshClobImbalanceIfNeeded();
         if (!forceRefresh
                 && Double.isFinite(lastModelProbUp)
                 && (nowMs - lastFvComputeMs) < 15L
@@ -1645,7 +1683,9 @@ public class AlmachMakerStrategy
                 && Double.compare(lastTwap60PriceUsd, lastFvTwap60Usd) == 0
                 && (!useCalcTwap
                         || (Double.compare(lastCalcSpotUsd, lastFvCalcSpotUsd) == 0
-                                && Double.compare(lastCalcTwap60Usd, lastFvCalcTwap60Usd) == 0))) {
+                                && Double.compare(lastCalcTwap60Usd, lastFvCalcTwap60Usd) == 0))
+                && (!useClobImbalance
+                        || Double.compare(lastClobImbalanceUp, lastFvClobImbalanceUp) == 0)) {
             return;
         }
 
@@ -1655,6 +1695,7 @@ public class AlmachMakerStrategy
         lastFvTwap60Usd = lastTwap60PriceUsd;
         lastFvCalcSpotUsd = lastCalcSpotUsd;
         lastFvCalcTwap60Usd = lastCalcTwap60Usd;
+        lastFvClobImbalanceUp = lastClobImbalanceUp;
 
         double sHat;
         double cexLeadUsd = 0.0;
@@ -1673,10 +1714,16 @@ public class AlmachMakerStrategy
         double tauSec = tauMs * 0.001;
         double sig1sUsd = Math.max(sHat * minSigma1sRatio, latestSig1sUsd);
         double syncNorm = Math.clamp(lastSyncMove500Usd / sig1sUsd, -2.0, 2.0);
-        double lockInMicroShiftUp = config.ofiLogitWeight() * lastSignedOfi1s + config.syncLogitWeight() * syncNorm;
+        double clobObiTermUp = useClobImbalance ? (config.clobImbalanceLogitWeight() * lastClobImbalanceUp) : 0.0;
+        double lockInMicroShiftUp = config.ofiLogitWeight() * lastSignedOfi1s
+                + config.syncLogitWeight() * syncNorm
+                + clobObiTermUp;
         double pre60TimeScale = Math.sqrt(60.0 / Math.max(60.0, tauSec));
         double pre60SyncWeight = (hasFast && hasPb) ? (0.35 * config.syncLogitWeight()) : config.syncLogitWeight();
-        double pre60MicroShiftUp = pre60TimeScale * (config.ofiLogitWeight() * lastSignedOfi1s + pre60SyncWeight * syncNorm);
+        double pre60MicroShiftUp = pre60TimeScale * (
+                config.ofiLogitWeight() * lastSignedOfi1s
+                + pre60SyncWeight * syncNorm
+                + clobObiTermUp);
 
         // Layer 1a: Adaptive-Sigma Basis-Debiased CEX + Heavy-Tail Jump-Shrinkage Probability (tau > 60s)
         double diffSigPre60 = Math.max(0.50, Math.sqrt(sig1sUsd * sig1sUsd * Math.max(1.0, tauSec - 39.5) + 0.75));

@@ -165,4 +165,34 @@ class PolymarketOrderBookTest {
         book.clear();
         assertThat(book.getMutationVersion()).isGreaterThan(v2);
     }
+
+    @Test
+    @DisplayName("Should compute distance-decayed L2 imbalance across sub-cent ticks, mirrored legs, and prior regularization")
+    void shouldComputeDecayedBookImbalanceAcrossSubCentAndMirroredLevels() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        assertThat(book.computeDecayedBookImbalance(true, 300, 100.0, 25.0, null)).isEqualTo(0.0);
+
+        // Thin 5-share UP bid vs 0 asks is regularized by priorShares=25 -> 5 / (5 + 0 + 25) = +1/6
+        book.applyTickDelta(true, true, 8200, 5.0, 1_000L);
+        assertThat(book.computeDecayedBookImbalance(true, 300, 100.0, 25.0, null))
+                .isCloseTo(5.0 / 30.0, within(1e-9));
+
+        // Add sub-cent UP bids at $0.817 (tick 8170, d=30 -> w=1/1.3) and $0.808 (tick 8080, d=120 -> w=1/2.2),
+        // plus mirrored DOWN asks at 1800 ($0.180, same 5 sh -> must NOT double-count!) and UP ask wall at $0.83..$0.85:
+        book.applyTickDelta(false, false, 1800, 5.0, 1_001L);
+        book.applyTickDelta(true, true, 8170, 130.0, 1_002L);
+        book.applyTickDelta(false, false, 1920, 220.0, 1_003L); // complementary DOWN ask @ $0.192 == UP bid @ $0.808!
+        book.applyTickDelta(true, false, 8300, 200.0, 1_004L);  // d=0 -> w=1.0 -> 200
+        book.applyTickDelta(false, true, 1600, 300.0, 1_005L);  // complementary DOWN bid @ $0.160 == UP ask @ $0.840 (d=100 -> w=0.5 -> 150)
+        book.applyTickDelta(true, false, 8500, 300.0, 1_006L);  // d=200 -> w=1/3 -> 100
+
+        double expectedBid = 5.0 + (130.0 / 1.3) + (220.0 / 2.2); // 5 + 100 + 100 = 205.0
+        double expectedAsk = 200.0 + 150.0 + 100.0;               // 450.0
+        double expectedObiUp = (expectedBid - expectedAsk) / (expectedBid + expectedAsk + 25.0);
+
+        double obiUp = book.computeDecayedBookImbalance(true, 300, 100.0, 25.0, null);
+        double obiDown = book.computeDecayedBookImbalance(false, 300, 100.0, 25.0, null);
+        assertThat(obiUp).isCloseTo(expectedObiUp, within(1e-9));
+        assertThat(obiDown).isCloseTo(-obiUp, within(1e-12));
+    }
 }

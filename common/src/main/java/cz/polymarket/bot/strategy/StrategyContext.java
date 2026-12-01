@@ -107,6 +107,25 @@ public interface StrategyContext {
     }
 
     /**
+     * Computes the regularized, distance-decayed Level 2 peer orderbook imbalance in {@code (-1.0, +1.0)}
+     * for {@code side} with zero heap allocations, automatically subtracting the strategy's own resting
+     * quotes on {@code LIVE} execution gateways to maintain strict {@code LIVE} / {@code PAPER} / {@code BACKTEST} parity.
+     *
+     * @param side        outcome direction ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
+     * @param windowTicks lookback depth window in 1-bps ticks around peer BBO (e.g. {@code 300} = {@code $0.03})
+     * @param decayTicks  hyperbolic half-weight distance scale in 1-bps ticks (e.g. {@code 100.0} = {@code $0.01})
+     * @param priorShares positive share prior regularizing thin/empty books (e.g. {@code 25.0})
+     * @return distance-decayed peer L2 orderbook imbalance in {@code (-1.0, +1.0)}
+     */
+    default double computePeerBookImbalance(
+            TradeDirection side,
+            int windowTicks,
+            double decayTicks,
+            double priorShares) {
+        return 0.0;
+    }
+
+    /**
      * Returns collateral proceeds in USD currently awaiting {@code MERGE} or post-candle {@code REDEEM} settlement.
      *
      * @return pending settlement USD

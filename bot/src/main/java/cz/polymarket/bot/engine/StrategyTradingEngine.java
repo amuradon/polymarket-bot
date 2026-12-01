@@ -2680,6 +2680,11 @@ public class StrategyTradingEngine {
             );
             OrderExecutionGateway paperGw = new OrderExecutionGateway() {
                 @Override
+                public boolean isSimulated() {
+                    return true;
+                }
+
+                @Override
                 public void executeOrder(
                         OrderCommand command, TradeDirection side, boolean isBuy,
                         int limitPriceMc, double normalizedShares, long submitTimestampMs) {

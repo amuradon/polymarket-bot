@@ -241,6 +241,7 @@ public class CoreTradingEngine implements
     private final Map<String, TrackedOrder> activeOrders = new LinkedHashMap<>(8);
     private List<OpenOrder> cachedOpenOrdersSnapshot = List.of();
     private boolean openOrdersSnapshotDirty = false;
+    private final PolymarketOrderBook.OwnDepthLookup liveOwnUpDepthLookup = this::sumLiveOwnRestingSharesOnUpBook;
     private final List<TradeRecord> completedTradesHistory = new ArrayList<>();
 
     // Diagnostics counters updated lazily or on rare order/stale events
@@ -839,6 +840,47 @@ public class CoreTradingEngine implements
     @Override
     public long getOrderBookMutationVersion() {
         return orderBook.getMutationVersion();
+    }
+
+    @Override
+    public double computePeerBookImbalance(
+            TradeDirection side,
+            int windowTicks,
+            double decayTicks,
+            double priorShares) {
+        if (side == null || side == TradeDirection.NO_TRADE) {
+            return 0.0;
+        }
+        PolymarketOrderBook.OwnDepthLookup ownLookup =
+                (executionGateway != null
+                        && !executionGateway.isSimulated()
+                        && !activeOrders.isEmpty())
+                        ? liveOwnUpDepthLookup
+                        : null;
+        return orderBook.computeDecayedBookImbalance(
+                side == TradeDirection.UP, windowTicks, decayTicks, priorShares, ownLookup);
+    }
+
+    private double sumLiveOwnRestingSharesOnUpBook(boolean isUpBid, int upTick) {
+        List<OpenOrder> orders = getOpenOrders();
+        double own = 0.0;
+        for (int i = 0, n = orders.size(); i < n; i++) {
+            OpenOrder order = orders.get(i);
+            if (order.status() == OpenOrder.OrderStatus.PENDING_NEW || order.remainingShares() <= EPS) {
+                continue;
+            }
+            boolean orderIsUp = order.side() == TradeDirection.UP;
+            boolean mapsToUpBid = orderIsUp ? order.isBuy() : !order.isBuy();
+            if (mapsToUpBid != isUpBid) {
+                continue;
+            }
+            int orderTick = PolymarketOrderBook.priceToTick(order.limitPrice());
+            int mappedUpTick = orderIsUp ? orderTick : (PolymarketOrderBook.MAX_TICK - orderTick);
+            if (mappedUpTick == upTick) {
+                own += order.remainingShares();
+            }
+        }
+        return own;
     }
 
     @Override

@@ -89,6 +89,17 @@ public interface OrderExecutionGateway {
     }
 
     /**
+     * Indicates whether this gateway simulates execution locally against a private orderbook without
+     * publishing the strategy's own resting orders into the public {@code /ws/market} L2 feed
+     * ({@code true} in {@code PAPER} and {@code BACKTEST}; {@code false} in {@code LIVE}).
+     *
+     * @return {@code true} if simulated, {@code false} if live exchange execution
+     */
+    default boolean isSimulated() {
+        return false;
+    }
+
+    /**
      * Indicates whether this gateway handles asynchronous on-chain {@code MERGE} and {@code REDEEM} settlement
      * ({@code true} in {@code LIVE} Relayer mode; {@code false} in simulated {@code PAPER}/{@code BACKTEST} mode).
      */
