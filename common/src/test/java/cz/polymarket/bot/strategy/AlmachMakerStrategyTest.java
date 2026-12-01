@@ -20,11 +20,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 /**
- * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 12):
+ * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 13):
  * <ul>
  *   <li>Parameter introspection, fail-fast config validation (including {@code minSigma1sBps = 0.80},
  *       default {@code pre60MaxUnpairedShares = 0} pure {@code tau <= 60s} mode, {@code minLockInZTwap = 0.65},
- *       {@code minLockInEdge = 0.018}, and {@code maxUnpairedSharesPerSide = 1000}),
+ *       {@code minLockInEdge = 0.018}, {@code maxUnpairedSharesPerSide = 1000}, {@code calcTwapWeight = 0.25},
+ *       and {@code requireCalcTwapConfirm = true}),
  *       {@code [$0.38..$0.55]} Pair-Harvesting cap when enabled, and CLOB Disagreement Guard</li>
  *   <li>{@code $0.49} {@code bestBid} joining at {@code 50/50}, {@code lastNetInventorySign} reset across
  *       {@code 2+} {@code MERGE} cycles, {@code < 5 sh} dust non-hedging, and two-tier {@code Profit <= $0.990}
@@ -61,9 +62,15 @@ class AlmachMakerStrategyTest {
         assertThat(meta.parameters()).anyMatch(p -> "escapePairFairEdge".equals(p.name()) && Double.valueOf(0.022).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "minLockInZTwap".equals(p.name()) && Double.valueOf(0.65).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "minLockInEdge".equals(p.name()) && Double.valueOf(0.018).equals(p.defaultValue()));
+        assertThat(meta.parameters()).anyMatch(p -> "calcTwapWeight".equals(p.name()) && Double.valueOf(0.25).equals(p.defaultValue()));
+        assertThat(meta.parameters()).anyMatch(p -> "requireCalcTwapConfirm".equals(p.name()) && Boolean.TRUE.equals(p.defaultValue()));
 
-        // Fail-fast validation on negative minLockInEdge, maxUnpairedSharesPerSide > 1000, and invalid maxEscapePairCostSum < maxPairCostSum
+        // Fail-fast validation on negative minLockInEdge, out-of-range calcTwapWeight, maxUnpairedSharesPerSide > 1000, and invalid maxEscapePairCostSum < maxPairCostSum
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("minLockInEdge", -0.005)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("calcTwapWeight", 1.05)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("calcTwapWeight", -0.01)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("maxUnpairedSharesPerSide", 1_001)))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -643,6 +650,101 @@ class AlmachMakerStrategyTest {
         setBook(satBook, tSat3, 8500, 8800, 1200, 1500);
         satEngine.onOrderBookUpdated(tSat3);
         assertThat(satEngine.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.UP);
+    }
+
+    @Test
+    void shouldDebiasSpotTwapIndicatorLeadModelAndEnforceDualModelConfirmationGate() {
+        AlmachMakerStrategy base = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        StrategyParameterService svc = new StrategyParameterService(
+                new StrategyRegistry(Map.of(base.getName(), base)));
+
+        AlmachMakerStrategy pbOnly = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy", Map.of("calcTwapWeight", 0.0, "requireCalcTwapConfirm", false)).strategy();
+        AlmachMakerStrategy calcLead = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy", Map.of("calcTwapWeight", 1.0, "requireCalcTwapConfirm", false)).strategy();
+
+        long cStartSec = 1_795_199_400L;
+        long cStartMs = cStartSec * 1_000L;
+        long cEndMs = (cStartSec + 900L) * 1_000L;
+
+        PolymarketOrderBook pbBook = new PolymarketOrderBook();
+        CoreTradingEngine pbEngine = createFixture(pbBook, pbOnly, 10_000.0).engine();
+        PolymarketOrderBook calcBook = new PolymarketOrderBook();
+        CoreTradingEngine calcEngine = createFixture(calcBook, calcLead, 10_000.0).engine();
+
+        pbEngine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        pbEngine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+        calcEngine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        calcEngine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+
+        // 1. Feed 65s of constant -$100 basis on CEX ($89,900 vs Chainlink $90,000), then in the last 4s before tau = 15s
+        //    CEX jumps +$25 ($89,925) while PolyBolt TWAP (lagging by 4s + 1.5s receipt) still sits flat at $90,000!
+        for (long ts = cEndMs - 85_000L; ts <= cEndMs - 20_000L; ts += 1_000L) {
+            pbEngine.onCoinbaseUsdTrade(ts, 89_900.0, 0.5, true);
+            pbEngine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_000.0, ts - 50L);
+            calcEngine.onCoinbaseUsdTrade(ts, 89_900.0, 0.5, true);
+            calcEngine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_000.0, ts - 50L);
+        }
+        long tPbTwap = cEndMs - 19_000L;
+        pbEngine.onPolyBoltCryptoTwap60s(tPbTwap, "btcusd", "chainlink", 90_000.0, 60, cEndMs - 20_500L);
+        calcEngine.onPolyBoltCryptoTwap60s(tPbTwap, "btcusd", "chainlink", 90_000.0, 60, cEndMs - 20_500L);
+
+        for (long ts = cEndMs - 19_000L; ts <= cEndMs - 15_000L; ts += 500L) {
+            pbEngine.onCoinbaseUsdTrade(ts, 89_925.0, 0.5, true);
+            calcEngine.onCoinbaseUsdTrade(ts, 89_925.0, 0.5, true);
+        }
+        long tEval = cEndMs - 15_000L;
+        setBook(pbBook, tEval, 8400, 8600, 1400, 1600);
+        pbEngine.onOrderBookUpdated(tEval);
+        setBook(calcBook, tEval, 8400, 8600, 1400, 1600);
+        calcEngine.onOrderBookUpdated(tEval);
+
+        // De-biasing cancels the -$100 static offset and captures the 4s lead + shorter remaining variance (11s vs 15s)!
+        assertThat(calcLead.getLastModelProbabilityUp()).isGreaterThan(pbOnly.getLastModelProbabilityUp());
+
+        // 2. Dual-Model Confirmation Gate (requireCalcTwapConfirm = true):
+        //    When stale PolyBolt TWAP still sits high ($90,012 -> z_PB > 0.65), but CEX SpotTwapIndicator rolled down
+        //    during the 5s oracle lag ($89,970 -> z_Calc < 0.65), requireCalcTwapConfirm = true blocks the stale UP entry!
+        AlmachMakerStrategy unconfirmed = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy", Map.of("calcTwapWeight", 0.0, "requireCalcTwapConfirm", false)).strategy();
+        AlmachMakerStrategy confirmed = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy", Map.of("calcTwapWeight", 0.0, "requireCalcTwapConfirm", true)).strategy();
+
+        PolymarketOrderBook uncBook = new PolymarketOrderBook();
+        CoreTradingEngine uncEngine = createFixture(uncBook, unconfirmed, 10_000.0).engine();
+        PolymarketOrderBook confBook = new PolymarketOrderBook();
+        CoreTradingEngine confEngine = createFixture(confBook, confirmed, 10_000.0).engine();
+
+        uncEngine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        uncEngine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+        confEngine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        confEngine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+
+        for (long ts = cEndMs - 95_000L; ts <= cEndMs - 31_000L; ts += 1_000L) {
+            uncEngine.onCoinbaseUsdTrade(ts, 90_008.0, 0.4, true);
+            uncEngine.onBinanceUsdtTrade(ts, 90_008.0, 0.4, true);
+            uncEngine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_008.0, ts - 50L);
+            confEngine.onCoinbaseUsdTrade(ts, 90_008.0, 0.4, true);
+            confEngine.onBinanceUsdtTrade(ts, 90_008.0, 0.4, true);
+            confEngine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_008.0, ts - 50L);
+        }
+        // Stale PolyBolt TWAP reported +$8 cushion at src = cEnd - 32s, Coinbase stays calm at $90,008,
+        // while Binance Spot (45% of SpotTwapIndicator!) breaks down to $89,920 -> z_PB >= 0.65 but z_Calc < 0.65!
+        long tStale = cEndMs - 30_000L;
+        uncEngine.onPolyBoltCryptoTwap60s(tStale - 500L, "btcusd", "chainlink", 90_008.0, 60, cEndMs - 32_000L);
+        confEngine.onPolyBoltCryptoTwap60s(tStale - 500L, "btcusd", "chainlink", 90_008.0, 60, cEndMs - 32_000L);
+        uncEngine.onCoinbaseUsdTrade(tStale, 90_008.0, 0.4, true);
+        confEngine.onCoinbaseUsdTrade(tStale, 90_008.0, 0.4, true);
+        uncEngine.onBinanceUsdtTrade(tStale, 89_920.0, 5.0, true);
+        confEngine.onBinanceUsdtTrade(tStale, 89_920.0, 5.0, true);
+
+        setBook(uncBook, tStale + 50L, 7600, 7800, 2200, 2400);
+        uncEngine.onOrderBookUpdated(tStale + 50L);
+        setBook(confBook, tStale + 50L, 7600, 7800, 2200, 2400);
+        confEngine.onOrderBookUpdated(tStale + 50L);
+
+        assertThat(uncEngine.getOpenOrders()).anyMatch(o -> o.side() == TradeDirection.UP);
+        assertThat(confEngine.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.UP);
     }
 
     private static AlmachMakerStrategy strategyWithPre60Cap(int pre60MaxUnpairedShares) {

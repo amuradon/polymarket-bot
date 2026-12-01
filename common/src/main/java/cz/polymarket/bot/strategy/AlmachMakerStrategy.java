@@ -3,6 +3,7 @@ package cz.polymarket.bot.strategy;
 import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
+import cz.polymarket.bot.indicators.SpotTwapListener;
 import cz.polymarket.bot.indicators.SpotVolatilityIndicatorListener;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -13,15 +14,17 @@ import java.util.List;
 
 /**
  * Four-layer passive {@code GTC_POST_ONLY} {@code BUY}-only Maker &amp; Pair-Arbitrage strategy
- * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 12) for Polymarket binary Up/Down markets.
+ * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 13) for Polymarket binary Up/Down markets.
  * <p>
  * Architecture:
  * <ol>
  *   <li><b>Layer 1 — Calibrated Cross-Candle Volatility ({@code minSigma1sBps = 0.80}), Basis-Debiased
- *       {@code 50 ms} CEX-Nowcast &amp; Hybrid 60s TWAP Integral</b>:
+ *       {@code 50 ms} CEX-Nowcast, Lead-Aligned {@code SpotTwapIndicator} &amp; Hybrid 60s TWAP Integral</b>:
  *       Tracks cross-candle realized volatility ({@code >= 0.80 bps} floor) and {@code 180s} whipsaw excursion via
  *       {@link SpotVolatilityIndicatorListener}, forbids fresh unpaired entries below {@code P* = 0.500},
- *       and blends smoothly into the exact Roll-Out / Roll-In 60s TWAP integral inside {@code tau <= 60s}.</li>
+ *       and inside {@code tau <= 60s} combines PolyBolt {@code price.crypto.twap} with a de-biased,
+ *       {@code 4.0s}-lead-aligned {@link SpotTwapListener} 60s TWAP integral ({@code calcTwapWeight = 0.25},
+ *       {@code requireCalcTwapConfirm = true}).</li>
  *   <li><b>Layer 2a — Optional Pre-60s Pair-Harvesting ({@code pre60MaxUnpairedShares = 0} by default) &amp;
  *       Two-Tier {@code Profit / Escape MERGE}</b>:
  *       Defaults to {@code pre60MaxUnpairedShares = 0} (preserving 100% equity for {@code tau <= 60s}); when enabled
@@ -40,11 +43,13 @@ import java.util.List;
  * </ol>
  */
 @ApplicationScoped
-public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListener, SpotVolatilityIndicatorListener {
+public class AlmachMakerStrategy
+        implements TradingStrategy, FastSpotMicroListener, SpotVolatilityIndicatorListener, SpotTwapListener {
 
     private static final int MAX_MC = 1_000;
     private static final int MAX_CACHED_SHARES = 1_024;
     private static final long TWAP_WINDOW_MS = 60_000L;
+    private static final long CHAINLINK_TWAP_SOURCE_LAG_MS = 4_000L;
     private static final long PRE_LOCK_WINDOW_MS = 180_000L;
     private static final long NORMAL_LOCK_IN_MIN_TAU_MS = 7_000L;
     private static final long PAIRING_MIN_TAU_MS = 3_000L;
@@ -87,11 +92,14 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
     private static final double MAX_WHIPSAW_RANGE_BPS = 48.0;
     private static final double MAX_PRE60_BOOK_SPREAD = 0.10;
     private static final double MAX_LOCK_IN_BOOK_SPREAD = 0.18;
+    private static final double CALC_TWAP_BASIS_SIGMA_USD = 0.74;
 
     private static final int FM_RING_CAP = 8_192;
     private static final int FM_RING_MASK = FM_RING_CAP - 1;
     private static final int PB_RING_CAP = 512;
     private static final int PB_RING_MASK = PB_RING_CAP - 1;
+    private static final int CALC_RING_CAP = 4_096;
+    private static final int CALC_RING_MASK = CALC_RING_CAP - 1;
 
     private static final BigDecimal[] PRICE_MC_CACHE = new BigDecimal[MAX_MC + 1];
     private static final BigDecimal[] SHARE_SIZE_CACHE = new BigDecimal[MAX_CACHED_SHARES + 1];
@@ -113,6 +121,7 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
     private final int minFreshUnpairedMc;
     private final int maxPre60EntryPriceMc;
     private final int maxFreshEntryPriceMc;
+    private final boolean useCalcTwap;
 
     private final long[] fmRingTs = new long[FM_RING_CAP];
     private final double[] fmRingPx = new double[FM_RING_CAP];
@@ -123,6 +132,16 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
     private final double[] pbRingCsum = new double[PB_RING_CAP];
     private long pbTotalSeq = 0L;
     private double pbRunningSum = 0.0;
+
+    private final long[] calcRingTs = new long[CALC_RING_CAP];
+    private final double[] calcRingTwap = new double[CALC_RING_CAP];
+    private final double[] calcRingArea = new double[CALC_RING_CAP];
+    private int calcRingHead = 0;
+    private int calcRingLen = 0;
+    private long lastCalcTsMs = 0L;
+    private double lastCalcSpotUsd = Double.NaN;
+    private double lastCalcTwap60Usd = Double.NaN;
+    private double calcRunningAreaUsdSec = 0.0;
 
     private StrategyContext context;
 
@@ -166,6 +185,8 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
     private double lastFvFastSpotUsd = Double.NaN;
     private double lastFvPbPriceUsd = Double.NaN;
     private double lastFvTwap60Usd = Double.NaN;
+    private double lastFvCalcSpotUsd = Double.NaN;
+    private double lastFvCalcTwap60Usd = Double.NaN;
 
     private long lastQuoteTsMs = 0L;
     private long lastBookEvalMs = -1_000L;
@@ -177,6 +198,8 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
     private double lastModelProbUp = Double.NaN;
     private double lastCexLeadUsd = 0.0;
     private double lastZTwap = 0.0;
+    private double lastZCalcTwap = 0.0;
+    private boolean hasValidCalcTwap = false;
     private double lastBankedSigma = 0.0;
 
     // Cancel-shield re-entry guard & per-candle directional reversal state
@@ -223,6 +246,7 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         this.minFreshUnpairedMc = Math.max(this.minQuotePriceMc, (int) Math.round(unwrapped.minFreshUnpairedPrice() * 1_000.0));
         this.maxPre60EntryPriceMc = Math.min(970, (int) Math.round(unwrapped.maxPre60EntryPrice() * 1_000.0));
         this.maxFreshEntryPriceMc = Math.min(970, (int) Math.round(unwrapped.maxFreshEntryPrice() * 1_000.0));
+        this.useCalcTwap = unwrapped.calcTwapWeight() > 0.0 || unwrapped.requireCalcTwapConfirm();
         reset();
     }
 
@@ -290,6 +314,12 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         pbRunningSum = 0.0;
         pbRingSrcMs[0] = 0L;
         pbRingCsum[0] = 0.0;
+        calcRingHead = 0;
+        calcRingLen = 0;
+        lastCalcTsMs = 0L;
+        lastCalcSpotUsd = Double.NaN;
+        lastCalcTwap60Usd = Double.NaN;
+        calcRunningAreaUsdSec = 0.0;
         activeCandleStartMs = 0L;
         activeCandleEndMs = 0L;
         targetTwapOpenUsd = 0.0;
@@ -358,6 +388,48 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         }
         if (Double.isFinite(rollingWhipsawUsd) && rollingWhipsawUsd >= 0.0) {
             this.latestRollingWhipsawUsd = rollingWhipsawUsd;
+        }
+    }
+
+    @Override
+    public void onSpotTwap(
+            long timestampMs,
+            String symbol,
+            double spotPrice,
+            double twap60sPrice) {
+        if (!useCalcTwap
+                || !Double.isFinite(spotPrice)
+                || spotPrice <= 0.0
+                || !Double.isFinite(twap60sPrice)
+                || twap60sPrice <= 0.0
+                || timestampMs <= 0L) {
+            return;
+        }
+        if (lastCalcTsMs > 0L && timestampMs < lastCalcTsMs) {
+            return;
+        }
+        ensureActiveCandle(timestampMs);
+        recordCalcTwapSample(timestampMs, spotPrice, twap60sPrice);
+
+        if (activeCandleEndMs > 0L) {
+            long tauMs = activeCandleEndMs - timestampMs;
+            if (tauMs >= config.minTauMs() && tauMs <= TWAP_WINDOW_MS) {
+                double sigFloorUsd = Math.max(1e-6, Math.max(spotPrice * minSigma1sRatio, latestSig1sUsd));
+                boolean calcMoved = Double.isNaN(lastFvCalcTwap60Usd)
+                        || Double.isNaN(lastFvCalcSpotUsd)
+                        || Math.abs(spotPrice - lastFvCalcSpotUsd) >= FV_REFRESH_SIGMA_MULT * sigFloorUsd
+                        || Math.abs(twap60sPrice - lastFvCalcTwap60Usd) >= 0.04
+                        || (timestampMs - lastFvComputeMs) >= 25L;
+                if (calcMoved) {
+                    updateFairValueModel(timestampMs, true);
+                }
+                if (lastQuoteTsMs > 0L
+                        && (timestampMs - lastQuoteTsMs) <= config.maxQuoteAgeMs()
+                        && (timestampMs - lastProactiveEvalMs) >= PROACTIVE_CEX_EVAL_INTERVAL_MS) {
+                    lastProactiveEvalMs = timestampMs;
+                    evaluateQuotingAndMerge(timestampMs);
+                }
+            }
         }
     }
 
@@ -1034,6 +1106,12 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
             if (zSide < reqMinZ) {
                 return 0;
             }
+            if (!isReversalRescue && config.requireCalcTwapConfirm() && hasValidCalcTwap) {
+                double zCalcSide = isUp ? lastZCalcTwap : -lastZCalcTwap;
+                if (zCalcSide < reqMinZ) {
+                    return 0;
+                }
+            }
             double bankedSide = isUp ? lastBankedSigma : -lastBankedSigma;
             double baseLockEdge = bankedSide >= 1.2 ? Math.max(0.011, config.minLockInEdge() - 0.003) : config.minLockInEdge();
             reqMargin = baseLockEdge + extraSkewMargin;
@@ -1468,7 +1546,9 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
             return;
         }
         if (alignedStartMs != activeCandleStartMs) {
-            long lastRefMs = Math.max(lastFastSpotMs, Math.max(lastPbReceiptMs, lastTwap60ReceiptMs));
+            long lastRefMs = Math.max(
+                    Math.max(lastFastSpotMs, lastCalcTsMs),
+                    Math.max(lastPbReceiptMs, lastTwap60ReceiptMs));
             if (lastRefMs > 0L && (alignedStartMs < lastRefMs || (alignedStartMs - lastRefMs) > 120_000L)) {
                 fmRingHead = 0;
                 fmRingLen = 0;
@@ -1476,6 +1556,12 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
                 pbRunningSum = 0.0;
                 pbRingSrcMs[0] = 0L;
                 pbRingCsum[0] = 0.0;
+                calcRingHead = 0;
+                calcRingLen = 0;
+                lastCalcTsMs = 0L;
+                lastCalcSpotUsd = Double.NaN;
+                lastCalcTwap60Usd = Double.NaN;
+                calcRunningAreaUsdSec = 0.0;
                 lastFastSpotMs = 0L;
                 lastFastSpotUsd = Double.NaN;
                 relBasisEma = 0.0;
@@ -1511,6 +1597,8 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         lastFvFastSpotUsd = Double.NaN;
         lastFvPbPriceUsd = Double.NaN;
         lastFvTwap60Usd = Double.NaN;
+        lastFvCalcSpotUsd = Double.NaN;
+        lastFvCalcTwap60Usd = Double.NaN;
         lastProactiveEvalMs = 0L;
         lastProactiveEvalSpotUsd = Double.NaN;
         lastQuoteTsMs = 0L;
@@ -1523,6 +1611,8 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         lastModelProbUp = Double.NaN;
         lastCexLeadUsd = 0.0;
         lastZTwap = 0.0;
+        lastZCalcTwap = 0.0;
+        hasValidCalcTwap = false;
         lastBankedSigma = 0.0;
         cancelShieldUntilUpMs = -1L;
         cancelShieldUntilDownMs = -1L;
@@ -1552,7 +1642,10 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
                 && (nowMs - lastFvComputeMs) < 15L
                 && Double.compare(lastFastSpotUsd, lastFvFastSpotUsd) == 0
                 && Double.compare(lastPbPriceUsd, lastFvPbPriceUsd) == 0
-                && Double.compare(lastTwap60PriceUsd, lastFvTwap60Usd) == 0) {
+                && Double.compare(lastTwap60PriceUsd, lastFvTwap60Usd) == 0
+                && (!useCalcTwap
+                        || (Double.compare(lastCalcSpotUsd, lastFvCalcSpotUsd) == 0
+                                && Double.compare(lastCalcTwap60Usd, lastFvCalcTwap60Usd) == 0))) {
             return;
         }
 
@@ -1560,6 +1653,8 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         lastFvFastSpotUsd = lastFastSpotUsd;
         lastFvPbPriceUsd = lastPbPriceUsd;
         lastFvTwap60Usd = lastTwap60PriceUsd;
+        lastFvCalcSpotUsd = lastCalcSpotUsd;
+        lastFvCalcTwap60Usd = lastCalcTwap60Usd;
 
         double sHat;
         double cexLeadUsd = 0.0;
@@ -1592,6 +1687,8 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
 
         if (tauSec > 60.0 || Double.isNaN(lastTwap60PriceUsd)) {
             this.lastZTwap = zFullPre60;
+            this.lastZCalcTwap = zFullPre60;
+            this.hasValidCalcTwap = false;
             this.lastBankedSigma = 0.0;
             this.lastModelProbUp = pPre60Up;
             return;
@@ -1647,16 +1744,98 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
         double oracleFloor = config.sigmaFloorLockInUsd() * (0.35 + 0.65 * (tauSec / 60.0));
         double sigRem = Math.max(0.25, Math.sqrt(pathSig * pathSig + oracleFloor * oracleFloor));
 
-        double zTwap = (projTwap - targetTwapOpenUsd) / sigRem;
-        this.lastZTwap = zTwap;
-        this.lastBankedSigma = bankedCushionUsd / sigRem;
+        double zPbTwap = (projTwap - targetTwapOpenUsd) / sigRem;
+        double bankedPbSigma = bankedCushionUsd / sigRem;
 
-        double pTwapStruct = computeHeavyTailJumpProb(zTwap, tauSec);
+        double pTwapStruct = computeHeavyTailJumpProb(zPbTwap, tauSec);
         double logitLockIn = Math.log(pTwapStruct / (1.0 - pTwapStruct)) + lockInMicroShiftUp;
-        double pLockInUp = Math.clamp(1.0 / (1.0 + Math.exp(-logitLockIn)), 0.004, 0.996);
+        double pPbLockInUp = Math.clamp(1.0 / (1.0 + Math.exp(-logitLockIn)), 0.004, 0.996);
+        double wTwapPb = tauSec <= 45.0 ? 1.0 : (0.35 + 0.65 * ((60.0 - tauSec) / 15.0));
 
-        double wTwap = tauSec <= 45.0 ? 1.0 : (0.35 + 0.65 * ((60.0 - tauSec) / 15.0));
-        this.lastModelProbUp = Math.clamp(wTwap * pLockInUp + (1.0 - wTwap) * pPre60Up, 0.004, 0.996);
+        if (!useCalcTwap) {
+            this.hasValidCalcTwap = false;
+            this.lastZCalcTwap = zPbTwap;
+            this.lastZTwap = zPbTwap;
+            this.lastBankedSigma = bankedPbSigma;
+            this.lastModelProbUp = Math.clamp(wTwapPb * pPbLockInUp + (1.0 - wTwapPb) * pPre60Up, 0.004, 0.996);
+            return;
+        }
+
+        boolean calcFresh = !Double.isNaN(lastCalcTwap60Usd)
+                && !Double.isNaN(lastCalcSpotUsd)
+                && lastCalcTsMs > 0L
+                && (nowMs - lastCalcTsMs) <= 10_000L
+                && calcRingLen >= 2
+                && lastTwap60SourceMs > 0L;
+        double anchorCalcTwap = calcFresh
+                ? lookupCalcTwapWithinWindow(lastTwap60SourceMs - CHAINLINK_TWAP_SOURCE_LAG_MS, 10_000L)
+                : Double.NaN;
+        if (Double.isNaN(anchorCalcTwap)) {
+            this.hasValidCalcTwap = false;
+            this.lastZCalcTwap = zPbTwap;
+            this.lastZTwap = zPbTwap;
+            this.lastBankedSigma = bankedPbSigma;
+            this.lastModelProbUp = Math.clamp(wTwapPb * pPbLockInUp + (1.0 - wTwapPb) * pPre60Up, 0.004, 0.996);
+            return;
+        }
+
+        long settleCalcMs = activeCandleEndMs - CHAINLINK_TWAP_SOURCE_LAG_MS;
+        long remCalcMs = Math.max(0L, settleCalcMs - nowMs);
+        double remCalcSec = remCalcMs * 0.001;
+
+        double twapAtEval;
+        if (remCalcMs > 0L) {
+            twapAtEval = lastCalcTwap60Usd;
+        } else {
+            double settledCalc = lookupCalcTwapWithinWindow(settleCalcMs, 5_000L);
+            twapAtEval = Double.isNaN(settledCalc) ? lastCalcTwap60Usd : settledCalc;
+        }
+        double debiasedTwapAtEval = lastTwap60PriceUsd + (twapAtEval - anchorCalcTwap);
+
+        double projCalcTwap;
+        double bankedCalcCushionUsd;
+        if (remCalcMs == 0L) {
+            projCalcTwap = debiasedTwapAtEval;
+            bankedCalcCushionUsd = projCalcTwap - targetTwapOpenUsd;
+        } else {
+            double areaLo = lookupCalcAreaAt(nowMs - TWAP_WINDOW_MS);
+            double areaHi = lookupCalcAreaAt(settleCalcMs - TWAP_WINDOW_MS);
+            if (!Double.isNaN(areaLo) && !Double.isNaN(areaHi) && areaHi >= areaLo) {
+                double areaOut = areaHi - areaLo;
+                projCalcTwap = debiasedTwapAtEval + (remCalcSec * lastCalcSpotUsd - areaOut) / 60.0;
+                double sCalcStrike = lastCalcSpotUsd - (sHat - targetTwapOpenUsd);
+                bankedCalcCushionUsd = (debiasedTwapAtEval - targetTwapOpenUsd)
+                        + (remCalcSec * sCalcStrike - areaOut) / 60.0;
+            } else {
+                double wLockedCalc = Math.clamp(1.0 - (remCalcSec / 60.0), 0.0, 1.0);
+                double debiasedSpotCalc = lastCalcSpotUsd + (lastTwap60PriceUsd - anchorCalcTwap);
+                projCalcTwap = wLockedCalc * debiasedTwapAtEval + (1.0 - wLockedCalc) * debiasedSpotCalc;
+                bankedCalcCushionUsd = wLockedCalc * (debiasedTwapAtEval - targetTwapOpenUsd);
+            }
+        }
+
+        double pathSigCalc = sig1sUsd * Math.sqrt(remCalcSec * (remCalcSec + 1.0) * (2.0 * remCalcSec + 1.0) / 6.0) / 60.0;
+        double sigRemCalc = Math.max(
+                0.25,
+                Math.sqrt(pathSigCalc * pathSigCalc + CALC_TWAP_BASIS_SIGMA_USD * CALC_TWAP_BASIS_SIGMA_USD));
+        double zCalcTwap = (projCalcTwap - targetTwapOpenUsd) / sigRemCalc;
+        double bankedCalcSigma = bankedCalcCushionUsd / sigRemCalc;
+
+        double pCalcStruct = computeHeavyTailJumpProb(zCalcTwap, remCalcSec);
+        double logitCalc = Math.log(pCalcStruct / (1.0 - pCalcStruct)) + lockInMicroShiftUp;
+        double pCalcLockInUp = Math.clamp(1.0 / (1.0 + Math.exp(-logitCalc)), 0.004, 0.996);
+        double wTwapCalc = remCalcSec <= 45.0
+                ? 1.0
+                : (0.35 + 0.65 * Math.clamp((56.0 - remCalcSec) / 11.0, 0.0, 1.0));
+
+        this.hasValidCalcTwap = true;
+        this.lastZCalcTwap = zCalcTwap;
+        double w = config.calcTwapWeight();
+        this.lastZTwap = (1.0 - w) * zPbTwap + w * zCalcTwap;
+        this.lastBankedSigma = (1.0 - w) * bankedPbSigma + w * bankedCalcSigma;
+        double pLockInBlendUp = (1.0 - w) * pPbLockInUp + w * pCalcLockInUp;
+        double wTwapBlend = (1.0 - w) * wTwapPb + w * wTwapCalc;
+        this.lastModelProbUp = Math.clamp(wTwapBlend * pLockInBlendUp + (1.0 - wTwapBlend) * pPre60Up, 0.004, 0.996);
     }
 
     private static double computeHeavyTailJumpProb(double z, double tauSec) {
@@ -1739,6 +1918,112 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
             int mid = (lo + hi) >>> 1;
             int slot = (fmRingHead + mid) & FM_RING_MASK;
             if (fmRingTs[slot] <= targetMs) {
+                ans = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return ans;
+    }
+
+    private void recordCalcTwapSample(long timestampMs, double spotUsd, double twap60Usd) {
+        if (lastCalcTsMs > 0L && timestampMs > lastCalcTsMs && !Double.isNaN(lastCalcSpotUsd)) {
+            long dtMs = timestampMs - lastCalcTsMs;
+            if (dtMs <= 300_000L) {
+                calcRunningAreaUsdSec += lastCalcSpotUsd * (dtMs * 0.001);
+            }
+        }
+        lastCalcTsMs = timestampMs;
+        lastCalcSpotUsd = spotUsd;
+        lastCalcTwap60Usd = twap60Usd;
+
+        if (calcRingLen > 0) {
+            int lastSlot = (calcRingHead + calcRingLen - 1) & CALC_RING_MASK;
+            if ((timestampMs / 50L) == (calcRingTs[lastSlot] / 50L)) {
+                calcRingTs[lastSlot] = timestampMs;
+                calcRingTwap[lastSlot] = twap60Usd;
+                calcRingArea[lastSlot] = calcRunningAreaUsdSec;
+                return;
+            }
+        }
+        if (calcRingLen == CALC_RING_CAP) {
+            calcRingHead = (calcRingHead + 1) & CALC_RING_MASK;
+            calcRingLen--;
+        }
+        int tail = (calcRingHead + calcRingLen) & CALC_RING_MASK;
+        calcRingTs[tail] = timestampMs;
+        calcRingTwap[tail] = twap60Usd;
+        calcRingArea[tail] = calcRunningAreaUsdSec;
+        calcRingLen++;
+    }
+
+    private double lookupCalcTwapWithinWindow(long targetMs, long maxLagMs) {
+        if (calcRingLen == 0) {
+            return Double.NaN;
+        }
+        long firstTs = calcRingTs[calcRingHead];
+        if (firstTs > targetMs) {
+            return (firstTs - targetMs) <= 1_000L ? calcRingTwap[calcRingHead] : Double.NaN;
+        }
+        int ans = binarySearchCalcSlotOffset(targetMs);
+        int slot = (calcRingHead + ans) & CALC_RING_MASK;
+        long t0 = calcRingTs[slot];
+        if ((targetMs - t0) > maxLagMs) {
+            return Double.NaN;
+        }
+        if (ans + 1 < calcRingLen) {
+            int nextSlot = (calcRingHead + ans + 1) & CALC_RING_MASK;
+            long t1 = calcRingTs[nextSlot];
+            if (t1 > t0) {
+                double frac = (double) (targetMs - t0) / (double) (t1 - t0);
+                return calcRingTwap[slot] + frac * (calcRingTwap[nextSlot] - calcRingTwap[slot]);
+            }
+        }
+        return calcRingTwap[slot];
+    }
+
+    private double lookupCalcAreaAt(long targetMs) {
+        if (calcRingLen < 2) {
+            return Double.NaN;
+        }
+        long firstTs = calcRingTs[calcRingHead];
+        if (targetMs < firstTs - 1_000L) {
+            return Double.NaN;
+        }
+        if (targetMs <= firstTs) {
+            int secondSlot = (calcRingHead + 1) & CALC_RING_MASK;
+            long dt0 = calcRingTs[secondSlot] - firstTs;
+            double slope0 = dt0 > 0L
+                    ? (calcRingArea[secondSlot] - calcRingArea[calcRingHead]) / (dt0 * 0.001)
+                    : lastCalcSpotUsd;
+            return calcRingArea[calcRingHead] - slope0 * ((firstTs - targetMs) * 0.001);
+        }
+        if (targetMs >= lastCalcTsMs) {
+            return calcRunningAreaUsdSec + lastCalcSpotUsd * ((targetMs - lastCalcTsMs) * 0.001);
+        }
+        int ans = binarySearchCalcSlotOffset(targetMs);
+        int slot = (calcRingHead + ans) & CALC_RING_MASK;
+        long t0 = calcRingTs[slot];
+        if (ans + 1 < calcRingLen) {
+            int nextSlot = (calcRingHead + ans + 1) & CALC_RING_MASK;
+            long t1 = calcRingTs[nextSlot];
+            if (t1 > t0) {
+                double frac = (double) (targetMs - t0) / (double) (t1 - t0);
+                return calcRingArea[slot] + frac * (calcRingArea[nextSlot] - calcRingArea[slot]);
+            }
+        }
+        return calcRingArea[slot];
+    }
+
+    private int binarySearchCalcSlotOffset(long targetMs) {
+        int lo = 0;
+        int hi = calcRingLen - 1;
+        int ans = 0;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            int slot = (calcRingHead + mid) & CALC_RING_MASK;
+            if (calcRingTs[slot] <= targetMs) {
                 ans = mid;
                 lo = mid + 1;
             } else {
