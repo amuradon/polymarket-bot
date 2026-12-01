@@ -14,15 +14,16 @@ import java.util.List;
 
 /**
  * Four-layer passive {@code GTC_POST_ONLY} {@code BUY}-only Maker &amp; Pair-Arbitrage strategy
- * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 15) for Polymarket binary Up/Down markets.
+ * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 16) for Polymarket binary Up/Down markets.
  * <p>
  * Architecture:
  * <ol>
- *   <li><b>Layer 1 — Calibrated Cross-Candle Volatility ({@code minSigma1sBps = 0.80}), Basis-Debiased
- *       {@code 50 ms} CEX-Nowcast, Lead-Aligned {@code SpotTwapIndicator}, Optional CLOB L2 Peer Imbalance &amp; Hybrid 60s TWAP Integral</b>:
- *       Tracks cross-candle realized volatility ({@code >= 0.80 bps} floor) and {@code 180s} whipsaw excursion via
- *       {@link SpotVolatilityIndicatorListener}, forbids fresh unpaired entries below {@code P* = 0.500},
- *       supports optional zero-allocation CLOB L2 peer orderbook imbalance log-odds adjustment
+ *   <li><b>Layer 1 — Configurable Dynamic/Static Volatility ({@code useDynamicVolatility}, {@code minSigma1sBps}),
+ *       Basis-Debiased {@code 50 ms} CEX-Nowcast, Lead-Aligned {@code SpotTwapIndicator}, Optional CLOB L2 Peer Imbalance &amp; Hybrid 60s TWAP Integral</b>:
+ *       Tracks cross-candle realized volatility ({@code useDynamicVolatility = true}) or static relative volatility
+ *       ({@code useDynamicVolatility = false}) and {@code 180s} whipsaw excursion via {@link SpotVolatilityIndicatorListener},
+ *       caps sizing equity at initial capital when {@code compoundProfits = false}, forbids fresh unpaired entries
+ *       below {@code P* = 0.500}, supports optional zero-allocation CLOB L2 peer orderbook imbalance log-odds adjustment
  *       ({@code clobImbalanceLogitWeight}, default {@code 0.0}), and inside {@code tau <= 60s} combines
  *       PolyBolt {@code price.crypto.twap} with a de-biased, {@code 4.0s}-lead-aligned {@link SpotTwapListener}
  *       60s TWAP integral ({@code calcTwapWeight = 0.25}, {@code requireCalcTwapConfirm = true}).</li>
@@ -128,6 +129,8 @@ public class AlmachMakerStrategy
     private final int maxFreshEntryPriceMc;
     private final boolean useCalcTwap;
     private final boolean useClobImbalance;
+    private final boolean compoundProfits;
+    private final boolean useDynamicVolatility;
 
     private final long[] fmRingTs = new long[FM_RING_CAP];
     private final double[] fmRingPx = new double[FM_RING_CAP];
@@ -259,6 +262,8 @@ public class AlmachMakerStrategy
         this.maxFreshEntryPriceMc = Math.min(970, (int) Math.round(unwrapped.maxFreshEntryPrice() * 1_000.0));
         this.useCalcTwap = unwrapped.calcTwapWeight() > 0.0 || unwrapped.requireCalcTwapConfirm();
         this.useClobImbalance = unwrapped.clobImbalanceLogitWeight() > 0.0;
+        this.compoundProfits = unwrapped.compoundProfits();
+        this.useDynamicVolatility = unwrapped.useDynamicVolatility();
         reset();
     }
 
@@ -426,7 +431,7 @@ public class AlmachMakerStrategy
         if (activeCandleEndMs > 0L) {
             long tauMs = activeCandleEndMs - timestampMs;
             if (tauMs >= config.minTauMs() && tauMs <= TWAP_WINDOW_MS) {
-                double sigFloorUsd = Math.max(1e-6, Math.max(spotPrice * minSigma1sRatio, latestSig1sUsd));
+                double sigFloorUsd = effectiveSig1sUsd(spotPrice, 1e-6);
                 boolean calcMoved = Double.isNaN(lastFvCalcTwap60Usd)
                         || Double.isNaN(lastFvCalcSpotUsd)
                         || Math.abs(spotPrice - lastFvCalcSpotUsd) >= FV_REFRESH_SIGMA_MULT * sigFloorUsd
@@ -466,7 +471,7 @@ public class AlmachMakerStrategy
 
         recordFastSpotSample(timestampMs, fastDirectUsd);
 
-        double sigFloorUsd = Math.max(1e-6, Math.max(fastDirectUsd * minSigma1sRatio, latestSig1sUsd));
+        double sigFloorUsd = effectiveSig1sUsd(fastDirectUsd, 1e-6);
         boolean spotMovedMeaningfully = Double.isNaN(lastFvFastSpotUsd)
                 || Math.abs(fastDirectUsd - lastFvFastSpotUsd) >= FV_REFRESH_SIGMA_MULT * sigFloorUsd
                 || (timestampMs - lastFvComputeMs) >= 25L;
@@ -746,7 +751,7 @@ public class AlmachMakerStrategy
                     : (!Double.isNaN(lastFastSpotUsd) ? lastFastSpotUsd : lastPbPriceUsd);
             double rawSpot = !Double.isNaN(lastFastSpotUsd) ? lastFastSpotUsd : lastPbPriceUsd;
 
-            double sig1s = Math.max(Math.max(1e-4, sHatRef * minSigma1sRatio), latestSig1sUsd);
+            double sig1s = effectiveSig1sUsd(sHatRef, 1e-4);
             double spot1500 = lookupFastSpotAtOrBefore(nowMs - 1_500L, rawSpot);
             double imp1500Sigma = (rawSpot - spot1500) / sig1s;
             boolean toxicVolRegime = sHatRef > 0.0 && (sig1s / sHatRef) > maxToxicSigma1sRatio;
@@ -765,7 +770,7 @@ public class AlmachMakerStrategy
 
             double vwapUp = openUp > 1e-6 ? context.getOpenPositionVwap(TradeDirection.UP) : 0.0;
             double vwapDown = openDown > 1e-6 ? context.getOpenPositionVwap(TradeDirection.DOWN) : 0.0;
-            double equityUsd = estimateTotalEquityUsd(openUp, vwapUp, openDown, vwapDown);
+            double equityUsd = resolveSizingEquityUsd(openUp, vwapUp, openDown, vwapDown);
             double pre60MaxRiskUsd = computeMaxUnpairedRiskUsd(equityUsd, false);
             double lockMaxRiskUsd = computeMaxUnpairedRiskUsd(equityUsd, true);
 
@@ -1024,6 +1029,21 @@ public class AlmachMakerStrategy
         } finally {
             evaluatingQuotes = false;
         }
+    }
+
+    private double effectiveSig1sUsd(double refPriceUsd, double minAbsFloor) {
+        double staticSig = refPriceUsd * minSigma1sRatio;
+        double combined = useDynamicVolatility ? Math.max(staticSig, latestSig1sUsd) : staticSig;
+        return Math.max(minAbsFloor, combined);
+    }
+
+    private double resolveSizingEquityUsd(double openUp, double vwapUp, double openDown, double vwapDown) {
+        double totalEquityUsd = estimateTotalEquityUsd(openUp, vwapUp, openDown, vwapDown);
+        if (compoundProfits) {
+            return totalEquityUsd;
+        }
+        double initialCap = context.getInitialCapitalUsd();
+        return initialCap > 0.0 ? Math.min(totalEquityUsd, initialCap) : totalEquityUsd;
     }
 
     private double estimateTotalEquityUsd(double openUp, double vwapUp, double openDown, double vwapDown) {
@@ -1712,7 +1732,7 @@ public class AlmachMakerStrategy
         this.lastCexLeadUsd = cexLeadUsd;
 
         double tauSec = tauMs * 0.001;
-        double sig1sUsd = Math.max(sHat * minSigma1sRatio, latestSig1sUsd);
+        double sig1sUsd = effectiveSig1sUsd(sHat, 1e-6);
         double syncNorm = Math.clamp(lastSyncMove500Usd / sig1sUsd, -2.0, 2.0);
         double clobObiTermUp = useClobImbalance ? (config.clobImbalanceLogitWeight() * lastClobImbalanceUp) : 0.0;
         double lockInMicroShiftUp = config.ofiLogitWeight() * lastSignedOfi1s

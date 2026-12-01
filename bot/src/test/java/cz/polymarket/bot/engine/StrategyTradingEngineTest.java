@@ -647,6 +647,46 @@ class StrategyTradingEngineTest {
                 .hasMessageContaining("credentials");
     }
 
+    @Test
+    void shouldPreserveAllocatedInitialCapitalAcrossPersistedPaperAndLiveRestarts() {
+        paperRepository.getOrCreateStore("paper-restart-cap", 1_000.0);
+        paperRepository.recordTrade("paper-restart-cap", new cz.polymarket.bot.domain.TradeRecord(
+                "2026-11-28T12:00:00Z", 1_795_867_200L, TradeDirection.UP,
+                0.50, 1.00, 500.0, 1_000.0, 0.0, 500.0, "REDEEM",
+                0.85, 0.50, 0.35, true, 1_500.0
+        ));
+
+        StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-restart-cap", "Paper-Restart-Cap", "UtterParameciumStrategy", "15m", "PAPER", 1_000.0,
+                null, null, null, null, Map.of()
+        ));
+        CoreTradingEngine paperCore = engine.getCoreEngine("paper-restart-cap");
+        assertThat(paperCore.getAccountBalanceUsd()).isCloseTo(1_500.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(paperCore.getInitialCapitalUsd()).isCloseTo(1_000.0, org.assertj.core.data.Offset.offset(1e-6));
+
+        StrategyTradingEngine liveRestartEngine = createEngine(false, 5_000L, 0L);
+        StrategyInstanceConfig liveCfg = new StrategyInstanceConfig(
+                "live-restart-cap", "Live-Restart-Cap", "UtterParameciumStrategy",
+                Timeframe.FIFTEEN_MINUTES, StrategyMode.LIVE, 1_000.0,
+                0.0, 5_000L, 0L, 0L, Map.of()
+        );
+        long cycleSec = (System.currentTimeMillis() / 1_000L / 900L) * 900L;
+        RuntimeStateSnapshot snap = new RuntimeStateSnapshot(
+                RuntimeStateSnapshot.CURRENT_SCHEMA_VERSION,
+                "BTCUSDT",
+                cycleSec * 1_000L + 5_000L,
+                Map.of("15m", new TimeframeStateSnapshot(
+                        "15m", cycleSec, cycleSec + 900L, 90_000.0, 90_010.0,
+                        TEST_TOKEN_UP_15M, TEST_TOKEN_DOWN_15M)),
+                List.of(new StrategyInstanceStateSnapshot(liveCfg, 1_450.0, 1_450.0, 0L, List.of(), ""))
+        );
+        liveRestartEngine.restoreStateSnapshot(snap, cycleSec + 10L);
+        CoreTradingEngine liveCore = liveRestartEngine.getCoreEngine("live-restart-cap");
+        assertThat(liveCore.getCashBalanceUsd()).isCloseTo(1_450.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(liveCore.getInitialCapitalUsd()).isCloseTo(1_000.0, org.assertj.core.data.Offset.offset(1e-6));
+    }
+
     private StrategyTradingEngine createEngine(boolean streamsEnabled, long maxQuoteAgeMs, long paperOrderLatencyMs) {
         PolymarketSecretsResolver secretsResolver = new PolymarketSecretsResolver(
                 Optional.of(TEST_PRIVATE_KEY),

@@ -2647,6 +2647,7 @@ public class StrategyTradingEngine {
                 symbol,
                 startingBalance
         );
+        core.setInitialCapitalUsd(config.allocatedCapitalUsd());
         core.setMaxQuoteAgeMs(config.maxQuoteAgeMs());
         core.setMakerFeeRate(config.makerFeeRate());
         core.setEnforceClobMinimums(true);

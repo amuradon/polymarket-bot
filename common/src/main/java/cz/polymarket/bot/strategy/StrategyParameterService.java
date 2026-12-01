@@ -522,13 +522,14 @@ public class StrategyParameterService {
         if (lower.contains("edge") || lower.contains("prob") || lower.contains("cushion")
                 || lower.contains("impulse") || lower.contains("sweep") || lower.contains("wall")
                 || lower.contains("jump") || lower.contains("lead") || lower.contains("drift")
-                || lower.contains("ofi") || lower.contains("sync")
+                || (lower.contains("ofi") && !lower.contains("profit")) || lower.contains("sync")
                 || lower.contains("imbalance") || lower.contains("logit")) {
             return "Signal & Edge";
         }
         if (lower.contains("risk") || lower.contains("kelly") || lower.contains("share")
                 || lower.contains("clip") || lower.contains("inventory") || lower.contains("orders")
-                || lower.contains("burst") || lower.contains("flip")) {
+                || lower.contains("burst") || lower.contains("flip")
+                || lower.contains("compound") || lower.contains("equity")) {
             return "Risk & Sizing";
         }
         if (lower.contains("sigma") || lower.contains("vol") || lower.contains("range")

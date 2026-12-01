@@ -2,7 +2,6 @@ package cz.polymarket.bot.engine;
 
 import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.domain.Timeframe;
-import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
@@ -12,7 +11,6 @@ import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.OrderCommand;
 import cz.polymarket.bot.strategy.OrderType;
 import cz.polymarket.bot.strategy.StrategyContext;
-import cz.polymarket.bot.strategy.TradeDirection;
 import cz.polymarket.bot.strategy.TradingStrategy;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -24,6 +22,7 @@ import java.util.List;
 import java.util.PriorityQueue;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 /**
@@ -262,5 +261,34 @@ class CoreTradingEngineTest {
         engine.onOrderBookUpdated(1_500L);
         assertThat(delivered).hasSize(2);
         assertThat(engine.getStaleQuotesSkipped()).isEqualTo(1L);
+    }
+
+    @Test
+    @DisplayName("Should validate setInitialCapitalUsd fail-fast and preserve initialCapitalUsd across resetAccountState")
+    void shouldValidateSetInitialCapitalUsdFailFastAndPreserveAcrossResetAccountState() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        TradingStrategy noop = new TradingStrategy() {
+            @Override public String getName() { return "Noop"; }
+            @Override public void init(StrategyContext context) {}
+            @Override public void onExecutionReport(ExecutionReport report) {}
+            @Override public void onOrderBookQuote(OrderBookQuote quote) {}
+        };
+        CoreTradingEngine engine = new CoreTradingEngine(book, List.of(), noop, "BTCUSDT", 10_000.0);
+        assertThat(engine.getInitialCapitalUsd()).isCloseTo(10_000.0, within(1e-6));
+        assertThat(new StrategyContext() {
+            @Override public cz.polymarket.bot.strategy.ExecutionRouter getExecutionRouter() { return null; }
+        }.getInitialCapitalUsd()).isCloseTo(0.0, within(1e-6));
+
+        assertThatThrownBy(() -> engine.setInitialCapitalUsd(Double.NaN))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> engine.setInitialCapitalUsd(Double.POSITIVE_INFINITY))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> engine.setInitialCapitalUsd(-0.01))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        engine.setInitialCapitalUsd(8_000.0);
+        engine.resetAccountState(12_500.0, true, true);
+        assertThat(engine.getAccountBalanceUsd()).isCloseTo(12_500.0, within(1e-6));
+        assertThat(engine.getInitialCapitalUsd()).isCloseTo(8_000.0, within(1e-6));
     }
 }

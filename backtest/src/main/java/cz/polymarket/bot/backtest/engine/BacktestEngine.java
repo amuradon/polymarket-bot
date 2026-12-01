@@ -531,6 +531,7 @@ public class BacktestEngine {
                 sym,
                 startingBalance
         );
+        coreEngine.setInitialCapitalUsd(capital);
         coreEngine.setMakerFeeRate(resolvedMakerFeeRate);
         coreEngine.setMergeSettlementDelayMs(CoreTradingEngine.DEFAULT_MERGE_SETTLEMENT_DELAY_MS);
         coreEngine.setRedeemSettlementDelayMs(CoreTradingEngine.DEFAULT_REDEEM_SETTLEMENT_DELAY_MS);

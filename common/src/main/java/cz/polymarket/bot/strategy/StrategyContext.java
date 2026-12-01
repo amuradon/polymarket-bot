@@ -29,6 +29,16 @@ public interface StrategyContext {
     }
 
     /**
+     * Returns the initial or allocated base account capital in USD (invariant across realized profits/losses
+     * and runtime restarts when non-compounding sizing is enabled), or {@code 0.0} when unspecified.
+     *
+     * @return initial allocated capital in USD ({@code >= 0.0})
+     */
+    default double getInitialCapitalUsd() {
+        return 0.0;
+    }
+
+    /**
      * Returns the currently available (unreserved) account collateral balance in USD.
      *
      * @return available balance in USD

@@ -227,6 +227,7 @@ public class CoreTradingEngine implements
 
     private OrderBookQuote latestDispatchedQuote = null;
     private long lastDispatchedMutationVersion = -1L;
+    private double initialCapitalUsd;
     private double cashBalanceUsd;
     private double realizedEquityUsd;
     private double reservedBuyUsd = 0.0;
@@ -302,6 +303,7 @@ public class CoreTradingEngine implements
         this.spotFeedIndicators = feeds.toArray(SpotFeedIndicator<?>[]::new);
         this.activeStrategy = activeStrategy;
         setSymbol(symbol);
+        this.initialCapitalUsd = initialBalanceUsd;
         this.cashBalanceUsd = initialBalanceUsd;
         this.realizedEquityUsd = initialBalanceUsd;
 
@@ -768,6 +770,23 @@ public class CoreTradingEngine implements
     @Override
     public cz.polymarket.bot.domain.Timeframe getTimeframe() {
         return activeStrategy.getTimeframe();
+    }
+
+    /**
+     * Configures the allocated initial base capital in USD (used for non-compounding sizing across runtime restarts).
+     *
+     * @param initialCapitalUsd allocated base capital in USD ({@code >= 0.0})
+     */
+    public void setInitialCapitalUsd(double initialCapitalUsd) {
+        if (!Double.isFinite(initialCapitalUsd) || initialCapitalUsd < 0.0) {
+            throw new IllegalArgumentException("initialCapitalUsd must be finite and non-negative");
+        }
+        this.initialCapitalUsd = initialCapitalUsd;
+    }
+
+    @Override
+    public double getInitialCapitalUsd() {
+        return initialCapitalUsd;
     }
 
     @Override

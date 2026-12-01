@@ -6,15 +6,16 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
- * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 15).
+ * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 16).
  * <p>
- * Combines calibrated cross-candle volatility ({@code minSigma1sBps = 0.80}), pure {@code tau <= 60s} default
- * focus ({@code pre60MaxUnpairedShares = 0}) with optional two-tier passive {@code GTC_POST_ONLY} {@code BUY}-only
- * Pair-Harvesting ({@code Profit-Merge <= 0.990} plus sunk-cost-free {@code Adverse-Breakout Escape <= 1.030}),
- * optional CLOB L2 peer orderbook imbalance log-odds skew ({@code clobImbalanceLogitWeight = 0.0} default),
- * and calibrated {@code tau <= 60s} High-Conviction TWAP Lock-In ({@code minLockInZTwap = 0.65},
- * {@code minLockInEdge = 0.018}, {@code calcTwapWeight = 0.25}, {@code requireCalcTwapConfirm = true})
- * scaling across {@code [$0.72 .. $0.96]} up to {@code 1000} shares ({@code 500}-share per-clip cap).
+ * Combines configurable dynamic vs. static volatility ({@code useDynamicVolatility}, {@code minSigma1sBps}),
+ * non-compounding base-equity sizing by default ({@code compoundProfits = false}) for time-uniform risk,
+ * pure {@code tau <= 60s} default focus ({@code pre60MaxUnpairedShares = 0}) with optional two-tier passive
+ * {@code GTC_POST_ONLY} {@code BUY}-only Pair-Harvesting ({@code Profit-Merge <= 0.990} plus sunk-cost-free
+ * {@code Adverse-Breakout Escape <= 1.030}), optional CLOB L2 peer orderbook imbalance log-odds skew
+ * ({@code clobImbalanceLogitWeight = 0.0} default), and calibrated {@code tau <= 60s} High-Conviction TWAP
+ * Lock-In ({@code minLockInZTwap = 0.65}, {@code minLockInEdge = 0.018}, {@code calcTwapWeight = 0.25},
+ * {@code requireCalcTwapConfirm = true}) scaling across {@code [$0.72 .. $0.96]} up to {@code 1000} shares.
  */
 @ApplicationScoped
 public class AlmachMakerStrategyConfig {
@@ -57,6 +58,8 @@ public class AlmachMakerStrategyConfig {
     private final double calcTwapWeight;
     private final boolean requireCalcTwapConfirm;
     private final double clobImbalanceLogitWeight;
+    private final boolean compoundProfits;
+    private final boolean useDynamicVolatility;
     private final String defaultMarketId;
     private final String upToken;
     private final String downToken;
@@ -96,12 +99,14 @@ public class AlmachMakerStrategyConfig {
      * @param cancelShieldSpotMoveUsd        50ms adverse CEX spot move triggering immediate cancel on unpaired bids (default {@code 10.0})
      * @param spotLeadBeta                   Chainlink nowcast beta on basis-adjusted 50ms Direct-USD spot lead (default {@code 0.90})
      * @param sigmaFloorLockInUsd            oracle basis/roll-out floor inside 60s TWAP lock-in in USD (default {@code 0.55})
-     * @param minSigma1sBps                  calibrated 1-second volatility floor in basis points (default {@code 0.80})
+     * @param minSigma1sBps                  calibrated 1-second volatility floor in basis points (default {@code 0.65})
      * @param ofiLogitWeight                 log-odds weight on 1s 3-venue signed OFI (default {@code 0.22})
      * @param syncLogitWeight                log-odds weight on normalized 500ms CEX impulse (default {@code 0.10})
      * @param calcTwapWeight                 blend weight in {@code [0.0, 1.0]} on lead-aligned {@code SpotTwapIndicator} 60s TWAP projection (default {@code 0.25})
      * @param requireCalcTwapConfirm         whether Lock-In entries must also satisfy {@code minLockInZTwap} on the calculated CEX 60s TWAP model (default {@code true})
      * @param clobImbalanceLogitWeight       log-odds weight in {@code [0.0, 5.0]} on distance-decayed Polymarket CLOB L2 peer orderbook imbalance (default {@code 0.0})
+     * @param compoundProfits                {@code true} to scale clips with realized profits, {@code false} to cap sizing equity at initial account capital (default {@code false})
+     * @param useDynamicVolatility           {@code true} to blend {@code minSigma1sBps} with live {@code SpotVolatilityIndicator}, {@code false} for pure static {@code minSigma1sBps} (default {@code true})
      * @param defaultMarketId                logical market identifier (default {@code "pm-btc-15m"})
      * @param upToken                        logical UP token identifier (default {@code "BTC-UP"})
      * @param downToken                      logical DOWN token identifier (default {@code "BTC-DOWN"})
@@ -172,7 +177,7 @@ public class AlmachMakerStrategyConfig {
             double spotLeadBeta,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.sigma-floor-lock-in-usd", defaultValue = "0.55")
             double sigmaFloorLockInUsd,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-sigma-1s-bps", defaultValue = "0.80")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-sigma-1s-bps", defaultValue = "0.65")
             double minSigma1sBps,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.ofi-logit-weight", defaultValue = "0.22")
             double ofiLogitWeight,
@@ -184,6 +189,10 @@ public class AlmachMakerStrategyConfig {
             boolean requireCalcTwapConfirm,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.clob-imbalance-logit-weight", defaultValue = "0.0")
             double clobImbalanceLogitWeight,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.compound-profits", defaultValue = "false")
+            boolean compoundProfits,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.use-dynamic-volatility", defaultValue = "true")
+            boolean useDynamicVolatility,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.default-market-id", defaultValue = "pm-btc-15m")
             String defaultMarketId,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.up-token", defaultValue = "BTC-UP")
@@ -346,12 +355,14 @@ public class AlmachMakerStrategyConfig {
         this.calcTwapWeight = calcTwapWeight;
         this.requireCalcTwapConfirm = requireCalcTwapConfirm;
         this.clobImbalanceLogitWeight = clobImbalanceLogitWeight;
+        this.compoundProfits = compoundProfits;
+        this.useDynamicVolatility = useDynamicVolatility;
         this.defaultMarketId = (defaultMarketId != null && !defaultMarketId.isBlank()) ? defaultMarketId.trim() : "pm-btc-15m";
         this.upToken = (upToken != null && !upToken.isBlank()) ? upToken.trim() : "BTC-UP";
         this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "BTC-DOWN";
     }
 
-    /** Returns the default calibrated {@code almach++} Iteration 13 configuration. */
+    /** Returns the default calibrated {@code almach++} Iteration 16 configuration. */
     public static AlmachMakerStrategyConfig defaults() {
         return new AlmachMakerStrategyConfig(
                 "15m",
@@ -386,12 +397,14 @@ public class AlmachMakerStrategyConfig {
                 10.0,
                 0.90,
                 0.55,
-                0.80,
+                0.65,
                 0.22,
                 0.10,
                 0.25,
                 true,
                 0.0,
+                false,
+                true,
                 "pm-btc-15m",
                 "BTC-UP",
                 "BTC-DOWN"
@@ -444,6 +457,8 @@ public class AlmachMakerStrategyConfig {
                         config.calcTwapWeight(),
                         config.requireCalcTwapConfirm(),
                         config.clobImbalanceLogitWeight(),
+                        config.compoundProfits(),
+                        config.useDynamicVolatility(),
                         config.defaultMarketId(),
                         config.upToken(),
                         config.downToken()
@@ -528,6 +543,10 @@ public class AlmachMakerStrategyConfig {
     public boolean requireCalcTwapConfirm() { return requireCalcTwapConfirm; }
     /** Returns the log-odds weight in {@code [0.0, 5.0]} applied to distance-decayed Polymarket CLOB L2 peer orderbook imbalance. */
     public double clobImbalanceLogitWeight() { return clobImbalanceLogitWeight; }
+    /** Returns {@code true} to compound position sizing with realized profits, or {@code false} to cap sizing equity at initial capital. */
+    public boolean compoundProfits() { return compoundProfits; }
+    /** Returns {@code true} to combine {@code minSigma1sBps} with live {@code SpotVolatilityIndicator}, or {@code false} for pure static {@code minSigma1sBps}. */
+    public boolean useDynamicVolatility() { return useDynamicVolatility; }
     /** Returns the default logical market identifier. */
     public String defaultMarketId() { return defaultMarketId; }
     /** Returns the logical UP outcome token identifier. */

@@ -1560,4 +1560,144 @@ class BacktestEngineTest {
             }
         }
     }
+
+    @Test
+    @DisplayName("Should preserve initialCapitalUsd during tail-append merge so non-compounding sizing matches continuous run")
+    void shouldPreserveInitialCapitalDuringTailAppendForNonCompoundingSizing(@TempDir Path tempDir) throws Exception {
+        try (DuckDbSessionManager localDuckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
+            Path collectorDir = tempDir.resolve("collector_tail_cap");
+            CollectorParquetDatasetService localDataset =
+                    new CollectorParquetDatasetService(collectorDir.toString(), localDuckDb);
+
+            String[] dates = {"2026-08-01", "2026-08-02"};
+            long[] starts = {BASE_START, BASE_START + 86_400L};
+            try (Connection conn = localDuckDb.openSession();
+                 Statement stmt = conn.createStatement()) {
+                for (int i = 0; i < dates.length; i++) {
+                    long cStart = starts[i];
+                    long cMs = cStart * 1_000L;
+                    long cEndMs = (cStart + 900L) * 1_000L;
+                    Path pmFile = localDataset.getPolymarket15mFile("BTCUSDT", cStart);
+                    Path twapFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", dates[i]);
+                    Files.createDirectories(pmFile.getParent());
+                    Files.createDirectories(twapFile.getParent());
+
+                    TypedClobParquetTestHelper.writeParquet(stmt, pmFile, List.of(
+                            ClobRow.discovered(cMs - 5_000L, "up-" + i, "dn-" + i),
+                            ClobRow.bookLevel(cMs + 10_000L, cMs + 9_990L, 1, true, true, 4900, 1_000.0),
+                            ClobRow.bookLevel(cMs + 10_000L, cMs + 9_990L, 1, true, false, 5000, 1_000.0)
+                    ));
+                    String normTwap = twapFile.toAbsolutePath().toString().replace('\\', '/');
+                    stmt.execute("COPY (SELECT * FROM (VALUES "
+                            + "(" + cMs + "::UBIGINT, 1::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60000.0::DOUBLE, '60000.0'::VARCHAR, 60::INT, " + cMs + "::UBIGINT), "
+                            + "(" + cEndMs + "::UBIGINT, 2::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60100.0::DOUBLE, '60100.0'::VARCHAR, 60::INT, " + cEndMs + "::UBIGINT)"
+                            + ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
+                }
+            }
+
+            class NonCompoundingProbeStrategy implements TradingStrategy {
+                private StrategyContext ctx;
+                private boolean submittedInCandle = false;
+
+                @Override
+                public String getName() {
+                    return "NonCompoundingProbeStrategy";
+                }
+
+                @Override
+                public TradingStrategy createInstance() {
+                    return new NonCompoundingProbeStrategy();
+                }
+
+                @Override
+                public void init(StrategyContext context) {
+                    this.ctx = context;
+                }
+
+                @Override
+                public void reset() {
+                    this.submittedInCandle = false;
+                }
+
+                @Override
+                public void onCandleResolution(TradeDirection actualOutcome) {
+                    this.submittedInCandle = false;
+                }
+
+                @Override
+                public void onOrderBookQuote(OrderBookQuote quote) {
+                    if (submittedInCandle || ctx == null || quote.bestAskUp() <= 0.0) {
+                        return;
+                    }
+                    submittedInCandle = true;
+                    double sizingEq = Math.min(ctx.getAccountBalanceUsd(), ctx.getInitialCapitalUsd());
+                    int shares = (int) Math.floor((sizingEq * 0.20) / quote.bestAskUp());
+                    ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                            "nc-" + quote.timestampMs(),
+                            "pm-btc-15m",
+                            "BTC-UP",
+                            ctx.getTimeframe(),
+                            "BUY",
+                            java.math.BigDecimal.valueOf(quote.bestAskUp()),
+                            java.math.BigDecimal.valueOf(shares),
+                            OrderType.FAK
+                    ));
+                }
+
+                @Override
+                public void onExecutionReport(ExecutionReport report) {
+                }
+            }
+
+            NonCompoundingProbeStrategy prototype = new NonCompoundingProbeStrategy();
+            PerformanceMetricsCalculator calc = new PerformanceMetricsCalculator();
+            try (BacktestHistoryRepository localHistory = new BacktestHistoryRepository(
+                    tempDir.resolve("history_tail_cap.duckdb"), new ObjectMapper(), calc)) {
+                BacktestEngine localEngine = new BacktestEngine(
+                        localDataset,
+                        new StrategyParameterService(new StrategyRegistry(Map.of(prototype.getName(), prototype))),
+                        calc,
+                        localHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
+                        prototype.getName(),
+                        "2026-08-01",
+                        1_000.0,
+                        0L,
+                        0L,
+                        0.0,
+                        0L,
+                        0L,
+                        0L);
+
+                // Step 1: Run Day 1 alone (400 sh @ $0.50 -> REDEEM $1.00 -> finalBalance grows above $1,000)
+                BacktestResult day1 = localEngine.runBacktest(null, new BacktestRunRequest(
+                        "Tail-Cap", prototype.getName(), "BTCUSDT", "2026-08-01", "2026-08-01",
+                        false, 1_000.0, 0L, 0L, 0.0, 0L, 0L, 0L, null, false, false),
+                        BacktestProgressListener.NOOP);
+                assertThat(day1.trades()).hasSize(1);
+                assertThat(day1.metrics().finalBalance()).isGreaterThan(1_150.0);
+
+                // Step 2: Tail-append Day 2 onto Day 1
+                BacktestResult appended = localEngine.runBacktest(null, new BacktestRunRequest(
+                        null, prototype.getName(), "BTCUSDT", "2026-08-01", "2026-08-02",
+                        false, 1_000.0, 0L, 0L, 0.0, 0L, 0L, 0L, null, false, false),
+                        BacktestProgressListener.NOOP);
+                assertThat(appended.mergedIntoExisting()).isTrue();
+                assertThat(appended.trades()).hasSize(2);
+
+                // Step 3: Compare against fresh continuous 2-day run
+                BacktestResult continuous = localEngine.runBacktest(null, new BacktestRunRequest(
+                        "Continuous-Cap", prototype.getName(), "BTCUSDT", "2026-08-01", "2026-08-02",
+                        false, 1_000.0, 0L, 0L, 0.0, 0L, 0L, 0L, null, true, false),
+                        BacktestProgressListener.NOOP);
+                assertThat(appended.trades().get(1).shares())
+                        .isCloseTo(400.0, within(1e-6))
+                        .isCloseTo(continuous.trades().get(1).shares(), within(1e-6));
+                assertThat(appended.metrics().totalNetPnl())
+                        .isCloseTo(continuous.metrics().totalNetPnl(), within(1e-6));
+            }
+        }
+    }
 }
