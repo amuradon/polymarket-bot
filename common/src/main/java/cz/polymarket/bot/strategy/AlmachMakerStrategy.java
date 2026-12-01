@@ -13,7 +13,7 @@ import java.util.List;
 
 /**
  * Four-layer passive {@code GTC_POST_ONLY} {@code BUY}-only Maker &amp; Pair-Arbitrage strategy
- * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 11) for Polymarket binary Up/Down markets.
+ * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 12) for Polymarket binary Up/Down markets.
  * <p>
  * Architecture:
  * <ol>
@@ -29,7 +29,7 @@ import java.util.List;
  *       on {@code $1.00 MERGE}, skips {@code < 5 sh} dust hedging, locks {@code Profit-Merge <= $0.990}, and scratches
  *       reversed clips via sunk-cost-free {@code Adverse-Breakout Escape <= $1.030}.</li>
  *   <li><b>Layer 2b — High-Conviction 60s TWAP Lock-In ({@code tau <= 60s}, {@code minLockInZTwap = 0.65},
- *       {@code [$0.72..$0.96]}, {@code 1000 sh} cap / {@code 500 sh} clip)</b>:
+ *       {@code minLockInEdge = 0.018}, {@code [$0.72..$0.96]}, {@code 1000 sh} cap / {@code 500 sh} clip)</b>:
  *       Eliminates negative-EV {@code < $0.72} Lock-In quotes, activates strictly inside the actual 60s Chainlink
  *       settlement TWAP window ({@code tau <= 60s}), holds confirmed winners to {@code $1.00 REDEEM}, rescues
  *       reversed positions via sunk-cost-free {@code Lock-In Reversal}, and scales up to {@code 1000 sh}
@@ -785,7 +785,7 @@ public class AlmachMakerStrategy implements TradingStrategy, FastSpotMicroListen
                     desiredDownPairing = true;
                 }
 
-                // 2_ADD_SAME_SIDE on UP: bounded in pre-lock, unlocked up to 500 sh strictly in 60s TWAP Lock-In
+                // 2_ADD_SAME_SIDE on UP: bounded in pre-lock, unlocked up to maxUnpairedSharesPerSide strictly in 60s TWAP Lock-In
                 int effUpCapSh = isFinalLockIn ? config.maxUnpairedSharesPerSide() : config.pre60MaxUnpairedShares();
                 double effUpMaxUsd = isFinalLockIn ? lockMaxRiskUsd : pre60MaxRiskUsd;
                 long sameSideCooldownMs = isFinalLockIn ? LOCK_IN_SAME_SIDE_ADD_COOLDOWN_MS : PRE60_SAME_SIDE_ADD_COOLDOWN_MS;

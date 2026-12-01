@@ -20,12 +20,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 /**
- * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 11):
+ * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 12):
  * <ul>
  *   <li>Parameter introspection, fail-fast config validation (including {@code minSigma1sBps = 0.80},
  *       default {@code pre60MaxUnpairedShares = 0} pure {@code tau <= 60s} mode, {@code minLockInZTwap = 0.65},
- *       and {@code maxUnpairedSharesPerSide = 1000}), {@code [$0.38..$0.55]} Pair-Harvesting cap when enabled,
- *       and CLOB Disagreement Guard</li>
+ *       {@code minLockInEdge = 0.018}, and {@code maxUnpairedSharesPerSide = 1000}),
+ *       {@code [$0.38..$0.55]} Pair-Harvesting cap when enabled, and CLOB Disagreement Guard</li>
  *   <li>{@code $0.49} {@code bestBid} joining at {@code 50/50}, {@code lastNetInventorySign} reset across
  *       {@code 2+} {@code MERGE} cycles, {@code < 5 sh} dust non-hedging, and two-tier {@code Profit <= $0.990}
  *       + {@code Adverse-Breakout Escape <= $1.030} pairing</li>
@@ -60,9 +60,12 @@ class AlmachMakerStrategyTest {
         assertThat(meta.parameters()).anyMatch(p -> "maxEscapePairCostSum".equals(p.name()) && Double.valueOf(1.030).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "escapePairFairEdge".equals(p.name()) && Double.valueOf(0.022).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "minLockInZTwap".equals(p.name()) && Double.valueOf(0.65).equals(p.defaultValue()));
+        assertThat(meta.parameters()).anyMatch(p -> "minLockInEdge".equals(p.name()) && Double.valueOf(0.018).equals(p.defaultValue()));
 
-        // Fail-fast validation on negative minLockInEdge and invalid maxEscapePairCostSum < maxPairCostSum
+        // Fail-fast validation on negative minLockInEdge, maxUnpairedSharesPerSide > 1000, and invalid maxEscapePairCostSum < maxPairCostSum
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("minLockInEdge", -0.005)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("maxUnpairedSharesPerSide", 1_001)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("maxEscapePairCostSum", 0.980)))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -547,6 +550,99 @@ class AlmachMakerStrategyTest {
         // -$45 crash (>= $40 shield): cancelled immediately!
         engine.onCoinbaseUsdTrade(t15 + 700L, 90_075.0, 1.0, false);
         assertThat(engine.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.UP);
+    }
+
+    @Test
+    void shouldEnforceMinLockInEdgeCentQuantizationAndSaturateAt1000MaxUnpairedShares() {
+        AlmachMakerStrategy defaultStrategy = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        StrategyParameterService paramService = new StrategyParameterService(
+                new StrategyRegistry(Map.of(defaultStrategy.getName(), defaultStrategy)));
+        AlmachMakerStrategy looseEdgeStrategy = (AlmachMakerStrategy) paramService.instantiateStrategy(
+                "AlmachMakerStrategy", Map.of("minLockInEdge", 0.004)).strategy();
+
+        // 1. Compare default minLockInEdge = 0.018 vs loose 0.004 at tau = 30s (projTwap = 90,009.5 -> pUp ≈ 0.8146):
+        //    on an $0.81/$0.83 UP book, loose 0.004 joins $0.81 while calibrated 0.018 quotes 2c cheaper at $0.79!
+        long cStartSec = 1_795_199_400L;
+        long cStartMs = cStartSec * 1_000L;
+        long cEndMs = (cStartSec + 900L) * 1_000L;
+        long t30 = cEndMs - 30_000L;
+
+        PolymarketOrderBook defBook = new PolymarketOrderBook();
+        CoreTradingEngine defEngine = createFixture(defBook, defaultStrategy, 25_000.0).engine();
+        defEngine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        defEngine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+        defEngine.onPolyBoltCryptoPrice(t30 - 500L, "btcusd", "chainlink", 90_009.5, t30 - 500L);
+        defEngine.onCoinbaseUsdTrade(t30 - 500L, 90_009.5, 2.0, true);
+        defEngine.onCoinbaseUsdTrade(t30, 90_009.5, 2.0, true);
+        defEngine.onPolyBoltCryptoTwap60s(t30, "btcusd", "chainlink", 90_009.5, 60, t30);
+        setBook(defBook, t30 + 30L, 8100, 8300, 1700, 1900);
+        defEngine.onOrderBookUpdated(t30 + 30L);
+
+        PolymarketOrderBook looseBook = new PolymarketOrderBook();
+        CoreTradingEngine looseEngine = createFixture(looseBook, looseEdgeStrategy, 25_000.0).engine();
+        looseEngine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        looseEngine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+        looseEngine.onPolyBoltCryptoPrice(t30 - 500L, "btcusd", "chainlink", 90_009.5, t30 - 500L);
+        looseEngine.onCoinbaseUsdTrade(t30 - 500L, 90_009.5, 2.0, true);
+        looseEngine.onCoinbaseUsdTrade(t30, 90_009.5, 2.0, true);
+        looseEngine.onPolyBoltCryptoTwap60s(t30, "btcusd", "chainlink", 90_009.5, 60, t30);
+        setBook(looseBook, t30 + 30L, 8100, 8300, 1700, 1900);
+        looseEngine.onOrderBookUpdated(t30 + 30L);
+
+        double defBid = defEngine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .mapToDouble(o -> o.limitPrice())
+                .max()
+                .orElse(0.0);
+        double looseBid = looseEngine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .mapToDouble(o -> o.limitPrice())
+                .max()
+                .orElse(0.0);
+        assertThat(defBid).isCloseTo(0.79, within(1e-6));
+        assertThat(looseBid).isCloseTo(0.81, within(1e-6));
+
+        // 2. Hard saturation at maxUnpairedSharesPerSide = 1000 even when $25,000 equity (8.5% = $2,125) could fund > 2,500 sh @ $0.82:
+        PolymarketOrderBook satBook = new PolymarketOrderBook();
+        EngineFixture satFx = createFixture(satBook, new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults()), 25_000.0);
+        CoreTradingEngine satEngine = satFx.engine();
+        SimulatedClobExecutionEngine satSim = satFx.sim();
+        satEngine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        satEngine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+        for (long ts = cEndMs - 65_000L; ts <= cEndMs - 35_000L; ts += 1_000L) {
+            satEngine.onCoinbaseUsdTrade(ts, 90_100.0, 0.5, true);
+            satEngine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_100.0, ts - 50L);
+        }
+        long tSat1 = cEndMs - 35_000L;
+        satEngine.onPolyBoltCryptoTwap60s(tSat1, "btcusd", "chainlink", 90_100.0, 60, tSat1);
+        setBook(satBook, tSat1, 8000, 8300, 1700, 2000);
+        satEngine.onOrderBookUpdated(tSat1);
+
+        var clip1 = satEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP).findFirst().orElseThrow();
+        assertThat(clip1.originalShares()).isCloseTo(500.0, within(1e-6));
+        int tick1 = (int) Math.round(clip1.limitPrice() * 10_000.0);
+        satSim.onLastTrade(true, false, tick1, 700.0, tSat1 + 100L);
+        assertThat(satEngine.getOpenShares(TradeDirection.UP)).isCloseTo(500.0, within(1e-6));
+
+        long tSat2 = tSat1 + 500L;
+        satEngine.onCoinbaseUsdTrade(tSat2, 90_105.0, 0.5, true);
+        satEngine.onPolyBoltCryptoPrice(tSat2, "btcusd", "chainlink", 90_105.0, tSat2 - 50L);
+        setBook(satBook, tSat2, 8300, 8600, 1400, 1700);
+        satEngine.onOrderBookUpdated(tSat2);
+
+        var clip2 = satEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP).findFirst().orElseThrow();
+        assertThat(clip2.originalShares()).isCloseTo(500.0, within(1e-6));
+        int tick2 = (int) Math.round(clip2.limitPrice() * 10_000.0);
+        satSim.onLastTrade(true, false, tick2, 700.0, tSat2 + 100L);
+        assertThat(satEngine.getOpenShares(TradeDirection.UP)).isCloseTo(1_000.0, within(1e-6));
+
+        // Once at 1,000 shares, zero additional UP orders may be opened!
+        long tSat3 = tSat2 + 500L;
+        satEngine.onCoinbaseUsdTrade(tSat3, 90_110.0, 0.5, true);
+        satEngine.onPolyBoltCryptoPrice(tSat3, "btcusd", "chainlink", 90_110.0, tSat3 - 50L);
+        setBook(satBook, tSat3, 8500, 8800, 1200, 1500);
+        satEngine.onOrderBookUpdated(tSat3);
+        assertThat(satEngine.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.UP);
     }
 
     private static AlmachMakerStrategy strategyWithPre60Cap(int pre60MaxUnpairedShares) {
