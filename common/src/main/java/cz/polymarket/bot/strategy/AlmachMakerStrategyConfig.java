@@ -6,13 +6,14 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
- * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 16).
+ * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 17).
  * <p>
- * Combines configurable dynamic vs. static volatility ({@code useDynamicVolatility}, {@code minSigma1sBps}),
+ * Combines configurable dynamic vs. static volatility ({@code useDynamicVolatility = true}, {@code minSigma1sBps = 0.65}),
  * non-compounding base-equity sizing by default ({@code compoundProfits = false}) for time-uniform risk,
- * pure {@code tau <= 60s} default focus ({@code pre60MaxUnpairedShares = 0}) with optional two-tier passive
- * {@code GTC_POST_ONLY} {@code BUY}-only Pair-Harvesting ({@code Profit-Merge <= 0.990} plus sunk-cost-free
- * {@code Adverse-Breakout Escape <= 1.030}), optional CLOB L2 peer orderbook imbalance log-odds skew
+ * optional FIFO queue-priority pre-quoting ({@code preQuoteLeadMs}, {@code preQuoteMinZ}, {@code ladderLevels},
+ * {@code ladderStepCents}), pure {@code tau <= 60s} default focus ({@code pre60MaxUnpairedShares = 0}) with optional
+ * two-tier passive {@code GTC_POST_ONLY} {@code BUY}-only Pair-Harvesting ({@code Profit-Merge <= 0.990} plus
+ * sunk-cost-free {@code Adverse-Breakout Escape <= 1.030}), optional CLOB L2 peer orderbook imbalance log-odds skew
  * ({@code clobImbalanceLogitWeight = 0.0} default), and calibrated {@code tau <= 60s} High-Conviction TWAP
  * Lock-In ({@code minLockInZTwap = 0.65}, {@code minLockInEdge = 0.018}, {@code calcTwapWeight = 0.25},
  * {@code requireCalcTwapConfirm = true}) scaling across {@code [$0.72 .. $0.96]} up to {@code 1000} shares.
@@ -60,6 +61,10 @@ public class AlmachMakerStrategyConfig {
     private final double clobImbalanceLogitWeight;
     private final boolean compoundProfits;
     private final boolean useDynamicVolatility;
+    private final long preQuoteLeadMs;
+    private final double preQuoteMinZ;
+    private final int ladderLevels;
+    private final int ladderStepCents;
     private final String defaultMarketId;
     private final String upToken;
     private final String downToken;
@@ -107,6 +112,10 @@ public class AlmachMakerStrategyConfig {
      * @param clobImbalanceLogitWeight       log-odds weight in {@code [0.0, 5.0]} on distance-decayed Polymarket CLOB L2 peer orderbook imbalance (default {@code 0.0})
      * @param compoundProfits                {@code true} to scale clips with realized profits, {@code false} to cap sizing equity at initial account capital (default {@code false})
      * @param useDynamicVolatility           {@code true} to blend {@code minSigma1sBps} with live {@code SpotVolatilityIndicator}, {@code false} for pure static {@code minSigma1sBps} (default {@code true})
+     * @param preQuoteLeadMs                 lead window in ms in {@code [0, 60000]} before {@code tau = 60s} allowing high-conviction Lock-In pre-staging (default {@code 8000})
+     * @param preQuoteMinZ                   minimum {@code |z_Pre60|} required for pre-60s Lock-In pre-staging when {@code preQuoteLeadMs > 0} (default {@code 1.15})
+     * @param ladderLevels                   number of passive FIFO bid ladder levels per side in {@code [1, 3]} (default {@code 1})
+     * @param ladderStepCents                price spacing in cents in {@code [1, 3]} between adjacent passive FIFO bid ladder levels (default {@code 1})
      * @param defaultMarketId                logical market identifier (default {@code "pm-btc-15m"})
      * @param upToken                        logical UP token identifier (default {@code "BTC-UP"})
      * @param downToken                      logical DOWN token identifier (default {@code "BTC-DOWN"})
@@ -193,6 +202,14 @@ public class AlmachMakerStrategyConfig {
             boolean compoundProfits,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.use-dynamic-volatility", defaultValue = "true")
             boolean useDynamicVolatility,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.pre-quote-lead-ms", defaultValue = "8000")
+            long preQuoteLeadMs,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.pre-quote-min-z", defaultValue = "1.15")
+            double preQuoteMinZ,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.ladder-levels", defaultValue = "1")
+            int ladderLevels,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.ladder-step-cents", defaultValue = "1")
+            int ladderStepCents,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.default-market-id", defaultValue = "pm-btc-15m")
             String defaultMarketId,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.up-token", defaultValue = "BTC-UP")
@@ -316,6 +333,19 @@ public class AlmachMakerStrategyConfig {
             throw new IllegalArgumentException(
                     "maxCalmSyncMoveUsd, maxToxicSigma1sBps, sigmaFloorLockInUsd, and minSigma1sBps must be > 0");
         }
+        if (preQuoteLeadMs < 0L || preQuoteLeadMs > 60_000L) {
+            throw new IllegalArgumentException(
+                    "preQuoteLeadMs must be in [0, 60000], got " + preQuoteLeadMs);
+        }
+        if (!Double.isFinite(preQuoteMinZ) || preQuoteMinZ <= 0.0) {
+            throw new IllegalArgumentException("preQuoteMinZ must be finite and > 0, got " + preQuoteMinZ);
+        }
+        if (ladderLevels < 1 || ladderLevels > 3) {
+            throw new IllegalArgumentException("ladderLevels must be in [1, 3], got " + ladderLevels);
+        }
+        if (ladderStepCents < 1 || ladderStepCents > 3) {
+            throw new IllegalArgumentException("ladderStepCents must be in [1, 3], got " + ladderStepCents);
+        }
 
         this.timeframe = tf;
         this.minTauMs = minTauMs;
@@ -357,12 +387,16 @@ public class AlmachMakerStrategyConfig {
         this.clobImbalanceLogitWeight = clobImbalanceLogitWeight;
         this.compoundProfits = compoundProfits;
         this.useDynamicVolatility = useDynamicVolatility;
+        this.preQuoteLeadMs = preQuoteLeadMs;
+        this.preQuoteMinZ = preQuoteMinZ;
+        this.ladderLevels = ladderLevels;
+        this.ladderStepCents = ladderStepCents;
         this.defaultMarketId = (defaultMarketId != null && !defaultMarketId.isBlank()) ? defaultMarketId.trim() : "pm-btc-15m";
         this.upToken = (upToken != null && !upToken.isBlank()) ? upToken.trim() : "BTC-UP";
         this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "BTC-DOWN";
     }
 
-    /** Returns the default calibrated {@code almach++} Iteration 16 configuration. */
+    /** Returns the default calibrated {@code almach++} Iteration 17 configuration. */
     public static AlmachMakerStrategyConfig defaults() {
         return new AlmachMakerStrategyConfig(
                 "15m",
@@ -405,6 +439,10 @@ public class AlmachMakerStrategyConfig {
                 0.0,
                 false,
                 true,
+                8_000L,
+                1.15,
+                1,
+                1,
                 "pm-btc-15m",
                 "BTC-UP",
                 "BTC-DOWN"
@@ -459,6 +497,10 @@ public class AlmachMakerStrategyConfig {
                         config.clobImbalanceLogitWeight(),
                         config.compoundProfits(),
                         config.useDynamicVolatility(),
+                        config.preQuoteLeadMs(),
+                        config.preQuoteMinZ(),
+                        config.ladderLevels(),
+                        config.ladderStepCents(),
                         config.defaultMarketId(),
                         config.upToken(),
                         config.downToken()
@@ -547,6 +589,14 @@ public class AlmachMakerStrategyConfig {
     public boolean compoundProfits() { return compoundProfits; }
     /** Returns {@code true} to combine {@code minSigma1sBps} with live {@code SpotVolatilityIndicator}, or {@code false} for pure static {@code minSigma1sBps}. */
     public boolean useDynamicVolatility() { return useDynamicVolatility; }
+    /** Returns the lead window in ms in {@code [0, 60000]} before {@code tau = 60s} allowing high-conviction Lock-In pre-staging. */
+    public long preQuoteLeadMs() { return preQuoteLeadMs; }
+    /** Returns the minimum {@code |z_Pre60|} required for pre-60s Lock-In pre-staging when {@code preQuoteLeadMs > 0}. */
+    public double preQuoteMinZ() { return preQuoteMinZ; }
+    /** Returns the number of passive FIFO bid ladder levels per side in {@code [1, 3]}. */
+    public int ladderLevels() { return ladderLevels; }
+    /** Returns the price spacing in cents in {@code [1, 3]} between adjacent passive FIFO bid ladder levels. */
+    public int ladderStepCents() { return ladderStepCents; }
     /** Returns the default logical market identifier. */
     public String defaultMarketId() { return defaultMarketId; }
     /** Returns the logical UP outcome token identifier. */

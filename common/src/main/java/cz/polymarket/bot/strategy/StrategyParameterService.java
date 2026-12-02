@@ -516,20 +516,21 @@ public class StrategyParameterService {
     private static String classifyGroup(String paramName) {
         String lower = paramName.toLowerCase(Locale.ROOT);
         if (lower.contains("tau") || lower.contains("cooldown") || lower.contains("warmup")
-                || lower.contains("quoteage") || lower.contains("timeframe") || lower.contains("window")) {
+                || lower.contains("quoteage") || lower.contains("timeframe") || lower.contains("window")
+                || lower.contains("leadms")) {
             return "Timing";
         }
         if (lower.contains("edge") || lower.contains("prob") || lower.contains("cushion")
                 || lower.contains("impulse") || lower.contains("sweep") || lower.contains("wall")
                 || lower.contains("jump") || lower.contains("lead") || lower.contains("drift")
                 || (lower.contains("ofi") && !lower.contains("profit")) || lower.contains("sync")
-                || lower.contains("imbalance") || lower.contains("logit")) {
+                || lower.contains("imbalance") || lower.contains("logit") || lower.contains("minz")) {
             return "Signal & Edge";
         }
         if (lower.contains("risk") || lower.contains("kelly") || lower.contains("share")
                 || lower.contains("clip") || lower.contains("inventory") || lower.contains("orders")
                 || lower.contains("burst") || lower.contains("flip")
-                || lower.contains("compound") || lower.contains("equity")) {
+                || lower.contains("compound") || lower.contains("equity") || lower.contains("ladder")) {
             return "Risk & Sizing";
         }
         if (lower.contains("sigma") || lower.contains("vol") || lower.contains("range")
