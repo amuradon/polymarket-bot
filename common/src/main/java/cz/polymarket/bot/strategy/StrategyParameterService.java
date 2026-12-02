@@ -533,7 +533,8 @@ public class StrategyParameterService {
         if (lower.contains("risk") || lower.contains("kelly") || lower.contains("share")
                 || lower.contains("clip") || lower.contains("inventory") || lower.contains("orders")
                 || lower.contains("burst") || lower.contains("flip")
-                || lower.contains("compound") || lower.contains("equity") || lower.contains("ladder")) {
+                || lower.contains("compound") || lower.contains("equity") || lower.contains("ladder")
+                || lower.contains("sizing")) {
             return "Risk & Sizing";
         }
         if (lower.contains("sigma") || lower.contains("vol") || lower.contains("range")

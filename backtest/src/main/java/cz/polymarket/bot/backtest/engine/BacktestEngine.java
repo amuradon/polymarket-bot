@@ -560,7 +560,7 @@ public class BacktestEngine {
         );
         boolean needsSpot = false;
         for (int i = 0, n = indicators.size(); i < n; i++) {
-            if (indicators.get(i).getListenerType().isInstance(activeStrategy)) {
+            if (activeStrategy.usesIndicatorListener(indicators.get(i).getListenerType())) {
                 needsSpot = true;
                 break;
             }

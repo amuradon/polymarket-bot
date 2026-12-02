@@ -55,6 +55,12 @@ public class SpotFlowToxicityIndicator implements SpotFeedIndicator<SpotFlowToxi
     private final double minBaselineUsdPerSec;
     private final double baselineSeedUsd;
     private final long maxVenueSilenceMs;
+    private final long usdtZeroCutoffMs;
+    private final long microVwapZeroCutoffMs;
+    private final long ofi5sZeroCutoffMs;
+    private final long fastIntensityZeroCutoffMs;
+    private final long baselineIntensityZeroCutoffMs;
+    private final long basisZeroCutoffMs;
 
     private final double[] fastPx = new double[VENUE_COUNT];
     private final double[] fastVol = new double[VENUE_COUNT];
@@ -106,6 +112,12 @@ public class SpotFlowToxicityIndicator implements SpotFeedIndicator<SpotFlowToxi
         this.minBaselineUsdPerSec = unwrapped.minBaselineUsdPerSec();
         this.baselineSeedUsd = unwrapped.minBaselineUsdPerSec() * (unwrapped.baselineIntensityTauMs() * 0.001);
         this.maxVenueSilenceMs = unwrapped.maxVenueSilenceMs();
+        this.usdtZeroCutoffMs = Math.max(100L, (long) Math.ceil(12.0 * unwrapped.usdtEmaTauMs()));
+        this.microVwapZeroCutoffMs = Math.max(25L, (long) Math.ceil(12.0 * unwrapped.microVwapTauMs()));
+        this.ofi5sZeroCutoffMs = Math.max(100L, (long) Math.ceil(12.0 * unwrapped.ofi5sTauMs()));
+        this.fastIntensityZeroCutoffMs = Math.max(100L, (long) Math.ceil(12.0 * unwrapped.fastIntensityTauMs()));
+        this.baselineIntensityZeroCutoffMs = Math.max(1_000L, (long) Math.ceil(12.0 * unwrapped.baselineIntensityTauMs()));
+        this.basisZeroCutoffMs = Math.max(1_000L, (long) Math.ceil(12.0 * unwrapped.basisEmaTauMs()));
         reset();
     }
 
@@ -204,7 +216,7 @@ public class SpotFlowToxicityIndicator implements SpotFeedIndicator<SpotFlowToxi
             usdtUsdEma = usdtUsdPrice;
         } else {
             long dt = effTs - lastUsdtTsMs;
-            double alpha = dt >= 50_000L ? 1.0 : (1.0 - Math.exp(-dt * invUsdtEmaTauMs));
+            double alpha = dt >= usdtZeroCutoffMs ? 1.0 : (1.0 - Math.exp(-dt * invUsdtEmaTauMs));
             usdtUsdEma += alpha * (usdtUsdPrice - usdtUsdEma);
         }
         lastUsdtTsMs = effTs;
@@ -245,7 +257,7 @@ public class SpotFlowToxicityIndicator implements SpotFeedIndicator<SpotFlowToxi
             fastVol[vIdx] = quantity;
         } else {
             long dtVenue = effTs - prevVenueTs;
-            double dFast = dtVenue >= 2_500L ? 0.0 : Math.exp(-dtVenue * invMicroVwapTauMs);
+            double dFast = dtVenue >= microVwapZeroCutoffMs ? 0.0 : Math.exp(-dtVenue * invMicroVwapTauMs);
             double prevVol = fastVol[vIdx] * dFast;
             double newVol = prevVol + quantity;
             fastVol[vIdx] = newVol;
@@ -266,15 +278,15 @@ public class SpotFlowToxicityIndicator implements SpotFeedIndicator<SpotFlowToxi
             baselineTotalUsdEma = baselineSeedUsd + notionalUsd;
         } else {
             long dtFlow = effTs - lastFlowTsMs;
-            double dOfi5 = dtFlow >= 60_000L ? 0.0 : Math.exp(-dtFlow * invOfi5sTauMs);
+            double dOfi5 = dtFlow >= ofi5sZeroCutoffMs ? 0.0 : Math.exp(-dtFlow * invOfi5sTauMs);
             ofi5sSignedEma = ofi5sSignedEma * dOfi5 + signedUsd;
             ofi5sTotalEma = ofi5sTotalEma * dOfi5 + notionalUsd;
 
-            double dFast1 = dtFlow >= 15_000L ? 0.0 : Math.exp(-dtFlow * invFastIntensityTauMs);
+            double dFast1 = dtFlow >= fastIntensityZeroCutoffMs ? 0.0 : Math.exp(-dtFlow * invFastIntensityTauMs);
             fastSignedUsdEma = fastSignedUsdEma * dFast1 + signedUsd;
             fastTotalUsdEma = fastTotalUsdEma * dFast1 + notionalUsd;
 
-            if (dtFlow >= 600_000L) {
+            if (dtFlow >= baselineIntensityZeroCutoffMs) {
                 baselineTotalUsdEma = baselineSeedUsd + notionalUsd;
             } else {
                 baselineTotalUsdEma = baselineTotalUsdEma * Math.exp(-dtFlow * invBaselineIntensityTauMs) + notionalUsd;
@@ -317,7 +329,7 @@ public class SpotFlowToxicityIndicator implements SpotFeedIndicator<SpotFlowToxi
                 hasCrossBasisSample = true;
             } else {
                 long dtBasis = Math.max(0L, effTs - lastCrossBasisTsMs);
-                double alphaBasis = dtBasis >= 600_000L ? 1.0 : (1.0 - Math.exp(-dtBasis * invBasisEmaTauMs));
+                double alphaBasis = dtBasis >= basisZeroCutoffMs ? 1.0 : (1.0 - Math.exp(-dtBasis * invBasisEmaTauMs));
                 relCrossBasisEma += alphaBasis * (rawRelBasis - relCrossBasisEma);
             }
             lastCrossBasisTsMs = effTs;

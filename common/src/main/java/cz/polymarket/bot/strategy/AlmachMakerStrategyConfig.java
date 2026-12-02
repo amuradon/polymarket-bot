@@ -6,7 +6,7 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
- * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 19).
+ * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 20).
  * <p>
  * Combines configurable dynamic vs. static volatility ({@code useDynamicVolatility = true}, {@code minSigma1sBps = 0.65}),
  * non-compounding base-equity sizing by default ({@code compoundProfits = false}) for time-uniform risk,
@@ -18,9 +18,10 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
  * ({@code toxicSurgeShieldFactor}), causal CLOB own-tick queue-collapse disambiguation
  * ({@code queueCollapseCancelRatio}, {@code queueCollapseMode}), pure {@code tau <= 60s} default focus
  * ({@code pre60MaxUnpairedShares = 0}), optional CLOB L2 peer orderbook imbalance log-odds skew
- * ({@code clobImbalanceLogitWeight = 0.0} default), and calibrated {@code tau <= 60s} High-Conviction TWAP Lock-In
- * ({@code minLockInZTwap = 0.65}, {@code minLockInEdge = 0.018}, {@code calcTwapWeight = 0.25},
- * {@code requireCalcTwapConfirm = true}) scaling across {@code [$0.72 .. $0.96]} up to {@code 1000} shares.
+ * ({@code clobImbalanceLogitWeight = 0.0} default), and conviction-scaled {@code tau <= 60s} TWAP Lock-In
+ * ({@code minLockInZTwap = 0.72}, {@code minLockInEdge = 0.018}, {@code calcTwapWeight = 0.25},
+ * {@code requireCalcTwapConfirm = true}, {@code convictionSizingPower = 1.75}, {@code clipEquityFraction = 0.046},
+ * {@code maxUnpairedEquityFraction = 0.320}) scaling across {@code [$0.72 .. $0.97]} up to {@code 1800 / 3000} shares.
  */
 @ApplicationScoped
 public class AlmachMakerStrategyConfig {
@@ -84,6 +85,7 @@ public class AlmachMakerStrategyConfig {
     private final double toxicSurgeShieldFactor;
     private final double queueCollapseCancelRatio;
     private final int queueCollapseMode;
+    private final double convictionSizingPower;
     private final String defaultMarketId;
     private final String upToken;
     private final String downToken;
@@ -97,18 +99,18 @@ public class AlmachMakerStrategyConfig {
      * @param maxQuoteAgeMs                  maximum allowed orderbook quote age in ms (default {@code 5000})
      * @param requoteCooldownMs              minimum interval between pre-lock upward requotes in ms (default {@code 900})
      * @param baseClipShares                 minimum passive BUY clip floor in whole shares, {@code >= 5} (default {@code 5})
-     * @param maxClipShares                  maximum single passive BUY clip ceiling in whole shares (default {@code 500})
+     * @param maxClipShares                  maximum single passive BUY clip ceiling in whole shares (default {@code 1800})
      * @param pre60MaxUnpairedShares         net unpaired share cap per side in Pair-Harvesting mode, or {@code 0} to disable (default {@code 0})
-     * @param maxUnpairedSharesPerSide       hard ceiling on net unpaired inventory per side in Lock-In mode (default {@code 1000})
+     * @param maxUnpairedSharesPerSide       hard ceiling on net unpaired inventory per side in Lock-In mode (default {@code 3000})
      * @param minMergeShares                 minimum paired {@code min(Q_Up, Q_Down)} shares triggering {@code MERGE} (default {@code 5})
      * @param freshClipEquityFraction        initial passive clip notional as a fraction of equity when flat in pre-lock (default {@code 0.0065})
-     * @param clipEquityFraction             base Lock-In and scaling clip notional as a fraction of equity (default {@code 0.024})
+     * @param clipEquityFraction             base Lock-In and scaling clip notional as a fraction of equity (default {@code 0.046})
      * @param pre60MaxUnpairedEquityFraction max net unpaired directional cost as a fraction of equity in pre-lock (default {@code 0.010})
-     * @param maxUnpairedEquityFraction      max net unpaired directional cost as a fraction of equity in Lock-In (default {@code 0.085})
+     * @param maxUnpairedEquityFraction      max net unpaired directional cost as a fraction of equity in Lock-In (default {@code 0.320})
      * @param minQuotePrice                  strict whole-candle lower bound on any passive quote price; {@code > 0.05} (default {@code 0.06})
      * @param minFreshUnpairedPrice          minimum passive price for fresh pre-lock unpaired entries (default {@code 0.38})
      * @param maxPre60EntryPrice             maximum passive price for Pair-Harvesting unpaired entries (default {@code 0.55})
-     * @param maxFreshEntryPrice             maximum passive price for deep Lock-In entries (default {@code 0.96})
+     * @param maxFreshEntryPrice             maximum passive price for deep Lock-In entries (default {@code 0.97})
      * @param entryEdgeMargin                required CEX fair-value margin {@code P*_CEX - bid} for pre-lock entry (default {@code 0.010})
      * @param keepEdgeMargin                 minimum CEX fair-value cushion {@code P*_CEX - restingBid} to retain queue priority (default {@code 0.003})
      * @param inventorySkewGamma             additional CEX edge margin at full unpaired inventory when scaling winners (default {@code 0.022})
@@ -116,7 +118,7 @@ public class AlmachMakerStrategyConfig {
      * @param maxEscapePairCostSum           maximum combined cost {@code VWAP_held + p_opp} for Tier-2 {@code Escape-Merge} (default {@code 1.030})
      * @param minPairFairEdge                minimum CEX fair-value margin {@code P*_CEX(opp) - p_opp} for Tier-1 pairing (default {@code 0.005})
      * @param escapePairFairEdge             required CEX fair-value margin {@code P*_CEX(opp) - p_opp} for Tier-2 escape pairing (default {@code 0.022})
-     * @param minLockInZTwap                 minimum {@code |z_TWAP|} inside final 60s TWAP Lock-In window (default {@code 0.65})
+     * @param minLockInZTwap                 minimum {@code |z_TWAP|} inside final 60s TWAP Lock-In window (default {@code 0.72})
      * @param minLockInEdge                  required fair-value margin inside final 60s TWAP Lock-In window (default {@code 0.018})
      * @param maxCalmSyncMoveUsd             maximum 500ms CEX shock magnitude allowing fresh passive entry in USD (default {@code 15.0})
      * @param maxToxicSigma1sBps             maximum 1-second volatility in bps allowing fresh pre-lock passive entry (default {@code 3.50})
@@ -150,6 +152,7 @@ public class AlmachMakerStrategyConfig {
      * @param toxicSurgeShieldFactor         sensitivity multiplier in {@code [0.0, 5.0]} tightening the {@code 50 ms} Cancel Shield under adverse volume-synchronized VPIN surges (default {@code 0.0})
      * @param queueCollapseCancelRatio       fractional peer-depth drop threshold in {@code [0.0, 0.99]} on the resting quote tick triggering the CLOB Queue-Collapse Shield (default {@code 0.0})
      * @param queueCollapseMode              CLOB own-tick queue-collapse disambiguation mode in {@code [0, 3]} ({@code 0 = OFF}, {@code 1 = ANY}, {@code 2 = MAKER_CANCEL_ONLY}, {@code 3 = TRADE_ONLY}; default {@code 0})
+     * @param convictionSizingPower          exponent in {@code [0.25, 3.0]} scaling Lock-In conviction clip multipliers and high-vs-marginal risk ceilings (default {@code 1.75})
      * @param defaultMarketId                logical market identifier (default {@code "pm-btc-15m"})
      * @param upToken                        logical UP token identifier (default {@code "BTC-UP"})
      * @param downToken                      logical DOWN token identifier (default {@code "BTC-DOWN"})
@@ -168,21 +171,21 @@ public class AlmachMakerStrategyConfig {
             long requoteCooldownMs,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.base-clip-shares", defaultValue = "5")
             int baseClipShares,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-clip-shares", defaultValue = "500")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-clip-shares", defaultValue = "1800")
             int maxClipShares,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.pre60-max-unpaired-shares", defaultValue = "0")
             int pre60MaxUnpairedShares,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-unpaired-shares-per-side", defaultValue = "1000")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-unpaired-shares-per-side", defaultValue = "3000")
             int maxUnpairedSharesPerSide,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.min-merge-shares", defaultValue = "5")
             int minMergeShares,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.fresh-clip-equity-fraction", defaultValue = "0.0065")
             double freshClipEquityFraction,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.clip-equity-fraction", defaultValue = "0.024")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.clip-equity-fraction", defaultValue = "0.046")
             double clipEquityFraction,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.pre60-max-unpaired-equity-fraction", defaultValue = "0.010")
             double pre60MaxUnpairedEquityFraction,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-unpaired-equity-fraction", defaultValue = "0.085")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-unpaired-equity-fraction", defaultValue = "0.320")
             double maxUnpairedEquityFraction,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.min-quote-price", defaultValue = "0.06")
             double minQuotePrice,
@@ -190,7 +193,7 @@ public class AlmachMakerStrategyConfig {
             double minFreshUnpairedPrice,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.max-pre60-entry-price", defaultValue = "0.55")
             double maxPre60EntryPrice,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-fresh-entry-price", defaultValue = "0.96")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-fresh-entry-price", defaultValue = "0.97")
             double maxFreshEntryPrice,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.entry-edge-margin", defaultValue = "0.010")
             double entryEdgeMargin,
@@ -206,7 +209,7 @@ public class AlmachMakerStrategyConfig {
             double minPairFairEdge,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.escape-pair-fair-edge", defaultValue = "0.022")
             double escapePairFairEdge,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-lock-in-z-twap", defaultValue = "0.65")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-lock-in-z-twap", defaultValue = "0.72")
             double minLockInZTwap,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.min-lock-in-edge", defaultValue = "0.018")
             double minLockInEdge,
@@ -274,6 +277,8 @@ public class AlmachMakerStrategyConfig {
             double queueCollapseCancelRatio,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.queue-collapse-mode", defaultValue = "0")
             int queueCollapseMode,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.conviction-sizing-power", defaultValue = "1.75")
+            double convictionSizingPower,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.default-market-id", defaultValue = "pm-btc-15m")
             String defaultMarketId,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.up-token", defaultValue = "BTC-UP")
@@ -295,13 +300,13 @@ public class AlmachMakerStrategyConfig {
         if (baseClipShares < 5 || baseClipShares > 1_000) {
             throw new IllegalArgumentException("baseClipShares must be in [5, 1000], got " + baseClipShares);
         }
-        if (maxClipShares < baseClipShares || maxClipShares > 1_000) {
+        if (maxClipShares < baseClipShares || maxClipShares > 3_000) {
             throw new IllegalArgumentException(
-                    "maxClipShares must be in [" + baseClipShares + ", 1000], got " + maxClipShares);
+                    "maxClipShares must be in [" + baseClipShares + ", 3000], got " + maxClipShares);
         }
-        if (maxUnpairedSharesPerSide < baseClipShares || maxUnpairedSharesPerSide > 1_000) {
+        if (maxUnpairedSharesPerSide < baseClipShares || maxUnpairedSharesPerSide > 3_000) {
             throw new IllegalArgumentException(
-                    "maxUnpairedSharesPerSide must be in [" + baseClipShares + ", 1000], got " + maxUnpairedSharesPerSide);
+                    "maxUnpairedSharesPerSide must be in [" + baseClipShares + ", 3000], got " + maxUnpairedSharesPerSide);
         }
         if (pre60MaxUnpairedShares != 0
                 && (pre60MaxUnpairedShares < baseClipShares || pre60MaxUnpairedShares > maxUnpairedSharesPerSide)) {
@@ -469,6 +474,10 @@ public class AlmachMakerStrategyConfig {
             throw new IllegalArgumentException(
                     "queueCollapseMode must be in [0, 3], got " + queueCollapseMode);
         }
+        if (!Double.isFinite(convictionSizingPower) || convictionSizingPower < 0.25 || convictionSizingPower > 3.0) {
+            throw new IllegalArgumentException(
+                    "convictionSizingPower must be in [0.25, 3.0], got " + convictionSizingPower);
+        }
 
         this.timeframe = tf;
         this.minTauMs = minTauMs;
@@ -529,12 +538,13 @@ public class AlmachMakerStrategyConfig {
         this.toxicSurgeShieldFactor = toxicSurgeShieldFactor;
         this.queueCollapseCancelRatio = queueCollapseCancelRatio;
         this.queueCollapseMode = queueCollapseMode;
+        this.convictionSizingPower = convictionSizingPower;
         this.defaultMarketId = (defaultMarketId != null && !defaultMarketId.isBlank()) ? defaultMarketId.trim() : "pm-btc-15m";
         this.upToken = (upToken != null && !upToken.isBlank()) ? upToken.trim() : "BTC-UP";
         this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "BTC-DOWN";
     }
 
-    /** Returns the default calibrated {@code almach++} Iteration 19 configuration. */
+    /** Returns the default calibrated {@code almach++} Iteration 20 ({@code S13.D5}) configuration. */
     public static AlmachMakerStrategyConfig defaults() {
         return new AlmachMakerStrategyConfig(
                 "15m",
@@ -543,18 +553,18 @@ public class AlmachMakerStrategyConfig {
                 5_000L,
                 900L,
                 5,
-                500,
+                1_800,
                 0,
-                1_000,
+                3_000,
                 5,
                 0.0065,
-                0.024,
+                0.046,
                 0.010,
-                0.085,
+                0.320,
                 0.06,
                 0.38,
                 0.55,
-                0.96,
+                0.97,
                 0.010,
                 0.003,
                 0.022,
@@ -562,7 +572,7 @@ public class AlmachMakerStrategyConfig {
                 1.030,
                 0.005,
                 0.022,
-                0.65,
+                0.72,
                 0.018,
                 15.0,
                 3.50,
@@ -596,6 +606,7 @@ public class AlmachMakerStrategyConfig {
                 0.0,
                 0.0,
                 0,
+                1.75,
                 "pm-btc-15m",
                 "BTC-UP",
                 "BTC-DOWN"
@@ -669,6 +680,7 @@ public class AlmachMakerStrategyConfig {
                         config.toxicSurgeShieldFactor(),
                         config.queueCollapseCancelRatio(),
                         config.queueCollapseMode(),
+                        config.convictionSizingPower(),
                         config.defaultMarketId(),
                         config.upToken(),
                         config.downToken()
@@ -795,6 +807,8 @@ public class AlmachMakerStrategyConfig {
     public double queueCollapseCancelRatio() { return queueCollapseCancelRatio; }
     /** Returns the CLOB own-tick queue-collapse mode ({@code 0=OFF, 1=ANY, 2=MAKER_CANCEL_ONLY, 3=TRADE_ONLY}). */
     public int queueCollapseMode() { return queueCollapseMode; }
+    /** Returns the exponent in {@code [0.25, 3.0]} scaling Lock-In conviction multipliers and high-vs-marginal risk ceilings. */
+    public double convictionSizingPower() { return convictionSizingPower; }
     /** Returns the default logical market identifier. */
     public String defaultMarketId() { return defaultMarketId; }
     /** Returns the logical UP outcome token identifier. */

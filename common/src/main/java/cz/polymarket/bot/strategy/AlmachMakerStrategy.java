@@ -16,7 +16,7 @@ import java.util.List;
 
 /**
  * Four-layer passive {@code GTC_POST_ONLY} Maker &amp; optional speed-bump-resilient {@code OrderType.FAK}
- * Taker hybrid strategy ({@code AlmachMakerStrategy} / {@code almach++} Iteration 19) for Polymarket binary Up/Down markets.
+ * Taker hybrid strategy ({@code AlmachMakerStrategy} / {@code almach++} Iteration 20) for Polymarket binary Up/Down markets.
  * <p>
  * Architecture:
  * <ol>
@@ -68,7 +68,7 @@ public class AlmachMakerStrategy
     public static final int QUEUE_COLLAPSE_MODE_TRADE_ONLY = 3;
 
     private static final int MAX_MC = 1_000;
-    private static final int MAX_CACHED_SHARES = 1_024;
+    private static final int MAX_CACHED_SHARES = 3_072;
     private static final int MAX_LADDER_SLOTS = 3;
     private static final long TWAP_WINDOW_MS = 60_000L;
     private static final long CHAINLINK_TWAP_SOURCE_LAG_MS = 4_000L;
@@ -124,6 +124,8 @@ public class AlmachMakerStrategy
     private static final double ADD_WINNER_MIN_PROB = 0.530;
     private static final double ADD_WINNER_MIN_GAIN_OVER_VWAP = 0.015;
     private static final double DEEP_LOCK_IN_Z_FOR_96C = 2.20;
+    private static final double ULTRA_LOCK_IN_Z_FOR_97C = 2.60;
+    private static final double ULTRA_LOCK_IN_BANKED_SIGMA = 1.50;
     private static final double LOCK_IN_FLIP_MIN_Z = 0.90;
     private static final double LOCK_IN_FLIP_MIN_PROB = 0.680;
     private static final double FLIP_EXTRA_EDGE = 0.003;
@@ -183,6 +185,7 @@ public class AlmachMakerStrategy
     private final int queueCollapseMode;
     private final boolean useQueueCollapseShield;
     private final double queueCollapseKeepFrac;
+    private final double convictionSizingPower;
 
     private final long[] fmRingTs = new long[FM_RING_CAP];
     private final double[] fmRingPx = new double[FM_RING_CAP];
@@ -361,6 +364,7 @@ public class AlmachMakerStrategy
                 && this.queueCollapseMode >= QUEUE_COLLAPSE_MODE_ANY
                 && this.queueCollapseMode <= QUEUE_COLLAPSE_MODE_TRADE_ONLY;
         this.queueCollapseKeepFrac = 1.0 - unwrapped.queueCollapseCancelRatio();
+        this.convictionSizingPower = unwrapped.convictionSizingPower();
         reset();
     }
 
@@ -999,6 +1003,8 @@ public class AlmachMakerStrategy
             double equityUsd = resolveSizingEquityUsd(openUp, vwapUp, openDown, vwapDown);
             double pre60MaxRiskUsd = computeMaxUnpairedRiskUsd(equityUsd, false);
             double lockMaxRiskUsd = computeMaxUnpairedRiskUsd(equityUsd, true);
+            double upLockMaxRiskUsd = resolveSideLockMaxRiskUsd(lockMaxRiskUsd, lastZTwap, lastBankedSigma);
+            double downLockMaxRiskUsd = resolveSideLockMaxRiskUsd(lockMaxRiskUsd, -lastZTwap, -lastBankedSigma);
 
             int desiredUpMc = 0;
             int desiredUpShares = 0;
@@ -1037,7 +1043,7 @@ public class AlmachMakerStrategy
                     if (desiredUpMc > 0) {
                         int sideCapUp = (isLockInOrPreQuote ? config.maxUnpairedSharesPerSide() : config.pre60MaxUnpairedShares())
                                 - Math.max(0, (int) Math.round(deltaQ));
-                        double sideRiskUp = isLockInOrPreQuote ? lockMaxRiskUsd : pre60MaxRiskUsd;
+                        double sideRiskUp = isLockInOrPreQuote ? upLockMaxRiskUsd : pre60MaxRiskUsd;
                         int clipUp = computeClipShares(
                                 equityUsd, desiredUpMc, pUp - (desiredUpMc * 1e-3), lastZTwap, lastBankedSigma,
                                 true, isLockInOrPreQuote, sideCapUp, sideRiskUp);
@@ -1066,7 +1072,7 @@ public class AlmachMakerStrategy
                     if (desiredDownMc > 0) {
                         int sideCapDown = (isLockInOrPreQuote ? config.maxUnpairedSharesPerSide() : config.pre60MaxUnpairedShares())
                                 - Math.max(0, (int) Math.round(-deltaQ));
-                        double sideRiskDown = isLockInOrPreQuote ? lockMaxRiskUsd : pre60MaxRiskUsd;
+                        double sideRiskDown = isLockInOrPreQuote ? downLockMaxRiskUsd : pre60MaxRiskUsd;
                         int clipDown = computeClipShares(
                                 equityUsd, desiredDownMc, pDown - (desiredDownMc * 1e-3), -lastZTwap, -lastBankedSigma,
                                 true, isLockInOrPreQuote, sideCapDown, sideRiskDown);
@@ -1099,8 +1105,8 @@ public class AlmachMakerStrategy
                     if (flipDownMc > 0) {
                         int addClip = computeClipShares(
                                 equityUsd, flipDownMc, pDown - (flipDownMc * 1e-3), -lastZTwap, -lastBankedSigma,
-                                false, true, config.maxUnpairedSharesPerSide(), lockMaxRiskUsd);
-                        int maxNewNetSh = (int) Math.floor(lockMaxRiskUsd / (flipDownMc * 1e-3));
+                                false, true, config.maxUnpairedSharesPerSide(), downLockMaxRiskUsd);
+                        int maxNewNetSh = (int) Math.floor(downLockMaxRiskUsd / (flipDownMc * 1e-3));
                         int flipCapSh = Math.min(config.maxClipShares(), config.maxUnpairedSharesPerSide());
                         int netFlipSh = Math.min(addClip, Math.min(maxNewNetSh, flipCapSh));
                         int totalFlipSh = Math.min(flipCapSh, roundedAbsDeltaQ + Math.max(0, netFlipSh));
@@ -1121,7 +1127,7 @@ public class AlmachMakerStrategy
 
                 // 2_ADD_SAME_SIDE on UP: bounded in pre-lock, unlocked up to maxUnpairedSharesPerSide in Lock-In / Pre-Quote Lock-In
                 int effUpCapSh = isLockInOrPreQuote ? config.maxUnpairedSharesPerSide() : config.pre60MaxUnpairedShares();
-                double effUpMaxUsd = isLockInOrPreQuote ? lockMaxRiskUsd : pre60MaxRiskUsd;
+                double effUpMaxUsd = isLockInOrPreQuote ? upLockMaxRiskUsd : pre60MaxRiskUsd;
                 long sameSideCooldownMs = isLockInOrPreQuote ? LOCK_IN_SAME_SIDE_ADD_COOLDOWN_MS : PRE60_SAME_SIDE_ADD_COOLDOWN_MS;
                 double unpairedCostUsd = absDeltaQ * vwapUp;
                 int addFloorMc = Math.max(baseMinFloorMc, Math.max(minQuotePriceMc, floorToCentMc(vwapUp) - 10));
@@ -1189,8 +1195,8 @@ public class AlmachMakerStrategy
                     if (flipUpMc > 0) {
                         int addClip = computeClipShares(
                                 equityUsd, flipUpMc, pUp - (flipUpMc * 1e-3), lastZTwap, lastBankedSigma,
-                                false, true, config.maxUnpairedSharesPerSide(), lockMaxRiskUsd);
-                        int maxNewNetSh = (int) Math.floor(lockMaxRiskUsd / (flipUpMc * 1e-3));
+                                false, true, config.maxUnpairedSharesPerSide(), upLockMaxRiskUsd);
+                        int maxNewNetSh = (int) Math.floor(upLockMaxRiskUsd / (flipUpMc * 1e-3));
                         int flipCapSh = Math.min(config.maxClipShares(), config.maxUnpairedSharesPerSide());
                         int netFlipSh = Math.min(addClip, Math.min(maxNewNetSh, flipCapSh));
                         int totalFlipSh = Math.min(flipCapSh, roundedAbsDeltaQ + Math.max(0, netFlipSh));
@@ -1211,7 +1217,7 @@ public class AlmachMakerStrategy
 
                 // 2_ADD_SAME_SIDE on DOWN
                 int effDownCapSh = isLockInOrPreQuote ? config.maxUnpairedSharesPerSide() : config.pre60MaxUnpairedShares();
-                double effDownMaxUsd = isLockInOrPreQuote ? lockMaxRiskUsd : pre60MaxRiskUsd;
+                double effDownMaxUsd = isLockInOrPreQuote ? downLockMaxRiskUsd : pre60MaxRiskUsd;
                 long sameSideCooldownMs = isLockInOrPreQuote ? LOCK_IN_SAME_SIDE_ADD_COOLDOWN_MS : PRE60_SAME_SIDE_ADD_COOLDOWN_MS;
                 double unpairedCostUsd = absDeltaQ * vwapDown;
                 int addFloorMc = Math.max(baseMinFloorMc, Math.max(minQuotePriceMc, floorToCentMc(vwapDown) - 10));
@@ -1291,7 +1297,7 @@ public class AlmachMakerStrategy
                         }
                     } else {
                         int capped = capPassiveUnpairedForInFlightTaker(
-                                desiredUpMc, desiredUpShares, deltaQ, vwapUp, lockMaxRiskUsd);
+                                desiredUpMc, desiredUpShares, deltaQ, vwapUp, upLockMaxRiskUsd);
                         if (capped >= config.baseClipShares()) {
                             desiredUpShares = capped;
                         } else {
@@ -1311,7 +1317,7 @@ public class AlmachMakerStrategy
                         }
                     } else {
                         int capped = capPassiveUnpairedForInFlightTaker(
-                                desiredDownMc, desiredDownShares, -deltaQ, vwapDown, lockMaxRiskUsd);
+                                desiredDownMc, desiredDownShares, -deltaQ, vwapDown, downLockMaxRiskUsd);
                         if (capped >= config.baseClipShares()) {
                             desiredDownShares = capped;
                         } else {
@@ -1420,6 +1426,14 @@ public class AlmachMakerStrategy
         return Math.max(minFloorUsd, equityUsd * frac);
     }
 
+    private double resolveSideLockMaxRiskUsd(double baseLockMaxRiskUsd, double zSide, double bankedSide) {
+        if (convictionSizingPower <= 1.0 || zSide >= 1.45 || bankedSide >= 0.90) {
+            return baseLockMaxRiskUsd;
+        }
+        double minFloorUsd = config.baseClipShares() * 3.0 * 0.96;
+        return Math.max(minFloorUsd, baseLockMaxRiskUsd / convictionSizingPower);
+    }
+
     private int computeClipShares(
             double equityUsd,
             int priceMc,
@@ -1443,6 +1457,9 @@ public class AlmachMakerStrategy
                 convictionMult = 2.50;
             } else if (zSide >= 1.45 || bankedSide >= 0.90) {
                 convictionMult = 1.75;
+            }
+            if (convictionMult > 1.0 && convictionSizingPower != 1.0) {
+                convictionMult = Math.pow(convictionMult, convictionSizingPower);
             }
         } else if (edge >= 0.035) {
             convictionMult = 1.15;
@@ -1508,9 +1525,8 @@ public class AlmachMakerStrategy
                     return 0;
                 }
             }
-            capMc = zSide >= DEEP_LOCK_IN_Z_FOR_96C
-                    ? maxFreshEntryPriceMc
-                    : Math.min(LOCK_IN_NORMAL_CAP_MC, maxFreshEntryPriceMc);
+            double bankedSide = isUp ? lastBankedSigma : -lastBankedSigma;
+            capMc = resolveFinalLockInCapMc(zSide, bankedSide);
             maxBidOffsetMc = MAX_LOCK_IN_BID_OFFSET_MC;
             maxSpreadStepMc = canStepInsideSpread ? MAX_LOCK_IN_SPREAD_STEP_MC : 0;
         } else if (isPreQuoteLockIn) {
@@ -1551,6 +1567,18 @@ public class AlmachMakerStrategy
         }
         double preLockAdd = isPreLock ? PRE_LOCK_EXTRA_EDGE : 0.0;
         return config.entryEdgeMargin() + preLockAdd + extraSkewMargin;
+    }
+
+    private int resolveFinalLockInCapMc(double zSide, double bankedSide) {
+        if (maxFreshEntryPriceMc >= 970
+                && zSide >= ULTRA_LOCK_IN_Z_FOR_97C
+                && bankedSide >= ULTRA_LOCK_IN_BANKED_SIGMA) {
+            return maxFreshEntryPriceMc;
+        }
+        if (zSide >= DEEP_LOCK_IN_Z_FOR_96C) {
+            return Math.min(960, maxFreshEntryPriceMc);
+        }
+        return Math.min(LOCK_IN_NORMAL_CAP_MC, maxFreshEntryPriceMc);
     }
 
     private int computeArbPairingBidMc(
@@ -2766,16 +2794,15 @@ public class AlmachMakerStrategy
         }
 
         double openSideCost = buyUp ? (openUp * vwapUp) : (openDown * vwapDown);
-        double remRiskUsd = lockMaxRiskUsd - openSideCost - restingSideUsd;
+        double effLockMaxUsd = resolveSideLockMaxRiskUsd(lockMaxRiskUsd, zSide, bankedSide);
+        double remRiskUsd = effLockMaxUsd - openSideCost - restingSideUsd;
         int remCapSh = config.maxUnpairedSharesPerSide() - restingSideSh - (int) Math.round(buyUp ? openUp : openDown);
         if (remRiskUsd <= 1.0 || remCapSh < config.baseClipShares()) {
             return;
         }
 
         int minAllowedMc = Math.max(minQuotePriceMc, LOCK_IN_MIN_UNPAIRED_MC);
-        int capMc = zSide >= DEEP_LOCK_IN_Z_FOR_96C
-                ? maxFreshEntryPriceMc
-                : Math.min(LOCK_IN_NORMAL_CAP_MC, maxFreshEntryPriceMc);
+        int capMc = resolveFinalLockInCapMc(zSide, bankedSide);
         double feeRate = context.getTakerFeeRate();
         int edgeLimitMc = computeMaxTakerLockInLimitMc(pSide, config.minTakerLockInEdge(), feeRate, capMc);
         int limitMc = Math.min(edgeLimitMc, ceilToCentMc(bestAskSide) + 10);
