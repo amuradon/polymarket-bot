@@ -527,6 +527,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
      */
     public void onLastTrade(boolean isUp, boolean isBuyTaker, int tradeTick, double tradeSize, long eventTsMs) {
         untypedHistoricalMode = false;
+        orderBook.recordTradeTimestamp(0L, eventTsMs);
         if (maxOrderGatewayDelayMs > orderGatewayDelayMs) {
             recordClobActivity(eventTsMs);
         }
@@ -614,6 +615,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
      */
     public void onUntypedLastTradeTimestamp(long serverTsMs, long receiptTsMs) {
         untypedHistoricalMode = true;
+        orderBook.recordTradeTimestamp(serverTsMs, receiptTsMs);
         if (maxOrderGatewayDelayMs > orderGatewayDelayMs) {
             recordClobActivity(receiptTsMs);
         }

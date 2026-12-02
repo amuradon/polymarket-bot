@@ -5,6 +5,9 @@ import cz.polymarket.bot.engine.CoreTradingEngine;
 import cz.polymarket.bot.engine.SimulatedClobExecutionEngine;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
+import cz.polymarket.bot.indicators.SpotFlowToxicityIndicator;
+import cz.polymarket.bot.indicators.SpotFlowToxicityIndicatorConfig;
+import cz.polymarket.bot.indicators.SpotFlowToxicityListener;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
 import cz.polymarket.bot.indicators.SpotVolatilityIndicator;
 import cz.polymarket.bot.indicators.SpotVolatilityIndicatorConfig;
@@ -1515,6 +1518,248 @@ class AlmachMakerStrategyTest {
         assertThat(engine.getOpenOrders()).noneMatch(o -> o.orderType() == OrderType.FAK);
     }
 
+    @Test
+    void shouldValidateIter19ParametersUnsubscribeWhenDisabledAndApplyFlowToxicitySignals() {
+        AlmachMakerStrategy defaultStrat = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        StrategyParameterService svc = new StrategyParameterService(
+                new StrategyRegistry(Map.of(defaultStrat.getName(), defaultStrat)));
+
+        // 1. Default zero-overhead subscription check: SpotFlowToxicityIndicator stays completely unsubscribed when all weights == 0.0
+        assertThat(defaultStrat.usesIndicatorListener(SpotFlowToxicityListener.class)).isFalse();
+        SpotFlowToxicityIndicator unsubscribedInd =
+                new SpotFlowToxicityIndicator(SpotFlowToxicityIndicatorConfig.defaults());
+        PolymarketOrderBook defBook = new PolymarketOrderBook();
+        CoreTradingEngine defEngine = new CoreTradingEngine(
+                defBook,
+                List.of(
+                        new SpotTwapIndicator(),
+                        new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults()),
+                        unsubscribedInd),
+                defaultStrat,
+                "BTCUSDT",
+                10_000.0);
+        assertThat(unsubscribedInd.hasListeners()).isFalse();
+
+        // Fail-fast parameter bounds validation
+        assertThatThrownBy(() -> svc.instantiateStrategy("AlmachMakerStrategy", Map.of("crossVenueLeadBeta", -0.1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> svc.instantiateStrategy("AlmachMakerStrategy", Map.of("ofi5sLogitWeight", 2.5)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> svc.instantiateStrategy("AlmachMakerStrategy", Map.of("toxicSurgeShieldFactor", -1.0)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> svc.instantiateStrategy("AlmachMakerStrategy", Map.of("queueCollapseCancelRatio", 1.0)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> svc.instantiateStrategy("AlmachMakerStrategy", Map.of("queueCollapseMode", 4)))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // 2. 19.A + 19.B: Subscribes when enabled, adjusts model probability on Binance cross-venue lead + 5s OFI,
+        //    and tightens 50ms Cancel Shield during an adverse VPIN surge!
+        AlmachMakerStrategy toxStrat = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of(
+                        "crossVenueLeadBeta", 0.45,
+                        "ofi5sLogitWeight", 0.24,
+                        "toxicSurgeShieldFactor", 0.80)).strategy();
+        assertThat(toxStrat.usesIndicatorListener(SpotFlowToxicityListener.class)).isTrue();
+
+        long cStartSec = 1_795_199_400L;
+        long cStartMs = cStartSec * 1_000L;
+        long cEndMs = (cStartSec + 900L) * 1_000L;
+        long t0 = cEndMs - 30_000L; // tau = 30s -> baseSpotShieldUsd = $10.0 * (60/30) = $20.0!
+
+        PolymarketOrderBook baseBook = new PolymarketOrderBook();
+        CoreTradingEngine baseEngine = createFixture(baseBook, defaultStrat, 10_000.0).engine();
+        PolymarketOrderBook toxBook = new PolymarketOrderBook();
+        CoreTradingEngine toxEngine = createFixture(toxBook, toxStrat, 10_000.0).engine();
+
+        // Seed deep Lock-In lead (+$18.0 -> P*_UP ~ 0.97, resting bid capped at $0.80 by ask=$0.81 -> 17c edge cushion!)
+        baseEngine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        baseEngine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+        toxEngine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        toxEngine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+        for (long ts = cEndMs - 95_000L; ts <= t0; ts += 1_000L) {
+            baseEngine.onCoinbaseUsdTrade(ts, 90_018.0, 0.2, true);
+            baseEngine.onBinanceUsdtTrade(ts, 90_018.0, 0.2, true);
+            baseEngine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_018.0, ts - 50L);
+            toxEngine.onCoinbaseUsdTrade(ts, 90_018.0, 0.2, true);
+            toxEngine.onBinanceUsdtTrade(ts, 90_018.0, 0.2, true);
+            toxEngine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_018.0, ts - 50L);
+        }
+        baseEngine.onPolyBoltCryptoTwap60s(t0, "btcusd", "chainlink", 90_018.0, 60, t0 - 1_200L);
+        toxEngine.onPolyBoltCryptoTwap60s(t0, "btcusd", "chainlink", 90_018.0, 60, t0 - 1_200L);
+        setBook(baseBook, t0, 7900, 8100, 1900, 2100);
+        baseEngine.onOrderBookUpdated(t0);
+        setBook(toxBook, t0, 7900, 8100, 1900, 2100);
+        toxEngine.onOrderBookUpdated(t0);
+        assertThat(baseEngine.getOpenOrders()).hasSize(1);
+        assertThat(toxEngine.getOpenOrders()).hasSize(1);
+
+        // Trigger a violent one-sided Binance sell cascade ($540k in 250ms @ -$18 below Coinbase) + a -$6.00 Coinbase drop:
+        // Fair prob remains > 0.90 (far above $0.80 + 0.003 keepEdgeMargin) and -$6.00 < $20.0 baseSpotShieldUsd,
+        // so defaultStrat keeps its UP bid resting, whereas toxStrat tightens upSpotShieldUsd < $5.00 and cancels immediately!
+        for (int i = 1; i <= 6; i++) {
+            long ts = t0 + i * 40L;
+            baseEngine.onBinanceUsdtTrade(ts, 90_000.0, 1.0, false);
+            toxEngine.onBinanceUsdtTrade(ts, 90_000.0, 1.0, false);
+        }
+        long tDrop = t0 + 280L;
+        baseEngine.onCoinbaseUsdTrade(tDrop, 90_012.0, 0.5, false);
+        toxEngine.onCoinbaseUsdTrade(tDrop, 90_012.0, 0.5, false);
+
+        // Structural calibrated probability stays un-inflated on the opposite side while UP resting bid is pulled immediately:
+        assertThat(toxStrat.getLastModelProbabilityUp()).isCloseTo(defaultStrat.getLastModelProbabilityUp(), within(1e-9));
+        assertThat(baseEngine.getOpenOrders()).hasSize(1);
+        assertThat(toxEngine.getOpenOrders()).isEmpty();
+        assertThat(toxEngine.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.DOWN);
+    }
+
+    @Test
+    void shouldCausallyDisambiguateMakerCancelEvacuationFromTradeDrivenQueueAdvancement() {
+        AlmachMakerStrategy base = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        StrategyParameterService svc = new StrategyParameterService(
+                new StrategyRegistry(Map.of(base.getName(), base)));
+
+        AlmachMakerStrategy cancelOnlyStrat = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of(
+                        "queueCollapseCancelRatio", 0.70,
+                        "queueCollapseMode", AlmachMakerStrategy.QUEUE_COLLAPSE_MODE_MAKER_CANCEL_ONLY)).strategy();
+        AlmachMakerStrategy tradeOnlyStrat = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of(
+                        "queueCollapseCancelRatio", 0.70,
+                        "queueCollapseMode", AlmachMakerStrategy.QUEUE_COLLAPSE_MODE_TRADE_ONLY)).strategy();
+
+        long cStartSec = 1_795_199_400L;
+        long cStartMs = cStartSec * 1_000L;
+        long cEndMs = (cStartSec + 900L) * 1_000L;
+        long t0 = cEndMs - 30_000L;
+
+        PolymarketOrderBook cancelOnlyBook = new PolymarketOrderBook();
+        EngineFixture cancelOnlyFx = createFixture(cancelOnlyBook, cancelOnlyStrat, 10_000.0);
+        CoreTradingEngine cancelOnlyEng = cancelOnlyFx.engine();
+
+        PolymarketOrderBook tradeOnlyBook = new PolymarketOrderBook();
+        EngineFixture tradeOnlyFx = createFixture(tradeOnlyBook, tradeOnlyStrat, 10_000.0);
+        CoreTradingEngine tradeOnlyEng = tradeOnlyFx.engine();
+
+        // Warm CEX + TWAP first, then seed 300 peer shares at $0.79 (tick 7900, ask = $0.80 -> strictBelowAsk = $0.79)
+        // BEFORE placing our passive UP bid so our resting bid sits at 7900 behind queueAhead = 300.0 shares!
+        cancelOnlyEng.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        cancelOnlyEng.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+        tradeOnlyEng.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        tradeOnlyEng.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+        for (long ts = cEndMs - 95_000L; ts <= t0; ts += 1_000L) {
+            cancelOnlyEng.onCoinbaseUsdTrade(ts, 90_010.0, 0.5, true);
+            cancelOnlyEng.onBinanceUsdtTrade(ts, 90_010.0, 0.5, true);
+            cancelOnlyEng.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_010.0, ts - 50L);
+            tradeOnlyEng.onCoinbaseUsdTrade(ts, 90_010.0, 0.5, true);
+            tradeOnlyEng.onBinanceUsdtTrade(ts, 90_010.0, 0.5, true);
+            tradeOnlyEng.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_010.0, ts - 50L);
+        }
+        cancelOnlyEng.onPolyBoltCryptoTwap60s(t0, "btcusd", "chainlink", 90_010.0, 60, t0 - 1_200L);
+        tradeOnlyEng.onPolyBoltCryptoTwap60s(t0, "btcusd", "chainlink", 90_010.0, 60, t0 - 1_200L);
+
+        for (PolymarketOrderBook b : List.of(cancelOnlyBook, tradeOnlyBook)) {
+            b.updateObservedLatency(t0, t0);
+            b.tryAcceptServerTimestamp(true, t0);
+            b.clearSideForSnapshot(true);
+            b.setSnapshotLevel(true, true, 7900, 300.0);
+            b.setSnapshotLevel(true, false, 8000, 100.0);
+            b.finishBookSnapshot(true, t0);
+            b.tryAcceptServerTimestamp(false, t0);
+            b.clearSideForSnapshot(false);
+            b.setSnapshotLevel(false, true, 2000, 100.0);
+            b.setSnapshotLevel(false, false, 2100, 300.0);
+            b.finishBookSnapshot(false, t0);
+        }
+        cancelOnlyEng.onOrderBookUpdated(t0);
+        tradeOnlyEng.onOrderBookUpdated(t0);
+        assertThat(cancelOnlyEng.getOpenOrders()).hasSize(1);
+        assertThat(tradeOnlyEng.getOpenOrders()).hasSize(1);
+        int placedTick = (int) Math.round(cancelOnlyEng.getOpenOrders().getFirst().limitPrice() * 10_000.0);
+        assertThat(placedTick).isEqualTo(7900);
+        String cancelOnlyFirstCid = cancelOnlyEng.getOpenOrders().getFirst().clientOrderId();
+
+        // Set adverse CEX 1s OFI (signedOfi1s <= -0.35) without moving Direct-USD price enough to trip CEX Cancel Shield:
+        cancelOnlyEng.onBinanceUsdtTrade(t0 + 20L, 90_010.0, 4.0, false);
+        tradeOnlyEng.onBinanceUsdtTrade(t0 + 20L, 90_010.0, 4.0, false);
+
+        // CASE 1: Out-of-order price_change drops 300 sh -> 80 sh (-73.3%) at tCollapse = t0 + 50ms,
+        //         followed 20ms LATER (t0 + 70ms) by a CLOB last_trade_price leaving 20 sh ahead of us (stays unfilled)!
+        long tCollapse1 = t0 + 50L;
+        cancelOnlyBook.tryAcceptServerTimestamp(true, tCollapse1);
+        cancelOnlyBook.applyTickDelta(true, true, 7900, 80.0, tCollapse1);
+        cancelOnlyBook.tryAcceptServerTimestamp(false, tCollapse1);
+        cancelOnlyBook.applyTickDelta(false, false, 2100, 80.0, tCollapse1);
+        cancelOnlyEng.onOrderBookUpdated(tCollapse1);
+
+        tradeOnlyBook.tryAcceptServerTimestamp(true, tCollapse1);
+        tradeOnlyBook.applyTickDelta(true, true, 7900, 80.0, tCollapse1);
+        tradeOnlyBook.tryAcceptServerTimestamp(false, tCollapse1);
+        tradeOnlyBook.applyTickDelta(false, false, 2100, 80.0, tCollapse1);
+        tradeOnlyEng.onOrderBookUpdated(tCollapse1);
+
+        // At +0ms neither mode cancels prematurely before the 30ms causal disambiguation window:
+        assertThat(cancelOnlyEng.getOpenOrders()).hasSize(1);
+        assertThat(tradeOnlyEng.getOpenOrders()).hasSize(1);
+
+        // At +20ms (t0 + 70ms), last_trade_price arrives (60 shares sold into peer bids ahead of us; queueAhead > 0 -> stays unfilled!):
+        cancelOnlyFx.sim().onLastTrade(true, false, 7900, 60.0, t0 + 70L);
+        tradeOnlyFx.sim().onLastTrade(true, false, 7900, 60.0, t0 + 70L);
+
+        // At +35ms (t0 + 85ms) CEX tick wakes queue-collapse check:
+        // - MAKER_CANCEL_ONLY sees correlated trade -> preserves our front-of-FIFO order untouched!
+        // - TRADE_ONLY sees correlated trade + adverse OFI -> cancels immediately!
+        cancelOnlyEng.onBinanceUsdtTrade(t0 + 85L, 90_010.0, 0.2, false);
+        tradeOnlyEng.onBinanceUsdtTrade(t0 + 85L, 90_010.0, 0.2, false);
+        assertThat(cancelOnlyEng.getOpenOrders())
+                .extracting(o -> o.clientOrderId())
+                .containsExactly(cancelOnlyFirstCid);
+        assertThat(tradeOnlyEng.getOpenOrders()).isEmpty();
+
+        // CASE 2: Re-seed 300 peer shares on BOTH books after shield cooldown expires (t2 = t0 + 600ms),
+        //         then drop 300 sh -> 30 sh (-90%) with ZERO CLOB trade (pure competing maker cancel evacuation!):
+        long t2 = t0 + 600L;
+        cancelOnlyBook.tryAcceptServerTimestamp(true, t2);
+        cancelOnlyBook.applyTickDelta(true, true, 7900, 300.0, t2);
+        cancelOnlyBook.tryAcceptServerTimestamp(false, t2);
+        cancelOnlyBook.applyTickDelta(false, false, 2100, 300.0, t2);
+        cancelOnlyEng.onOrderBookUpdated(t2);
+
+        tradeOnlyBook.tryAcceptServerTimestamp(true, t2);
+        tradeOnlyBook.applyTickDelta(true, true, 7900, 300.0, t2);
+        tradeOnlyBook.tryAcceptServerTimestamp(false, t2);
+        tradeOnlyBook.applyTickDelta(false, false, 2100, 300.0, t2);
+        tradeOnlyEng.onOrderBookUpdated(t2);
+        assertThat(cancelOnlyEng.getOpenOrders()).hasSize(1);
+        assertThat(tradeOnlyEng.getOpenOrders()).hasSize(1);
+        String tradeOnlySecondCid = tradeOnlyEng.getOpenOrders().getFirst().clientOrderId();
+
+        long tEvac = t2 + 100L;
+        cancelOnlyBook.tryAcceptServerTimestamp(true, tEvac);
+        cancelOnlyBook.applyTickDelta(true, true, 7900, 30.0, tEvac);
+        cancelOnlyBook.tryAcceptServerTimestamp(false, tEvac);
+        cancelOnlyBook.applyTickDelta(false, false, 2100, 30.0, tEvac);
+        cancelOnlyEng.onOrderBookUpdated(tEvac);
+
+        tradeOnlyBook.tryAcceptServerTimestamp(true, tEvac);
+        tradeOnlyBook.applyTickDelta(true, true, 7900, 30.0, tEvac);
+        tradeOnlyBook.tryAcceptServerTimestamp(false, tEvac);
+        tradeOnlyBook.applyTickDelta(false, false, 2100, 30.0, tEvac);
+        tradeOnlyEng.onOrderBookUpdated(tEvac);
+
+        // 50ms later (tEvac + 50ms) with ZERO last_trade_price under adverse OFI (<= -0.35):
+        // - MAKER_CANCEL_ONLY confirms pure maker evacuation -> cancels immediately!
+        // - TRADE_ONLY ignores pure cancel flicker -> keeps resting order intact!
+        cancelOnlyEng.onBinanceUsdtTrade(tEvac + 50L, 90_010.0, 1.5, false);
+        tradeOnlyEng.onBinanceUsdtTrade(tEvac + 50L, 90_010.0, 1.5, false);
+        assertThat(cancelOnlyEng.getOpenOrders()).isEmpty();
+        assertThat(tradeOnlyEng.getOpenOrders())
+                .extracting(o -> o.clientOrderId())
+                .containsExactly(tradeOnlySecondCid);
+    }
+
     private static void drainScheduled(
             java.util.PriorityQueue<ScheduledAction> pq,
             CoreTradingEngine engine,
@@ -1575,9 +1820,10 @@ class AlmachMakerStrategyTest {
         SpotTwapIndicator twap = new SpotTwapIndicator();
         FastSpotMicroIndicator fastMicro = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
         SpotVolatilityIndicator spotVol = new SpotVolatilityIndicator(SpotVolatilityIndicatorConfig.defaults(), fastMicro);
+        SpotFlowToxicityIndicator flowTox = new SpotFlowToxicityIndicator(SpotFlowToxicityIndicatorConfig.defaults());
         CoreTradingEngine engine = new CoreTradingEngine(
                 book,
-                List.of(twap, fastMicro, spotVol),
+                List.of(twap, fastMicro, spotVol, flowTox),
                 strategy,
                 "BTCUSDT",
                 capitalUsd

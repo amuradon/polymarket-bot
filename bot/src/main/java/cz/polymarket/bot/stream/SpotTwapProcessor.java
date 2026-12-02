@@ -11,6 +11,7 @@ import cz.polymarket.bot.connector.ws.TimestampedFrame;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.Indicator;
 import cz.polymarket.bot.indicators.SpotFeedIndicator;
+import cz.polymarket.bot.indicators.SpotFlowToxicityIndicator;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
@@ -87,8 +88,11 @@ public class SpotTwapProcessor {
             }
             copy.add(ind);
             if (ind instanceof SpotFeedIndicator<?> feed) {
-                if (ind instanceof FastSpotMicroIndicator) {
+                if (ind instanceof SpotFlowToxicityIndicator) {
                     feeds.addFirst(feed);
+                } else if (ind instanceof FastSpotMicroIndicator) {
+                    int insertIdx = (!feeds.isEmpty() && feeds.getFirst() instanceof SpotFlowToxicityIndicator) ? 1 : 0;
+                    feeds.add(insertIdx, feed);
                 } else {
                     feeds.add(feed);
                 }

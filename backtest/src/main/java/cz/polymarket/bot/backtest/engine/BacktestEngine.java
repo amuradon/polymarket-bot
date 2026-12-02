@@ -25,6 +25,9 @@ import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
 import cz.polymarket.bot.indicators.Indicator;
+import cz.polymarket.bot.indicators.SpotFlowToxicityIndicator;
+import cz.polymarket.bot.indicators.SpotFlowToxicityIndicatorConfig;
+import cz.polymarket.bot.indicators.SpotFlowToxicityListener;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
 import cz.polymarket.bot.indicators.SpotTwapIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotTwapListener;
@@ -89,6 +92,7 @@ public class BacktestEngine {
     private final SpotTwapIndicatorConfig spotTwapIndicatorConfig;
     private final FastSpotMicroIndicatorConfig fastSpotMicroIndicatorConfig;
     private final SpotVolatilityIndicatorConfig spotVolatilityIndicatorConfig;
+    private final SpotFlowToxicityIndicatorConfig spotFlowToxicityIndicatorConfig;
     private final String defaultStrategy;
     private final String defaultStartDate;
     private final double defaultCapital;
@@ -103,23 +107,24 @@ public class BacktestEngine {
      * Primary constructor injecting all backtest engine dependencies, shared indicator configurations,
      * and default simulation configuration.
      *
-     * @param datasetService                collector Parquet dataset discovery and path resolution service
-     * @param strategyParameterService      service resolving and instantiating configured strategies
-     * @param metricsCalculator             performance metrics calculation service
-     * @param historyRepository             persistent DuckDB history repository
-     * @param spotTwapIndicatorConfig       shared {@link SpotTwapIndicator} configuration
-     * @param fastSpotMicroIndicatorConfig  shared {@link FastSpotMicroIndicator} configuration
-     * @param spotVolatilityIndicatorConfig shared {@link SpotVolatilityIndicator} configuration
-     * @param defaultStrategy               default trading strategy name configured in application properties
-     * @param defaultStartDate              default inclusive start date ({@code yyyy-MM-dd}) configured in application properties
-     * @param defaultCapital                default initial trading balance in USD
-     * @param defaultOrderGatewayDelayMs    default Polymarket CLOB taker order gateway round-trip delay in ms (default {@code 220})
-     * @param defaultMaxOrderGatewayDelayMs default upper ceiling in ms for dynamic taker speed-bump simulation (default {@code 0})
-     * @param defaultMakerOrderLatencyMs    default Polymarket CLOB maker placement &amp; cancel delay in ms (default {@code 40})
-     * @param defaultMakerFeeRate           default maker fee rate (default {@code 0.0})
-     * @param binanceDelayMs                default simulated one-way feed delay for Binance in ms (default {@code 100})
-     * @param krakenDelayMs                 default simulated one-way feed delay for Kraken in ms (default {@code 50})
-     * @param coinbaseDelayMs               default simulated one-way feed delay for Coinbase in ms (default {@code 50})
+     * @param datasetService                  collector Parquet dataset discovery and path resolution service
+     * @param strategyParameterService        service resolving and instantiating configured strategies
+     * @param metricsCalculator               performance metrics calculation service
+     * @param historyRepository               persistent DuckDB history repository
+     * @param spotTwapIndicatorConfig         shared {@link SpotTwapIndicator} configuration
+     * @param fastSpotMicroIndicatorConfig    shared {@link FastSpotMicroIndicator} configuration
+     * @param spotVolatilityIndicatorConfig   shared {@link SpotVolatilityIndicator} configuration
+     * @param spotFlowToxicityIndicatorConfig shared {@link SpotFlowToxicityIndicator} configuration
+     * @param defaultStrategy                 default trading strategy name configured in application properties
+     * @param defaultStartDate                default inclusive start date ({@code yyyy-MM-dd}) configured in application properties
+     * @param defaultCapital                  default initial trading balance in USD
+     * @param defaultOrderGatewayDelayMs      default Polymarket CLOB taker order gateway round-trip delay in ms (default {@code 220})
+     * @param defaultMaxOrderGatewayDelayMs   default upper ceiling in ms for dynamic taker speed-bump simulation (default {@code 0})
+     * @param defaultMakerOrderLatencyMs      default Polymarket CLOB maker placement &amp; cancel delay in ms (default {@code 40})
+     * @param defaultMakerFeeRate             default maker fee rate (default {@code 0.0})
+     * @param binanceDelayMs                  default simulated one-way feed delay for Binance in ms (default {@code 100})
+     * @param krakenDelayMs                   default simulated one-way feed delay for Kraken in ms (default {@code 50})
+     * @param coinbaseDelayMs                 default simulated one-way feed delay for Coinbase in ms (default {@code 50})
      */
     @Inject
     public BacktestEngine(
@@ -130,6 +135,7 @@ public class BacktestEngine {
             SpotTwapIndicatorConfig spotTwapIndicatorConfig,
             FastSpotMicroIndicatorConfig fastSpotMicroIndicatorConfig,
             SpotVolatilityIndicatorConfig spotVolatilityIndicatorConfig,
+            SpotFlowToxicityIndicatorConfig spotFlowToxicityIndicatorConfig,
             @ConfigProperty(name = "polymarket.backtest.strategy", defaultValue = "OraclePulseLockStrategy")
             String defaultStrategy,
             @ConfigProperty(name = "polymarket.backtest.from", defaultValue = "2026-10-12")
@@ -178,6 +184,10 @@ public class BacktestEngine {
             Log.fatal("Fatal initialization error in BacktestEngine: spotVolatilityIndicatorConfig cannot be null");
             throw new IllegalArgumentException("spotVolatilityIndicatorConfig cannot be null");
         }
+        if (spotFlowToxicityIndicatorConfig == null) {
+            Log.fatal("Fatal initialization error in BacktestEngine: spotFlowToxicityIndicatorConfig cannot be null");
+            throw new IllegalArgumentException("spotFlowToxicityIndicatorConfig cannot be null");
+        }
         if (defaultOrderGatewayDelayMs < 0L) {
             Log.fatal("Fatal initialization error in BacktestEngine: defaultOrderGatewayDelayMs must be non-negative");
             throw new IllegalArgumentException("defaultOrderGatewayDelayMs must be non-negative");
@@ -202,6 +212,7 @@ public class BacktestEngine {
         this.spotTwapIndicatorConfig = SpotTwapIndicatorConfig.unwrap(spotTwapIndicatorConfig);
         this.fastSpotMicroIndicatorConfig = FastSpotMicroIndicatorConfig.unwrap(fastSpotMicroIndicatorConfig);
         this.spotVolatilityIndicatorConfig = SpotVolatilityIndicatorConfig.unwrap(spotVolatilityIndicatorConfig);
+        this.spotFlowToxicityIndicatorConfig = SpotFlowToxicityIndicatorConfig.unwrap(spotFlowToxicityIndicatorConfig);
         this.defaultStrategy = (defaultStrategy != null && !defaultStrategy.isBlank())
                 ? defaultStrategy.trim()
                 : "OraclePulseLockStrategy";
@@ -540,10 +551,12 @@ public class BacktestEngine {
         SpotVolatilityIndicator spotVolatilityIndicator = new SpotVolatilityIndicator(
                 spotVolatilityIndicatorConfig,
                 fastSpotMicroIndicator);
+        SpotFlowToxicityIndicator spotFlowToxicityIndicator = new SpotFlowToxicityIndicator(spotFlowToxicityIndicatorConfig);
         List<Indicator<?>> indicators = List.of(
                 spotTwapIndicator,
                 fastSpotMicroIndicator,
-                spotVolatilityIndicator
+                spotVolatilityIndicator,
+                spotFlowToxicityIndicator
         );
         boolean needsSpot = false;
         for (int i = 0, n = indicators.size(); i < n; i++) {
@@ -731,6 +744,7 @@ public class BacktestEngine {
                             case BacktestEvent.PolymarketClobFrameEvent e -> {
                                 coreEngine.setCurrentClockMs(evTs);
                                 if (e.eventCode() == BacktestEvent.PolymarketClobFrameEvent.EVENT_LAST_TRADE) {
+                                    orderBook.recordTradeTimestamp(e.serverTimestampMs(), evTs);
                                     int n = e.levelCount();
                                     if (n > 0) {
                                         boolean[] isUpFlags = e.isUpFlags();
@@ -1094,27 +1108,34 @@ public class BacktestEngine {
 
     private Map<String, Object> collectActiveIndicatorOverrides(TradingStrategy activeStrategy) {
         Map<String, Object> diffs = new LinkedHashMap<>();
-        if (activeStrategy instanceof SpotTwapListener) {
+        if (activeStrategy.usesIndicatorListener(SpotTwapListener.class)) {
             appendConfigDiffs(
                     diffs,
                     SpotTwapIndicator.INDICATOR_NAME,
                     spotTwapIndicatorConfig.toParameterMap(),
                     SpotTwapIndicatorConfig.defaults().toParameterMap());
         }
-        if (activeStrategy instanceof FastSpotMicroListener
-                || activeStrategy instanceof SpotVolatilityIndicatorListener) {
+        if (activeStrategy.usesIndicatorListener(FastSpotMicroListener.class)
+                || activeStrategy.usesIndicatorListener(SpotVolatilityIndicatorListener.class)) {
             appendConfigDiffs(
                     diffs,
                     FastSpotMicroIndicator.INDICATOR_NAME,
                     fastSpotMicroIndicatorConfig.toParameterMap(),
                     FastSpotMicroIndicatorConfig.defaults().toParameterMap());
         }
-        if (activeStrategy instanceof SpotVolatilityIndicatorListener) {
+        if (activeStrategy.usesIndicatorListener(SpotVolatilityIndicatorListener.class)) {
             appendConfigDiffs(
                     diffs,
                     SpotVolatilityIndicator.INDICATOR_NAME,
                     spotVolatilityIndicatorConfig.toParameterMap(),
                     SpotVolatilityIndicatorConfig.defaults().toParameterMap());
+        }
+        if (activeStrategy.usesIndicatorListener(SpotFlowToxicityListener.class)) {
+            appendConfigDiffs(
+                    diffs,
+                    SpotFlowToxicityIndicator.INDICATOR_NAME,
+                    spotFlowToxicityIndicatorConfig.toParameterMap(),
+                    SpotFlowToxicityIndicatorConfig.defaults().toParameterMap());
         }
         return diffs;
     }

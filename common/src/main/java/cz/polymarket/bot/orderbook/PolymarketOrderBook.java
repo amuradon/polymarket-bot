@@ -68,6 +68,8 @@ public class PolymarketOrderBook {
     private long lastUpdateTimeMs = 0L;
     private long lastUpServerTimestampMs = -1L;
     private long lastDownServerTimestampMs = -1L;
+    private long lastTradeServerTsMs = Long.MIN_VALUE;
+    private long lastTradeReceiptTsMs = Long.MIN_VALUE;
     private long lastObservedOneWayLatencyMs = DEFAULT_INITIAL_ONE_WAY_LATENCY_MS;
     private long mutationVersion = 0L;
 
@@ -80,6 +82,8 @@ public class PolymarketOrderBook {
         lastUpdateTimeMs = 0L;
         lastUpServerTimestampMs = -1L;
         lastDownServerTimestampMs = -1L;
+        lastTradeServerTsMs = Long.MIN_VALUE;
+        lastTradeReceiptTsMs = Long.MIN_VALUE;
         lastObservedOneWayLatencyMs = DEFAULT_INITIAL_ONE_WAY_LATENCY_MS;
         invalidateQuoteCache();
     }
@@ -128,6 +132,8 @@ public class PolymarketOrderBook {
         this.lastUpdateTimeMs = source.lastUpdateTimeMs;
         this.lastUpServerTimestampMs = source.lastUpServerTimestampMs;
         this.lastDownServerTimestampMs = source.lastDownServerTimestampMs;
+        this.lastTradeServerTsMs = source.lastTradeServerTsMs;
+        this.lastTradeReceiptTsMs = source.lastTradeReceiptTsMs;
         this.lastObservedOneWayLatencyMs = source.lastObservedOneWayLatencyMs;
         invalidateQuoteCache();
     }
@@ -217,6 +223,33 @@ public class PolymarketOrderBook {
      */
     public long getLastServerTimestampMs(boolean isUp) {
         return isUp ? lastUpServerTimestampMs : lastDownServerTimestampMs;
+    }
+
+    /**
+     * Records exchange server and local receipt timestamps of a Polymarket CLOB {@code last_trade_price}
+     * event (typed or historical untyped {@code event_code = 3}) so strategies can causally disambiguate
+     * trade-driven queue advancement from pure maker-cancellation evacuation without heap allocations.
+     *
+     * @param serverTimestampMs  exchange matching timestamp in epoch milliseconds ({@code <= 0} if unavailable)
+     * @param receiptTimestampMs local receipt timestamp in epoch milliseconds ({@code <= 0} if unavailable)
+     */
+    public void recordTradeTimestamp(long serverTimestampMs, long receiptTimestampMs) {
+        if (serverTimestampMs > 0L && serverTimestampMs > this.lastTradeServerTsMs) {
+            this.lastTradeServerTsMs = serverTimestampMs;
+        }
+        if (receiptTimestampMs > 0L && receiptTimestampMs > this.lastTradeReceiptTsMs) {
+            this.lastTradeReceiptTsMs = receiptTimestampMs;
+        }
+    }
+
+    /** Returns the latest recorded CLOB trade exchange server timestamp in ms, or {@link Long#MIN_VALUE} if none. */
+    public long getLastTradeServerTimestampMs() {
+        return lastTradeServerTsMs;
+    }
+
+    /** Returns the latest recorded CLOB trade local receipt timestamp in ms, or {@link Long#MIN_VALUE} if none. */
+    public long getLastTradeReceiptTimestampMs() {
+        return lastTradeReceiptTsMs;
     }
 
     /**

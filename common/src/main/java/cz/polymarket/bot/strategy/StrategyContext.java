@@ -118,6 +118,51 @@ public interface StrategyContext {
     }
 
     /**
+     * Returns the effective peer resting share depth at {@code tick} on {@code side}, automatically
+     * subtracting the strategy's own resting shares on {@code LIVE} gateways so {@code LIVE}, {@code PAPER},
+     * and {@code BACKTEST} observe identical peer-only depth.
+     *
+     * @param side  outcome direction ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
+     * @param isBid {@code true} for bid levels, {@code false} for ask levels
+     * @param tick  1-bps price tick in {@code [0, 10_000]}
+     * @return peer resting share depth ({@code >= 0.0})
+     */
+    default double getPeerRestingDepthAtTick(TradeDirection side, boolean isBid, int tick) {
+        return getRestingDepthAtTick(side, isBid, tick);
+    }
+
+    /**
+     * Returns the last accepted Polymarket CLOB exchange server timestamp in ms for {@code side},
+     * or {@code -1} when unavailable.
+     *
+     * @param side outcome direction ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
+     * @return last accepted book server timestamp in ms, or {@code -1}
+     */
+    default long getLastBookServerTimestampMs(TradeDirection side) {
+        return -1L;
+    }
+
+    /**
+     * Returns the latest recorded Polymarket CLOB {@code last_trade_price} exchange server timestamp in ms,
+     * or {@link Long#MIN_VALUE} when no trade has been observed yet.
+     *
+     * @return latest CLOB trade server timestamp in ms, or {@link Long#MIN_VALUE}
+     */
+    default long getLastClobTradeServerTimestampMs() {
+        return Long.MIN_VALUE;
+    }
+
+    /**
+     * Returns the latest recorded Polymarket CLOB {@code last_trade_price} local receipt timestamp in ms,
+     * or {@link Long#MIN_VALUE} when no trade has been observed yet.
+     *
+     * @return latest CLOB trade receipt timestamp in ms, or {@link Long#MIN_VALUE}
+     */
+    default long getLastClobTradeReceiptTimestampMs() {
+        return Long.MIN_VALUE;
+    }
+
+    /**
      * Computes the regularized, distance-decayed Level 2 peer orderbook imbalance in {@code (-1.0, +1.0)}
      * for {@code side} with zero heap allocations, automatically subtracting the strategy's own resting
      * quotes on {@code LIVE} execution gateways to maintain strict {@code LIVE} / {@code PAPER} / {@code BACKTEST} parity.

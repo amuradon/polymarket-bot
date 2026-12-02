@@ -13,6 +13,7 @@ import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.engine.SimulatedClobExecutionEngine.HistoricalMakerFillMode;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
+import cz.polymarket.bot.indicators.SpotFlowToxicityIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotTwapIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotVolatilityIndicatorConfig;
 import cz.polymarket.bot.strategy.ExecutionReport;
@@ -105,6 +106,7 @@ class BacktestEngineHistoricalEc3Test {
                         SpotTwapIndicatorConfig.defaults(),
                         FastSpotMicroIndicatorConfig.defaults(),
                         SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
                         probeStrategy.getName(),
                         TEST_DATE,
                         1_000.0,
@@ -139,6 +141,7 @@ class BacktestEngineHistoricalEc3Test {
                         SpotTwapIndicatorConfig.defaults(),
                         FastSpotMicroIndicatorConfig.defaults(),
                         SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
                         lbStrategy.getName(),
                         TEST_DATE,
                         1_000.0,

@@ -44,6 +44,18 @@ public interface TradingStrategy {
     }
 
     /**
+     * Indicates whether this strategy instance actively consumes callbacks of {@code listenerType}
+     * under its current configuration, allowing disabled optional indicators to remain unsubscribed
+     * with zero hot-path overhead.
+     *
+     * @param listenerType indicator listener interface token
+     * @return {@code true} if callbacks of {@code listenerType} should be bound
+     */
+    default boolean usesIndicatorListener(Class<?> listenerType) {
+        return listenerType != null && listenerType.isInstance(this);
+    }
+
+    /**
      * Resets the internal state of the strategy for a new run or test.
      */
     default void reset() {}

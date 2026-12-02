@@ -4,6 +4,7 @@ import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
+import cz.polymarket.bot.indicators.SpotFlowToxicityListener;
 import cz.polymarket.bot.indicators.SpotTwapListener;
 import cz.polymarket.bot.indicators.SpotVolatilityIndicatorListener;
 import io.quarkus.logging.Log;
@@ -15,19 +16,21 @@ import java.util.List;
 
 /**
  * Four-layer passive {@code GTC_POST_ONLY} Maker &amp; optional speed-bump-resilient {@code OrderType.FAK}
- * Taker hybrid strategy ({@code AlmachMakerStrategy} / {@code almach++} Iteration 18) for Polymarket binary Up/Down markets.
+ * Taker hybrid strategy ({@code AlmachMakerStrategy} / {@code almach++} Iteration 19) for Polymarket binary Up/Down markets.
  * <p>
  * Architecture:
  * <ol>
  *   <li><b>Layer 1 — Configurable Dynamic/Static Volatility ({@code useDynamicVolatility}, {@code minSigma1sBps}),
- *       Basis-Debiased {@code 50 ms} CEX-Nowcast, Lead-Aligned {@code SpotTwapIndicator}, Optional CLOB L2 Peer Imbalance &amp; Hybrid 60s TWAP Integral</b>:
+ *       Basis-Debiased {@code 50 ms} CEX-Nowcast, Optional Cross-Venue Lead-Lag &amp; {@code 5s} OFI ({@link SpotFlowToxicityListener}),
+ *       Lead-Aligned {@code SpotTwapIndicator}, Optional CLOB L2 Peer Imbalance &amp; Hybrid 60s TWAP Integral</b>:
  *       Tracks cross-candle realized volatility ({@code useDynamicVolatility = true}) or static relative volatility
  *       ({@code useDynamicVolatility = false}) and {@code 180s} whipsaw excursion via {@link SpotVolatilityIndicatorListener},
  *       caps sizing equity at initial capital when {@code compoundProfits = false}, forbids fresh unpaired entries
- *       below {@code P* = 0.500}, supports optional zero-allocation CLOB L2 peer orderbook imbalance log-odds adjustment
- *       ({@code clobImbalanceLogitWeight}, default {@code 0.0}), and inside {@code tau <= 60s} combines
- *       PolyBolt {@code price.crypto.twap} with a de-biased, {@code 4.0s}-lead-aligned {@link SpotTwapListener}
- *       60s TWAP integral ({@code calcTwapWeight = 0.25}, {@code requireCalcTwapConfirm = true}).</li>
+ *       below {@code P* = 0.500}, supports optional cross-venue Binance-vs-DirectUSD lead-lag ({@code crossVenueLeadBeta}),
+ *       {@code 5s} institutional OFI ({@code ofi5sLogitWeight}), and CLOB L2 peer orderbook imbalance
+ *       ({@code clobImbalanceLogitWeight}), and inside {@code tau <= 60s} combines PolyBolt {@code price.crypto.twap}
+ *       with a de-biased, {@code 4.0s}-lead-aligned {@link SpotTwapListener} 60s TWAP integral
+ *       ({@code calcTwapWeight = 0.25}, {@code requireCalcTwapConfirm = true}).</li>
  *   <li><b>Layer 2a — Optional Pre-60s Pair-Harvesting ({@code pre60MaxUnpairedShares = 0} by default),
  *       Two-Tier Passive {@code Profit / Escape MERGE} &amp; Optional {@code FAK} Taker Pairing ({@code enableTakerPairing})</b>:
  *       Defaults to {@code pre60MaxUnpairedShares = 0} (preserving 100% equity for {@code tau <= 68s}); locks passive
@@ -40,14 +43,29 @@ import java.util.List;
  *       supports zero-allocation rolling FIFO bid ladders ({@code ladderLevels = 1..3}), holds confirmed winners to
  *       {@code $1.00 REDEEM}, and optionally captures unfilled one-way breakouts via structural banked-TWAP
  *       {@code OrderType.FAK} sweeps designed to survive {@code 350..3000 ms} taker speed bumps.</li>
- *   <li><b>Layer 3 — {@code 50 ms} CEX Cancel Shield &amp; Re-Entry Cooldown</b>:
+ *   <li><b>Layer 3 — Adaptive Toxic-Flow {@code 50 ms} CEX Cancel Shield &amp; Causal CLOB Queue-Collapse Disambiguation</b>:
  *       Batch-cancels exposed unpaired ladder slots and Tier-2 escape bids immediately on adverse Direct-USD moves
- *       (TWAP-weighted inside final 60s) with re-entry cooldown so proactive quoting never re-posts into an active CEX dump.</li>
+ *       (optionally tightened during one-sided VPIN volume surges via {@code toxicSurgeShieldFactor}) and optionally
+ *       disambiguates competing maker cancellations ({@code MAKER_CANCEL_ONLY}) from FIFO-advancing CLOB trades
+ *       ({@code TRADE_ONLY}) via {@code 30 ms} causal correlation with {@code last_trade_price}.</li>
  * </ol>
  */
 @ApplicationScoped
 public class AlmachMakerStrategy
-        implements TradingStrategy, FastSpotMicroListener, SpotVolatilityIndicatorListener, SpotTwapListener {
+        implements TradingStrategy,
+                FastSpotMicroListener,
+                SpotVolatilityIndicatorListener,
+                SpotTwapListener,
+                SpotFlowToxicityListener {
+
+    /** Disables the CLOB own-tick queue-collapse shield. */
+    public static final int QUEUE_COLLAPSE_MODE_OFF = 0;
+    /** Cancels on any sudden {@code >= ratio} peer-depth drop under adverse CEX OFI. */
+    public static final int QUEUE_COLLAPSE_MODE_ANY = 1;
+    /** Cancels strictly on pure competing-maker cancellations (no correlated {@code last_trade_price}), preserving FIFO queue on trades. */
+    public static final int QUEUE_COLLAPSE_MODE_MAKER_CANCEL_ONLY = 2;
+    /** Cancels strictly on trade-correlated aggressive sweeps ({@code last_trade_price} + adverse CEX OFI), ignoring cancel flicker. */
+    public static final int QUEUE_COLLAPSE_MODE_TRADE_ONLY = 3;
 
     private static final int MAX_MC = 1_000;
     private static final int MAX_CACHED_SHARES = 1_024;
@@ -63,6 +81,17 @@ public class AlmachMakerStrategy
     private static final long TAKER_SUBMIT_COOLDOWN_MS = 400L;
     private static final int MIN_TAKER_MC_SHARES = 1_000;
     private static final int TAKER_ESCAPE_MAX_OPP_MC = 720;
+    private static final long FLOW_TOXICITY_MAX_AGE_MS = 5_000L;
+    private static final long TOXIC_SHIELD_MAX_AGE_MS = 3_000L;
+    private static final double MIN_TOXIC_SHIELD_FLOOR_USD = 2.50;
+    private static final double MIN_PEAK_PEER_DEPTH_SHARES = 150.0;
+    private static final double QUEUE_COLLAPSE_ADVERSE_OFI_THRESHOLD = -0.35;
+    private static final long QUEUE_COLLAPSE_MAX_WINDOW_MS = 250L;
+    private static final long QUEUE_COLLAPSE_CONFIRM_WINDOW_MS = 30L;
+    private static final long QUEUE_COLLAPSE_TRADE_GRACE_MS = 45L;
+    private static final long CLOB_TRADE_RECEIPT_PRE_WINDOW_MS = 60L;
+    private static final long CLOB_TRADE_RECEIPT_POST_WINDOW_MS = 45L;
+    private static final long CLOB_TRADE_SERVER_WINDOW_MS = 35L;
     private static final long PRE60_SAME_SIDE_ADD_COOLDOWN_MS = 4_000L;
     private static final long LOCK_IN_SAME_SIDE_ADD_COOLDOWN_MS = 100L;
     private static final long LOCK_IN_REQUOTE_COOLDOWN_MS = 100L;
@@ -147,6 +176,13 @@ public class AlmachMakerStrategy
     private final int ladderStepMc;
     private final boolean enableTakerPairing;
     private final boolean enableTakerLockIn;
+    private final double crossVenueLeadBeta;
+    private final double ofi5sLogitWeight;
+    private final double toxicSurgeShieldFactor;
+    private final boolean useSpotFlowToxicity;
+    private final int queueCollapseMode;
+    private final boolean useQueueCollapseShield;
+    private final double queueCollapseKeepFrac;
 
     private final long[] fmRingTs = new long[FM_RING_CAP];
     private final double[] fmRingPx = new double[FM_RING_CAP];
@@ -205,6 +241,12 @@ public class AlmachMakerStrategy
     private double latestSig1sUsd = 0.0;
     private double latestRollingWhipsawUsd = 0.0;
 
+    // Optional Layer-0 multi-venue flow-toxicity & cross-venue lead-lag state
+    private long lastFlowToxicityMs = 0L;
+    private double lastCrossVenueLeadUsd = 0.0;
+    private double lastSignedOfi5s = 0.0;
+    private double lastSignedToxicSurge = 0.0;
+
     // Fair-value caching & latest CLOB quote state
     private long lastFvComputeMs = -1_000L;
     private double lastFvFastSpotUsd = Double.NaN;
@@ -244,6 +286,9 @@ public class AlmachMakerStrategy
     private final double[] spotAtQuoteUpUsds = new double[MAX_LADDER_SLOTS];
     private final boolean[] restingUpPairing = new boolean[MAX_LADDER_SLOTS];
     private final boolean[] cancelPendingUp = new boolean[MAX_LADDER_SLOTS];
+    private final double[] peakPeerDepthUp = new double[MAX_LADDER_SLOTS];
+    private final long[] collapsePendingSinceUpMs = new long[MAX_LADDER_SLOTS];
+    private final long[] collapsePendingBookSrvUpMs = new long[MAX_LADDER_SLOTS];
     private long lastQuoteSubmitUpMs = -10_000L;
     private long lastUpFillMs = -10_000L;
 
@@ -253,6 +298,9 @@ public class AlmachMakerStrategy
     private final double[] spotAtQuoteDownUsds = new double[MAX_LADDER_SLOTS];
     private final boolean[] restingDownPairing = new boolean[MAX_LADDER_SLOTS];
     private final boolean[] cancelPendingDown = new boolean[MAX_LADDER_SLOTS];
+    private final double[] peakPeerDepthDown = new double[MAX_LADDER_SLOTS];
+    private final long[] collapsePendingSinceDownMs = new long[MAX_LADDER_SLOTS];
+    private final long[] collapsePendingBookSrvDownMs = new long[MAX_LADDER_SLOTS];
     private long lastQuoteSubmitDownMs = -10_000L;
     private long lastDownFillMs = -10_000L;
 
@@ -302,6 +350,17 @@ public class AlmachMakerStrategy
         this.ladderStepMc = unwrapped.ladderStepCents() * 10;
         this.enableTakerPairing = unwrapped.enableTakerPairing();
         this.enableTakerLockIn = unwrapped.enableTakerLockIn();
+        this.crossVenueLeadBeta = unwrapped.crossVenueLeadBeta();
+        this.ofi5sLogitWeight = unwrapped.ofi5sLogitWeight();
+        this.toxicSurgeShieldFactor = unwrapped.toxicSurgeShieldFactor();
+        this.useSpotFlowToxicity = this.crossVenueLeadBeta > 0.0
+                || this.ofi5sLogitWeight > 0.0
+                || this.toxicSurgeShieldFactor > 0.0;
+        this.queueCollapseMode = unwrapped.queueCollapseMode();
+        this.useQueueCollapseShield = unwrapped.queueCollapseCancelRatio() > 0.0
+                && this.queueCollapseMode >= QUEUE_COLLAPSE_MODE_ANY
+                && this.queueCollapseMode <= QUEUE_COLLAPSE_MODE_TRADE_ONLY;
+        this.queueCollapseKeepFrac = 1.0 - unwrapped.queueCollapseCancelRatio();
         reset();
     }
 
@@ -318,6 +377,17 @@ public class AlmachMakerStrategy
     @Override
     public boolean requiresAllBookMutations() {
         return true;
+    }
+
+    @Override
+    public boolean usesIndicatorListener(Class<?> listenerType) {
+        if (listenerType == SpotFlowToxicityListener.class) {
+            return useSpotFlowToxicity;
+        }
+        if (listenerType == SpotTwapListener.class) {
+            return useCalcTwap;
+        }
+        return listenerType != null && listenerType.isInstance(this);
     }
 
     @Override
@@ -400,6 +470,10 @@ public class AlmachMakerStrategy
         lastTwap60PriceUsd = Double.NaN;
         latestSig1sUsd = 0.0;
         latestRollingWhipsawUsd = 0.0;
+        lastFlowToxicityMs = 0L;
+        lastCrossVenueLeadUsd = 0.0;
+        lastSignedOfi5s = 0.0;
+        lastSignedToxicSurge = 0.0;
         resetMarketState();
     }
 
@@ -449,6 +523,32 @@ public class AlmachMakerStrategy
         }
         if (Double.isFinite(rollingWhipsawUsd) && rollingWhipsawUsd >= 0.0) {
             this.latestRollingWhipsawUsd = rollingWhipsawUsd;
+        }
+    }
+
+    @Override
+    public void onSpotFlowToxicity(
+            long timestampMs,
+            String symbol,
+            double crossVenueLeadUsd,
+            double signedOfi5s,
+            double signedToxicSurge) {
+        if (!useSpotFlowToxicity || timestampMs <= 0L) {
+            return;
+        }
+        if (lastFlowToxicityMs > 0L && timestampMs < lastFlowToxicityMs) {
+            return;
+        }
+        ensureActiveCandle(timestampMs);
+        lastFlowToxicityMs = timestampMs;
+        lastCrossVenueLeadUsd = Double.isFinite(crossVenueLeadUsd) ? crossVenueLeadUsd : 0.0;
+        lastSignedOfi5s = Double.isFinite(signedOfi5s) ? signedOfi5s : 0.0;
+        lastSignedToxicSurge = Double.isFinite(signedToxicSurge) ? signedToxicSurge : 0.0;
+
+        // In normal multi-indicator dispatch SpotFlowToxicityIndicator fires immediately before FastSpotMicroIndicator
+        // at the same timestampMs; only evaluate Cancel Shield standalone when invoked after FastSpotMicroIndicator.
+        if (lastFastSpotMs >= timestampMs && !Double.isNaN(lastFastSpotUsd)) {
+            enforceCancelShield(timestampMs, lastFastSpotUsd, lastSyncMove500Usd);
         }
     }
 
@@ -523,9 +623,12 @@ public class AlmachMakerStrategy
             updateFairValueModel(timestampMs, true);
         }
 
-        // Layer 3a: Immediate 50ms CEX Cancel Shield & end-of-candle cutoff BEFORE waiting for CLOB update
+        // Layer 3a: Immediate 50ms CEX Cancel Shield, CLOB Queue-Collapse check & end-of-candle cutoff
         enforceEndWindowCutoff(timestampMs);
         enforceCancelShield(timestampMs, fastDirectUsd, syncMove500Usd);
+        if (useQueueCollapseShield) {
+            enforceQueueCollapseShield(timestampMs);
+        }
 
         // Layer 3b: Proactive 50ms CEX quoting when Direct-USD leads stale CLOB quotes
         if (lastQuoteTsMs > 0L && (timestampMs - lastQuoteTsMs) <= config.maxQuoteAgeMs()) {
@@ -583,6 +686,9 @@ public class AlmachMakerStrategy
         updateFairValueModel(timestampMs, true);
         enforceEndWindowCutoff(timestampMs);
         enforceCancelShield(timestampMs, Double.isNaN(lastFastSpotUsd) ? price : lastFastSpotUsd, lastSyncMove500Usd);
+        if (useQueueCollapseShield) {
+            enforceQueueCollapseShield(timestampMs);
+        }
     }
 
     @Override
@@ -649,6 +755,10 @@ public class AlmachMakerStrategy
         lastBestAskUp = askUp;
         lastBestBidDown = bidDown;
         lastBestAskDown = askDown;
+
+        if (useQueueCollapseShield) {
+            enforceQueueCollapseShield(nowMs);
+        }
 
         boolean obiShiftedWithRestingQuote = false;
         if (bboUnchanged && useClobImbalance && (hasAnyRestingSlot(true) || hasAnyRestingSlot(false))) {
@@ -720,6 +830,12 @@ public class AlmachMakerStrategy
                         clearRestingUpSlot(s);
                     } else if (isPartialFill && execShares > 0) {
                         restingUpShares[s] = Math.max(0, restingUpShares[s] - execShares);
+                        if (useQueueCollapseShield && context != null) {
+                            peakPeerDepthUp[s] = context.getPeerRestingDepthAtTick(
+                                    TradeDirection.UP, true, restingUpPriceMcs[s] * 10);
+                            collapsePendingSinceUpMs[s] = -1L;
+                            collapsePendingBookSrvUpMs[s] = -1L;
+                        }
                     } else if ("CANCEL_REJECTED".equalsIgnoreCase(status)) {
                         cancelPendingUp[s] = false;
                     }
@@ -737,6 +853,12 @@ public class AlmachMakerStrategy
                         clearRestingDownSlot(s);
                     } else if (isPartialFill && execShares > 0) {
                         restingDownShares[s] = Math.max(0, restingDownShares[s] - execShares);
+                        if (useQueueCollapseShield && context != null) {
+                            peakPeerDepthDown[s] = context.getPeerRestingDepthAtTick(
+                                    TradeDirection.DOWN, true, restingDownPriceMcs[s] * 10);
+                            collapsePendingSinceDownMs[s] = -1L;
+                            collapsePendingBookSrvDownMs[s] = -1L;
+                        }
                     } else if ("CANCEL_REJECTED".equalsIgnoreCase(status)) {
                         cancelPendingDown[s] = false;
                     }
@@ -821,8 +943,10 @@ public class AlmachMakerStrategy
                 return;
             }
 
-            double pUp = lastModelProbUp;
-            double pDown = 1.0 - pUp;
+            double rawPUp = lastModelProbUp;
+            double rawPDown = 1.0 - rawPUp;
+            double pUp = Math.max(0.004, rawPUp - computeAdverseFlowHaircut(true, nowMs));
+            double pDown = Math.max(0.004, rawPDown - computeAdverseFlowHaircut(false, nowMs));
             boolean isFinalLockIn = tauMs <= TWAP_WINDOW_MS;
             boolean isPreQuoteLockIn = !isFinalLockIn && preQuoteLeadMs > 0L && tauMs <= (TWAP_WINDOW_MS + preQuoteLeadMs);
             boolean isLockInOrPreQuote = isFinalLockIn || isPreQuoteLockIn;
@@ -844,6 +968,23 @@ public class AlmachMakerStrategy
 
             boolean upShieldClear = nowMs >= cancelShieldUntilUpMs;
             boolean downShieldClear = nowMs >= cancelShieldUntilDownMs;
+            boolean flowToxFresh = useSpotFlowToxicity
+                    && lastFlowToxicityMs > 0L
+                    && (nowMs - lastFlowToxicityMs) <= TOXIC_SHIELD_MAX_AGE_MS;
+            boolean upToxicCascade = toxicSurgeShieldFactor > 0.0
+                    && flowToxFresh
+                    && (toxicSurgeShieldFactor * Math.max(0.0, -lastSignedToxicSurge)) >= 1.20
+                    && lastBankedSigma < 1.25;
+            boolean downToxicCascade = toxicSurgeShieldFactor > 0.0
+                    && flowToxFresh
+                    && (toxicSurgeShieldFactor * Math.max(0.0, lastSignedToxicSurge)) >= 1.20
+                    && (-lastBankedSigma) < 1.25;
+            boolean upOfi5sOk = ofi5sLogitWeight <= 0.0
+                    || !flowToxFresh
+                    || lastSignedOfi5s >= -0.35;
+            boolean downOfi5sOk = ofi5sLogitWeight <= 0.0
+                    || !flowToxFresh
+                    || lastSignedOfi5s <= 0.35;
 
             double reqStepLeadUsd = STEP_INSIDE_CEX_LEAD_SIGMA_MULT * sig1s;
             boolean canStepInsideUp = (isFinalLockIn && (lastZTwap >= 1.15 || lastBankedSigma >= 0.80))
@@ -886,8 +1027,9 @@ public class AlmachMakerStrategy
                             || (nowMs - lastUpFillMs) >= (isLockInOrPreQuote ? LOCK_IN_SAME_SIDE_ADD_COOLDOWN_MS : 350L);
                     boolean upFlowOk = upRegimeOk
                             && upShieldClear
+                            && !upToxicCascade
                             && upCooldownOk
-                            && (upStrongLock || (lastSignedOfi1s >= -0.22 && imp1500Sigma >= -0.65));
+                            && (upStrongLock || (lastSignedOfi1s >= -0.22 && upOfi5sOk && imp1500Sigma >= -0.65));
                     upLadderFloorMc = baseMinFloorMc;
                     desiredUpMc = computeFreshOrAddBidMc(
                             true, pUp, lastBestBidUp, lastBestAskUp, 0.0, baseMinFloorMc,
@@ -914,8 +1056,9 @@ public class AlmachMakerStrategy
                             || (nowMs - lastDownFillMs) >= (isLockInOrPreQuote ? LOCK_IN_SAME_SIDE_ADD_COOLDOWN_MS : 350L);
                     boolean downFlowOk = downRegimeOk
                             && downShieldClear
+                            && !downToxicCascade
                             && downCooldownOk
-                            && (downStrongLock || (lastSignedOfi1s <= 0.22 && imp1500Sigma <= 0.65));
+                            && (downStrongLock || (lastSignedOfi1s <= 0.22 && downOfi5sOk && imp1500Sigma <= 0.65));
                     downLadderFloorMc = baseMinFloorMc;
                     desiredDownMc = computeFreshOrAddBidMc(
                             false, pDown, lastBestBidDown, lastBestAskDown, 0.0, baseMinFloorMc,
@@ -989,7 +1132,8 @@ public class AlmachMakerStrategy
                 boolean upRegimeOk = isFinalLockIn
                         ? (calmSync || upStrongLock)
                         : (calmSync && !toxicVolRegime && !whipsawRegime);
-                boolean upMomentumOk = upStrongLock || (lastSignedOfi1s >= 0.05 && imp1500Sigma >= -0.15);
+                boolean upMomentumOk = !upToxicCascade
+                        && (upStrongLock || (lastSignedOfi1s >= 0.05 && upOfi5sOk && imp1500Sigma >= -0.15));
                 boolean upCooldownOk = hasAnyRestingSlot(true) || (nowMs - lastUpFillMs) >= sameSideCooldownMs;
                 if (allowFreshUnpaired
                         && upShieldClear
@@ -1078,7 +1222,8 @@ public class AlmachMakerStrategy
                 boolean downRegimeOk = isFinalLockIn
                         ? (calmSync || downStrongLock)
                         : (calmSync && !toxicVolRegime && !whipsawRegime);
-                boolean downMomentumOk = downStrongLock || (lastSignedOfi1s <= -0.05 && imp1500Sigma <= 0.15);
+                boolean downMomentumOk = !downToxicCascade
+                        && (downStrongLock || (lastSignedOfi1s <= -0.05 && downOfi5sOk && imp1500Sigma <= 0.15));
                 boolean downCooldownOk = hasAnyRestingSlot(false) || (nowMs - lastDownFillMs) >= sameSideCooldownMs;
                 if (allowFreshUnpaired
                         && downShieldClear
@@ -1213,6 +1358,30 @@ public class AlmachMakerStrategy
         } finally {
             evaluatingQuotes = false;
         }
+    }
+
+    private double computeAdverseFlowHaircut(boolean isUp, long nowMs) {
+        if ((crossVenueLeadBeta <= 0.0 && ofi5sLogitWeight <= 0.0)
+                || lastFlowToxicityMs <= 0L
+                || (nowMs - lastFlowToxicityMs) > FLOW_TOXICITY_MAX_AGE_MS) {
+            return 0.0;
+        }
+        double refUsd = !Double.isNaN(lastSHatUsd)
+                ? lastSHatUsd
+                : (!Double.isNaN(lastFastSpotUsd) ? lastFastSpotUsd : lastPbPriceUsd);
+        double sig1s = effectiveSig1sUsd(refUsd, 1e-4);
+        double adverseLeadSigma = isUp
+                ? Math.clamp(Math.max(0.0, -lastCrossVenueLeadUsd) / sig1s, 0.0, 3.0)
+                : Math.clamp(Math.max(0.0, lastCrossVenueLeadUsd) / sig1s, 0.0, 3.0);
+        double adverseOfi5s = isUp
+                ? Math.max(0.0, -lastSignedOfi5s)
+                : Math.max(0.0, lastSignedOfi5s);
+        if (adverseLeadSigma <= 0.0 && adverseOfi5s <= 0.0) {
+            return 0.0;
+        }
+        double pSide = isUp ? lastModelProbUp : (1.0 - lastModelProbUp);
+        double dpDlogit = Double.isFinite(pSide) ? Math.max(0.06, pSide * (1.0 - pSide)) : 0.16;
+        return dpDlogit * (crossVenueLeadBeta * adverseLeadSigma + ofi5sLogitWeight * adverseOfi5s);
     }
 
     private double effectiveSig1sUsd(double refPriceUsd, double minAbsFloor) {
@@ -2041,6 +2210,9 @@ public class AlmachMakerStrategy
 
         String cid = "almach-" + (isUp ? "u-" : "d-") + (++orderSequence);
         double refSpot = !Double.isNaN(lastFastSpotUsd) ? lastFastSpotUsd : lastPbPriceUsd;
+        double initPeerDepth = (useQueueCollapseShield && context != null)
+                ? context.getPeerRestingDepthAtTick(isUp ? TradeDirection.UP : TradeDirection.DOWN, true, priceMc * 10)
+                : 0.0;
         if (isUp) {
             restingUpIds[slotIdx] = cid;
             restingUpPriceMcs[slotIdx] = priceMc;
@@ -2048,6 +2220,9 @@ public class AlmachMakerStrategy
             spotAtQuoteUpUsds[slotIdx] = refSpot;
             restingUpPairing[slotIdx] = isPairing;
             cancelPendingUp[slotIdx] = false;
+            peakPeerDepthUp[slotIdx] = initPeerDepth;
+            collapsePendingSinceUpMs[slotIdx] = -1L;
+            collapsePendingBookSrvUpMs[slotIdx] = -1L;
             lastQuoteSubmitUpMs = nowMs;
         } else {
             restingDownIds[slotIdx] = cid;
@@ -2056,6 +2231,9 @@ public class AlmachMakerStrategy
             spotAtQuoteDownUsds[slotIdx] = refSpot;
             restingDownPairing[slotIdx] = isPairing;
             cancelPendingDown[slotIdx] = false;
+            peakPeerDepthDown[slotIdx] = initPeerDepth;
+            collapsePendingSinceDownMs[slotIdx] = -1L;
+            collapsePendingBookSrvDownMs[slotIdx] = -1L;
             lastQuoteSubmitDownMs = nowMs;
         }
         BigDecimal priceBd = priceMc <= MAX_MC ? PRICE_MC_CACHE[priceMc] : BigDecimal.valueOf(priceMc, 3);
@@ -2094,13 +2272,26 @@ public class AlmachMakerStrategy
         if (context == null) {
             return;
         }
-        double pUp = lastModelProbUp;
-        double pDown = Double.isFinite(pUp) ? (1.0 - pUp) : Double.NaN;
+        double rawPUp = lastModelProbUp;
+        double rawPDown = Double.isFinite(rawPUp) ? (1.0 - rawPUp) : Double.NaN;
+        double pUp = Double.isFinite(rawPUp) ? Math.max(0.004, rawPUp - computeAdverseFlowHaircut(true, nowMs)) : Double.NaN;
+        double pDown = Double.isFinite(rawPDown) ? Math.max(0.004, rawPDown - computeAdverseFlowHaircut(false, nowMs)) : Double.NaN;
         double tauSec = activeCandleEndMs > 0L ? Math.max(1.0, (activeCandleEndMs - nowMs) * 0.001) : 900.0;
         boolean isFinalLockIn = tauSec <= 60.0;
         double baseSpotShieldUsd = isFinalLockIn
                 ? config.cancelShieldSpotMoveUsd() * Math.max(1.0, 60.0 / Math.max(10.0, tauSec))
                 : config.cancelShieldSpotMoveUsd();
+        boolean toxicFresh = toxicSurgeShieldFactor > 0.0
+                && lastFlowToxicityMs > 0L
+                && (nowMs - lastFlowToxicityMs) <= TOXIC_SHIELD_MAX_AGE_MS;
+        double adverseSurgeUp = toxicFresh ? Math.max(0.0, -lastSignedToxicSurge) : 0.0;
+        double adverseSurgeDown = toxicFresh ? Math.max(0.0, lastSignedToxicSurge) : 0.0;
+        double upSpotShieldUsd = adverseSurgeUp > 0.0
+                ? Math.max(MIN_TOXIC_SHIELD_FLOOR_USD, baseSpotShieldUsd / (1.0 + toxicSurgeShieldFactor * adverseSurgeUp))
+                : baseSpotShieldUsd;
+        double downSpotShieldUsd = adverseSurgeDown > 0.0
+                ? Math.max(MIN_TOXIC_SHIELD_FLOOR_USD, baseSpotShieldUsd / (1.0 + toxicSurgeShieldFactor * adverseSurgeDown))
+                : baseSpotShieldUsd;
         double escapeKeepEdge = Math.max(0.010, config.escapePairFairEdge() - 0.010);
         double maxAllowedPairSum = isFinalLockIn ? config.maxPairCostSum() : config.maxEscapePairCostSum();
         long shieldCooldownMs = isFinalLockIn ? LOCK_IN_CANCEL_SHIELD_COOLDOWN_MS : PRE60_CANCEL_SHIELD_COOLDOWN_MS;
@@ -2117,16 +2308,17 @@ public class AlmachMakerStrategy
                 boolean capViolated = vwapDown > 0.0 && (vwapDown + restPx) > maxAllowedPairSum + 1e-6;
                 double reqPairKeep = isEscapeRestUp ? escapeKeepEdge : PAIR_KEEP_EDGE;
                 boolean spotDrop = isEscapeRestUp && !Double.isNaN(spotAtQuoteUpUsds[s])
-                        && (spotAtQuoteUpUsds[s] - currentDirectSpotUsd) >= baseSpotShieldUsd;
+                        && (spotAtQuoteUpUsds[s] - currentDirectSpotUsd) >= upSpotShieldUsd;
                 if (capViolated || spotDrop || (Double.isFinite(pUp) && (pUp - restPx) < reqPairKeep)) {
                     cancelSlotIfResting(true, s);
                 }
             } else {
                 boolean spotDrop = !Double.isNaN(spotAtQuoteUpUsds[s])
-                        && (spotAtQuoteUpUsds[s] - currentDirectSpotUsd) >= baseSpotShieldUsd;
-                boolean syncDrop = syncMove500Usd <= -baseSpotShieldUsd;
+                        && (spotAtQuoteUpUsds[s] - currentDirectSpotUsd) >= upSpotShieldUsd;
+                boolean syncDrop = syncMove500Usd <= -upSpotShieldUsd;
                 boolean edgeGone = Double.isFinite(pUp) && (pUp - restPx) < config.keepEdgeMargin();
-                if (spotDrop || syncDrop) {
+                boolean haircutTriggered = edgeGone && Double.isFinite(rawPUp) && (rawPUp - restPx) >= config.keepEdgeMargin();
+                if (spotDrop || syncDrop || haircutTriggered) {
                     cancelShieldUntilUpMs = Math.max(cancelShieldUntilUpMs, nowMs + shieldCooldownMs);
                     cancelAllUnpairedUp = true;
                 } else if (edgeGone) {
@@ -2154,16 +2346,17 @@ public class AlmachMakerStrategy
                 boolean capViolated = vwapUp > 0.0 && (vwapUp + restPx) > maxAllowedPairSum + 1e-6;
                 double reqPairKeep = isEscapeRestDown ? escapeKeepEdge : PAIR_KEEP_EDGE;
                 boolean spotJump = isEscapeRestDown && !Double.isNaN(spotAtQuoteDownUsds[s])
-                        && (currentDirectSpotUsd - spotAtQuoteDownUsds[s]) >= baseSpotShieldUsd;
+                        && (currentDirectSpotUsd - spotAtQuoteDownUsds[s]) >= downSpotShieldUsd;
                 if (capViolated || spotJump || (Double.isFinite(pDown) && (pDown - restPx) < reqPairKeep)) {
                     cancelSlotIfResting(false, s);
                 }
             } else {
                 boolean spotJump = !Double.isNaN(spotAtQuoteDownUsds[s])
-                        && (currentDirectSpotUsd - spotAtQuoteDownUsds[s]) >= baseSpotShieldUsd;
-                boolean syncJump = syncMove500Usd >= baseSpotShieldUsd;
+                        && (currentDirectSpotUsd - spotAtQuoteDownUsds[s]) >= downSpotShieldUsd;
+                boolean syncJump = syncMove500Usd >= downSpotShieldUsd;
                 boolean edgeGone = Double.isFinite(pDown) && (pDown - restPx) < config.keepEdgeMargin();
-                if (spotJump || syncJump) {
+                boolean haircutTriggered = edgeGone && Double.isFinite(rawPDown) && (rawPDown - restPx) >= config.keepEdgeMargin();
+                if (spotJump || syncJump || haircutTriggered) {
                     cancelShieldUntilDownMs = Math.max(cancelShieldUntilDownMs, nowMs + shieldCooldownMs);
                     cancelAllUnpairedDown = true;
                 } else if (edgeGone) {
@@ -2178,6 +2371,130 @@ public class AlmachMakerStrategy
                 }
             }
         }
+    }
+
+    private void enforceQueueCollapseShield(long nowMs) {
+        if (!useQueueCollapseShield || context == null) {
+            return;
+        }
+        boolean isFinalLockIn = activeCandleEndMs > 0L && (activeCandleEndMs - nowMs) <= TWAP_WINDOW_MS;
+        long shieldCooldownMs = isFinalLockIn ? LOCK_IN_CANCEL_SHIELD_COOLDOWN_MS : PRE60_CANCEL_SHIELD_COOLDOWN_MS;
+        long latestBookSrvMs = Math.max(
+                context.getLastBookServerTimestampMs(TradeDirection.UP),
+                context.getLastBookServerTimestampMs(TradeDirection.DOWN));
+        if (enforceSideQueueCollapseShield(true, nowMs, latestBookSrvMs)) {
+            cancelShieldUntilUpMs = Math.max(cancelShieldUntilUpMs, nowMs + shieldCooldownMs);
+            for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
+                if (!restingUpIds[s].isEmpty() && !restingUpPairing[s]) {
+                    cancelSlotIfResting(true, s);
+                }
+            }
+        }
+        if (enforceSideQueueCollapseShield(false, nowMs, latestBookSrvMs)) {
+            cancelShieldUntilDownMs = Math.max(cancelShieldUntilDownMs, nowMs + shieldCooldownMs);
+            for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
+                if (!restingDownIds[s].isEmpty() && !restingDownPairing[s]) {
+                    cancelSlotIfResting(false, s);
+                }
+            }
+        }
+    }
+
+    private boolean enforceSideQueueCollapseShield(boolean isUp, long nowMs, long latestBookSrvMs) {
+        String[] ids = isUp ? restingUpIds : restingDownIds;
+        int[] priceMcs = isUp ? restingUpPriceMcs : restingDownPriceMcs;
+        boolean[] pairingArr = isUp ? restingUpPairing : restingDownPairing;
+        boolean[] pendingArr = isUp ? cancelPendingUp : cancelPendingDown;
+        double[] peakDepthArr = isUp ? peakPeerDepthUp : peakPeerDepthDown;
+        long[] collapseSinceArr = isUp ? collapsePendingSinceUpMs : collapsePendingSinceDownMs;
+        long[] collapseSrvArr = isUp ? collapsePendingBookSrvUpMs : collapsePendingBookSrvDownMs;
+        TradeDirection dir = isUp ? TradeDirection.UP : TradeDirection.DOWN;
+        double ofiSide = isUp ? lastSignedOfi1s : -lastSignedOfi1s;
+
+        for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
+            if (ids[s].isEmpty() || pendingArr[s] || pairingArr[s]) {
+                continue;
+            }
+            double peerDepth = context.getPeerRestingDepthAtTick(dir, true, priceMcs[s] * 10);
+            double peakDepth = peakDepthArr[s];
+            if (peerDepth > peakDepth) {
+                peakDepth = peerDepth;
+                peakDepthArr[s] = peerDepth;
+            }
+            if (peakDepth < MIN_PEAK_PEER_DEPTH_SHARES || peerDepth > (queueCollapseKeepFrac * peakDepth)) {
+                collapseSinceArr[s] = -1L;
+                collapseSrvArr[s] = -1L;
+                continue;
+            }
+
+            long startMs = collapseSinceArr[s];
+            long refBookSrvMs = collapseSrvArr[s];
+            if (startMs < 0L) {
+                startMs = nowMs;
+                refBookSrvMs = latestBookSrvMs;
+                collapseSinceArr[s] = startMs;
+                collapseSrvArr[s] = refBookSrvMs;
+            }
+            long elapsedMs = nowMs - startMs;
+
+            switch (queueCollapseMode) {
+                case QUEUE_COLLAPSE_MODE_ANY -> {
+                    if (elapsedMs <= QUEUE_COLLAPSE_MAX_WINDOW_MS && ofiSide <= QUEUE_COLLAPSE_ADVERSE_OFI_THRESHOLD) {
+                        return true;
+                    }
+                    if (elapsedMs > QUEUE_COLLAPSE_MAX_WINDOW_MS) {
+                        peakDepthArr[s] = peerDepth;
+                        collapseSinceArr[s] = -1L;
+                        collapseSrvArr[s] = -1L;
+                    }
+                }
+                case QUEUE_COLLAPSE_MODE_MAKER_CANCEL_ONLY -> {
+                    if (isClobTradeCorrelated(startMs, refBookSrvMs)) {
+                        // Trade-driven queue advancement: adapt baseline and preserve FIFO queue priority!
+                        peakDepthArr[s] = peerDepth;
+                        collapseSinceArr[s] = -1L;
+                        collapseSrvArr[s] = -1L;
+                    } else if (elapsedMs >= QUEUE_COLLAPSE_CONFIRM_WINDOW_MS) {
+                        if (ofiSide <= QUEUE_COLLAPSE_ADVERSE_OFI_THRESHOLD) {
+                            return true;
+                        }
+                        peakDepthArr[s] = peerDepth;
+                        collapseSinceArr[s] = -1L;
+                        collapseSrvArr[s] = -1L;
+                    }
+                }
+                case QUEUE_COLLAPSE_MODE_TRADE_ONLY -> {
+                    if (isClobTradeCorrelated(startMs, refBookSrvMs)) {
+                        if (ofiSide <= QUEUE_COLLAPSE_ADVERSE_OFI_THRESHOLD) {
+                            return true;
+                        }
+                        peakDepthArr[s] = peerDepth;
+                        collapseSinceArr[s] = -1L;
+                        collapseSrvArr[s] = -1L;
+                    } else if (elapsedMs > QUEUE_COLLAPSE_TRADE_GRACE_MS) {
+                        peakDepthArr[s] = peerDepth;
+                        collapseSinceArr[s] = -1L;
+                        collapseSrvArr[s] = -1L;
+                    }
+                }
+                default -> {
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isClobTradeCorrelated(long collapseDetectedReceiptMs, long bookServerTsMs) {
+        long lastTradeReceiptMs = context.getLastClobTradeReceiptTimestampMs();
+        if (lastTradeReceiptMs != Long.MIN_VALUE
+                && lastTradeReceiptMs >= (collapseDetectedReceiptMs - CLOB_TRADE_RECEIPT_PRE_WINDOW_MS)
+                && lastTradeReceiptMs <= (collapseDetectedReceiptMs + CLOB_TRADE_RECEIPT_POST_WINDOW_MS)) {
+            return true;
+        }
+        long lastTradeServerMs = context.getLastClobTradeServerTimestampMs();
+        return bookServerTsMs > 0L
+                && lastTradeServerMs != Long.MIN_VALUE
+                && Math.abs(lastTradeServerMs - bookServerTsMs) <= CLOB_TRADE_SERVER_WINDOW_MS;
     }
 
     private boolean hasAnyRestingSlot(boolean isUp) {
@@ -2611,6 +2928,9 @@ public class AlmachMakerStrategy
         spotAtQuoteUpUsds[slotIdx] = Double.NaN;
         restingUpPairing[slotIdx] = false;
         cancelPendingUp[slotIdx] = false;
+        peakPeerDepthUp[slotIdx] = 0.0;
+        collapsePendingSinceUpMs[slotIdx] = -1L;
+        collapsePendingBookSrvUpMs[slotIdx] = -1L;
     }
 
     private void clearRestingDownSlot(int slotIdx) {
@@ -2620,6 +2940,9 @@ public class AlmachMakerStrategy
         spotAtQuoteDownUsds[slotIdx] = Double.NaN;
         restingDownPairing[slotIdx] = false;
         cancelPendingDown[slotIdx] = false;
+        peakPeerDepthDown[slotIdx] = 0.0;
+        collapsePendingSinceDownMs[slotIdx] = -1L;
+        collapsePendingBookSrvDownMs[slotIdx] = -1L;
     }
 
     private void clearAllRestingUpSlots() {
@@ -2647,7 +2970,7 @@ public class AlmachMakerStrategy
         }
         if (alignedStartMs != activeCandleStartMs) {
             long lastRefMs = Math.max(
-                    Math.max(lastFastSpotMs, lastCalcTsMs),
+                    Math.max(lastFastSpotMs, Math.max(lastCalcTsMs, lastFlowToxicityMs)),
                     Math.max(lastPbReceiptMs, lastTwap60ReceiptMs));
             if (lastRefMs > 0L && (alignedStartMs < lastRefMs || (alignedStartMs - lastRefMs) > 120_000L)) {
                 fmRingHead = 0;
@@ -2664,6 +2987,10 @@ public class AlmachMakerStrategy
                 calcRunningAreaUsdSec = 0.0;
                 lastFastSpotMs = 0L;
                 lastFastSpotUsd = Double.NaN;
+                lastFlowToxicityMs = 0L;
+                lastCrossVenueLeadUsd = 0.0;
+                lastSignedOfi5s = 0.0;
+                lastSignedToxicSurge = 0.0;
                 relBasisEma = 0.0;
                 hasBasisSample = false;
                 lastPbReceiptMs = 0L;

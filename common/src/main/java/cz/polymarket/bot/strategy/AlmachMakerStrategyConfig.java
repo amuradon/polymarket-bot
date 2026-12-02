@@ -6,18 +6,21 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
- * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 18).
+ * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 19).
  * <p>
  * Combines configurable dynamic vs. static volatility ({@code useDynamicVolatility = true}, {@code minSigma1sBps = 0.65}),
  * non-compounding base-equity sizing by default ({@code compoundProfits = false}) for time-uniform risk,
  * calibrated 8-second FIFO queue-priority pre-quoting ({@code preQuoteLeadMs = 8000}, {@code preQuoteMinZ = 1.15},
  * {@code ladderLevels}, {@code ladderStepCents}), optional speed-bump-resilient {@code OrderType.FAK} taker
  * opposite-leg pairing &amp; rescue ({@code enableTakerPairing}) and structural banked-TWAP taker Lock-In
- * ({@code enableTakerLockIn}), pure {@code tau <= 60s} default focus ({@code pre60MaxUnpairedShares = 0}),
- * optional CLOB L2 peer orderbook imbalance log-odds skew ({@code clobImbalanceLogitWeight = 0.0} default),
- * and calibrated {@code tau <= 60s} High-Conviction TWAP Lock-In ({@code minLockInZTwap = 0.65},
- * {@code minLockInEdge = 0.018}, {@code calcTwapWeight = 0.25}, {@code requireCalcTwapConfirm = true})
- * scaling across {@code [$0.72 .. $0.96]} up to {@code 1000} shares.
+ * ({@code enableTakerLockIn}), optional cross-venue Binance-vs-DirectUSD lead-lag &amp; 5s institutional OFI
+ * ({@code crossVenueLeadBeta}, {@code ofi5sLogitWeight}), adaptive toxic-flow Cancel Shield
+ * ({@code toxicSurgeShieldFactor}), causal CLOB own-tick queue-collapse disambiguation
+ * ({@code queueCollapseCancelRatio}, {@code queueCollapseMode}), pure {@code tau <= 60s} default focus
+ * ({@code pre60MaxUnpairedShares = 0}), optional CLOB L2 peer orderbook imbalance log-odds skew
+ * ({@code clobImbalanceLogitWeight = 0.0} default), and calibrated {@code tau <= 60s} High-Conviction TWAP Lock-In
+ * ({@code minLockInZTwap = 0.65}, {@code minLockInEdge = 0.018}, {@code calcTwapWeight = 0.25},
+ * {@code requireCalcTwapConfirm = true}) scaling across {@code [$0.72 .. $0.96]} up to {@code 1000} shares.
  */
 @ApplicationScoped
 public class AlmachMakerStrategyConfig {
@@ -76,6 +79,11 @@ public class AlmachMakerStrategyConfig {
     private final double minTakerBankedSigma;
     private final double minTakerLockInEdge;
     private final double minTakerLockInZ;
+    private final double crossVenueLeadBeta;
+    private final double ofi5sLogitWeight;
+    private final double toxicSurgeShieldFactor;
+    private final double queueCollapseCancelRatio;
+    private final int queueCollapseMode;
     private final String defaultMarketId;
     private final String upToken;
     private final String downToken;
@@ -137,6 +145,11 @@ public class AlmachMakerStrategyConfig {
      * @param minTakerBankedSigma            minimum historical banked TWAP cushion {@code |bankedSigma|} in {@code [0.0, 5.0]} required for taker Lock-In (default {@code 1.15})
      * @param minTakerLockInEdge             minimum fee-adjusted L2 sweep edge {@code P*_side - VWAP_ask - fee} in {@code (0.0, 0.25]} required for taker Lock-In (default {@code 0.035})
      * @param minTakerLockInZ                minimum directional {@code |z_TWAP|} (and {@code |z_CalcTWAP|}) in {@code (0.0, 5.0]} required for taker Lock-In (default {@code 1.30})
+     * @param crossVenueLeadBeta             beta weight in {@code [0.0, 2.0]} on de-biased Binance-vs-DirectUSD cross-venue lead-lag USD spread (default {@code 0.0})
+     * @param ofi5sLogitWeight               log-odds weight in {@code [0.0, 2.0]} on 5-second 3-venue signed institutional OFI (default {@code 0.0})
+     * @param toxicSurgeShieldFactor         sensitivity multiplier in {@code [0.0, 5.0]} tightening the {@code 50 ms} Cancel Shield under adverse volume-synchronized VPIN surges (default {@code 0.0})
+     * @param queueCollapseCancelRatio       fractional peer-depth drop threshold in {@code [0.0, 0.99]} on the resting quote tick triggering the CLOB Queue-Collapse Shield (default {@code 0.0})
+     * @param queueCollapseMode              CLOB own-tick queue-collapse disambiguation mode in {@code [0, 3]} ({@code 0 = OFF}, {@code 1 = ANY}, {@code 2 = MAKER_CANCEL_ONLY}, {@code 3 = TRADE_ONLY}; default {@code 0})
      * @param defaultMarketId                logical market identifier (default {@code "pm-btc-15m"})
      * @param upToken                        logical UP token identifier (default {@code "BTC-UP"})
      * @param downToken                      logical DOWN token identifier (default {@code "BTC-DOWN"})
@@ -251,6 +264,16 @@ public class AlmachMakerStrategyConfig {
             double minTakerLockInEdge,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.min-taker-lock-in-z", defaultValue = "1.30")
             double minTakerLockInZ,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.cross-venue-lead-beta", defaultValue = "0.0")
+            double crossVenueLeadBeta,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.ofi-5s-logit-weight", defaultValue = "0.0")
+            double ofi5sLogitWeight,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.toxic-surge-shield-factor", defaultValue = "0.0")
+            double toxicSurgeShieldFactor,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.queue-collapse-cancel-ratio", defaultValue = "0.0")
+            double queueCollapseCancelRatio,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.queue-collapse-mode", defaultValue = "0")
+            int queueCollapseMode,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.default-market-id", defaultValue = "pm-btc-15m")
             String defaultMarketId,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.up-token", defaultValue = "BTC-UP")
@@ -424,6 +447,28 @@ public class AlmachMakerStrategyConfig {
             throw new IllegalArgumentException(
                     "minTakerLockInZ must be in (0.0, 5.0], got " + minTakerLockInZ);
         }
+        if (!Double.isFinite(crossVenueLeadBeta) || crossVenueLeadBeta < 0.0 || crossVenueLeadBeta > 2.0) {
+            throw new IllegalArgumentException(
+                    "crossVenueLeadBeta must be in [0.0, 2.0], got " + crossVenueLeadBeta);
+        }
+        if (!Double.isFinite(ofi5sLogitWeight) || ofi5sLogitWeight < 0.0 || ofi5sLogitWeight > 2.0) {
+            throw new IllegalArgumentException(
+                    "ofi5sLogitWeight must be in [0.0, 2.0], got " + ofi5sLogitWeight);
+        }
+        if (!Double.isFinite(toxicSurgeShieldFactor) || toxicSurgeShieldFactor < 0.0 || toxicSurgeShieldFactor > 5.0) {
+            throw new IllegalArgumentException(
+                    "toxicSurgeShieldFactor must be in [0.0, 5.0], got " + toxicSurgeShieldFactor);
+        }
+        if (!Double.isFinite(queueCollapseCancelRatio)
+                || queueCollapseCancelRatio < 0.0
+                || queueCollapseCancelRatio > 0.99) {
+            throw new IllegalArgumentException(
+                    "queueCollapseCancelRatio must be in [0.0, 0.99], got " + queueCollapseCancelRatio);
+        }
+        if (queueCollapseMode < 0 || queueCollapseMode > 3) {
+            throw new IllegalArgumentException(
+                    "queueCollapseMode must be in [0, 3], got " + queueCollapseMode);
+        }
 
         this.timeframe = tf;
         this.minTauMs = minTauMs;
@@ -479,12 +524,17 @@ public class AlmachMakerStrategyConfig {
         this.minTakerBankedSigma = minTakerBankedSigma;
         this.minTakerLockInEdge = minTakerLockInEdge;
         this.minTakerLockInZ = minTakerLockInZ;
+        this.crossVenueLeadBeta = crossVenueLeadBeta;
+        this.ofi5sLogitWeight = ofi5sLogitWeight;
+        this.toxicSurgeShieldFactor = toxicSurgeShieldFactor;
+        this.queueCollapseCancelRatio = queueCollapseCancelRatio;
+        this.queueCollapseMode = queueCollapseMode;
         this.defaultMarketId = (defaultMarketId != null && !defaultMarketId.isBlank()) ? defaultMarketId.trim() : "pm-btc-15m";
         this.upToken = (upToken != null && !upToken.isBlank()) ? upToken.trim() : "BTC-UP";
         this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "BTC-DOWN";
     }
 
-    /** Returns the default calibrated {@code almach++} Iteration 18 configuration. */
+    /** Returns the default calibrated {@code almach++} Iteration 19 configuration. */
     public static AlmachMakerStrategyConfig defaults() {
         return new AlmachMakerStrategyConfig(
                 "15m",
@@ -541,6 +591,11 @@ public class AlmachMakerStrategyConfig {
                 1.15,
                 0.035,
                 1.30,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0,
                 "pm-btc-15m",
                 "BTC-UP",
                 "BTC-DOWN"
@@ -609,6 +664,11 @@ public class AlmachMakerStrategyConfig {
                         config.minTakerBankedSigma(),
                         config.minTakerLockInEdge(),
                         config.minTakerLockInZ(),
+                        config.crossVenueLeadBeta(),
+                        config.ofi5sLogitWeight(),
+                        config.toxicSurgeShieldFactor(),
+                        config.queueCollapseCancelRatio(),
+                        config.queueCollapseMode(),
                         config.defaultMarketId(),
                         config.upToken(),
                         config.downToken()
@@ -725,6 +785,16 @@ public class AlmachMakerStrategyConfig {
     public double minTakerLockInEdge() { return minTakerLockInEdge; }
     /** Returns the minimum directional {@code |z_TWAP|} required for taker Lock-In entries. */
     public double minTakerLockInZ() { return minTakerLockInZ; }
+    /** Returns the beta weight in {@code [0.0, 2.0]} applied to de-biased Binance-vs-DirectUSD cross-venue lead-lag. */
+    public double crossVenueLeadBeta() { return crossVenueLeadBeta; }
+    /** Returns the log-odds weight in {@code [0.0, 2.0]} applied to 5-second 3-venue signed institutional OFI. */
+    public double ofi5sLogitWeight() { return ofi5sLogitWeight; }
+    /** Returns the sensitivity multiplier in {@code [0.0, 5.0]} tightening the {@code 50 ms} Cancel Shield under toxic VPIN surges. */
+    public double toxicSurgeShieldFactor() { return toxicSurgeShieldFactor; }
+    /** Returns the fractional peer-depth drop threshold in {@code [0.0, 0.99]} triggering the CLOB Queue-Collapse Shield. */
+    public double queueCollapseCancelRatio() { return queueCollapseCancelRatio; }
+    /** Returns the CLOB own-tick queue-collapse mode ({@code 0=OFF, 1=ANY, 2=MAKER_CANCEL_ONLY, 3=TRADE_ONLY}). */
+    public int queueCollapseMode() { return queueCollapseMode; }
     /** Returns the default logical market identifier. */
     public String defaultMarketId() { return defaultMarketId; }
     /** Returns the logical UP outcome token identifier. */

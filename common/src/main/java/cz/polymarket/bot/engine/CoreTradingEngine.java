@@ -7,6 +7,8 @@ import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
 import cz.polymarket.bot.indicators.Indicator;
 import cz.polymarket.bot.indicators.SpotFeedIndicator;
+import cz.polymarket.bot.indicators.SpotFlowToxicityIndicator;
+import cz.polymarket.bot.indicators.SpotFlowToxicityListener;
 import cz.polymarket.bot.indicators.SpotTwapListener;
 import cz.polymarket.bot.indicators.SpotVolatilityIndicatorListener;
 import cz.polymarket.bot.orderbook.PolymarketOrderBook;
@@ -54,7 +56,8 @@ public class CoreTradingEngine implements
         ExecutionRouter,
         SpotTwapListener,
         FastSpotMicroListener,
-        SpotVolatilityIndicatorListener {
+        SpotVolatilityIndicatorListener,
+        SpotFlowToxicityListener {
 
     /** Polymarket CLOB minimum marketable {@code BUY} order share count. */
     public static final long MIN_CLOB_BUY_SHARES = 5L;
@@ -291,8 +294,11 @@ public class CoreTradingEngine implements
             }
             copy.add(ind);
             if (ind instanceof SpotFeedIndicator<?> feed) {
-                if (ind instanceof FastSpotMicroIndicator) {
+                if (ind instanceof SpotFlowToxicityIndicator) {
                     feeds.addFirst(feed);
+                } else if (ind instanceof FastSpotMicroIndicator) {
+                    int insertIdx = (!feeds.isEmpty() && feeds.getFirst() instanceof SpotFlowToxicityIndicator) ? 1 : 0;
+                    feeds.add(insertIdx, feed);
                 } else {
                     feeds.add(feed);
                 }
@@ -316,7 +322,8 @@ public class CoreTradingEngine implements
         // Pass 1: Bind derived (non-feed) indicators first so upstream subscriptions precede direct strategy listeners
         for (int i = 0, n = indicators.size(); i < n; i++) {
             Indicator<?> ind = indicators.get(i);
-            if (!(ind instanceof SpotFeedIndicator<?>) && ind.getListenerType().isInstance(this.activeStrategy)) {
+            if (!(ind instanceof SpotFeedIndicator<?>)
+                    && this.activeStrategy.usesIndicatorListener(ind.getListenerType())) {
                 if (!ind.tryAddListener(this)) {
                     ind.tryAddListener(this.activeStrategy);
                 }
@@ -325,7 +332,8 @@ public class CoreTradingEngine implements
         // Pass 2: Bind primary spot-feed indicators
         for (int i = 0, n = indicators.size(); i < n; i++) {
             Indicator<?> ind = indicators.get(i);
-            if (ind instanceof SpotFeedIndicator<?> && ind.getListenerType().isInstance(this.activeStrategy)) {
+            if (ind instanceof SpotFeedIndicator<?>
+                    && this.activeStrategy.usesIndicatorListener(ind.getListenerType())) {
                 if (!ind.tryAddListener(this)) {
                     ind.tryAddListener(this.activeStrategy);
                 }
@@ -858,6 +866,39 @@ public class CoreTradingEngine implements
     }
 
     @Override
+    public double getPeerRestingDepthAtTick(TradeDirection side, boolean isBid, int tick) {
+        if (side == null || side == TradeDirection.NO_TRADE || tick < 0 || tick > PolymarketOrderBook.MAX_TICK) {
+            return 0.0;
+        }
+        boolean isUp = side == TradeDirection.UP;
+        double raw = orderBook.getRestingDepthAtTick(isUp, isBid, tick);
+        if (executionGateway != null && !executionGateway.isSimulated() && !activeOrders.isEmpty()) {
+            boolean mappedUpBid = isUp ? isBid : !isBid;
+            int mappedUpTick = isUp ? tick : (PolymarketOrderBook.MAX_TICK - tick);
+            return Math.max(0.0, raw - sumLiveOwnRestingSharesOnUpBook(mappedUpBid, mappedUpTick));
+        }
+        return raw;
+    }
+
+    @Override
+    public long getLastBookServerTimestampMs(TradeDirection side) {
+        if (side == null || side == TradeDirection.NO_TRADE) {
+            return -1L;
+        }
+        return orderBook.getLastServerTimestampMs(side == TradeDirection.UP);
+    }
+
+    @Override
+    public long getLastClobTradeServerTimestampMs() {
+        return orderBook.getLastTradeServerTimestampMs();
+    }
+
+    @Override
+    public long getLastClobTradeReceiptTimestampMs() {
+        return orderBook.getLastTradeReceiptTimestampMs();
+    }
+
+    @Override
     public long getOrderBookMutationVersion() {
         return orderBook.getMutationVersion();
     }
@@ -975,10 +1016,16 @@ public class CoreTradingEngine implements
      */
     public void onBinanceUsdtTrade(long arrivalTimestampMs, double usdtPrice, double quantity, boolean isTakerBuy) {
         advanceClock(arrivalTimestampMs);
-        for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
+        int n = spotFeedIndicators.length;
+        for (int i = 0; i < n; i++) {
             SpotFeedIndicator<?> feed = spotFeedIndicators[i];
             if (feed.hasListeners()) {
                 feed.ingestBinanceUsdtTrade(arrivalTimestampMs, usdtPrice, quantity, isTakerBuy);
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
+            if (feed.hasListeners()) {
                 feed.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
             }
         }
@@ -994,10 +1041,16 @@ public class CoreTradingEngine implements
      */
     public void onCoinbaseUsdTrade(long arrivalTimestampMs, double usdPrice, double quantity, boolean isTakerBuy) {
         advanceClock(arrivalTimestampMs);
-        for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
+        int n = spotFeedIndicators.length;
+        for (int i = 0; i < n; i++) {
             SpotFeedIndicator<?> feed = spotFeedIndicators[i];
             if (feed.hasListeners()) {
                 feed.ingestCoinbaseUsdTrade(arrivalTimestampMs, usdPrice, quantity, isTakerBuy);
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
+            if (feed.hasListeners()) {
                 feed.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
             }
         }
@@ -1013,10 +1066,16 @@ public class CoreTradingEngine implements
      */
     public void onKrakenUsdTrade(long arrivalTimestampMs, double usdPrice, double quantity, boolean isTakerBuy) {
         advanceClock(arrivalTimestampMs);
-        for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
+        int n = spotFeedIndicators.length;
+        for (int i = 0; i < n; i++) {
             SpotFeedIndicator<?> feed = spotFeedIndicators[i];
             if (feed.hasListeners()) {
                 feed.ingestKrakenUsdTrade(arrivalTimestampMs, usdPrice, quantity, isTakerBuy);
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
+            if (feed.hasListeners()) {
                 feed.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
             }
         }
@@ -1060,6 +1119,24 @@ public class CoreTradingEngine implements
         if (activeStrategy instanceof SpotVolatilityIndicatorListener listener) {
             listener.onSpotVolatility(
                     timestampMs, symbolArg != null ? symbolArg : polyBoltSymbol, sigma1sUsd, rollingRangeUsd, rollingWhipsawUsd);
+        }
+    }
+
+    @Override
+    public void onSpotFlowToxicity(
+            long timestampMs,
+            String symbolArg,
+            double crossVenueLeadUsd,
+            double signedOfi5s,
+            double signedToxicSurge) {
+        advanceClock(timestampMs);
+        if (activeStrategy instanceof SpotFlowToxicityListener listener) {
+            listener.onSpotFlowToxicity(
+                    timestampMs,
+                    symbolArg != null ? symbolArg : polyBoltSymbol,
+                    crossVenueLeadUsd,
+                    signedOfi5s,
+                    signedToxicSurge);
         }
     }
 

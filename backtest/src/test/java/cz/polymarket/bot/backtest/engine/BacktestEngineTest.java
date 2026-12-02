@@ -19,6 +19,8 @@ import cz.polymarket.bot.engine.SimulatedClobExecutionEngine;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
+import cz.polymarket.bot.indicators.SpotFlowToxicityIndicatorConfig;
+import cz.polymarket.bot.indicators.SpotFlowToxicityListener;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
 import cz.polymarket.bot.indicators.SpotTwapIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotTwapListener;
@@ -220,6 +222,7 @@ class BacktestEngineTest {
                 SpotTwapIndicatorConfig.defaults(),
                 FastSpotMicroIndicatorConfig.defaults(),
                 SpotVolatilityIndicatorConfig.defaults(),
+                SpotFlowToxicityIndicatorConfig.defaults(),
                 "OraclePulseLockStrategy",
                 "2026-08-01",
                 10000.0,
@@ -356,6 +359,7 @@ class BacktestEngineTest {
                         SpotTwapIndicatorConfig.defaults(),
                         FastSpotMicroIndicatorConfig.defaults(),
                         SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
                         "UtterParameciumStrategy",
                         "2026-08-01",
                         10000.0,
@@ -501,6 +505,7 @@ class BacktestEngineTest {
                         SpotTwapIndicatorConfig.defaults(),
                         FastSpotMicroIndicatorConfig.defaults(),
                         SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
                         "UtterParameciumStrategy",
                         "2026-08-01",
                         10000.0,
@@ -652,6 +657,7 @@ class BacktestEngineTest {
                         SpotTwapIndicatorConfig.defaults(),
                         FastSpotMicroIndicatorConfig.defaults(),
                         SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
                         stateful.getName(),
                         curDate,
                         10000.0,
@@ -758,6 +764,7 @@ class BacktestEngineTest {
                         SpotTwapIndicatorConfig.defaults(),
                         FastSpotMicroIndicatorConfig.defaults(),
                         SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
                         sniper.getName(),
                         curDate,
                         10000.0,
@@ -989,6 +996,7 @@ class BacktestEngineTest {
                         SpotTwapIndicatorConfig.defaults(),
                         FastSpotMicroIndicatorConfig.defaults(),
                         SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
                         btStrategy.getName(),
                         curDate,
                         10_000.0,
@@ -1090,65 +1098,73 @@ class BacktestEngineTest {
         SpotTwapIndicatorConfig stCfg = SpotTwapIndicatorConfig.defaults();
         FastSpotMicroIndicatorConfig fmCfg = FastSpotMicroIndicatorConfig.defaults();
         SpotVolatilityIndicatorConfig svCfg = SpotVolatilityIndicatorConfig.defaults();
+        SpotFlowToxicityIndicatorConfig sftCfg = SpotFlowToxicityIndicatorConfig.defaults();
 
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository, null, fmCfg, svCfg,
+                localDataset, paramService, calc, historyRepository, null, fmCfg, svCfg, sftCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L, 0L,
                 40L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("spotTwapIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository, stCfg, null, svCfg,
+                localDataset, paramService, calc, historyRepository, stCfg, null, svCfg, sftCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L, 0L,
                 40L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("fastSpotMicroIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, null,
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, null, sftCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L, 0L,
                 40L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("spotVolatilityIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg,
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, null,
+                "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L, 0L,
+                40L, 0.0, 100L, 50L, 50L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("spotFlowToxicityIndicatorConfig");
+
+        assertThatThrownBy(() -> new BacktestEngine(
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, -1L, 0L,
                 40L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultOrderGatewayDelayMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg,
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L, -1L,
                 40L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultMaxOrderGatewayDelayMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg,
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L, 0L,
                 -1L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultMakerOrderLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg,
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L, 0L,
                 40L, 0.0, -1L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("binanceDelayMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg,
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L, 0L,
                 40L, 0.0, 100L, -1L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("krakenDelayMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
-                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg,
+                localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "UtterParameciumStrategy", "2026-08-01", 10000.0, 220L, 0L,
                 40L, 0.0, 100L, 50L, -1L))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -1347,6 +1363,7 @@ class BacktestEngineTest {
                         SpotTwapIndicatorConfig.defaults(),
                         FastSpotMicroIndicatorConfig.defaults(),
                         SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
                         makerStrategy.getName(),
                         curDate,
                         10_000.0,
@@ -1430,10 +1447,16 @@ class BacktestEngineTest {
                         + ") AS t(trade_id, symbol, price, qty, side, trade_timestamp)) TO '" + normKraken + "' (FORMAT PARQUET)");
             }
 
-            class IndicatorProbeStrategy implements TradingStrategy, SpotTwapListener, FastSpotMicroListener, SpotVolatilityIndicatorListener {
+            class IndicatorProbeStrategy implements
+                    TradingStrategy,
+                    SpotTwapListener,
+                    FastSpotMicroListener,
+                    SpotVolatilityIndicatorListener,
+                    SpotFlowToxicityListener {
                 double lastTwapAggSpot = Double.NaN;
                 double lastFastDirectSpot = Double.NaN;
                 double lastSigma1s = Double.NaN;
+                double lastOfi5s = Double.NaN;
 
                 @Override
                 public String getName() {
@@ -1469,6 +1492,11 @@ class BacktestEngineTest {
                 @Override
                 public void onSpotVolatility(long timestampMs, String symbol, double sigma1sUsd, double rollingRangeUsd, double rollingWhipsawUsd) {
                     this.lastSigma1s = sigma1sUsd;
+                }
+
+                @Override
+                public void onSpotFlowToxicity(long timestampMs, String symbol, double crossVenueLeadUsd, double signedOfi5s, double signedToxicSurge) {
+                    this.lastOfi5s = signedOfi5s;
                 }
             }
 
@@ -1507,6 +1535,8 @@ class BacktestEngineTest {
                     5_000.0, 40.0, 1_000.0, 6_400.0, 500.0, 1_500.0, 30_000L, 25L, 65_000L, 1_800_000L);
             SpotVolatilityIndicatorConfig customVolCfg = new SpotVolatilityIndicatorConfig(
                     2_000L, 30.0, 240.0, 0.0045, 0.55, 30_000L, 6, 0.80, 0.45, 2.50);
+            SpotFlowToxicityIndicatorConfig customToxCfg = new SpotFlowToxicityIndicatorConfig(
+                    0.50, 0.50, 5_000.0, 50.0, 60_000.0, 4_000.0, 10_000.0, 1_000.0, 60_000.0, 8_000.0, 25_000.0, 5_000L);
 
             try (BacktestHistoryRepository sharedHistory = new BacktestHistoryRepository(
                     tempDir.resolve("history_ind_cfg.duckdb"), new ObjectMapper(), calc)) {
@@ -1520,6 +1550,7 @@ class BacktestEngineTest {
                         SpotTwapIndicatorConfig.defaults(),
                         FastSpotMicroIndicatorConfig.defaults(),
                         SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
                         defaultProbe.getName(),
                         curDate,
                         10_000.0,
@@ -1540,6 +1571,7 @@ class BacktestEngineTest {
                         customTwapCfg,
                         customFastCfg,
                         customVolCfg,
+                        customToxCfg,
                         customProbe.getName(),
                         curDate,
                         10_000.0,
@@ -1566,6 +1598,8 @@ class BacktestEngineTest {
 
                 assertThat(defaultProbe.lastSigma1s).isLessThan(5.0);
                 assertThat(customProbe.lastSigma1s).isGreaterThan(14.5);
+                assertThat(defaultProbe.lastOfi5s).isFinite();
+                assertThat(customProbe.lastOfi5s).isGreaterThan(defaultProbe.lastOfi5s);
 
                 // Verify configHash isolation while keeping strategyOverrides UI-clean:
                 assertThat(defRes.config().configHash()).isNotEqualTo(custRes.config().configHash());
@@ -1580,7 +1614,9 @@ class BacktestEngineTest {
                         .containsEntry("_indicator.SpotTwapIndicator.microVwapTauMs", 50.0)
                         .containsEntry("_indicator.FastSpotMicroIndicator.coinbaseDirectWeight", 0.25)
                         .containsEntry("_indicator.FastSpotMicroIndicator.krakenDirectWeight", 0.75)
-                        .containsEntry("_indicator.SpotVolatilityIndicator.minSigma1sBps", 2.50);
+                        .containsEntry("_indicator.SpotVolatilityIndicator.minSigma1sBps", 2.50)
+                        .containsEntry("_indicator.SpotFlowToxicityIndicator.coinbaseDirectWeight", 0.50)
+                        .containsEntry("_indicator.SpotFlowToxicityIndicator.ofi5sTauMs", 4_000.0);
 
                 // Verify non-spot strategies do not include unused indicator keys in strategyParams:
                 BacktestRunRequest nonSpotReq = new BacktestRunRequest(
@@ -1693,6 +1729,7 @@ class BacktestEngineTest {
                         SpotTwapIndicatorConfig.defaults(),
                         FastSpotMicroIndicatorConfig.defaults(),
                         SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
                         prototype.getName(),
                         "2026-08-01",
                         1_000.0,

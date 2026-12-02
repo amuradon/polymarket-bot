@@ -195,4 +195,28 @@ class PolymarketOrderBookTest {
         assertThat(obiUp).isCloseTo(expectedObiUp, within(1e-9));
         assertThat(obiDown).isCloseTo(-obiUp, within(1e-12));
     }
+
+    @Test
+    @DisplayName("Should track monotonic CLOB trade watermarks across recordTradeTimestamp, copyRawExchangeBookFrom, and clear")
+    void shouldTrackMonotonicTradeWatermarksAcrossCopyAndClear() {
+        PolymarketOrderBook source = new PolymarketOrderBook();
+        assertThat(source.getLastTradeServerTimestampMs()).isEqualTo(Long.MIN_VALUE);
+        assertThat(source.getLastTradeReceiptTimestampMs()).isEqualTo(Long.MIN_VALUE);
+
+        source.recordTradeTimestamp(1_700_000_000_100L, 1_700_000_000_115L);
+        source.recordTradeTimestamp(1_700_000_000_050L, 1_700_000_000_090L); // older watermarks ignored
+        source.recordTradeTimestamp(0L, 1_700_000_000_130L);                 // live receipt-only update advances receipt watermark
+
+        assertThat(source.getLastTradeServerTimestampMs()).isEqualTo(1_700_000_000_100L);
+        assertThat(source.getLastTradeReceiptTimestampMs()).isEqualTo(1_700_000_000_130L);
+
+        PolymarketOrderBook copy = new PolymarketOrderBook();
+        copy.copyRawExchangeBookFrom(source);
+        assertThat(copy.getLastTradeServerTimestampMs()).isEqualTo(1_700_000_000_100L);
+        assertThat(copy.getLastTradeReceiptTimestampMs()).isEqualTo(1_700_000_000_130L);
+
+        source.clear();
+        assertThat(source.getLastTradeServerTimestampMs()).isEqualTo(Long.MIN_VALUE);
+        assertThat(source.getLastTradeReceiptTimestampMs()).isEqualTo(Long.MIN_VALUE);
+    }
 }

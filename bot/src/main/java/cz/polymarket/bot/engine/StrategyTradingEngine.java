@@ -3475,8 +3475,12 @@ public class StrategyTradingEngine {
 
         @Override
         public void onLastTrade(boolean isUp, boolean isBuyTaker, int tick, double size, long recvTimestampMs) {
+            tfCtx.liveOrderBook.recordTradeTimestamp(0L, recvTimestampMs);
             for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
                 ManagedStrategyInstance paperInst = tfCtx.activePaperInstances.get(i);
+                if (paperInst.privatePaperBook != null) {
+                    paperInst.privatePaperBook.recordTradeTimestamp(0L, recvTimestampMs);
+                }
                 if (paperInst.paperExecutionEngine != null) {
                     try {
                         paperInst.paperExecutionEngine.onLastTrade(isUp, isBuyTaker, tick, size, recvTimestampMs);

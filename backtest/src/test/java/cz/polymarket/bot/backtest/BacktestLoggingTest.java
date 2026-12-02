@@ -16,6 +16,7 @@ import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
 import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
+import cz.polymarket.bot.indicators.SpotFlowToxicityIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotTwapIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotVolatilityIndicatorConfig;
 import cz.polymarket.bot.orderbook.PolymarketOrderBook;
@@ -388,6 +389,7 @@ class BacktestLoggingTest {
                 SpotTwapIndicatorConfig.defaults(),
                 FastSpotMicroIndicatorConfig.defaults(),
                 SpotVolatilityIndicatorConfig.defaults(),
+                SpotFlowToxicityIndicatorConfig.defaults(),
                 "TestBatchStrategy",
                 "2026-08-01",
                 10000.0,
