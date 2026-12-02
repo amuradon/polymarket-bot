@@ -42,11 +42,27 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     /** Fraction of taker gateway delay elapsed before atomic CLOB matching (~196 ms of 220 ms). */
     public static final double OUTBOUND_MATCH_DELAY_SHARE = 0.89;
 
+    /** Physical HTTP/2 return transit cap in ms from Polymarket CLOB (London) to {@code eu-west-1} (Dublin). */
+    public static final long MAX_TAKER_RETURN_REPORT_DELAY_MS = 24L;
+
     /** Fraction of maker/cancel gateway delay elapsed before reaching the matching engine (50%). */
     public static final double MAKER_OUTBOUND_DELAY_SHARE = 0.50;
 
     /** Baseline healthy WebSocket one-way latency in milliseconds from Polymarket CLOB to {@code eu-west-1}. */
     private static final long BASELINE_WS_ONE_WAY_MS = 15L;
+
+    /** Quiet-regime 1s CLOB event count threshold before dynamic taker speed-bump congestion scaling begins. */
+    private static final int QUIET_BOOK_EVENTS_PER_SEC = 15;
+
+    /** Dynamic taker speed-bump penalty in ms per excess CLOB book/trade event in the trailing 1s window. */
+    private static final long DYNAMIC_BURST_MS_PER_EVENT = 20L;
+
+    /** Dynamic taker speed-bump multiplier applied to excess WebSocket one-way lag above baseline. */
+    private static final long DYNAMIC_WS_LAG_MULTIPLIER = 8L;
+
+    private static final int ACTIVITY_RING_SLOTS = 16;
+    private static final int ACTIVITY_RING_MASK = ACTIVITY_RING_SLOTS - 1;
+    private static final int ACTIVITY_WINDOW_BUCKETS_100MS = 10;
 
     /** Maximum arrival skew in ms between {@code price_change} clamp and {@code last_trade_price} print. */
     private static final long CLAMP_CREDIT_WINDOW_MS = 50L;
@@ -167,10 +183,14 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     private final PolymarketOrderBook orderBook;
     private final long orderGatewayDelayMs;
     private final long makerOrderLatencyMs;
+    private long maxOrderGatewayDelayMs;
     private final Map<String, RestingOrder> restingOrders = new LinkedHashMap<>(8);
     private final Set<String> inFlightOrderIds = new HashSet<>(8);
     private final Set<String> pendingCancelIds = new HashSet<>(4);
     private RestingOrder[] scratchOrders = new RestingOrder[16];
+
+    private final int[] activityCounts100Ms = new int[ACTIVITY_RING_SLOTS];
+    private long lastActivityBucket100Ms = Long.MIN_VALUE;
 
     private HistoricalMakerFillMode historicalMakerFillMode = HistoricalMakerFillMode.TRADE_CORRELATED_FIFO;
     private boolean untypedHistoricalMode = false;
@@ -214,6 +234,28 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         this.orderBook = orderBook;
         this.orderGatewayDelayMs = orderGatewayDelayMs;
         this.makerOrderLatencyMs = makerOrderLatencyMs;
+        this.maxOrderGatewayDelayMs = orderGatewayDelayMs;
+    }
+
+    /**
+     * Configures an optional upper ceiling in milliseconds for dynamic congestion-correlated taker speed-bump
+     * simulation ({@code [orderGatewayDelayMs .. maxOrderGatewayDelayMs]}, e.g. {@code [350 .. 3000]}).
+     * When equal to {@code orderGatewayDelayMs} (the default), taker speed bump uses the fixed base delay.
+     *
+     * @param maxOrderGatewayDelayMs maximum taker gateway round-trip delay in ms ({@code >= orderGatewayDelayMs})
+     */
+    public void setMaxOrderGatewayDelayMs(long maxOrderGatewayDelayMs) {
+        if (maxOrderGatewayDelayMs < orderGatewayDelayMs) {
+            throw new IllegalArgumentException(
+                    "maxOrderGatewayDelayMs (" + maxOrderGatewayDelayMs
+                            + ") must be >= orderGatewayDelayMs (" + orderGatewayDelayMs + ")");
+        }
+        this.maxOrderGatewayDelayMs = maxOrderGatewayDelayMs;
+    }
+
+    /** Returns the configured upper ceiling in milliseconds for dynamic taker gateway round-trip delay. */
+    public long getMaxOrderGatewayDelayMs() {
+        return maxOrderGatewayDelayMs;
     }
 
     /**
@@ -264,6 +306,8 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         recentUntypedTradeHead = 0;
         recentUntypedTradeLen = 0;
         untypedHistoricalMode = false;
+        Arrays.fill(activityCounts100Ms, 0);
+        lastActivityBucket100Ms = Long.MIN_VALUE;
         prevUpBidTick = -1;
         prevUpAskTick = PolymarketOrderBook.MAX_TICK + 1;
         prevUpBidDepth = 0.0;
@@ -275,21 +319,40 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     }
 
     /**
-     * Computes the outbound delay in milliseconds from taker order submission to atomic CLOB matching.
+     * Computes the outbound delay in milliseconds from taker order submission at {@code submitTimestampMs}
+     * to atomic CLOB matching. Caps HTTP/2 return transit at {@link #MAX_TAKER_RETURN_REPORT_DELAY_MS}
+     * ({@code 24 ms}) so ~99% of pessimistic speed bumps ({@code 1000..3000 ms}) elapse before matching,
+     * and scales deterministically up to {@code maxOrderGatewayDelayMs} under CLOB mutation bursts when configured.
      *
+     * @param submitTimestampMs submission timestamp in epoch milliseconds UTC
      * @return outbound taker match delay in milliseconds
      */
-    public long computeOutboundMatchDelayMs() {
+    public long computeOutboundMatchDelayMs(long submitTimestampMs) {
         if (orderGatewayDelayMs <= 0L) {
             return 0L;
         }
+        long returnDelayMs = computeReturnReportDelayMs();
         long observedWsMs = orderBook.getLastObservedOneWayLatencyMs();
         long extraCongestionMs = Math.max(0L, observedWsMs - BASELINE_WS_ONE_WAY_MS);
-        return Math.max(0L, Math.round(OUTBOUND_MATCH_DELAY_SHARE * orderGatewayDelayMs) + extraCongestionMs);
+        if (maxOrderGatewayDelayMs <= orderGatewayDelayMs) {
+            long basePreMatchMs = Math.max(0L, orderGatewayDelayMs - returnDelayMs);
+            return basePreMatchMs + extraCongestionMs;
+        }
+        int burst1s = countRecentActivity1s(submitTimestampMs);
+        long burstPenaltyMs = burst1s > QUIET_BOOK_EVENTS_PER_SEC
+                ? (burst1s - QUIET_BOOK_EVENTS_PER_SEC) * DYNAMIC_BURST_MS_PER_EVENT
+                : 0L;
+        long wsPenaltyMs = DYNAMIC_WS_LAG_MULTIPLIER * extraCongestionMs;
+        long effectiveRttMs = Math.clamp(
+                orderGatewayDelayMs + burstPenaltyMs + wsPenaltyMs,
+                orderGatewayDelayMs,
+                maxOrderGatewayDelayMs);
+        return Math.max(0L, effectiveRttMs - returnDelayMs);
     }
 
     /**
-     * Computes the inbound delay in milliseconds from taker CLOB matching to HTTP/2 response receipt.
+     * Computes the inbound delay in milliseconds from taker CLOB matching to HTTP/2 response receipt,
+     * physically bounded by {@link #MAX_TAKER_RETURN_REPORT_DELAY_MS} ({@code 24 ms} London-to-Dublin transit).
      *
      * @return taker return report delay in milliseconds
      */
@@ -298,7 +361,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             return 0L;
         }
         double returnShare = 1.0 - OUTBOUND_MATCH_DELAY_SHARE;
-        return Math.max(0L, Math.round(returnShare * orderGatewayDelayMs));
+        return Math.min(MAX_TAKER_RETURN_REPORT_DELAY_MS, Math.max(0L, Math.round(returnShare * orderGatewayDelayMs)));
     }
 
     /**
@@ -350,7 +413,9 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
 
         boolean useTakerLatency = !orderType.isRestingCapable()
                 || (orderType == OrderType.GTC && isMarketableNow(isUp, isBuy, limitTick));
-        long outboundDelayMs = useTakerLatency ? computeOutboundMatchDelayMs() : computeMakerOutboundDelayMs();
+        long outboundDelayMs = useTakerLatency
+                ? computeOutboundMatchDelayMs(submitTimestampMs)
+                : computeMakerOutboundDelayMs();
         long returnDelayMs = useTakerLatency ? computeReturnReportDelayMs() : computeMakerReturnDelayMs();
         long arriveTimestampMs = submitTimestampMs + outboundDelayMs;
         long totalRttMs = outboundDelayMs + returnDelayMs;
@@ -462,6 +527,9 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
      */
     public void onLastTrade(boolean isUp, boolean isBuyTaker, int tradeTick, double tradeSize, long eventTsMs) {
         untypedHistoricalMode = false;
+        if (maxOrderGatewayDelayMs > orderGatewayDelayMs) {
+            recordClobActivity(eventTsMs);
+        }
         if (restingOrders.isEmpty() || reportSink == null || tradeTick <= 0 || tradeSize <= EPS) {
             return;
         }
@@ -546,6 +614,9 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
      */
     public void onUntypedLastTradeTimestamp(long serverTsMs, long receiptTsMs) {
         untypedHistoricalMode = true;
+        if (maxOrderGatewayDelayMs > orderGatewayDelayMs) {
+            recordClobActivity(receiptTsMs);
+        }
         long effectiveServerTs = serverTsMs > 0L ? serverTsMs : receiptTsMs;
         pushUntypedTradeServerTs(effectiveServerTs);
 
@@ -587,6 +658,9 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
      * @param eventTsMs book mutation timestamp in epoch milliseconds UTC
      */
     public void onOrderBookMutated(long eventTsMs) {
+        if (maxOrderGatewayDelayMs > orderGatewayDelayMs) {
+            recordClobActivity(eventTsMs);
+        }
         int upBid = orderBook.getEffectiveBestBidTick(true);
         int upAsk = orderBook.getEffectiveBestAskTick(true);
         int downBid = orderBook.getEffectiveBestBidTick(false);
@@ -1026,5 +1100,52 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     private void deliverAt(long reportTs, long returnDelayMs, ExecutionReport report, long totalRttMs) {
         scheduleOrRun(reportTs, returnDelayMs,
                 () -> reportSink.onSimulatedExecutionReport(report, reportTs, totalRttMs));
+    }
+
+    private void recordClobActivity(long timestampMs) {
+        if (timestampMs <= 0L) {
+            return;
+        }
+        long bucket = timestampMs / 100L;
+        if (lastActivityBucket100Ms == Long.MIN_VALUE) {
+            lastActivityBucket100Ms = bucket;
+            activityCounts100Ms[(int) (bucket & ACTIVITY_RING_MASK)] = 1;
+            return;
+        }
+        if (bucket < lastActivityBucket100Ms) {
+            long lag = lastActivityBucket100Ms - bucket;
+            if (lag < ACTIVITY_WINDOW_BUCKETS_100MS) {
+                activityCounts100Ms[(int) (bucket & ACTIVITY_RING_MASK)]++;
+            }
+            return;
+        }
+        long advance = bucket - lastActivityBucket100Ms;
+        if (advance >= ACTIVITY_RING_SLOTS) {
+            Arrays.fill(activityCounts100Ms, 0);
+        } else {
+            for (long b = lastActivityBucket100Ms + 1L; b <= bucket; b++) {
+                activityCounts100Ms[(int) (b & ACTIVITY_RING_MASK)] = 0;
+            }
+        }
+        lastActivityBucket100Ms = bucket;
+        activityCounts100Ms[(int) (bucket & ACTIVITY_RING_MASK)]++;
+    }
+
+    private int countRecentActivity1s(long timestampMs) {
+        if (lastActivityBucket100Ms == Long.MIN_VALUE || timestampMs <= 0L) {
+            return 0;
+        }
+        long nowBucket = timestampMs / 100L;
+        if (nowBucket - lastActivityBucket100Ms >= ACTIVITY_WINDOW_BUCKETS_100MS) {
+            return 0;
+        }
+        long minBucket = nowBucket - (ACTIVITY_WINDOW_BUCKETS_100MS - 1L);
+        long hiBucket = Math.min(nowBucket, lastActivityBucket100Ms);
+        long loBucket = Math.max(minBucket, lastActivityBucket100Ms - (ACTIVITY_RING_SLOTS - 1L));
+        int sum = 0;
+        for (long b = loBucket; b <= hiBucket; b++) {
+            sum += activityCounts100Ms[(int) (b & ACTIVITY_RING_MASK)];
+        }
+        return sum;
     }
 }

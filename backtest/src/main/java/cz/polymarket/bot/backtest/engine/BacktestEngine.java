@@ -93,6 +93,7 @@ public class BacktestEngine {
     private final String defaultStartDate;
     private final double defaultCapital;
     private final long defaultOrderGatewayDelayMs;
+    private final long defaultMaxOrderGatewayDelayMs;
     private final long defaultMakerOrderLatencyMs;
     private final double defaultMakerFeeRate;
     private final ExchangeDelays defaultExchangeDelays;
@@ -113,6 +114,7 @@ public class BacktestEngine {
      * @param defaultStartDate              default inclusive start date ({@code yyyy-MM-dd}) configured in application properties
      * @param defaultCapital                default initial trading balance in USD
      * @param defaultOrderGatewayDelayMs    default Polymarket CLOB taker order gateway round-trip delay in ms (default {@code 220})
+     * @param defaultMaxOrderGatewayDelayMs default upper ceiling in ms for dynamic taker speed-bump simulation (default {@code 0})
      * @param defaultMakerOrderLatencyMs    default Polymarket CLOB maker placement &amp; cancel delay in ms (default {@code 40})
      * @param defaultMakerFeeRate           default maker fee rate (default {@code 0.0})
      * @param binanceDelayMs                default simulated one-way feed delay for Binance in ms (default {@code 100})
@@ -136,6 +138,8 @@ public class BacktestEngine {
             double defaultCapital,
             @ConfigProperty(name = "polymarket.backtest.order-gateway-delay-ms", defaultValue = "220")
             long defaultOrderGatewayDelayMs,
+            @ConfigProperty(name = "polymarket.backtest.max-order-gateway-delay-ms", defaultValue = "0")
+            long defaultMaxOrderGatewayDelayMs,
             @ConfigProperty(name = "polymarket.backtest.maker-order-latency-ms", defaultValue = "40")
             long defaultMakerOrderLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
@@ -178,6 +182,10 @@ public class BacktestEngine {
             Log.fatal("Fatal initialization error in BacktestEngine: defaultOrderGatewayDelayMs must be non-negative");
             throw new IllegalArgumentException("defaultOrderGatewayDelayMs must be non-negative");
         }
+        if (defaultMaxOrderGatewayDelayMs < 0L) {
+            Log.fatal("Fatal initialization error in BacktestEngine: defaultMaxOrderGatewayDelayMs must be non-negative");
+            throw new IllegalArgumentException("defaultMaxOrderGatewayDelayMs must be non-negative");
+        }
         if (defaultMakerOrderLatencyMs < 0L) {
             Log.fatal("Fatal initialization error in BacktestEngine: defaultMakerOrderLatencyMs must be non-negative");
             throw new IllegalArgumentException("defaultMakerOrderLatencyMs must be non-negative");
@@ -202,9 +210,15 @@ public class BacktestEngine {
                 : "2026-10-12";
         this.defaultCapital = defaultCapital;
         this.defaultOrderGatewayDelayMs = defaultOrderGatewayDelayMs;
+        this.defaultMaxOrderGatewayDelayMs = defaultMaxOrderGatewayDelayMs;
         this.defaultMakerOrderLatencyMs = defaultMakerOrderLatencyMs;
         this.defaultMakerFeeRate = defaultMakerFeeRate;
         this.defaultHistoricalMakerFillMode = resolveConfiguredHistoricalMakerFillMode();
+    }
+
+    /** Returns the configured default upper ceiling in ms for dynamic taker speed-bump simulation ({@code 0} when disabled). */
+    public long getDefaultMaxOrderGatewayDelayMs() {
+        return defaultMaxOrderGatewayDelayMs;
     }
 
     /** Configures the historical maker fill mode applied to untyped {@code event_code = 3} rows. */
@@ -312,6 +326,15 @@ public class BacktestEngine {
             throw new IllegalArgumentException("orderGatewayDelayMs must be non-negative");
         }
 
+        long resolvedMaxOrderGatewayDelayMs = (request.maxOrderGatewayDelayMs() != null)
+                ? request.maxOrderGatewayDelayMs()
+                : defaultMaxOrderGatewayDelayMs;
+        if (resolvedMaxOrderGatewayDelayMs < 0L) {
+            Log.errorf("Cannot start backtest: maxOrderGatewayDelayMs must be non-negative (received %d)",
+                    resolvedMaxOrderGatewayDelayMs);
+            throw new IllegalArgumentException("maxOrderGatewayDelayMs must be non-negative");
+        }
+
         long resolvedMakerOrderLatencyMs = (request.makerOrderLatencyMs() != null)
                 ? request.makerOrderLatencyMs()
                 : defaultMakerOrderLatencyMs;
@@ -380,16 +403,21 @@ public class BacktestEngine {
         String explicitLabel = (request.label() != null && !request.label().isBlank())
                 ? request.label().trim()
                 : null;
+        long effectiveMaxOrderGatewayDelayMs = Math.max(resolvedOrderGatewayDelayMs, resolvedMaxOrderGatewayDelayMs);
         Map<String, Object> indicatorOverrides = collectActiveIndicatorOverrides(activeStrategy);
         Map<String, Object> effectiveRunParams = configuredStrategy.effectiveParams();
         Map<String, Object> effectiveAppliedOverrides = configuredStrategy.appliedOverrides();
         if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO
+                || effectiveMaxOrderGatewayDelayMs > resolvedOrderGatewayDelayMs
                 || !indicatorOverrides.isEmpty()) {
             Map<String, Object> mergedParams = new LinkedHashMap<>(
-                    effectiveRunParams.size() + indicatorOverrides.size() + 1);
+                    effectiveRunParams.size() + indicatorOverrides.size() + 2);
             mergedParams.putAll(effectiveRunParams);
             if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO) {
                 mergedParams.put("_historicalMakerFillMode", defaultHistoricalMakerFillMode.name());
+            }
+            if (effectiveMaxOrderGatewayDelayMs > resolvedOrderGatewayDelayMs) {
+                mergedParams.put("_maxOrderGatewayDelayMs", effectiveMaxOrderGatewayDelayMs);
             }
             mergedParams.putAll(indicatorOverrides);
             effectiveRunParams = Collections.unmodifiableMap(mergedParams);
@@ -545,6 +573,7 @@ public class BacktestEngine {
                 resolvedMakerOrderLatencyMs
         );
         executionEngine.setHistoricalMakerFillMode(defaultHistoricalMakerFillMode);
+        executionEngine.setMaxOrderGatewayDelayMs(effectiveMaxOrderGatewayDelayMs);
         coreEngine.setExecutionGateway(executionEngine);
 
         List<TradeRecord> currentMarketTrades = new ArrayList<>(8);

@@ -6,17 +6,18 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
- * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 17).
+ * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 18).
  * <p>
  * Combines configurable dynamic vs. static volatility ({@code useDynamicVolatility = true}, {@code minSigma1sBps = 0.65}),
  * non-compounding base-equity sizing by default ({@code compoundProfits = false}) for time-uniform risk,
- * optional FIFO queue-priority pre-quoting ({@code preQuoteLeadMs}, {@code preQuoteMinZ}, {@code ladderLevels},
- * {@code ladderStepCents}), pure {@code tau <= 60s} default focus ({@code pre60MaxUnpairedShares = 0}) with optional
- * two-tier passive {@code GTC_POST_ONLY} {@code BUY}-only Pair-Harvesting ({@code Profit-Merge <= 0.990} plus
- * sunk-cost-free {@code Adverse-Breakout Escape <= 1.030}), optional CLOB L2 peer orderbook imbalance log-odds skew
- * ({@code clobImbalanceLogitWeight = 0.0} default), and calibrated {@code tau <= 60s} High-Conviction TWAP
- * Lock-In ({@code minLockInZTwap = 0.65}, {@code minLockInEdge = 0.018}, {@code calcTwapWeight = 0.25},
- * {@code requireCalcTwapConfirm = true}) scaling across {@code [$0.72 .. $0.96]} up to {@code 1000} shares.
+ * calibrated 8-second FIFO queue-priority pre-quoting ({@code preQuoteLeadMs = 8000}, {@code preQuoteMinZ = 1.15},
+ * {@code ladderLevels}, {@code ladderStepCents}), optional speed-bump-resilient {@code OrderType.FAK} taker
+ * opposite-leg pairing &amp; rescue ({@code enableTakerPairing}) and structural banked-TWAP taker Lock-In
+ * ({@code enableTakerLockIn}), pure {@code tau <= 60s} default focus ({@code pre60MaxUnpairedShares = 0}),
+ * optional CLOB L2 peer orderbook imbalance log-odds skew ({@code clobImbalanceLogitWeight = 0.0} default),
+ * and calibrated {@code tau <= 60s} High-Conviction TWAP Lock-In ({@code minLockInZTwap = 0.65},
+ * {@code minLockInEdge = 0.018}, {@code calcTwapWeight = 0.25}, {@code requireCalcTwapConfirm = true})
+ * scaling across {@code [$0.72 .. $0.96]} up to {@code 1000} shares.
  */
 @ApplicationScoped
 public class AlmachMakerStrategyConfig {
@@ -65,6 +66,16 @@ public class AlmachMakerStrategyConfig {
     private final double preQuoteMinZ;
     private final int ladderLevels;
     private final int ladderStepCents;
+    private final boolean enableTakerPairing;
+    private final double maxTakerPairCostSum;
+    private final double maxTakerEscapeCostSum;
+    private final double takerEscapeMaxZ;
+    private final double minTakerEscapeEdge;
+    private final boolean enableTakerLockIn;
+    private final long maxTakerLockInTauMs;
+    private final double minTakerBankedSigma;
+    private final double minTakerLockInEdge;
+    private final double minTakerLockInZ;
     private final String defaultMarketId;
     private final String upToken;
     private final String downToken;
@@ -116,6 +127,16 @@ public class AlmachMakerStrategyConfig {
      * @param preQuoteMinZ                   minimum {@code |z_Pre60|} required for pre-60s Lock-In pre-staging when {@code preQuoteLeadMs > 0} (default {@code 1.15})
      * @param ladderLevels                   number of passive FIFO bid ladder levels per side in {@code [1, 3]} (default {@code 1})
      * @param ladderStepCents                price spacing in cents in {@code [1, 3]} between adjacent passive FIFO bid ladder levels (default {@code 1})
+     * @param enableTakerPairing             {@code true} to enable opposite-leg {@code OrderType.FAK} taker {@code Profit-Merge} and optional {@code Escape-Merge} (default {@code false})
+     * @param maxTakerPairCostSum            maximum fee-inclusive combined cost {@code VWAP_held + p_opp + fee} for risk-free taker {@code Profit-Merge} in {@code (0.50, 1.00)} (default {@code 0.992})
+     * @param maxTakerEscapeCostSum          maximum fee-inclusive combined cost {@code VWAP_held + p_opp + fee} for taker {@code Escape-Merge} in {@code [maxTakerPairCostSum, 1.30]} (default {@code 0.992}, disabling loss-making escape unless raised)
+     * @param takerEscapeMaxZ                directional {@code z_held} threshold in {@code [-3.0, 1.0]} at or below which taker {@code Escape-Merge} may trigger (default {@code -0.10})
+     * @param minTakerEscapeEdge             minimum fee-adjusted fair edge {@code P*_opp - VWAP_ask - fee} required for taker {@code Escape-Merge} in {@code [0.0, 0.25]} (default {@code 0.025})
+     * @param enableTakerLockIn              {@code true} to enable structural banked-TWAP {@code OrderType.FAK} taker Lock-In when passive maker orders remain unfilled (default {@code false})
+     * @param maxTakerLockInTauMs            maximum remaining candle time in ms in {@code [7000, 60000]} allowing structural banked-TWAP taker Lock-In (default {@code 38000})
+     * @param minTakerBankedSigma            minimum historical banked TWAP cushion {@code |bankedSigma|} in {@code [0.0, 5.0]} required for taker Lock-In (default {@code 1.15})
+     * @param minTakerLockInEdge             minimum fee-adjusted L2 sweep edge {@code P*_side - VWAP_ask - fee} in {@code (0.0, 0.25]} required for taker Lock-In (default {@code 0.035})
+     * @param minTakerLockInZ                minimum directional {@code |z_TWAP|} (and {@code |z_CalcTWAP|}) in {@code (0.0, 5.0]} required for taker Lock-In (default {@code 1.30})
      * @param defaultMarketId                logical market identifier (default {@code "pm-btc-15m"})
      * @param upToken                        logical UP token identifier (default {@code "BTC-UP"})
      * @param downToken                      logical DOWN token identifier (default {@code "BTC-DOWN"})
@@ -210,6 +231,26 @@ public class AlmachMakerStrategyConfig {
             int ladderLevels,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.ladder-step-cents", defaultValue = "1")
             int ladderStepCents,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.enable-taker-pairing", defaultValue = "false")
+            boolean enableTakerPairing,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-taker-pair-cost-sum", defaultValue = "0.992")
+            double maxTakerPairCostSum,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-taker-escape-cost-sum", defaultValue = "0.992")
+            double maxTakerEscapeCostSum,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.taker-escape-max-z", defaultValue = "-0.10")
+            double takerEscapeMaxZ,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-taker-escape-edge", defaultValue = "0.025")
+            double minTakerEscapeEdge,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.enable-taker-lock-in", defaultValue = "false")
+            boolean enableTakerLockIn,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.max-taker-lock-in-tau-ms", defaultValue = "38000")
+            long maxTakerLockInTauMs,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-taker-banked-sigma", defaultValue = "1.15")
+            double minTakerBankedSigma,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-taker-lock-in-edge", defaultValue = "0.035")
+            double minTakerLockInEdge,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.min-taker-lock-in-z", defaultValue = "1.30")
+            double minTakerLockInZ,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.default-market-id", defaultValue = "pm-btc-15m")
             String defaultMarketId,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.up-token", defaultValue = "BTC-UP")
@@ -346,6 +387,43 @@ public class AlmachMakerStrategyConfig {
         if (ladderStepCents < 1 || ladderStepCents > 3) {
             throw new IllegalArgumentException("ladderStepCents must be in [1, 3], got " + ladderStepCents);
         }
+        if (!Double.isFinite(maxTakerPairCostSum) || maxTakerPairCostSum <= 0.50 || maxTakerPairCostSum >= 1.00) {
+            throw new IllegalArgumentException(
+                    "maxTakerPairCostSum must be in (0.50, 1.00), got " + maxTakerPairCostSum);
+        }
+        if (!Double.isFinite(maxTakerEscapeCostSum)
+                || maxTakerEscapeCostSum < maxTakerPairCostSum
+                || maxTakerEscapeCostSum > 1.30) {
+            throw new IllegalArgumentException(
+                    "maxTakerEscapeCostSum must be in [maxTakerPairCostSum, 1.30], got " + maxTakerEscapeCostSum);
+        }
+        if (!Double.isFinite(takerEscapeMaxZ) || takerEscapeMaxZ < -3.0 || takerEscapeMaxZ > 1.0) {
+            throw new IllegalArgumentException(
+                    "takerEscapeMaxZ must be in [-3.0, 1.0], got " + takerEscapeMaxZ);
+        }
+        if (!Double.isFinite(minTakerEscapeEdge) || minTakerEscapeEdge < 0.0 || minTakerEscapeEdge > 0.25) {
+            throw new IllegalArgumentException(
+                    "minTakerEscapeEdge must be in [0.0, 0.25], got " + minTakerEscapeEdge);
+        }
+        if (maxTakerLockInTauMs < AlmachMakerStrategy.MIN_TAKER_LOCK_IN_TAU_MS || maxTakerLockInTauMs > 60_000L) {
+            throw new IllegalArgumentException(
+                    "maxTakerLockInTauMs must be in ["
+                            + AlmachMakerStrategy.MIN_TAKER_LOCK_IN_TAU_MS
+                            + ", 60000], got "
+                            + maxTakerLockInTauMs);
+        }
+        if (!Double.isFinite(minTakerBankedSigma) || minTakerBankedSigma < 0.0 || minTakerBankedSigma > 5.0) {
+            throw new IllegalArgumentException(
+                    "minTakerBankedSigma must be in [0.0, 5.0], got " + minTakerBankedSigma);
+        }
+        if (!Double.isFinite(minTakerLockInEdge) || minTakerLockInEdge <= 0.0 || minTakerLockInEdge > 0.25) {
+            throw new IllegalArgumentException(
+                    "minTakerLockInEdge must be in (0.0, 0.25], got " + minTakerLockInEdge);
+        }
+        if (!Double.isFinite(minTakerLockInZ) || minTakerLockInZ <= 0.0 || minTakerLockInZ > 5.0) {
+            throw new IllegalArgumentException(
+                    "minTakerLockInZ must be in (0.0, 5.0], got " + minTakerLockInZ);
+        }
 
         this.timeframe = tf;
         this.minTauMs = minTauMs;
@@ -391,12 +469,22 @@ public class AlmachMakerStrategyConfig {
         this.preQuoteMinZ = preQuoteMinZ;
         this.ladderLevels = ladderLevels;
         this.ladderStepCents = ladderStepCents;
+        this.enableTakerPairing = enableTakerPairing;
+        this.maxTakerPairCostSum = maxTakerPairCostSum;
+        this.maxTakerEscapeCostSum = maxTakerEscapeCostSum;
+        this.takerEscapeMaxZ = takerEscapeMaxZ;
+        this.minTakerEscapeEdge = minTakerEscapeEdge;
+        this.enableTakerLockIn = enableTakerLockIn;
+        this.maxTakerLockInTauMs = maxTakerLockInTauMs;
+        this.minTakerBankedSigma = minTakerBankedSigma;
+        this.minTakerLockInEdge = minTakerLockInEdge;
+        this.minTakerLockInZ = minTakerLockInZ;
         this.defaultMarketId = (defaultMarketId != null && !defaultMarketId.isBlank()) ? defaultMarketId.trim() : "pm-btc-15m";
         this.upToken = (upToken != null && !upToken.isBlank()) ? upToken.trim() : "BTC-UP";
         this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "BTC-DOWN";
     }
 
-    /** Returns the default calibrated {@code almach++} Iteration 17 configuration. */
+    /** Returns the default calibrated {@code almach++} Iteration 18 configuration. */
     public static AlmachMakerStrategyConfig defaults() {
         return new AlmachMakerStrategyConfig(
                 "15m",
@@ -443,6 +531,16 @@ public class AlmachMakerStrategyConfig {
                 1.15,
                 1,
                 1,
+                false,
+                0.992,
+                0.992,
+                -0.10,
+                0.025,
+                false,
+                38_000L,
+                1.15,
+                0.035,
+                1.30,
                 "pm-btc-15m",
                 "BTC-UP",
                 "BTC-DOWN"
@@ -501,6 +599,16 @@ public class AlmachMakerStrategyConfig {
                         config.preQuoteMinZ(),
                         config.ladderLevels(),
                         config.ladderStepCents(),
+                        config.enableTakerPairing(),
+                        config.maxTakerPairCostSum(),
+                        config.maxTakerEscapeCostSum(),
+                        config.takerEscapeMaxZ(),
+                        config.minTakerEscapeEdge(),
+                        config.enableTakerLockIn(),
+                        config.maxTakerLockInTauMs(),
+                        config.minTakerBankedSigma(),
+                        config.minTakerLockInEdge(),
+                        config.minTakerLockInZ(),
                         config.defaultMarketId(),
                         config.upToken(),
                         config.downToken()
@@ -597,6 +705,26 @@ public class AlmachMakerStrategyConfig {
     public int ladderLevels() { return ladderLevels; }
     /** Returns the price spacing in cents in {@code [1, 3]} between adjacent passive FIFO bid ladder levels. */
     public int ladderStepCents() { return ladderStepCents; }
+    /** Returns {@code true} when opposite-leg {@code OrderType.FAK} taker pairing and rescue merges are enabled. */
+    public boolean enableTakerPairing() { return enableTakerPairing; }
+    /** Returns the maximum fee-inclusive combined cost {@code VWAP_held + p_opp + fee} for risk-free taker {@code Profit-Merge}. */
+    public double maxTakerPairCostSum() { return maxTakerPairCostSum; }
+    /** Returns the maximum fee-inclusive combined cost {@code VWAP_held + p_opp + fee} for taker {@code Escape-Merge}. */
+    public double maxTakerEscapeCostSum() { return maxTakerEscapeCostSum; }
+    /** Returns the directional {@code z_held} threshold at or below which taker {@code Escape-Merge} may trigger. */
+    public double takerEscapeMaxZ() { return takerEscapeMaxZ; }
+    /** Returns the minimum fee-adjusted fair edge required on taker {@code Escape-Merge} legs. */
+    public double minTakerEscapeEdge() { return minTakerEscapeEdge; }
+    /** Returns {@code true} when structural banked-TWAP {@code OrderType.FAK} taker Lock-In entries are enabled. */
+    public boolean enableTakerLockIn() { return enableTakerLockIn; }
+    /** Returns the maximum remaining candle time in ms allowing structural banked-TWAP taker Lock-In entries. */
+    public long maxTakerLockInTauMs() { return maxTakerLockInTauMs; }
+    /** Returns the minimum historical banked TWAP cushion {@code |bankedSigma|} required for taker Lock-In entries. */
+    public double minTakerBankedSigma() { return minTakerBankedSigma; }
+    /** Returns the minimum fee-adjusted L2 sweep edge required for taker Lock-In entries. */
+    public double minTakerLockInEdge() { return minTakerLockInEdge; }
+    /** Returns the minimum directional {@code |z_TWAP|} required for taker Lock-In entries. */
+    public double minTakerLockInZ() { return minTakerLockInZ; }
     /** Returns the default logical market identifier. */
     public String defaultMarketId() { return defaultMarketId; }
     /** Returns the logical UP outcome token identifier. */

@@ -1,5 +1,6 @@
 package cz.polymarket.bot.strategy;
 
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.engine.OpenOrder;
 import java.util.List;
 
@@ -181,6 +182,16 @@ public interface StrategyContext {
      */
     default double estimateBuyFillVwap(TradeDirection side, double requestedShares, double limitPrice) {
         return 0.0;
+    }
+
+    /**
+     * Returns the active parabolic taker fee rate fraction (e.g. {@code 0.07} before {@code 2026-11-20 16:15Z},
+     * {@code 0.05} thereafter) governing marketable executions in this context.
+     *
+     * @return active taker fee rate fraction ({@code >= 0.0})
+     */
+    default double getTakerFeeRate() {
+        return PolymarketFeeSchedule.CURRENT_TAKER_FEE_RATE;
     }
 
     /**

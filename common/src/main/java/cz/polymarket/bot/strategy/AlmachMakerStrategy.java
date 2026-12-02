@@ -1,6 +1,7 @@
 package cz.polymarket.bot.strategy;
 
 import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
 import cz.polymarket.bot.indicators.SpotTwapListener;
@@ -13,8 +14,8 @@ import java.math.BigDecimal;
 import java.util.List;
 
 /**
- * Four-layer passive {@code GTC_POST_ONLY} {@code BUY}-only Maker &amp; Pair-Arbitrage strategy
- * ({@code AlmachMakerStrategy} / {@code almach++} Iteration 17) for Polymarket binary Up/Down markets.
+ * Four-layer passive {@code GTC_POST_ONLY} Maker &amp; optional speed-bump-resilient {@code OrderType.FAK}
+ * Taker hybrid strategy ({@code AlmachMakerStrategy} / {@code almach++} Iteration 18) for Polymarket binary Up/Down markets.
  * <p>
  * Architecture:
  * <ol>
@@ -27,20 +28,18 @@ import java.util.List;
  *       ({@code clobImbalanceLogitWeight}, default {@code 0.0}), and inside {@code tau <= 60s} combines
  *       PolyBolt {@code price.crypto.twap} with a de-biased, {@code 4.0s}-lead-aligned {@link SpotTwapListener}
  *       60s TWAP integral ({@code calcTwapWeight = 0.25}, {@code requireCalcTwapConfirm = true}).</li>
- *   <li><b>Layer 2a — Optional Pre-60s Pair-Harvesting ({@code pre60MaxUnpairedShares = 0} by default) &amp;
- *       Two-Tier {@code Profit / Escape MERGE}</b>:
- *       Defaults to {@code pre60MaxUnpairedShares = 0} (preserving 100% equity for {@code tau <= 60s}); when enabled
- *       ({@code > 0}), quotes {@code [$0.38..$0.55]} passive clips at {@code bestBid}, resets directional sign cleanly
- *       on {@code $1.00 MERGE}, skips {@code < 5 sh} dust hedging, locks {@code Profit-Merge <= $0.990}, and scratches
- *       reversed clips via sunk-cost-free {@code Adverse-Breakout Escape <= $1.030}.</li>
- *   <li><b>Layer 2b — High-Conviction 60s TWAP Lock-In &amp; Optional FIFO Queue-Priority Pre-Quoting
- *       ({@code preQuoteLeadMs}, {@code preQuoteMinZ}, {@code ladderLevels}, {@code ladderStepCents})</b>:
- *       Eliminates negative-EV {@code < $0.72} Lock-In quotes, optionally pre-stages high-conviction Lock-In bids
- *       ahead of {@code tau = 60s} ({@code preQuoteLeadMs > 0}), supports zero-allocation multi-level rolling FIFO
- *       bid ladders ({@code ladderLevels = 1..3}) that retain resting queue position across {@code +-step} rolls,
- *       holds confirmed winners to {@code $1.00 REDEEM}, rescues reversed positions via sunk-cost-free
- *       {@code Lock-In Reversal}, and scales up to {@code 1000 sh} (within {@code maxUnpairedEquityFraction}, up to
- *       {@code $0.96} when {@code |z_TWAP| >= 2.2}).</li>
+ *   <li><b>Layer 2a — Optional Pre-60s Pair-Harvesting ({@code pre60MaxUnpairedShares = 0} by default),
+ *       Two-Tier Passive {@code Profit / Escape MERGE} &amp; Optional {@code FAK} Taker Pairing ({@code enableTakerPairing})</b>:
+ *       Defaults to {@code pre60MaxUnpairedShares = 0} (preserving 100% equity for {@code tau <= 68s}); locks passive
+ *       {@code Profit-Merge <= $0.990}, scratches reversed clips via {@code Adverse-Breakout Escape <= $1.030}, and
+ *       optionally sweeps opposite-leg L2 asks via {@code OrderType.FAK} after exact parabolic {@link PolymarketFeeSchedule}
+ *       fees for risk-free {@code Profit-Merge} or adverse-reversal {@code Escape-Merge}.</li>
+ *   <li><b>Layer 2b — High-Conviction 60s TWAP Lock-In, 8s FIFO Pre-Quoting &amp; Optional Banked-TWAP {@code FAK} Lock-In
+ *       ({@code preQuoteLeadMs}, {@code preQuoteMinZ}, {@code ladderLevels}, {@code enableTakerLockIn})</b>:
+ *       Pre-stages high-conviction Lock-In bids {@code 8s} ahead of {@code tau = 60s} ({@code preQuoteLeadMs = 8000}),
+ *       supports zero-allocation rolling FIFO bid ladders ({@code ladderLevels = 1..3}), holds confirmed winners to
+ *       {@code $1.00 REDEEM}, and optionally captures unfilled one-way breakouts via structural banked-TWAP
+ *       {@code OrderType.FAK} sweeps designed to survive {@code 350..3000 ms} taker speed bumps.</li>
  *   <li><b>Layer 3 — {@code 50 ms} CEX Cancel Shield &amp; Re-Entry Cooldown</b>:
  *       Batch-cancels exposed unpaired ladder slots and Tier-2 escape bids immediately on adverse Direct-USD moves
  *       (TWAP-weighted inside final 60s) with re-entry cooldown so proactive quoting never re-posts into an active CEX dump.</li>
@@ -58,6 +57,12 @@ public class AlmachMakerStrategy
     private static final long PRE_LOCK_WINDOW_MS = 180_000L;
     private static final long NORMAL_LOCK_IN_MIN_TAU_MS = 7_000L;
     private static final long PAIRING_MIN_TAU_MS = 3_000L;
+    private static final long MIN_TAKER_PAIRING_TAU_MS = 5_000L;
+    static final long MIN_TAKER_LOCK_IN_TAU_MS = 7_000L;
+    private static final long TAKER_IN_FLIGHT_TIMEOUT_MS = 8_000L;
+    private static final long TAKER_SUBMIT_COOLDOWN_MS = 400L;
+    private static final int MIN_TAKER_MC_SHARES = 1_000;
+    private static final int TAKER_ESCAPE_MAX_OPP_MC = 720;
     private static final long PRE60_SAME_SIDE_ADD_COOLDOWN_MS = 4_000L;
     private static final long LOCK_IN_SAME_SIDE_ADD_COOLDOWN_MS = 100L;
     private static final long LOCK_IN_REQUOTE_COOLDOWN_MS = 100L;
@@ -140,6 +145,8 @@ public class AlmachMakerStrategy
     private final double preQuoteMinZ;
     private final int ladderLevels;
     private final int ladderStepMc;
+    private final boolean enableTakerPairing;
+    private final boolean enableTakerLockIn;
 
     private final long[] fmRingTs = new long[FM_RING_CAP];
     private final double[] fmRingPx = new double[FM_RING_CAP];
@@ -257,6 +264,14 @@ public class AlmachMakerStrategy
     private final boolean[] downRungMatched = new boolean[MAX_LADDER_SLOTS];
     private final OrderCommand[] batchSubmitScratch = new OrderCommand[MAX_LADDER_SLOTS * 2];
 
+    private String inFlightTakerId = "";
+    private boolean inFlightTakerIsUp = false;
+    private boolean inFlightTakerPairing = false;
+    private int inFlightTakerShares = 0;
+    private double inFlightTakerPrice = 0.0;
+    private long inFlightTakerSinceMs = -10_000L;
+    private long lastTakerSubmitMs = -10_000L;
+
     private boolean evaluatingQuotes = false;
     private boolean shutdownRequested = false;
     private long orderSequence = 0L;
@@ -285,6 +300,8 @@ public class AlmachMakerStrategy
         this.preQuoteMinZ = unwrapped.preQuoteMinZ();
         this.ladderLevels = unwrapped.ladderLevels();
         this.ladderStepMc = unwrapped.ladderStepCents() * 10;
+        this.enableTakerPairing = unwrapped.enableTakerPairing();
+        this.enableTakerLockIn = unwrapped.enableTakerLockIn();
         reset();
     }
 
@@ -409,6 +426,7 @@ public class AlmachMakerStrategy
             return true;
         }
         return context.getOpenOrderCount() == 0
+                && inFlightTakerId.isEmpty()
                 && context.getOpenShares(TradeDirection.UP) <= 1e-6
                 && context.getOpenShares(TradeDirection.DOWN) <= 1e-6
                 && context.getPendingSettlementUsd() <= 1e-6;
@@ -671,24 +689,45 @@ public class AlmachMakerStrategy
                 : 0;
         long reportTs = report.timestampMs();
 
-        boolean matchedUp = false;
-        for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
-            if (cid.equals(restingUpIds[s])) {
-                matchedUp = true;
-                if (isFill && reportTs > 0L) {
+        boolean matchedSlot = false;
+        if (!inFlightTakerId.isEmpty() && cid.equals(inFlightTakerId)) {
+            matchedSlot = true;
+            if (isFill && reportTs > 0L) {
+                if (inFlightTakerIsUp) {
                     lastUpFillMs = reportTs;
+                } else {
+                    lastDownFillMs = reportTs;
                 }
-                if (terminal) {
-                    clearRestingUpSlot(s);
-                } else if (isPartialFill && execShares > 0) {
-                    restingUpShares[s] = Math.max(0, restingUpShares[s] - execShares);
-                } else if ("CANCEL_REJECTED".equalsIgnoreCase(status)) {
-                    cancelPendingUp[s] = false;
+            }
+            if (terminal) {
+                clearInFlightTaker();
+            } else if (isPartialFill && execShares > 0) {
+                inFlightTakerShares = Math.max(0, inFlightTakerShares - execShares);
+                if (inFlightTakerShares == 0) {
+                    clearInFlightTaker();
                 }
-                break;
             }
         }
-        if (!matchedUp) {
+        boolean matchedUp = false;
+        if (!matchedSlot) {
+            for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
+                if (cid.equals(restingUpIds[s])) {
+                    matchedUp = true;
+                    if (isFill && reportTs > 0L) {
+                        lastUpFillMs = reportTs;
+                    }
+                    if (terminal) {
+                        clearRestingUpSlot(s);
+                    } else if (isPartialFill && execShares > 0) {
+                        restingUpShares[s] = Math.max(0, restingUpShares[s] - execShares);
+                    } else if ("CANCEL_REJECTED".equalsIgnoreCase(status)) {
+                        cancelPendingUp[s] = false;
+                    }
+                    break;
+                }
+            }
+        }
+        if (!matchedSlot && !matchedUp) {
             for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
                 if (cid.equals(restingDownIds[s])) {
                     if (isFill && reportTs > 0L) {
@@ -722,7 +761,8 @@ public class AlmachMakerStrategy
             }
         }
 
-        if ((isFill || isCanceled)
+        boolean wasTakerTerminal = matchedSlot && terminal;
+        if ((isFill || isCanceled || wasTakerTerminal)
                 && !evaluatingQuotes
                 && !shutdownRequested
                 && reportTs > 0L
@@ -735,6 +775,7 @@ public class AlmachMakerStrategy
     public void onCandleResolution(TradeDirection actualOutcome) {
         clearAllRestingUpSlots();
         clearAllRestingDownSlots();
+        clearInFlightTaker();
     }
 
     private void evaluateQuotingAndMerge(long nowMs) {
@@ -743,6 +784,9 @@ public class AlmachMakerStrategy
         }
         evaluatingQuotes = true;
         try {
+            if (!inFlightTakerId.isEmpty() && (nowMs - inFlightTakerSinceMs) > TAKER_IN_FLIGHT_TIMEOUT_MS) {
+                clearInFlightTaker();
+            }
             reconcileLocalSlotsWithEngine();
             tryTriggerMergeIfEligible();
 
@@ -1071,6 +1115,68 @@ public class AlmachMakerStrategy
                 }
             }
 
+            // Coordinate passive desired quotes with any active or newly triggered Taker FAK order
+            // NEVER cancel an already-resting passive pairing bid to chase a 350..3000ms FAK!
+            if (enableTakerPairing && inFlightTakerId.isEmpty() && roundedAbsDeltaQ >= config.baseClipShares()) {
+                boolean cancellingStrandedForEscape = tryEvaluateTakerPairing(
+                        nowMs, tauMs, isPreQuoteLockIn, deltaQ > 0.0, roundedAbsDeltaQ,
+                        pUp, pDown, vwapUp, vwapDown);
+                if (cancellingStrandedForEscape) {
+                    if (deltaQ > 0.0) {
+                        desiredDownMc = 0;
+                        desiredDownShares = 0;
+                        desiredDownPairing = false;
+                    } else {
+                        desiredUpMc = 0;
+                        desiredUpShares = 0;
+                        desiredUpPairing = false;
+                    }
+                }
+            }
+            if (!inFlightTakerId.isEmpty()) {
+                if (inFlightTakerIsUp && desiredUpMc > 0) {
+                    if (desiredUpPairing) {
+                        int remPair = desiredUpShares - inFlightTakerShares;
+                        if (remPair >= config.baseClipShares()) {
+                            desiredUpShares = remPair;
+                        } else {
+                            desiredUpMc = 0;
+                            desiredUpShares = 0;
+                            desiredUpPairing = false;
+                        }
+                    } else {
+                        int capped = capPassiveUnpairedForInFlightTaker(
+                                desiredUpMc, desiredUpShares, deltaQ, vwapUp, lockMaxRiskUsd);
+                        if (capped >= config.baseClipShares()) {
+                            desiredUpShares = capped;
+                        } else {
+                            desiredUpMc = 0;
+                            desiredUpShares = 0;
+                        }
+                    }
+                } else if (!inFlightTakerIsUp && desiredDownMc > 0) {
+                    if (desiredDownPairing) {
+                        int remPair = desiredDownShares - inFlightTakerShares;
+                        if (remPair >= config.baseClipShares()) {
+                            desiredDownShares = remPair;
+                        } else {
+                            desiredDownMc = 0;
+                            desiredDownShares = 0;
+                            desiredDownPairing = false;
+                        }
+                    } else {
+                        int capped = capPassiveUnpairedForInFlightTaker(
+                                desiredDownMc, desiredDownShares, -deltaQ, vwapDown, lockMaxRiskUsd);
+                        if (capped >= config.baseClipShares()) {
+                            desiredDownShares = capped;
+                        } else {
+                            desiredDownMc = 0;
+                            desiredDownShares = 0;
+                        }
+                    }
+                }
+            }
+
             reconcileDesiredQuotes(
                     nowMs,
                     isFinalLockIn,
@@ -1093,6 +1199,17 @@ public class AlmachMakerStrategy
                     downLadderFloorMc,
                     downExtraMargin
             );
+
+            if (enableTakerLockIn
+                    && inFlightTakerId.isEmpty()
+                    && isFinalLockIn
+                    && allowFreshUnpaired
+                    && roundedAbsDeltaQ < config.baseClipShares()) {
+                tryEvaluateTakerLockIn(
+                        nowMs, tauMs, pUp, pDown, openUp, vwapUp, openDown, vwapDown,
+                        equityUsd, lockMaxRiskUsd, sig1s, imp1500Sigma,
+                        calmSync, toxicVolRegime, whipsawRegime, upShieldClear, downShieldClear);
+            }
         } finally {
             evaluatingQuotes = false;
         }
@@ -2124,6 +2241,367 @@ public class AlmachMakerStrategy
         }
         clearAllRestingUpSlots();
         clearAllRestingDownSlots();
+        clearInFlightTaker();
+    }
+
+    private void clearInFlightTaker() {
+        inFlightTakerId = "";
+        inFlightTakerIsUp = false;
+        inFlightTakerPairing = false;
+        inFlightTakerShares = 0;
+        inFlightTakerPrice = 0.0;
+        inFlightTakerSinceMs = -10_000L;
+    }
+
+    private int capPassiveUnpairedForInFlightTaker(
+            int desiredSideMc,
+            int desiredSideShares,
+            double sameSideDeltaQ,
+            double vwapSide,
+            double lockMaxRiskUsd) {
+        int netOpenSide = Math.max(0, (int) Math.round(sameSideDeltaQ));
+        int rawHeldOpp = Math.max(0, (int) Math.round(-sameSideDeltaQ));
+        int effHeldOpp = rawHeldOpp >= config.baseClipShares() ? rawHeldOpp : 0;
+        int pairedByTaker = Math.min(effHeldOpp, inFlightTakerShares);
+        int netNewTaker = inFlightTakerShares - pairedByTaker;
+        int remPairLeg = effHeldOpp - pairedByTaker;
+        int remSideCap = Math.max(0, config.maxUnpairedSharesPerSide() - netOpenSide - netNewTaker);
+        double remNetUsd = Math.max(
+                0.0,
+                lockMaxRiskUsd - (netOpenSide * vwapSide) - (netNewTaker * inFlightTakerPrice));
+        int maxNetByUsd = (int) Math.floor((remNetUsd + 1e-6) / (desiredSideMc * 1e-3));
+        int maxAllowedTotal = remPairLeg + Math.min(remSideCap, maxNetByUsd);
+        int desiredAfterPairCover = Math.max(0, desiredSideShares - pairedByTaker);
+        return Math.min(desiredAfterPairCover, maxAllowedTotal);
+    }
+
+    private boolean tryEvaluateTakerPairing(
+            long nowMs,
+            long tauMs,
+            boolean isPreQuoteLockIn,
+            boolean heldUp,
+            int roundedAbsDeltaQ,
+            double pUp,
+            double pDown,
+            double vwapUp,
+            double vwapDown) {
+        if (tauMs < MIN_TAKER_PAIRING_TAU_MS || (nowMs - lastTakerSubmitMs) < TAKER_SUBMIT_COOLDOWN_MS) {
+            return false;
+        }
+        boolean oppIsUp = !heldUp;
+        double vwapHeld = heldUp ? vwapUp : vwapDown;
+        double zHeld = heldUp ? lastZTwap : -lastZTwap;
+        double pOpp = oppIsUp ? pUp : pDown;
+        double bestBidOpp = oppIsUp ? lastBestBidUp : lastBestBidDown;
+        double bestAskOpp = oppIsUp ? lastBestAskUp : lastBestAskDown;
+        if (vwapHeld <= 0.0 || bestAskOpp <= 0.02 || bestAskOpp >= 0.98) {
+            return false;
+        }
+        if ((tauMs <= TWAP_WINDOW_MS && zHeld >= LOCK_IN_HOLD_WINNER_Z)
+                || (isPreQuoteLockIn && zHeld >= preQuoteMinZ)) {
+            return false;
+        }
+
+        double feeRate = context.getTakerFeeRate();
+        int tier1Mc = computeMaxTakerPairLimitMc(
+                vwapHeld, pOpp, config.maxTakerPairCostSum(), config.minPairFairEdge(), feeRate, 940);
+        int tier2Mc = 0;
+        if (config.maxTakerEscapeCostSum() > config.maxTakerPairCostSum() + 1e-6
+                && zHeld <= config.takerEscapeMaxZ()) {
+            tier2Mc = computeMaxTakerPairLimitMc(
+                    vwapHeld, pOpp, config.maxTakerEscapeCostSum(), config.minTakerEscapeEdge(),
+                    feeRate, TAKER_ESCAPE_MAX_OPP_MC);
+        }
+        boolean isEscape = tier2Mc > tier1Mc;
+        int candLimitMc = Math.max(tier1Mc, tier2Mc);
+        if (candLimitMc < minQuotePriceMc) {
+            return false;
+        }
+        int limitMc = Math.min(candLimitMc, ceilToCentMc(bestAskOpp) + 10);
+        double limitPrice = limitMc * 1e-3;
+        if (limitMc < minQuotePriceMc || bestAskOpp > limitPrice + 1e-6) {
+            return false;
+        }
+
+        int restingOppSh = sumRestingSharesOnSide(oppIsUp);
+        int highestRestingOppMc = maxRestingPriceMcOnSide(oppIsUp);
+        boolean passiveStrandedForEscape = isEscape
+                && restingOppSh > 0
+                && Double.isFinite(bestBidOpp)
+                && (floorToCentMc(bestBidOpp) - highestRestingOppMc) >= 20;
+        if (passiveStrandedForEscape) {
+            cancelAllRestingOnSide(oppIsUp);
+            if (hasAnyRestingSlot(oppIsUp)) {
+                return true;
+            }
+            restingOppSh = 0;
+        }
+
+        int uncoveredSh = roundedAbsDeltaQ - restingOppSh;
+        if (uncoveredSh < config.baseClipShares()) {
+            return false;
+        }
+
+        TradeDirection oppDir = oppIsUp ? TradeDirection.UP : TradeDirection.DOWN;
+        double fillableSh = context.estimateBuyFillableShares(oppDir, limitPrice);
+        int reqShares = Math.min(config.maxClipShares(), uncoveredSh);
+        if (Double.isFinite(fillableSh)) {
+            reqShares = Math.min(reqShares, (int) Math.floor(fillableSh + 1e-6));
+        }
+        if (reqShares < config.baseClipShares() || (reqShares * limitMc) < MIN_TAKER_MC_SHARES) {
+            return false;
+        }
+
+        double limitFeePerSh = PolymarketFeeSchedule.computeFeePerShareUsd(limitPrice, feeRate);
+        double unitReserveUsd = limitPrice + limitFeePerSh;
+        int affordableSh = unitReserveUsd > 0.0
+                ? (int) Math.floor((context.getAccountBalanceUsd() + 1e-6) / unitReserveUsd)
+                : 0;
+        reqShares = Math.min(reqShares, affordableSh);
+        if (reqShares < config.baseClipShares() || (reqShares * limitMc) < MIN_TAKER_MC_SHARES) {
+            return false;
+        }
+
+        double estVwap = context.estimateBuyFillVwap(oppDir, reqShares, limitPrice);
+        if (Double.isNaN(estVwap)) {
+            return false;
+        }
+        double effFillPx = estVwap > 0.0 ? estVwap : bestAskOpp;
+        double effFeePerSh = PolymarketFeeSchedule.computeFeePerShareUsd(effFillPx, feeRate);
+        double activeMaxCost = isEscape ? config.maxTakerEscapeCostSum() : config.maxTakerPairCostSum();
+        double activeMinEdge = isEscape ? config.minTakerEscapeEdge() : config.minPairFairEdge();
+        if ((vwapHeld + effFillPx + effFeePerSh) > activeMaxCost + 1e-6
+                || (pOpp - effFillPx - effFeePerSh) < activeMinEdge - 1e-6) {
+            return false;
+        }
+
+        submitTakerBuyOrder(nowMs, oppIsUp, limitMc, reqShares, true);
+        return false;
+    }
+
+    private void tryEvaluateTakerLockIn(
+            long nowMs,
+            long tauMs,
+            double pUp,
+            double pDown,
+            double openUp,
+            double vwapUp,
+            double openDown,
+            double vwapDown,
+            double equityUsd,
+            double lockMaxRiskUsd,
+            double sig1s,
+            double imp1500Sigma,
+            boolean calmSync,
+            boolean toxicVolRegime,
+            boolean whipsawRegime,
+            boolean upShieldClear,
+            boolean downShieldClear) {
+        if (tauMs < MIN_TAKER_LOCK_IN_TAU_MS
+                || tauMs > config.maxTakerLockInTauMs()
+                || (nowMs - lastTakerSubmitMs) < TAKER_SUBMIT_COOLDOWN_MS) {
+            return;
+        }
+        boolean buyUp = pUp >= 0.50;
+        boolean shieldClear = buyUp ? upShieldClear : downShieldClear;
+        if (!shieldClear) {
+            return;
+        }
+        double pSide = buyUp ? pUp : pDown;
+        double zSide = buyUp ? lastZTwap : -lastZTwap;
+        double bankedSide = buyUp ? lastBankedSigma : -lastBankedSigma;
+        boolean strongBankedLock = zSide >= 1.35 && bankedSide >= 1.00;
+        if (!calmSync && !strongBankedLock) {
+            return;
+        }
+        if ((toxicVolRegime || whipsawRegime) && !strongBankedLock) {
+            return;
+        }
+        double imp1500Side = buyUp ? imp1500Sigma : -imp1500Sigma;
+        double cexLeadSide = buyUp ? lastCexLeadUsd : -lastCexLeadUsd;
+        double bestAskSide = buyUp ? lastBestAskUp : lastBestAskDown;
+
+        if (zSide < config.minTakerLockInZ()
+                || bankedSide < config.minTakerBankedSigma()
+                || imp1500Side < -0.50
+                || cexLeadSide < -0.35 * sig1s
+                || bestAskSide <= 0.02
+                || bestAskSide >= 0.97) {
+            return;
+        }
+        if (config.requireCalcTwapConfirm() && hasValidCalcTwap) {
+            double zCalcSide = buyUp ? lastZCalcTwap : -lastZCalcTwap;
+            if (zCalcSide < config.minTakerLockInZ()) {
+                return;
+            }
+        }
+
+        int restingSideSh = 0;
+        double restingSideUsd = 0.0;
+        String[] ids = buyUp ? restingUpIds : restingDownIds;
+        int[] priceMcs = buyUp ? restingUpPriceMcs : restingDownPriceMcs;
+        int[] sharesArr = buyUp ? restingUpShares : restingDownShares;
+        for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
+            if (!ids[s].isEmpty()) {
+                restingSideSh += sharesArr[s];
+                restingSideUsd += sharesArr[s] * (priceMcs[s] * 1e-3);
+            }
+        }
+
+        double openSideCost = buyUp ? (openUp * vwapUp) : (openDown * vwapDown);
+        double remRiskUsd = lockMaxRiskUsd - openSideCost - restingSideUsd;
+        int remCapSh = config.maxUnpairedSharesPerSide() - restingSideSh - (int) Math.round(buyUp ? openUp : openDown);
+        if (remRiskUsd <= 1.0 || remCapSh < config.baseClipShares()) {
+            return;
+        }
+
+        int minAllowedMc = Math.max(minQuotePriceMc, LOCK_IN_MIN_UNPAIRED_MC);
+        int capMc = zSide >= DEEP_LOCK_IN_Z_FOR_96C
+                ? maxFreshEntryPriceMc
+                : Math.min(LOCK_IN_NORMAL_CAP_MC, maxFreshEntryPriceMc);
+        double feeRate = context.getTakerFeeRate();
+        int edgeLimitMc = computeMaxTakerLockInLimitMc(pSide, config.minTakerLockInEdge(), feeRate, capMc);
+        int limitMc = Math.min(edgeLimitMc, ceilToCentMc(bestAskSide) + 10);
+        double limitPrice = limitMc * 1e-3;
+        if (limitMc < minAllowedMc || bestAskSide > limitPrice + 1e-6) {
+            return;
+        }
+
+        double limitFeePerSh = PolymarketFeeSchedule.computeFeePerShareUsd(limitPrice, feeRate);
+        int rawClip = computeClipShares(
+                equityUsd, limitMc, pSide - limitPrice - limitFeePerSh, zSide, bankedSide,
+                true, true, remCapSh, remRiskUsd);
+        int maxByRiskSh = (int) Math.floor((remRiskUsd + 1e-6) / limitPrice);
+        int reqShares = Math.min(rawClip, Math.min(remCapSh, maxByRiskSh));
+
+        TradeDirection dir = buyUp ? TradeDirection.UP : TradeDirection.DOWN;
+        double fillableSh = context.estimateBuyFillableShares(dir, limitPrice);
+        if (Double.isFinite(fillableSh)) {
+            int depthCapSh = fillableSh >= 20.0
+                    ? Math.max(config.baseClipShares(), (int) Math.floor(fillableSh * 0.85 + 1e-6))
+                    : (int) Math.floor(fillableSh + 1e-6);
+            reqShares = Math.min(reqShares, depthCapSh);
+        }
+
+        double unitReserveUsd = limitPrice + limitFeePerSh;
+        int affordableSh = unitReserveUsd > 0.0
+                ? (int) Math.floor((context.getAccountBalanceUsd() + 1e-6) / unitReserveUsd)
+                : 0;
+        reqShares = Math.min(reqShares, affordableSh);
+        if (reqShares < config.baseClipShares() || (reqShares * limitMc) < MIN_TAKER_MC_SHARES) {
+            return;
+        }
+
+        double estVwap = context.estimateBuyFillVwap(dir, reqShares, limitPrice);
+        if (Double.isNaN(estVwap)) {
+            return;
+        }
+        double effFillPx = estVwap > 0.0 ? estVwap : bestAskSide;
+        double effFeePerSh = PolymarketFeeSchedule.computeFeePerShareUsd(effFillPx, feeRate);
+        if (effFillPx < minAllowedMc * 1e-3 - 1e-6
+                || (pSide - effFillPx - effFeePerSh) < config.minTakerLockInEdge() - 1e-6) {
+            return;
+        }
+
+        submitTakerBuyOrder(nowMs, buyUp, limitMc, reqShares, false);
+    }
+
+    private static int computeMaxTakerPairLimitMc(
+            double vwapHeld,
+            double pOpp,
+            double maxCostSum,
+            double minFairEdge,
+            double feeRate,
+            int maxCapMc) {
+        double upperTotal = Math.min(maxCostSum - vwapHeld, pOpp - minFairEdge);
+        if (upperTotal < 0.01) {
+            return 0;
+        }
+        int mc = Math.min(maxCapMc, ((int) Math.floor(upperTotal * 100.0 + 1e-9)) * 10);
+        while (mc >= 10) {
+            double p = mc * 1e-3;
+            double fee = PolymarketFeeSchedule.computeFeePerShareUsd(p, feeRate);
+            if (p + fee <= upperTotal + 1e-9) {
+                return mc;
+            }
+            mc -= 10;
+        }
+        return 0;
+    }
+
+    private static int computeMaxTakerLockInLimitMc(
+            double pSide,
+            double reqNetEdge,
+            double feeRate,
+            int maxCapMc) {
+        double upperTotal = pSide - reqNetEdge;
+        if (upperTotal < 0.01) {
+            return 0;
+        }
+        int mc = Math.min(maxCapMc, ((int) Math.floor(upperTotal * 100.0 + 1e-9)) * 10);
+        while (mc >= 10) {
+            double p = mc * 1e-3;
+            double fee = PolymarketFeeSchedule.computeFeePerShareUsd(p, feeRate);
+            if (p + fee <= upperTotal + 1e-9) {
+                return mc;
+            }
+            mc -= 10;
+        }
+        return 0;
+    }
+
+    private int sumRestingSharesOnSide(boolean isUp) {
+        String[] ids = isUp ? restingUpIds : restingDownIds;
+        int[] sharesArr = isUp ? restingUpShares : restingDownShares;
+        int sum = 0;
+        for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
+            if (!ids[s].isEmpty()) {
+                sum += sharesArr[s];
+            }
+        }
+        return sum;
+    }
+
+    private int maxRestingPriceMcOnSide(boolean isUp) {
+        String[] ids = isUp ? restingUpIds : restingDownIds;
+        int[] priceMcs = isUp ? restingUpPriceMcs : restingDownPriceMcs;
+        int maxMc = 0;
+        for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
+            if (!ids[s].isEmpty() && priceMcs[s] > maxMc) {
+                maxMc = priceMcs[s];
+            }
+        }
+        return maxMc;
+    }
+
+    private void submitTakerBuyOrder(
+            long nowMs,
+            boolean isUp,
+            int limitPriceMc,
+            int shares,
+            boolean isPairing) {
+        String cid = "almach-tk-" + (isUp ? "u-" : "d-") + (++orderSequence);
+        inFlightTakerId = cid;
+        inFlightTakerIsUp = isUp;
+        inFlightTakerPairing = isPairing;
+        inFlightTakerShares = shares;
+        inFlightTakerPrice = limitPriceMc * 1e-3;
+        inFlightTakerSinceMs = nowMs;
+        lastTakerSubmitMs = nowMs;
+
+        BigDecimal priceBd = limitPriceMc <= MAX_MC ? PRICE_MC_CACHE[limitPriceMc] : BigDecimal.valueOf(limitPriceMc, 3);
+        BigDecimal sizeBd = shares <= MAX_CACHED_SHARES ? SHARE_SIZE_CACHE[shares] : BigDecimal.valueOf(shares);
+        OrderCommand cmd = new OrderCommand(
+                cid,
+                config.defaultMarketId(),
+                isUp ? config.upToken() : config.downToken(),
+                config.timeframe(),
+                "BUY",
+                priceBd,
+                sizeBd,
+                OrderType.FAK
+        );
+        context.getExecutionRouter().submitOrder(cmd);
     }
 
     private void clearRestingUpSlot(int slotIdx) {
@@ -2248,8 +2726,10 @@ public class AlmachMakerStrategy
         lastQuoteSubmitDownMs = -10_000L;
         lastUpFillMs = -10_000L;
         lastDownFillMs = -10_000L;
+        lastTakerSubmitMs = -10_000L;
         clearAllRestingUpSlots();
         clearAllRestingDownSlots();
+        clearInFlightTaker();
     }
 
     private void refreshClobImbalanceIfNeeded() {

@@ -61,6 +61,7 @@ class BacktestJobManagerTest {
                 false,
                 10000.0,
                 220L,
+                null,
                 40L,
                 0.0,
                 100L,
@@ -124,7 +125,7 @@ class BacktestJobManagerTest {
     void shouldHandleJobFailure() {
         BacktestRunRequest request = new BacktestRunRequest(
                 null, "UtterParameciumStrategy", "BTCUSDT", "2026-08-01", "2026-08-05",
-                false, 10000.0, null, null, null, null, null, null, null, false, false
+                false, 10000.0, null, null, null, null, null, null, null, null, false, false
         );
 
         when(backtestEngine.runBacktest(any(), any(), any()))
@@ -150,10 +151,10 @@ class BacktestJobManagerTest {
 
         BacktestRunRequest req1 = new BacktestRunRequest(
                 "First", "UtterParameciumStrategy", "BTCUSDT", "2026-08-01", "2026-08-01",
-                false, 10000.0, null, null, null, null, null, null, null, false, false);
+                false, 10000.0, null, null, null, null, null, null, null, null, false, false);
         BacktestRunRequest req2 = new BacktestRunRequest(
                 "Queued Second", "UtterParameciumStrategy", "BTCUSDT", "2026-08-01", "2026-08-01",
-                false, 10000.0, null, null, null, null, null, null, null, false, false);
+                false, 10000.0, null, null, null, null, null, null, null, null, false, false);
 
         when(backtestEngine.runBacktest(any(), eq(req1), any())).thenAnswer(inv -> {
             BacktestProgressListener listener = inv.getArgument(2);

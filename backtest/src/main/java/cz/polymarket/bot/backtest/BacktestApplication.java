@@ -40,6 +40,7 @@ public class BacktestApplication implements QuarkusApplication {
     private final Optional<String> endDate;
     private final double initialCapital;
     private final long orderGatewayDelayMs;
+    private final long maxOrderGatewayDelayMs;
     private final long makerOrderLatencyMs;
     private final double makerFeeRate;
     private final boolean forceNewRun;
@@ -48,18 +49,19 @@ public class BacktestApplication implements QuarkusApplication {
     /**
      * Constructs a new {@link BacktestApplication} with injected engine and native Quarkus configuration properties.
      *
-     * @param backtestEngine      simulation engine executing the backtest
-     * @param batchMode           {@code true} to execute backtest on startup and exit; {@code false} for REST/UI server mode
-     * @param strategyName        trading strategy name (default {@code OraclePulseLockStrategy})
-     * @param symbol              trading symbol (default {@code BTCUSDT})
-     * @param startDate           inclusive start date in {@code yyyy-MM-dd} format (default {@code 2026-10-12})
-     * @param endDate             optional inclusive end date in {@code yyyy-MM-dd} format (defaults to current UTC date if omitted)
-     * @param initialCapital      initial account balance in USD (default {@code 10000.0})
-     * @param orderGatewayDelayMs simulated Polymarket CLOB taker order gateway round-trip delay in milliseconds (default {@code 220})
-     * @param makerOrderLatencyMs simulated Polymarket CLOB maker placement &amp; cancel delay in milliseconds (default {@code 40})
-     * @param makerFeeRate        simulated maker fee rate (default {@code 0.0})
-     * @param forceNewRun         {@code true} to execute a fresh isolated run bypassing {@code configHash} run merging (default {@code true})
-     * @param label               optional human-readable label stored with the persisted run
+     * @param backtestEngine         simulation engine executing the backtest
+     * @param batchMode              {@code true} to execute backtest on startup and exit; {@code false} for REST/UI server mode
+     * @param strategyName           trading strategy name (default {@code OraclePulseLockStrategy})
+     * @param symbol                 trading symbol (default {@code BTCUSDT})
+     * @param startDate              inclusive start date in {@code yyyy-MM-dd} format (default {@code 2026-10-12})
+     * @param endDate                optional inclusive end date in {@code yyyy-MM-dd} format (defaults to current UTC date if omitted)
+     * @param initialCapital         initial account balance in USD (default {@code 10000.0})
+     * @param orderGatewayDelayMs    simulated Polymarket CLOB taker order gateway round-trip delay in milliseconds (default {@code 220})
+     * @param maxOrderGatewayDelayMs optional upper ceiling in ms for dynamic congestion-correlated taker speed-bump simulation (default {@code 0})
+     * @param makerOrderLatencyMs    simulated Polymarket CLOB maker placement &amp; cancel delay in milliseconds (default {@code 40})
+     * @param makerFeeRate           simulated maker fee rate (default {@code 0.0})
+     * @param forceNewRun            {@code true} to execute a fresh isolated run bypassing {@code configHash} run merging (default {@code true})
+     * @param label                  optional human-readable label stored with the persisted run
      */
     @Inject
     public BacktestApplication(
@@ -78,6 +80,8 @@ public class BacktestApplication implements QuarkusApplication {
             double initialCapital,
             @ConfigProperty(name = "polymarket.backtest.order-gateway-delay-ms", defaultValue = "220")
             long orderGatewayDelayMs,
+            @ConfigProperty(name = "polymarket.backtest.max-order-gateway-delay-ms", defaultValue = "0")
+            long maxOrderGatewayDelayMs,
             @ConfigProperty(name = "polymarket.backtest.maker-order-latency-ms", defaultValue = "40")
             long makerOrderLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
@@ -98,6 +102,7 @@ public class BacktestApplication implements QuarkusApplication {
         this.endDate = endDate != null ? endDate : Optional.empty();
         this.initialCapital = initialCapital;
         this.orderGatewayDelayMs = orderGatewayDelayMs;
+        this.maxOrderGatewayDelayMs = maxOrderGatewayDelayMs;
         this.makerOrderLatencyMs = makerOrderLatencyMs;
         this.makerFeeRate = makerFeeRate;
         this.forceNewRun = forceNewRun;
@@ -151,6 +156,7 @@ public class BacktestApplication implements QuarkusApplication {
                     false,
                     initialCapital,
                     orderGatewayDelayMs,
+                    maxOrderGatewayDelayMs,
                     makerOrderLatencyMs,
                     makerFeeRate,
                     null,

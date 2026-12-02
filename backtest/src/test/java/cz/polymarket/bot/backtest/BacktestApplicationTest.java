@@ -104,6 +104,7 @@ class BacktestApplicationTest {
                 Optional.empty(),
                 10000.0,
                 220L,
+                0L,
                 40L,
                 0.0,
                 true,
@@ -123,6 +124,7 @@ class BacktestApplicationTest {
         assertThat(req.endDate()).isEqualTo(todayUtc);
         assertThat(req.initialCapital()).isEqualTo(10000.0);
         assertThat(req.orderGatewayDelayMs()).isEqualTo(220L);
+        assertThat(req.maxOrderGatewayDelayMs()).isEqualTo(0L);
         assertThat(req.makerOrderLatencyMs()).isEqualTo(40L);
         assertThat(req.makerFeeRate()).isEqualTo(0.0);
         assertThat(req.forceNewRun()).isTrue();
@@ -160,6 +162,7 @@ class BacktestApplicationTest {
                 Optional.of("2026-10-20"),
                 25000.0,
                 250L,
+                3000L,
                 25L,
                 -0.01,
                 false,
@@ -177,6 +180,7 @@ class BacktestApplicationTest {
         assertThat(req.endDate()).isEqualTo("2026-10-20");
         assertThat(req.initialCapital()).isEqualTo(25000.0);
         assertThat(req.orderGatewayDelayMs()).isEqualTo(250L);
+        assertThat(req.maxOrderGatewayDelayMs()).isEqualTo(3000L);
         assertThat(req.makerOrderLatencyMs()).isEqualTo(25L);
         assertThat(req.makerFeeRate()).isEqualTo(-0.01);
         assertThat(req.forceNewRun()).isFalse();
@@ -198,6 +202,7 @@ class BacktestApplicationTest {
                 Optional.of("2026-10-15"),
                 10000.0,
                 220L,
+                0L,
                 40L,
                 0.0,
                 true,

@@ -135,6 +135,7 @@ public class StrategyTradingEngine {
     private final long defaultMaxQuoteAgeMs;
     private final double defaultPaperCapital;
     private final long defaultPaperOrderLatencyMs;
+    private final long defaultPaperMaxOrderLatencyMs;
     private final long defaultPaperMakerOrderLatencyMs;
 
     private final Object strategyLock = new Object();
@@ -224,6 +225,7 @@ public class StrategyTradingEngine {
             @ConfigProperty(name = "polymarket.trading.max-quote-age-ms", defaultValue = "250") long defaultMaxQuoteAgeMs,
             @ConfigProperty(name = "polymarket.paper.initial-capital", defaultValue = "10000.0") double defaultPaperCapital,
             @ConfigProperty(name = "polymarket.paper.order-latency-ms", defaultValue = "220") long defaultPaperOrderLatencyMs,
+            @ConfigProperty(name = "polymarket.paper.max-order-latency-ms", defaultValue = "0") long defaultPaperMaxOrderLatencyMs,
             @ConfigProperty(name = "polymarket.paper.maker-order-latency-ms", defaultValue = "40") long defaultPaperMakerOrderLatencyMs) {
         if (strategyParameterService == null || secretsResolver == null || clobRestClient == null
                 || relayerClient == null || gammaClient == null || clobWsClient == null || polyBoltClient == null
@@ -254,7 +256,11 @@ public class StrategyTradingEngine {
         this.defaultMaxQuoteAgeMs = Math.max(10L, defaultMaxQuoteAgeMs);
         this.defaultPaperCapital = (Double.isFinite(defaultPaperCapital) && defaultPaperCapital > 0.0)
                 ? defaultPaperCapital : 10_000.0;
+        if (defaultPaperMaxOrderLatencyMs < 0L) {
+            throw new IllegalArgumentException("defaultPaperMaxOrderLatencyMs must be non-negative");
+        }
         this.defaultPaperOrderLatencyMs = Math.max(0L, defaultPaperOrderLatencyMs);
+        this.defaultPaperMaxOrderLatencyMs = defaultPaperMaxOrderLatencyMs;
         this.defaultPaperMakerOrderLatencyMs = Math.max(0L, defaultPaperMakerOrderLatencyMs);
 
         for (Timeframe tf : Timeframe.values()) {
@@ -2632,6 +2638,9 @@ public class StrategyTradingEngine {
             instanceBook = privatePaperBook;
             paperSim = new SimulatedClobExecutionEngine(
                     privatePaperBook, config.paperOrderLatencyMs(), config.paperMakerOrderLatencyMs());
+            if (defaultPaperMaxOrderLatencyMs > config.paperOrderLatencyMs()) {
+                paperSim.setMaxOrderGatewayDelayMs(defaultPaperMaxOrderLatencyMs);
+            }
         } else {
             instanceBook = tfCtx.liveOrderBook;
         }

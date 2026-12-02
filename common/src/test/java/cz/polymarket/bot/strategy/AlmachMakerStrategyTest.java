@@ -20,7 +20,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 /**
- * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 17):
+ * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 18):
  * <ul>
  *   <li>Parameter introspection, fail-fast config validation (including {@code minSigma1sBps = 0.65},
  *       {@code compoundProfits = false}, {@code useDynamicVolatility = true},
@@ -45,6 +45,8 @@ class AlmachMakerStrategyTest {
     private static final String DOWN_TOKEN = "BTC-DOWN";
 
     private record EngineFixture(CoreTradingEngine engine, SimulatedClobExecutionEngine sim) {}
+
+    private record ScheduledAction(long ts, long seq, Runnable action) {}
 
     @Test
     void shouldIntrospectParametersValidateConfigFailFastAndEnforceOpeningGatePre60CapAndDisagreementGuard() {
@@ -87,6 +89,36 @@ class AlmachMakerStrategyTest {
         assertThat(meta.parameters()).anyMatch(p -> "ladderStepCents".equals(p.name())
                 && Integer.valueOf(1).equals(p.defaultValue())
                 && "Risk & Sizing".equals(p.group()));
+        assertThat(meta.parameters()).anyMatch(p -> "enableTakerPairing".equals(p.name())
+                && Boolean.FALSE.equals(p.defaultValue())
+                && "Signal & Edge".equals(p.group()));
+        assertThat(meta.parameters()).anyMatch(p -> "maxTakerPairCostSum".equals(p.name())
+                && Double.valueOf(0.992).equals(p.defaultValue())
+                && "Market & Fees".equals(p.group()));
+        assertThat(meta.parameters()).anyMatch(p -> "maxTakerEscapeCostSum".equals(p.name())
+                && Double.valueOf(0.992).equals(p.defaultValue())
+                && "Market & Fees".equals(p.group()));
+        assertThat(meta.parameters()).anyMatch(p -> "takerEscapeMaxZ".equals(p.name())
+                && Double.valueOf(-0.10).equals(p.defaultValue())
+                && "Signal & Edge".equals(p.group()));
+        assertThat(meta.parameters()).anyMatch(p -> "minTakerEscapeEdge".equals(p.name())
+                && Double.valueOf(0.025).equals(p.defaultValue())
+                && "Signal & Edge".equals(p.group()));
+        assertThat(meta.parameters()).anyMatch(p -> "enableTakerLockIn".equals(p.name())
+                && Boolean.FALSE.equals(p.defaultValue())
+                && "Signal & Edge".equals(p.group()));
+        assertThat(meta.parameters()).anyMatch(p -> "maxTakerLockInTauMs".equals(p.name())
+                && Long.valueOf(38_000L).equals(p.defaultValue())
+                && "Timing".equals(p.group()));
+        assertThat(meta.parameters()).anyMatch(p -> "minTakerBankedSigma".equals(p.name())
+                && Double.valueOf(1.15).equals(p.defaultValue())
+                && "Signal & Edge".equals(p.group()));
+        assertThat(meta.parameters()).anyMatch(p -> "minTakerLockInEdge".equals(p.name())
+                && Double.valueOf(0.035).equals(p.defaultValue())
+                && "Signal & Edge".equals(p.group()));
+        assertThat(meta.parameters()).anyMatch(p -> "minTakerLockInZ".equals(p.name())
+                && Double.valueOf(1.30).equals(p.defaultValue())
+                && "Signal & Edge".equals(p.group()));
 
         // Fail-fast validation on negative minLockInEdge, out-of-range calcTwapWeight / clobImbalanceLogitWeight, maxUnpairedSharesPerSide > 1000, and invalid maxEscapePairCostSum < maxPairCostSum
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("minLockInEdge", -0.005)))
@@ -118,6 +150,24 @@ class AlmachMakerStrategyTest {
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("ladderStepCents", 0)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("ladderStepCents", 4)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("maxTakerPairCostSum", 1.00)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("maxTakerEscapeCostSum", 0.980)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("takerEscapeMaxZ", 1.5)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("minTakerEscapeEdge", -0.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("maxTakerLockInTauMs", 6_999L)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("maxTakerLockInTauMs", 61_000L)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("minTakerBankedSigma", -0.1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("minTakerLockInEdge", 0.0)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("minTakerLockInZ", 0.0)))
                 .isInstanceOf(IllegalArgumentException.class);
 
         AlmachMakerStrategy pre60Strategy = strategyWithPre60Cap(140);
@@ -1266,6 +1316,214 @@ class AlmachMakerStrategyTest {
         cEng.onOrderBookUpdated(tPair + 300L);
         assertThat(cEng.getOpenOrders()).hasSize(1);
         assertThat(cEng.getOpenOrders().getFirst().clientOrderId()).isEqualTo(cidPairing);
+    }
+
+    @Test
+    void shouldExecuteTakerPairingProfitAndEscapeMergesAndSurvive3000MsSpeedBumpRejection() {
+        AlmachMakerStrategy base = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        StrategyParameterService svc = new StrategyParameterService(
+                new StrategyRegistry(Map.of(base.getName(), base)));
+        AlmachMakerStrategy takerPairStrat = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of(
+                        "enableTakerPairing", true,
+                        "maxTakerPairCostSum", 0.992,
+                        "maxTakerEscapeCostSum", 1.060,
+                        "takerEscapeMaxZ", 0.05,
+                        "minTakerEscapeEdge", 0.025)).strategy();
+
+        long cStartSec = 1_795_199_400L; // post-switch 0.05 parabolic fee rate
+        long cStartMs = cStartSec * 1_000L;
+        long cEndMs = (cStartSec + 900L) * 1_000L;
+
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        SpotTwapIndicator twap = new SpotTwapIndicator();
+        FastSpotMicroIndicator fastMicro = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
+        SpotVolatilityIndicator spotVol = new SpotVolatilityIndicator(SpotVolatilityIndicatorConfig.defaults(), fastMicro);
+        CoreTradingEngine engine = new CoreTradingEngine(
+                book, List.of(twap, fastMicro, spotVol), takerPairStrat, "BTCUSDT", 10_000.0);
+        // Full pessimistic 3000ms taker speed bump (2976ms pre-match + 24ms return) + 40ms maker/cancel latency!
+        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 3_000L, 40L);
+        java.util.PriorityQueue<ScheduledAction> pq = new java.util.PriorityQueue<>(
+                java.util.Comparator.comparingLong(ScheduledAction::ts).thenComparingLong(ScheduledAction::seq));
+        long[] seqGen = {0L};
+        sim3000.bind((ts, act) -> pq.add(new ScheduledAction(ts, ++seqGen[0], act)), engine::onExecutionReport);
+        engine.setExecutionGateway(sim3000);
+
+        engine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        engine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+        long t0 = cEndMs - 30_000L;
+        for (long ts = cEndMs - 95_000L; ts <= t0; ts += 1_000L) {
+            engine.onCoinbaseUsdTrade(ts, 90_010.0, 0.5, true);
+            engine.onBinanceUsdtTrade(ts, 90_010.0, 0.5, true);
+            engine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_010.0, ts - 50L);
+        }
+        engine.onPolyBoltCryptoTwap60s(t0, "btcusd", "chainlink", 90_010.0, 60, t0 - 1_200L);
+        setBook(book, t0, 7700, 7900, 2100, 2300);
+        engine.onOrderBookUpdated(t0);
+        drainScheduled(pq, engine, t0 + 50L);
+
+        var openUpOrd = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .findFirst().orElseThrow();
+        int fillTick = (int) Math.round(openUpOrd.limitPrice() * 10_000.0);
+        double peerQueue = book.getRestingDepthAtTick(true, true, fillTick);
+        sim3000.onLastTrade(true, false, fillTick, peerQueue + 50.0, t0 + 100L);
+        drainScheduled(pq, engine, t0 + 150L);
+        assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(50.0, within(1e-6));
+
+        // 1. BTC drops to 89_990 -> zHeld < 0.05, DOWN jumps to $0.23/$0.24 (stranding passive $0.21 Profit-Merge bid by >= 2c!).
+        //    Strategy cancels stranded $0.21 passive bid (40ms) and dispatches Escape FAK @ $0.24 ($0.78+$0.24+$0.00912=$1.029 <= 1.060).
+        //    Maker pulls $0.24 ask mid-flight at +1500ms (< 2976ms) -> FAK rejects cleanly with $0 fee and restores passive bid!
+        long tRev1 = t0 + 500L;
+        engine.onCoinbaseUsdTrade(tRev1, 89_990.0, 1.0, false);
+        engine.onPolyBoltCryptoPrice(tRev1, "btcusd", "chainlink", 89_990.0, tRev1 - 20L);
+        engine.onPolyBoltCryptoTwap60s(tRev1, "btcusd", "chainlink", 89_999.0, 60, tRev1 - 500L);
+        setBook(book, tRev1, 7400, 7600, 2300, 2400);
+        engine.onOrderBookUpdated(tRev1);
+        drainScheduled(pq, engine, tRev1 + 60L); // drains 40ms maker cancel of stranded $0.21 bid so Escape FAK is now in flight!
+
+        var inFlightFak1 = engine.getOpenOrders().stream()
+                .filter(o -> o.orderType() == OrderType.FAK && o.side() == TradeDirection.DOWN)
+                .findFirst().orElseThrow();
+        assertThat(inFlightFak1.originalShares()).isCloseTo(50.0, within(1e-6));
+
+        // Repeated book tick at +600ms while FAK is in the 3000ms speed bump must NOT submit a duplicate FAK!
+        book.applyTickDelta(false, false, 2400, 95.0, tRev1 + 600L);
+        engine.onOrderBookUpdated(tRev1 + 600L);
+        assertThat(engine.getOpenOrders().stream().filter(o -> o.orderType() == OrderType.FAK).count()).isEqualTo(1L);
+
+        // At +1500ms (inside 2976ms speed bump), makers pull $0.24 DOWN ask up to $0.35 -> FAK rejects at +3000ms,
+        // and passive DOWN rescue quote is immediately restored on the REJECTED callback!
+        book.applyTickDelta(false, false, 2400, 0.0, tRev1 + 1_500L);
+        book.applyTickDelta(false, false, 3500, 100.0, tRev1 + 1_500L);
+        drainScheduled(pq, engine, tRev1 + 3_100L);
+        assertThat(engine.getOpenShares(TradeDirection.DOWN)).isCloseTo(0.0, within(1e-6));
+        assertThat(engine.getOpenOrders())
+                .anyMatch(o -> o.side() == TradeDirection.DOWN && o.orderType() == OrderType.GTC_POST_ONLY);
+
+        // 2. Now DOWN ask drops to $0.19 ($0.78 + $0.19 + $0.007695 = $0.977695 <= 0.992 Taker Profit-Merge!):
+        //    Stale $0.21 passive bid (> $0.19 ask) cancels in 40ms, and on CANCELLED strategy immediately dispatches
+        //    50-sh Taker Profit-Merge FAK, surviving 3000ms and auto-merging all 50 shares!
+        long tProf = tRev1 + 3_600L;
+        setBook(book, tProf, 7900, 8100, 1700, 1900);
+        engine.onOrderBookUpdated(tProf);
+        drainScheduled(pq, engine, tProf + 60L);
+        assertThat(engine.getOpenOrders())
+                .anyMatch(o -> o.side() == TradeDirection.DOWN && o.orderType() == OrderType.FAK
+                        && Math.abs(o.originalShares() - 50.0) < 1e-6);
+
+        drainScheduled(pq, engine, tProf + 3_200L); // 3000ms speed bump completes -> 50-sh FAK fills & auto-merges!
+        assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(0.0, within(1e-6));
+        assertThat(engine.getOpenShares(TradeDirection.DOWN)).isCloseTo(0.0, within(1e-6));
+        assertThat(engine.getCompletedTradesHistory()).isNotEmpty();
+    }
+
+    @Test
+    void shouldExecuteStructuralBankedTwapTakerLockInOnlyInsideWindowAndRespectRiskCaps() {
+        AlmachMakerStrategy base = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        StrategyParameterService svc = new StrategyParameterService(
+                new StrategyRegistry(Map.of(base.getName(), base)));
+        AlmachMakerStrategy takerLockStrat = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of(
+                        "enableTakerLockIn", true,
+                        "maxTakerLockInTauMs", 32_000L,
+                        "minTakerBankedSigma", 1.15,
+                        "minTakerLockInEdge", 0.038,
+                        "minTakerLockInZ", 1.25)).strategy();
+
+        long cStartSec = 1_795_199_400L;
+        long cStartMs = cStartSec * 1_000L;
+        long cEndMs = (cStartSec + 900L) * 1_000L;
+
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        SpotTwapIndicator twap = new SpotTwapIndicator();
+        FastSpotMicroIndicator fastMicro = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
+        SpotVolatilityIndicator spotVol = new SpotVolatilityIndicator(SpotVolatilityIndicatorConfig.defaults(), fastMicro);
+        CoreTradingEngine engine = new CoreTradingEngine(
+                book, List.of(twap, fastMicro, spotVol), takerLockStrat, "BTCUSDT", 10_000.0);
+        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 3_000L, 40L);
+        java.util.PriorityQueue<ScheduledAction> pq = new java.util.PriorityQueue<>(
+                java.util.Comparator.comparingLong(ScheduledAction::ts).thenComparingLong(ScheduledAction::seq));
+        long[] seqGen = {0L};
+        sim3000.bind((ts, act) -> pq.add(new ScheduledAction(ts, ++seqGen[0], act)), engine::onExecutionReport);
+        engine.setExecutionGateway(sim3000);
+
+        engine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        engine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+
+        // 1. At tau = 48s (> maxTakerLockInTauMs = 32s): even with strong +$30 BTC lead, NO Taker FAK is allowed!
+        long t48 = cEndMs - 48_000L;
+        for (long ts = cEndMs - 95_000L; ts <= t48; ts += 1_000L) {
+            engine.onCoinbaseUsdTrade(ts, 90_030.0, 0.5, true);
+            engine.onBinanceUsdtTrade(ts, 90_030.0, 0.5, true);
+            engine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_030.0, ts - 50L);
+        }
+        engine.onPolyBoltCryptoTwap60s(t48, "btcusd", "chainlink", 90_030.0, 60, t48 - 1_200L);
+        setBook(book, t48, 8200, 8400, 1600, 1800);
+        engine.onOrderBookUpdated(t48);
+        drainScheduled(pq, engine, t48 + 50L);
+        assertThat(engine.getOpenOrders()).noneMatch(o -> o.orderType() == OrderType.FAK);
+
+        // 2. Advance to tau = 22s (<= 32s): passive maker bid is STILL unfilled (openUp == 0), bankedSigma >> 1.15,
+        //    and UP ask @ $0.84 offers > 10c net edge over P* ≈ 0.96 -> structural Banked-TWAP FAK fires once!
+        long t22 = cEndMs - 22_000L;
+        for (long ts = t48 + 1_000L; ts <= t22; ts += 1_000L) {
+            engine.onCoinbaseUsdTrade(ts, 90_030.0, 0.5, true);
+            engine.onBinanceUsdtTrade(ts, 90_030.0, 0.5, true);
+            engine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_030.0, ts - 50L);
+        }
+        engine.onPolyBoltCryptoTwap60s(t22, "btcusd", "chainlink", 90_030.0, 60, t22 - 1_200L);
+        setBook(book, t22, 8200, 8400, 1600, 1800);
+        engine.onOrderBookUpdated(t22);
+
+        var fakOrders = engine.getOpenOrders().stream().filter(o -> o.orderType() == OrderType.FAK).toList();
+        assertThat(fakOrders).hasSize(1);
+        String restingMakerIdAtSubmit = engine.getOpenOrders().stream()
+                .filter(o -> o.orderType() == OrderType.GTC_POST_ONLY && o.side() == TradeDirection.UP)
+                .findFirst().orElseThrow()
+                .clientOrderId();
+        // Combined passive + in-flight taker exposure must stay strictly <= lockMaxRiskUsd ($850 on $10,000)
+        double totalCommittedNotional = engine.getOpenOrders().stream()
+                .mapToDouble(o -> o.originalShares() * o.limitPrice())
+                .sum();
+        assertThat(totalCommittedNotional).isLessThanOrEqualTo(850.0 + 1e-6);
+
+        // Intermediate spot + book tick at +500ms while FAK is still inside the 3000ms speed bump must NOT cancel
+        // the resting passive maker bid (preserving its FIFO queueAhead) or submit a second FAK!
+        long tMidFlight = t22 + 500L;
+        engine.onCoinbaseUsdTrade(tMidFlight, 90_030.5, 0.5, true);
+        engine.onPolyBoltCryptoPrice(tMidFlight, "btcusd", "chainlink", 90_030.5, tMidFlight - 30L);
+        book.applyTickDelta(true, false, 8400, 95.0, tMidFlight);
+        engine.onOrderBookUpdated(tMidFlight);
+        drainScheduled(pq, engine, tMidFlight + 60L);
+        assertThat(engine.getOpenOrders())
+                .anyMatch(o -> restingMakerIdAtSubmit.equals(o.clientOrderId())
+                        && o.orderType() == OrderType.GTC_POST_ONLY);
+        assertThat(engine.getOpenOrders().stream().filter(o -> o.orderType() == OrderType.FAK).count()).isEqualTo(1L);
+
+        // Drain 3000ms speed bump -> FAK fills, and subsequent ticks at tau = 18s do NOT fire a second Taker clip!
+        drainScheduled(pq, engine, t22 + 3_100L);
+        assertThat(engine.getOpenShares(TradeDirection.UP)).isGreaterThanOrEqualTo(5.0);
+
+        long t18 = cEndMs - 18_000L;
+        engine.onCoinbaseUsdTrade(t18, 90_030.0, 0.5, true);
+        engine.onPolyBoltCryptoPrice(t18, "btcusd", "chainlink", 90_030.0, t18 - 50L);
+        setBook(book, t18, 8200, 8400, 1600, 1800);
+        engine.onOrderBookUpdated(t18);
+        assertThat(engine.getOpenOrders()).noneMatch(o -> o.orderType() == OrderType.FAK);
+    }
+
+    private static void drainScheduled(
+            java.util.PriorityQueue<ScheduledAction> pq,
+            CoreTradingEngine engine,
+            long upToMs) {
+        while (!pq.isEmpty() && pq.peek().ts() <= upToMs) {
+            ScheduledAction item = pq.poll();
+            engine.setCurrentClockMs(item.ts());
+            item.action().run();
+        }
     }
 
     private static void warmLockInStateAtT30(

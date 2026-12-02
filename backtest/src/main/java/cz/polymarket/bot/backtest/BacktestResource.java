@@ -310,6 +310,11 @@ public class BacktestResource {
                     .entity(Map.of("error", "orderGatewayDelayMs must be non-negative"))
                     .build();
         }
+        if (request.maxOrderGatewayDelayMs() != null && request.maxOrderGatewayDelayMs() < 0L) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(Map.of("error", "maxOrderGatewayDelayMs must be non-negative"))
+                    .build();
+        }
         if (request.makerOrderLatencyMs() != null && request.makerOrderLatencyMs() < 0L) {
             return Response.status(Response.Status.BAD_REQUEST)
                     .entity(Map.of("error", "makerOrderLatencyMs must be non-negative"))
@@ -352,6 +357,7 @@ public class BacktestResource {
                 Boolean.TRUE.equals(request.fullRange()),
                 request.initialCapital(),
                 request.orderGatewayDelayMs(),
+                request.maxOrderGatewayDelayMs(),
                 request.makerOrderLatencyMs(),
                 request.makerFeeRate(),
                 request.binanceDelayMs(),

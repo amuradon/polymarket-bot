@@ -637,7 +637,7 @@ class StrategyTradingEngineTest {
                 new PolymarketStreamParser(objectMapper, "BTCUSDT"),
                 spotStreamProcessor, paperRepository, stateStore,
                 new SystemNetworkTelemetryMonitor(), vertx,
-                "BTCUSDT", false, 0.0, 250L, 1000.0, 0L, 0L
+                "BTCUSDT", false, 0.0, 250L, 1000.0, 0L, 0L, 0L
         );
         createdEngines.add(unconfiguredEngine);
         assertThatThrownBy(() -> unconfiguredEngine.createInstance(new StrategyInstanceRequestDto(
@@ -687,7 +687,64 @@ class StrategyTradingEngineTest {
         assertThat(liveCore.getInitialCapitalUsd()).isCloseTo(1_000.0, org.assertj.core.data.Offset.offset(1e-6));
     }
 
+    @Test
+    void shouldFailFastOnNegativePaperMaxLatencyAndScaleDynamicPaperSpeedBumpUnderClobBurst() throws Exception {
+        assertThatThrownBy(() -> createEngineWithPaperMaxLatency(false, 5_000L, 50L, -1L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("defaultPaperMaxOrderLatencyMs");
+
+        StrategyTradingEngine engine = createEngineWithPaperMaxLatency(false, 5_000L, 50L, 650L);
+        long nowSec = (System.currentTimeMillis() / 1_000L / 900L) * 900L;
+        engine.startConfiguredInstances(nowSec);
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-dyn-bump", "Paper-Dyn-Bump", "UtterParameciumStrategy", "15m", "PAPER", 1_000.0,
+                null, null, 50L, 10L, Map.of()
+        ));
+        engine.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, nowSec + 1L);
+
+        long tBook = System.currentTimeMillis();
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                [
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.48","size":"100"}],"asks":[{"price":"0.52","size":"100"}]},
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.47","size":"100"}],"asks":[{"price":"0.53","size":"100"}]}
+                ]
+                """.formatted(TEST_TOKEN_UP_15M, tBook, TEST_TOKEN_DOWN_15M, tBook), tBook);
+
+        // Inject 35 CLOB price_change events in the trailing 1s so dynamic paper speed bump stretches from 50ms -> 450ms!
+        for (int i = 0; i < 35; i++) {
+            long ts = tBook + i;
+            int sz = 100 + (i % 5);
+            engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                    {"event_type":"price_change","timestamp":"%d","price_changes":[{"asset_id":"%s","price":"0.52","size":"%d","side":"SELL"}]}
+                    """.formatted(ts, TEST_TOKEN_UP_15M, sz), ts);
+        }
+
+        CoreTradingEngine paperCore = engine.getCoreEngine("paper-dyn-bump");
+        paperCore.submitOrder(new OrderCommand(
+                "paper-burst-fak", "mkt-15m", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                "BUY", BigDecimal.valueOf(0.52), BigDecimal.valueOf(10.0), OrderType.FAK
+        ));
+
+        // At +140ms (well past base 50ms latency, well before ~450ms dynamic speed bump), order is still in flight!
+        Thread.sleep(140L);
+        assertThat(paperCore.getOpenPositions()).isEmpty();
+        assertThat(paperCore.getOpenOrders()).hasSize(1);
+
+        // Once the ~450ms dynamic speed bump completes, the PAPER FAK order fills cleanly
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(2))
+                .untilAsserted(() -> assertThat(paperCore.getOpenPositions()).hasSize(1));
+    }
+
     private StrategyTradingEngine createEngine(boolean streamsEnabled, long maxQuoteAgeMs, long paperOrderLatencyMs) {
+        return createEngineWithPaperMaxLatency(streamsEnabled, maxQuoteAgeMs, paperOrderLatencyMs, 0L);
+    }
+
+    private StrategyTradingEngine createEngineWithPaperMaxLatency(
+            boolean streamsEnabled,
+            long maxQuoteAgeMs,
+            long paperOrderLatencyMs,
+            long paperMaxOrderLatencyMs) {
         PolymarketSecretsResolver secretsResolver = new PolymarketSecretsResolver(
                 Optional.of(TEST_PRIVATE_KEY),
                 Optional.of("api-key-live"),
@@ -727,6 +784,7 @@ class StrategyTradingEngineTest {
                 maxQuoteAgeMs,
                 1000.0,
                 paperOrderLatencyMs,
+                paperMaxOrderLatencyMs,
                 0L
         );
         createdEngines.add(engine);

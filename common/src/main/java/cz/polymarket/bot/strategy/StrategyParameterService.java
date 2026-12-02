@@ -524,7 +524,9 @@ public class StrategyParameterService {
                 || lower.contains("impulse") || lower.contains("sweep") || lower.contains("wall")
                 || lower.contains("jump") || lower.contains("lead") || lower.contains("drift")
                 || (lower.contains("ofi") && !lower.contains("profit")) || lower.contains("sync")
-                || lower.contains("imbalance") || lower.contains("logit") || lower.contains("minz")) {
+                || lower.contains("imbalance") || lower.contains("logit") || lower.contains("minz")
+                || lower.contains("maxz") || lower.contains("bankedsigma")
+                || lower.contains("takerlockin") || lower.contains("takerpairing")) {
             return "Signal & Edge";
         }
         if (lower.contains("risk") || lower.contains("kelly") || lower.contains("share")

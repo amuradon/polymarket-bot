@@ -456,6 +456,7 @@ public class CoreTradingEngine implements
     }
 
     /** Returns the configured parabolic taker fee rate. */
+    @Override
     public double getTakerFeeRate() {
         return takerFeeRate;
     }

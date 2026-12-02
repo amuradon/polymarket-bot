@@ -75,7 +75,7 @@ class CoreTradingEngineTest {
         );
 
         SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 220L, 40L);
-        assertThat(simClob.computeOutboundMatchDelayMs()).isEqualTo(196L);
+        assertThat(simClob.computeOutboundMatchDelayMs(1_000L)).isEqualTo(196L);
         assertThat(simClob.computeReturnReportDelayMs()).isEqualTo(24L);
 
         PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
@@ -290,5 +290,85 @@ class CoreTradingEngineTest {
         engine.resetAccountState(12_500.0, true, true);
         assertThat(engine.getAccountBalanceUsd()).isCloseTo(12_500.0, within(1e-6));
         assertThat(engine.getInitialCapitalUsd()).isCloseTo(8_000.0, within(1e-6));
+    }
+
+    @Test
+    @DisplayName("Should model 99.2% pre-match 3000ms taker speed bump (2976ms + 24ms), dynamic burst congestion, and StrategyContext takerFeeRate")
+    void shouldModelPessimistic3000MsTakerSpeedBumpWith24MsReturnAndDynamicBurstCongestion() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        book.setMarketTokenIds("BTC-UP", "BTC-DOWN");
+        book.applyTickDelta(true, true, 4900, 100.0, 1_000L);
+        book.applyTickDelta(true, false, 5000, 100.0, 1_000L);
+        book.applyTickDelta(false, true, 4900, 100.0, 1_000L);
+        book.applyTickDelta(false, false, 5100, 100.0, 1_000L);
+
+        List<ExecutionReport> reports = new ArrayList<>();
+        StrategyContext[] capturedCtx = {null};
+        TradingStrategy probe = new TradingStrategy() {
+            @Override public String getName() { return "PessimisticLatencyProbe"; }
+            @Override public void init(StrategyContext context) { capturedCtx[0] = context; }
+            @Override public void onExecutionReport(ExecutionReport report) { reports.add(report); }
+            @Override public void onOrderBookQuote(OrderBookQuote quote) {}
+        };
+
+        CoreTradingEngine engine = new CoreTradingEngine(book, List.of(), probe, "BTCUSDT", 1_000.0);
+        // Pre-switch candle (< 1795191300) resolves 0.07; post-switch (>= 1795191300) resolves 0.05
+        engine.beginCandleCycle(1_795_000_000L, 1_795_000_900L, 90_000.0, "BTC-UP", "BTC-DOWN", false);
+        assertThat(capturedCtx[0].getTakerFeeRate()).isCloseTo(0.07, within(1e-9));
+        engine.beginCandleCycle(1_795_200_000L, 1_795_200_900L, 90_000.0, "BTC-UP", "BTC-DOWN", false);
+        assertThat(capturedCtx[0].getTakerFeeRate()).isCloseTo(0.05, within(1e-9));
+
+        // 1. Pessimistic 3000ms speed bump: 2976ms pre-match + 24ms HTTP/2 return (NOT 2670ms + 330ms!)
+        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 3_000L, 40L);
+        assertThat(sim3000.computeReturnReportDelayMs()).isEqualTo(24L);
+        assertThat(sim3000.computeOutboundMatchDelayMs(1_000L)).isEqualTo(2_976L);
+        assertThatThrownBy(() -> sim3000.setMaxOrderGatewayDelayMs(2_999L))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
+                Comparator.comparingLong(ScheduledTask::tsMs).thenComparingLong(ScheduledTask::seq));
+        long[] seq = {0L};
+        sim3000.bind((ts, action) -> pq.add(new ScheduledTask(ts, ++seq[0], action)), engine::onExecutionReport);
+        engine.setExecutionGateway(sim3000);
+
+        engine.setCurrentClockMs(1_000L);
+        engine.submitOrder(new OrderCommand(
+                "fak-3000-pull", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.500"), new BigDecimal("20"), OrderType.FAK
+        ));
+
+        // Maker cancels 0.50 ask at t = 3_900ms (2.90s after submit — inside 2976ms pre-match speed bump!)
+        book.applyTickDelta(true, false, 5000, 0.0, 3_900L);
+        book.applyTickDelta(true, false, 5500, 100.0, 3_900L);
+        while (!pq.isEmpty()) {
+            ScheduledTask task = pq.poll();
+            engine.setCurrentClockMs(task.tsMs());
+            task.action().run();
+        }
+        assertThat(reports).hasSize(1);
+        assertThat(reports.getFirst().status()).isEqualTo("REJECTED");
+        assertThat(reports.getFirst().timestampMs()).isEqualTo(4_000L);
+
+        // 2. Dynamic Burst-Congestion [350ms .. 3000ms] scaling
+        SimulatedClobExecutionEngine simDyn = new SimulatedClobExecutionEngine(book, 350L, 40L);
+        simDyn.setMaxOrderGatewayDelayMs(3_000L);
+        assertThat(simDyn.getMaxOrderGatewayDelayMs()).isEqualTo(3_000L);
+        assertThat(simDyn.computeReturnReportDelayMs()).isEqualTo(24L);
+        assertThat(simDyn.computeOutboundMatchDelayMs(10_000L)).isEqualTo(326L); // quiet: 350 - 24
+
+        // Inject 55 book mutations across trailing 1s -> (55 - 15) * 20 = +800ms -> 1150ms RTT (1126ms outbound)
+        for (int i = 0; i < 55; i++) {
+            simDyn.onOrderBookMutated(10_100L + (i * 15L));
+        }
+        assertThat(simDyn.computeOutboundMatchDelayMs(10_950L)).isEqualTo(1_126L);
+
+        // Inject 120 more mutations -> saturates cleanly at 3000ms cap (2976ms outbound)
+        for (int i = 0; i < 120; i++) {
+            simDyn.onOrderBookMutated(10_960L + i);
+        }
+        assertThat(simDyn.computeOutboundMatchDelayMs(11_080L)).isEqualTo(2_976L);
+
+        // 2 seconds later with zero mutations -> decays back to quiet 326ms!
+        assertThat(simDyn.computeOutboundMatchDelayMs(13_500L)).isEqualTo(326L);
     }
 }
