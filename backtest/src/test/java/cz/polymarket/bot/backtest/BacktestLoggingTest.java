@@ -305,8 +305,8 @@ class BacktestLoggingTest {
         long c1Start = BASE_START;
         long c2MissingOpenStart = BASE_START + 1800L;
 
-        Path pmFile1 = datasetService.getPolymarket15mFile("BTCUSDT", c1Start);
-        Path pmFile2 = datasetService.getPolymarket15mFile("BTCUSDT", c2MissingOpenStart);
+        Path pmFile1 = datasetService.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c1Start);
+        Path pmFile2 = datasetService.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c2MissingOpenStart);
         Path twap60sFile = datasetService.getPolymarketCryptoTwap60sFile("BTCUSDT", "2026-08-01");
         Files.createDirectories(pmFile1.getParent());
         Files.createDirectories(twap60sFile.getParent());

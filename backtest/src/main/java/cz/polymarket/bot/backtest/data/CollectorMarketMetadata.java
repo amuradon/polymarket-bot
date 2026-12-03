@@ -5,11 +5,11 @@ import cz.polymarket.bot.strategy.TradeDirection;
 import java.nio.file.Path;
 
 /**
- * Metadata descriptor for a single 15-minute Polymarket binary market archive
- * captured by the data collector ({@code polymarket/<market>-updown-15m/<yyyy-MM-dd>/<market>-updown-15m-<tStart>.parquet}).
+ * Metadata descriptor for a single Polymarket binary market archive captured by the data collector
+ * ({@code polymarket/<market>-updown-<timeframe>/<yyyy-MM-dd>/<market>-updown-<timeframe>-<tStart>.parquet}).
  *
  * @param tStart candle start timestamp in epoch seconds UTC
- * @param tEnd candle end timestamp in epoch seconds UTC ({@code tStart + 900})
+ * @param tEnd candle end timestamp in epoch seconds UTC ({@code tStart + timeframe.getDurationSeconds()})
  * @param datetimeUtc ISO-8601 formatted start timestamp in UTC (e.g. {@code "2026-04-11T20:30:00Z"})
  * @param dateStr UTC date string in {@code yyyy-MM-dd} format
  * @param marketParquetFile path to the market Parquet file on disk
@@ -37,7 +37,7 @@ public record CollectorMarketMetadata(
      * any Parquet metadata. Market metadata is populated later via lazy-loading when the market is processed.
      *
      * @param tStart candle start timestamp in epoch seconds UTC
-     * @param tEnd candle end timestamp in epoch seconds UTC ({@code tStart + 900})
+     * @param tEnd candle end timestamp in epoch seconds UTC ({@code tStart + timeframe.getDurationSeconds()})
      * @param datetimeUtc ISO-8601 formatted start timestamp in UTC
      * @param dateStr UTC date string in {@code yyyy-MM-dd} format
      * @param marketParquetFile path to the market Parquet file on disk

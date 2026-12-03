@@ -5,6 +5,7 @@ import cz.polymarket.bot.backtest.data.BacktestJob;
 import cz.polymarket.bot.backtest.data.BacktestRunRequest;
 import cz.polymarket.bot.backtest.service.BacktestJobManager;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService;
+import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.strategy.StrategyParameterService;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.http.ContentType;
@@ -168,7 +169,7 @@ class BacktestResourceTest {
     @DisplayName("Full lifecycle: run backtest asynchronously, persist to DuckDB, compare DAY & MARKET curves, rename, query trades, and delete")
     void shouldExecutePersistCompareRenameAndDeleteBacktest() throws Exception {
         long tStart = 1785542400L; // 2026-08-01 00:00:00 UTC
-        Path pmFile = datasetService.getPolymarket15mFile("BTCUSDT", tStart);
+        Path pmFile = datasetService.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, tStart);
         Path twapFile = datasetService.getPolymarketCryptoTwap60sFile("BTCUSDT", "2026-08-01");
         Files.createDirectories(pmFile.getParent());
         Files.createDirectories(twapFile.getParent());

@@ -80,9 +80,9 @@ class BacktestEngineTest {
         long c2Start = BASE_START + 900L;
         long c3Start = BASE_START + 1800L;
 
-        Path pmFile1 = datasetService.getPolymarket15mFile("BTCUSDT", c1Start);
-        Path pmFile2 = datasetService.getPolymarket15mFile("BTCUSDT", c2Start);
-        Path pmFile3 = datasetService.getPolymarket15mFile("BTCUSDT", c3Start);
+        Path pmFile1 = datasetService.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c1Start);
+        Path pmFile2 = datasetService.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c2Start);
+        Path pmFile3 = datasetService.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c3Start);
         Path cryptoPriceFile = datasetService.getPolymarketCryptoPriceFile("BTCUSDT", "2026-08-01");
         Path twap60sFile = datasetService.getPolymarketCryptoTwap60sFile("BTCUSDT", "2026-08-01");
         Path spotFile = datasetService.getBinanceSpotAggTradesFile("BTCUSDT", "2026-08-01");
@@ -293,8 +293,8 @@ class BacktestEngineTest {
 
             long c1Start = BASE_START;
             long c2MissingTwapStart = BASE_START + 1800L;
-            Path pmFile1 = localDataset.getPolymarket15mFile("BTCUSDT", c1Start);
-            Path pmFile2 = localDataset.getPolymarket15mFile("BTCUSDT", c2MissingTwapStart);
+            Path pmFile1 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c1Start);
+            Path pmFile2 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c2MissingTwapStart);
             Path cryptoPriceFile = localDataset.getPolymarketCryptoPriceFile("BTCUSDT", "2026-08-01");
             Path twap60sFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", "2026-08-01");
 
@@ -401,7 +401,7 @@ class BacktestEngineTest {
             CollectorParquetDatasetService localDataset = new CollectorParquetDatasetService(collectorDir.toString(), localDuckDb);
 
             long c1Start = BASE_START;
-            Path pmFile1 = localDataset.getPolymarket15mFile("BTCUSDT", c1Start);
+            Path pmFile1 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c1Start);
             Path cryptoPriceFile = localDataset.getPolymarketCryptoPriceFile("BTCUSDT", "2026-08-01");
             Path twap60sFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", "2026-08-01");
 
@@ -547,8 +547,8 @@ class BacktestEngineTest {
             String prevDate = "2026-07-31";
             String curDate = "2026-08-01";
 
-            Path pmFile1 = localDataset.getPolymarket15mFile("BTCUSDT", c1Start);
-            Path pmFile2 = localDataset.getPolymarket15mFile("BTCUSDT", c2Start);
+            Path pmFile1 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c1Start);
+            Path pmFile2 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c2Start);
             Path twapFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", curDate);
             Path prevCbFile = localDataset.getCoinbaseSpotTradesFile("BTCUSDT", prevDate);
             Path curCbFile = localDataset.getCoinbaseSpotTradesFile("BTCUSDT", curDate);
@@ -697,7 +697,7 @@ class BacktestEngineTest {
             long baseMs = c1Start * 1000L;
             String curDate = "2026-08-01";
 
-            Path pmFile1 = localDataset.getPolymarket15mFile("BTCUSDT", c1Start);
+            Path pmFile1 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c1Start);
             Path twapFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", curDate);
             Files.createDirectories(pmFile1.getParent());
             Files.createDirectories(twapFile.getParent());
@@ -803,8 +803,8 @@ class BacktestEngineTest {
             long c2EndMs = (c2Start + 900L) * 1000L;
             String curDate = "2026-08-01";
 
-            Path pmFile1 = localDataset.getPolymarket15mFile("BTCUSDT", c1Start);
-            Path pmFile2 = localDataset.getPolymarket15mFile("BTCUSDT", c2Start);
+            Path pmFile1 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c1Start);
+            Path pmFile2 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c2Start);
             Path cryptoFile = localDataset.getPolymarketCryptoPriceFile("BTCUSDT", curDate);
             Path twapFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", curDate);
             Path cbFile = localDataset.getCoinbaseSpotTradesFile("BTCUSDT", curDate);
@@ -1194,7 +1194,7 @@ class BacktestEngineTest {
         assertThat(allSkipped.totalMarkets()).isEqualTo(3);
 
         long day2Start = BASE_START + 86_400L;
-        Path pmFileDay2 = datasetService.getPolymarket15mFile("BTCUSDT", day2Start);
+        Path pmFileDay2 = datasetService.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, day2Start);
         Path cryptoPriceDay2 = datasetService.getPolymarketCryptoPriceFile("BTCUSDT", "2026-08-02");
         Path twap60sDay2 = datasetService.getPolymarketCryptoTwap60sFile("BTCUSDT", "2026-08-02");
         Path spotDay2 = datasetService.getBinanceSpotAggTradesFile("BTCUSDT", "2026-08-02");
@@ -1291,7 +1291,7 @@ class BacktestEngineTest {
             long c1Ms = c1Start * 1000L;
             long c2Ms = (c1Start + 900L) * 1000L;
 
-            Path pmFile1 = localDataset.getPolymarket15mFile("BTCUSDT", c1Start);
+            Path pmFile1 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c1Start);
             Path twapFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", curDate);
             Files.createDirectories(pmFile1.getParent());
             Files.createDirectories(twapFile.getParent());
@@ -1406,7 +1406,7 @@ class BacktestEngineTest {
             long c1Ms = c1Start * 1000L;
             long c2Ms = (c1Start + 900L) * 1000L;
 
-            Path pmFile = localDataset.getPolymarket15mFile("BTCUSDT", c1Start);
+            Path pmFile = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c1Start);
             Path twapFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", curDate);
             Path binanceFile = localDataset.getBinanceSpotAggTradesFile("BTCUSDT", curDate);
             Path coinbaseFile = localDataset.getCoinbaseSpotTradesFile("BTCUSDT", curDate);
@@ -1645,7 +1645,7 @@ class BacktestEngineTest {
                     long cStart = starts[i];
                     long cMs = cStart * 1_000L;
                     long cEndMs = (cStart + 900L) * 1_000L;
-                    Path pmFile = localDataset.getPolymarket15mFile("BTCUSDT", cStart);
+                    Path pmFile = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, cStart);
                     Path twapFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", dates[i]);
                     Files.createDirectories(pmFile.getParent());
                     Files.createDirectories(twapFile.getParent());
@@ -1767,6 +1767,139 @@ class BacktestEngineTest {
                         .isCloseTo(continuous.trades().get(1).shares(), within(1e-6));
                 assertThat(appended.metrics().totalNetPnl())
                         .isCloseTo(continuous.metrics().totalNetPnl(), within(1e-6));
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Should execute 5-minute strategy against btc-updown-5m Parquet archives with 300s TWAP settlement")
+    void shouldExecuteFiveMinuteStrategyAgainstUpdown5mArchives(@TempDir Path tempDir) throws Exception {
+        try (DuckDbSessionManager localDuckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
+            Path collectorDir = tempDir.resolve("collector_5m");
+            CollectorParquetDatasetService localDataset =
+                    new CollectorParquetDatasetService(collectorDir.toString(), localDuckDb);
+
+            String curDate = "2026-08-01";
+            long c1Start = BASE_START;
+            long c2Start = BASE_START + 300L;
+            long c2End = c2Start + 300L;
+
+            Path pm5File1 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, c1Start);
+            Path pm5File2 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, c2Start);
+            Path twapFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", curDate);
+            Files.createDirectories(pm5File1.getParent());
+            Files.createDirectories(twapFile.getParent());
+
+            try (Connection conn = localDuckDb.openSession();
+                 Statement stmt = conn.createStatement()) {
+                TypedClobParquetTestHelper.writeParquet(stmt, pm5File1, List.of(
+                        ClobRow.discovered(c1Start * 1_000L - 2_000L, "up-5m-1", "dn-5m-1"),
+                        ClobRow.bookLevel(c1Start * 1_000L + 5_000L, c1Start * 1_000L + 4_990L, 1, true, true, 4900, 500.0),
+                        ClobRow.bookLevel(c1Start * 1_000L + 5_000L, c1Start * 1_000L + 4_990L, 1, true, false, 5000, 500.0)
+                ));
+                TypedClobParquetTestHelper.writeParquet(stmt, pm5File2, List.of(
+                        ClobRow.discovered(c2Start * 1_000L - 2_000L, "up-5m-2", "dn-5m-2"),
+                        ClobRow.bookLevel(c2Start * 1_000L + 5_000L, c2Start * 1_000L + 4_990L, 1, true, true, 4900, 500.0),
+                        ClobRow.bookLevel(c2Start * 1_000L + 5_000L, c2Start * 1_000L + 4_990L, 1, true, false, 5000, 500.0)
+                ));
+
+                String normTwap = twapFile.toAbsolutePath().toString().replace('\\', '/');
+                stmt.execute("COPY (SELECT * FROM (VALUES "
+                        + "(" + (c1Start * 1_000L) + "::UBIGINT, 1::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60000.0::DOUBLE, '60000.0'::VARCHAR, 60::INT, " + (c1Start * 1_000L) + "::UBIGINT), "
+                        + "(" + (c2Start * 1_000L) + "::UBIGINT, 2::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60080.0::DOUBLE, '60080.0'::VARCHAR, 60::INT, " + (c2Start * 1_000L) + "::UBIGINT), "
+                        + "(" + (c2End * 1_000L) + "::UBIGINT, 3::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 59990.0::DOUBLE, '59990.0'::VARCHAR, 60::INT, " + (c2End * 1_000L) + "::UBIGINT)"
+                        + ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
+            }
+
+            TradingStrategy fiveMinStrategy = new TradingStrategy() {
+                private StrategyContext ctx;
+                private boolean submittedInCandle = false;
+
+                @Override
+                public String getName() {
+                    return "FiveMinProbeStrategy";
+                }
+
+                @Override
+                public Timeframe getTimeframe() {
+                    return Timeframe.FIVE_MINUTES;
+                }
+
+                @Override
+                public void init(StrategyContext context) {
+                    this.ctx = context;
+                }
+
+                @Override
+                public void reset() {
+                    this.submittedInCandle = false;
+                }
+
+                @Override
+                public void onCandleResolution(TradeDirection actualOutcome) {
+                    this.submittedInCandle = false;
+                }
+
+                @Override
+                public void onOrderBookQuote(OrderBookQuote quote) {
+                    if (submittedInCandle || ctx == null || quote.bestAskUp() <= 0.0) {
+                        return;
+                    }
+                    assertThat(ctx.getTimeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
+                    submittedInCandle = true;
+                    String tokenId = (quote.timestampMs() < c2Start * 1_000L) ? "up-5m-1" : "up-5m-2";
+                    ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                            "m5-" + quote.timestampMs(),
+                            "pm-btc-5m",
+                            tokenId,
+                            Timeframe.FIVE_MINUTES,
+                            "BUY",
+                            BigDecimal.valueOf(quote.bestAskUp()),
+                            BigDecimal.valueOf(20.0),
+                            OrderType.FAK
+                    ));
+                }
+
+                @Override
+                public void onExecutionReport(ExecutionReport report) {
+                }
+            };
+
+            PerformanceMetricsCalculator calc = new PerformanceMetricsCalculator();
+            try (BacktestHistoryRepository localHistory = new BacktestHistoryRepository(
+                    tempDir.resolve("history_5m.duckdb"), new ObjectMapper(), calc)) {
+                BacktestEngine localEngine = new BacktestEngine(
+                        localDataset,
+                        new StrategyParameterService(new StrategyRegistry(Map.of(fiveMinStrategy.getName(), fiveMinStrategy))),
+                        calc,
+                        localHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
+                        fiveMinStrategy.getName(),
+                        curDate,
+                        1_000.0,
+                        0L,
+                        0L,
+                        0L,
+                        0.0,
+                        0L,
+                        0L,
+                        0L);
+
+                BacktestResult res = localEngine.runBacktest(null, new BacktestRunRequest(
+                        "FiveMin Run", fiveMinStrategy.getName(), "BTCUSDT", null, null,
+                        true, 1_000.0, 0L, null, 0L, 0.0, 0L, 0L, 0L, null, false, false),
+                        BacktestProgressListener.NOOP);
+
+                assertThat(res.totalMarkets()).isEqualTo(2);
+                assertThat(res.marketPoints()).hasSize(2);
+                assertThat(res.trades()).hasSize(2);
+                // Candle 1: 60000 -> 60080 (UP wins), Candle 2: 60080 -> 59990 (DOWN wins -> UP loses)
+                assertThat(res.trades().get(0).isWin()).isTrue();
+                assertThat(res.trades().get(1).isWin()).isFalse();
+                assertThat(res.config().strategyParams()).containsEntry("_timeframe", "5m");
             }
         }
     }

@@ -56,7 +56,7 @@ class BacktestEngineHistoricalEc3Test {
             long cStartMs = ALIGNED_START_SEC * 1_000L;
             long cEndMs = (ALIGNED_START_SEC + 900L) * 1_000L;
 
-            Path pmFile = datasetService.getPolymarket15mFile("BTCUSDT", ALIGNED_START_SEC);
+            Path pmFile = datasetService.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, ALIGNED_START_SEC);
             Path twapFile = datasetService.getPolymarketCryptoTwap60sFile("BTCUSDT", TEST_DATE);
             Files.createDirectories(pmFile.getParent());
             Files.createDirectories(twapFile.getParent());

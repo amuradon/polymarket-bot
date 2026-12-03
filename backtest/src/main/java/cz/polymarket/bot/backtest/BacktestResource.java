@@ -8,7 +8,9 @@ import cz.polymarket.bot.backtest.data.ExchangeDelays;
 import cz.polymarket.bot.strategy.StrategyMetadata;
 import cz.polymarket.bot.backtest.service.BacktestJobManager;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService;
+import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.strategy.StrategyParameterService;
+import cz.polymarket.bot.strategy.StrategyParameterService.ConfiguredStrategy;
 import cz.polymarket.bot.calculator.PerformanceMetrics;
 import io.quarkus.logging.Log;
 import jakarta.inject.Inject;
@@ -234,14 +236,18 @@ public class BacktestResource {
                 ? request.strategyName().trim()
                 : defaultStrategy;
 
+        ConfiguredStrategy configuredStrategy;
         try {
-            strategyParameterService.instantiateStrategy(resolvedStrategyName, request.strategyParams());
+            configuredStrategy = strategyParameterService.instantiateStrategy(resolvedStrategyName, request.strategyParams());
         } catch (IllegalArgumentException e) {
             Log.errorf("Cannot start backtest run: %s", e.getMessage());
             return Response.status(Response.Status.BAD_REQUEST)
                     .entity(Map.of("error", e.getMessage()))
                     .build();
         }
+        Timeframe timeframe = configuredStrategy.strategy().getTimeframe() != null
+                ? configuredStrategy.strategy().getTimeframe()
+                : Timeframe.FIFTEEN_MINUTES;
 
         String resolvedSymbol = (request.symbol() != null && !request.symbol().isBlank())
                 ? request.symbol().trim().toUpperCase(Locale.ROOT)
@@ -250,9 +256,10 @@ public class BacktestResource {
         String resolvedStartDate;
         String resolvedEndDate;
         if (Boolean.TRUE.equals(request.fullRange())) {
-            var boundsOpt = datasetService.resolveDateBounds(resolvedSymbol);
+            var boundsOpt = datasetService.resolveDateBounds(resolvedSymbol, timeframe);
             if (boundsOpt.isEmpty()) {
-                String msg = "No market rows available for backtest for symbol " + resolvedSymbol;
+                String msg = "No market rows available for backtest for symbol " + resolvedSymbol
+                        + " (" + timeframe.getCode() + ")";
                 Log.errorf("Cannot start backtest run: %s", msg);
                 return Response.status(Response.Status.BAD_REQUEST)
                         .entity(Map.of("error", msg))

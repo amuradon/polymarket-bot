@@ -7,6 +7,7 @@ import cz.polymarket.bot.backtest.data.DatasetSymbolSummary;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.DateBounds;
 import cz.polymarket.bot.backtest.stream.BacktestEvent;
 import cz.polymarket.bot.backtest.stream.ChronologicalEventStreamer;
+import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.strategy.TradeDirection;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -20,6 +21,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 class CollectorParquetDatasetServiceTest {
@@ -35,16 +37,16 @@ class CollectorParquetDatasetServiceTest {
             long c2Start = c1Start + 900L;         // 2026-08-01 00:15:00 UTC
             long afterRange = 1785628800L;         // 2026-08-02 00:00:00 UTC
 
-            Path pmFileBefore = service.getPolymarket15mFile("BTCUSDT", beforeRange);
-            Path pmFileC1 = service.getPolymarket15mFile("BTCUSDT", c1Start);
-            Path pmFileC2 = service.getPolymarket15mFile("BTCUSDT", c2Start);
-            Path pmFileAfter = service.getPolymarket15mFile("BTCUSDT", afterRange);
+            Path pmFileBefore = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, beforeRange);
+            Path pmFileC1 = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c1Start);
+            Path pmFileC2 = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c2Start);
+            Path pmFileAfter = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, afterRange);
             Files.createDirectories(pmFileBefore.getParent());
             Files.createDirectories(pmFileC1.getParent());
             Files.createDirectories(pmFileAfter.getParent());
 
             // Non-date directories and root-level files should be ignored cleanly
-            Files.createDirectories(service.getPolymarket15mDir("BTCUSDT").resolve("ignored-subdir"));
+            Files.createDirectories(service.getPolymarketMarketDir("BTCUSDT", Timeframe.FIFTEEN_MINUTES).resolve("ignored-subdir"));
 
             // Create empty dummy files (not valid Parquet) to prove discoverMarkets does NOT read file contents
             Files.writeString(pmFileBefore, "dummy");
@@ -52,7 +54,8 @@ class CollectorParquetDatasetServiceTest {
             Files.writeString(pmFileC1, "dummy");
             Files.writeString(pmFileAfter, "dummy");
 
-            List<CollectorMarketMetadata> markets = service.discoverMarkets("BTCUSDT", "2026-08-01", "2026-08-01");
+            List<CollectorMarketMetadata> markets = service.discoverMarkets(
+                    "BTCUSDT", Timeframe.FIFTEEN_MINUTES, "2026-08-01", "2026-08-01");
             assertThat(markets).hasSize(2);
 
             CollectorMarketMetadata m1 = markets.get(0);
@@ -74,6 +77,26 @@ class CollectorParquetDatasetServiceTest {
             assertThat(m2.twapOpen()).isNaN();
             assertThat(m2.twapClose()).isNaN();
             assertThat(m2.actualOutcome()).isNull();
+
+            // Also verify 5-minute market discovery (tEnd = tStart + 300s) and fail-fast null checks
+            long m5Start1 = 1785542400L;
+            long m5Start2 = m5Start1 + 300L;
+            Path pm5File1 = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, m5Start1);
+            Path pm5File2 = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, m5Start2);
+            Files.createDirectories(pm5File1.getParent());
+            Files.writeString(pm5File1, "dummy");
+            Files.writeString(pm5File2, "dummy");
+
+            List<CollectorMarketMetadata> markets5m = service.discoverMarkets(
+                    "BTCUSDT", Timeframe.FIVE_MINUTES, "2026-08-01", "2026-08-01");
+            assertThat(markets5m).hasSize(2);
+            assertThat(markets5m.get(0).tStart()).isEqualTo(m5Start1);
+            assertThat(markets5m.get(0).tEnd()).isEqualTo(m5Start1 + 300L);
+            assertThat(markets5m.get(1).tStart()).isEqualTo(m5Start2);
+            assertThat(markets5m.get(1).tEnd()).isEqualTo(m5Start2 + 300L);
+
+            assertThatThrownBy(() -> service.discoverMarkets("BTCUSDT", null, "2026-08-01", "2026-08-01"))
+                    .isInstanceOf(IllegalArgumentException.class);
         }
     }
 
@@ -90,17 +113,17 @@ class CollectorParquetDatasetServiceTest {
             long c5Start = c4Start + 900L;     // 2026-08-01 01:00:00 UTC (missing twapClose)
             long c6Start = c5Start + 900L;     // 2026-08-01 01:15:00 UTC (missing twapOpen)
 
-            Path pmDayDir = service.getPolymarket15mDayDir("BTCUSDT", "2026-08-01");
+            Path pmDayDir = service.getPolymarketMarketDayDir("BTCUSDT", Timeframe.FIFTEEN_MINUTES, "2026-08-01");
             Path twapDir = service.getPolymarketCryptoTwap60sDir("BTCUSDT");
             Files.createDirectories(pmDayDir);
             Files.createDirectories(twapDir);
 
-            Path pmFile1 = service.getPolymarket15mFile("BTCUSDT", c1Start);
-            Path pmFile2 = service.getPolymarket15mFile("BTCUSDT", c2Start);
-            Path pmFile3 = service.getPolymarket15mFile("BTCUSDT", c3Start);
-            Path pmFile4 = service.getPolymarket15mFile("BTCUSDT", c4Start);
-            Path pmFile5 = service.getPolymarket15mFile("BTCUSDT", c5Start);
-            Path pmFile6 = service.getPolymarket15mFile("BTCUSDT", c6Start);
+            Path pmFile1 = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c1Start);
+            Path pmFile2 = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c2Start);
+            Path pmFile3 = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c3Start);
+            Path pmFile4 = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c4Start);
+            Path pmFile5 = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c5Start);
+            Path pmFile6 = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c6Start);
             Path twapFile = service.getPolymarketCryptoTwap60sFile("BTCUSDT", "2026-08-01");
 
             try (Connection conn = duckDb.openSession();
@@ -139,7 +162,8 @@ class CollectorParquetDatasetServiceTest {
                         "TO '" + normTwap + "' (FORMAT PARQUET)");
             }
 
-            List<CollectorMarketMetadata> discovered = service.discoverMarkets("BTCUSDT", "2026-08-01", "2026-08-01");
+            List<CollectorMarketMetadata> discovered = service.discoverMarkets(
+                    "BTCUSDT", Timeframe.FIFTEEN_MINUTES, "2026-08-01", "2026-08-01");
             assertThat(discovered).hasSize(6);
 
             BacktestEvent[] sharedDailyEvents = ChronologicalEventStreamer.loadSharedDailyStreams(
@@ -177,37 +201,51 @@ class CollectorParquetDatasetServiceTest {
     }
 
     @Test
-    @DisplayName("Should discover available symbol datasets and resolve min/max UTC date bounds")
+    @DisplayName("Should discover available symbol datasets without duplicating multi-timeframe symbols and resolve bounds per timeframe")
     void shouldDiscoverAvailableDatasetsAndDateBounds(@TempDir Path tempDir) throws Exception {
         try (DuckDbSessionManager duckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
             CollectorParquetDatasetService service = new CollectorParquetDatasetService(tempDir.toString(), duckDb);
 
             long day1 = 1785542400L; // 2026-08-01
             long day2 = 1785628800L; // 2026-08-02
-            Path btcDay1File = service.getPolymarket15mFile("BTCUSDT", day1);
-            Path btcDay2File = service.getPolymarket15mFile("BTCUSDT", day2);
-            Path ethDay1File = service.getPolymarket15mFile("ETHUSDT", day1);
+            Path btcDay1File = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, day1);
+            Path btcDay2File = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, day2);
+            Path btc5mFile = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, day2);
+            Path ethDay1File = service.getPolymarketMarketFile("ETHUSDT", Timeframe.FIFTEEN_MINUTES, day1);
+            Path sol5mOnlyFile = service.getPolymarketMarketFile("SOLUSDT", Timeframe.FIVE_MINUTES, day1);
             Files.createDirectories(btcDay1File.getParent());
             Files.createDirectories(btcDay2File.getParent());
+            Files.createDirectories(btc5mFile.getParent());
             Files.createDirectories(ethDay1File.getParent());
+            Files.createDirectories(sol5mOnlyFile.getParent());
             Files.writeString(btcDay1File, "dummy");
             Files.writeString(btcDay2File, "dummy");
+            Files.writeString(btc5mFile, "dummy");
             Files.writeString(ethDay1File, "dummy");
+            Files.writeString(sol5mOnlyFile, "dummy");
 
             List<DatasetSymbolSummary> datasets = service.discoverAvailableDatasets();
-            assertThat(datasets).hasSize(2);
+            assertThat(datasets).hasSize(3);
             assertThat(datasets.get(0).symbol()).isEqualTo("BTCUSDT");
             assertThat(datasets.get(0).minDate()).isEqualTo("2026-08-01");
             assertThat(datasets.get(0).maxDate()).isEqualTo("2026-08-02");
             assertThat(datasets.get(0).dayCount()).isEqualTo(2);
             assertThat(datasets.get(0).marketCount()).isEqualTo(2);
             assertThat(datasets.get(1).symbol()).isEqualTo("ETHUSDT");
+            assertThat(datasets.get(2).symbol()).isEqualTo("SOLUSDT");
 
-            Optional<DateBounds> btcBounds = service.resolveDateBounds("BTCUSDT");
+            Optional<DateBounds> btcBounds = service.resolveDateBounds("BTCUSDT", Timeframe.FIFTEEN_MINUTES);
             assertThat(btcBounds).isPresent();
             assertThat(btcBounds.get().minDate()).isEqualTo("2026-08-01");
             assertThat(btcBounds.get().maxDate()).isEqualTo("2026-08-02");
-            assertThat(service.resolveDateBounds("SOLUSDT")).isEmpty();
+
+            Optional<DateBounds> btc5mBounds = service.resolveDateBounds("BTCUSDT", Timeframe.FIVE_MINUTES);
+            assertThat(btc5mBounds).isPresent();
+            assertThat(btc5mBounds.get().minDate()).isEqualTo("2026-08-02");
+            assertThat(btc5mBounds.get().maxDate()).isEqualTo("2026-08-02");
+
+            assertThat(service.resolveDateBounds("SOLUSDT", Timeframe.FIFTEEN_MINUTES)).isEmpty();
+            assertThat(service.resolveDateBounds("SOLUSDT", Timeframe.FIVE_MINUTES)).isPresent();
         }
     }
 }

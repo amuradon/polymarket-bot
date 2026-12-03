@@ -16,6 +16,7 @@ import cz.polymarket.bot.backtest.stream.ChronologicalEventStreamer;
 import cz.polymarket.bot.calculator.PerformanceMetrics;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
 import cz.polymarket.bot.domain.PolymarketFeeSchedule;
+import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.engine.CoreTradingEngine;
 import cz.polymarket.bot.engine.SimulatedClobExecutionEngine;
@@ -317,6 +318,9 @@ public class BacktestEngine {
         TradingStrategy baseStrategy = configuredStrategy.strategy();
         TradingStrategy activeStrategy = resolveFreshStrategyInstance(baseStrategy);
         activeStrategy.reset();
+        Timeframe timeframe = activeStrategy.getTimeframe() != null
+                ? activeStrategy.getTimeframe()
+                : Timeframe.FIFTEEN_MINUTES;
 
         String sym = (request.symbol() != null && !request.symbol().isBlank())
                 ? request.symbol().trim().toUpperCase(Locale.ROOT)
@@ -374,9 +378,10 @@ public class BacktestEngine {
         LocalDate parsedStart;
         LocalDate parsedEnd;
         if (Boolean.TRUE.equals(request.fullRange())) {
-            DateBounds bounds = datasetService.resolveDateBounds(sym).orElse(null);
+            DateBounds bounds = datasetService.resolveDateBounds(sym, timeframe).orElse(null);
             if (bounds == null) {
-                String msg = "No market rows available for backtest for symbol " + sym;
+                String msg = "No market rows available for backtest for symbol " + sym
+                        + " (" + timeframe.getCode() + ")";
                 Log.error(msg);
                 throw new IllegalArgumentException(msg);
             }
@@ -418,17 +423,25 @@ public class BacktestEngine {
         Map<String, Object> indicatorOverrides = collectActiveIndicatorOverrides(activeStrategy);
         Map<String, Object> effectiveRunParams = configuredStrategy.effectiveParams();
         Map<String, Object> effectiveAppliedOverrides = configuredStrategy.appliedOverrides();
+        boolean needsSyntheticTimeframeKey = timeframe != Timeframe.FIFTEEN_MINUTES
+                && !effectiveRunParams.containsKey("timeframe")
+                && !effectiveRunParams.containsKey("timeframeCode")
+                && !effectiveRunParams.containsKey("timeframeLabel");
         if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO
                 || effectiveMaxOrderGatewayDelayMs > resolvedOrderGatewayDelayMs
+                || needsSyntheticTimeframeKey
                 || !indicatorOverrides.isEmpty()) {
             Map<String, Object> mergedParams = new LinkedHashMap<>(
-                    effectiveRunParams.size() + indicatorOverrides.size() + 2);
+                    effectiveRunParams.size() + indicatorOverrides.size() + 3);
             mergedParams.putAll(effectiveRunParams);
             if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO) {
                 mergedParams.put("_historicalMakerFillMode", defaultHistoricalMakerFillMode.name());
             }
             if (effectiveMaxOrderGatewayDelayMs > resolvedOrderGatewayDelayMs) {
                 mergedParams.put("_maxOrderGatewayDelayMs", effectiveMaxOrderGatewayDelayMs);
+            }
+            if (needsSyntheticTimeframeKey) {
+                mergedParams.put("_timeframe", timeframe.getCode());
             }
             mergedParams.putAll(indicatorOverrides);
             effectiveRunParams = Collections.unmodifiableMap(mergedParams);
@@ -459,15 +472,16 @@ public class BacktestEngine {
                 : (merging ? existingMatch.get().label() : activeStrategy.getName() + " (" + resolvedStartDate + " .. " + resolvedEndDate + ")");
 
         if (Log.isInfoEnabled()) {
-            Log.infof("Starting continuous backtest: runId=%s, merging=%s, overwriteExisting=%s, label=%s, strategy=%s, symbol=%s, startDate=%s, endDate=%s, initialCapital=%.2f, orderGatewayDelayMs=%d, delaysMs=[binance=%d, kraken=%d, coinbase=%d]",
-                    targetRunId, merging, overwriteExisting, resolvedLabel, activeStrategy.getName(), sym,
+            Log.infof("Starting continuous backtest: runId=%s, merging=%s, overwriteExisting=%s, label=%s, strategy=%s, timeframe=%s, symbol=%s, startDate=%s, endDate=%s, initialCapital=%.2f, orderGatewayDelayMs=%d, delaysMs=[binance=%d, kraken=%d, coinbase=%d]",
+                    targetRunId, merging, overwriteExisting, resolvedLabel, activeStrategy.getName(), timeframe.getCode(), sym,
                     resolvedStartDate, resolvedEndDate, capital, resolvedOrderGatewayDelayMs,
                     effectiveDelays.binanceDelayMs(), effectiveDelays.krakenDelayMs(), effectiveDelays.coinbaseDelayMs());
         }
 
-        List<CollectorMarketMetadata> markets = datasetService.discoverMarkets(sym, resolvedStartDate, resolvedEndDate);
+        List<CollectorMarketMetadata> markets = datasetService.discoverMarkets(sym, timeframe, resolvedStartDate, resolvedEndDate);
         if (markets.isEmpty()) {
-            String msg = "No market rows available for backtest for symbol " + sym;
+            String msg = "No market rows available for backtest for symbol " + sym
+                    + " (" + timeframe.getCode() + ")";
             Log.error(msg);
             throw new IllegalArgumentException(msg);
         }
@@ -502,7 +516,7 @@ public class BacktestEngine {
                         resolvedEndDate = maxUnion;
                         parsedStart = LocalDate.parse(minUnion);
                         parsedEnd = LocalDate.parse(maxUnion);
-                        markets = datasetService.discoverMarkets(sym, resolvedStartDate, resolvedEndDate);
+                        markets = datasetService.discoverMarkets(sym, timeframe, resolvedStartDate, resolvedEndDate);
                         marketsByDay = groupMarketsByDay(markets);
                         overwrittenDates.addAll(storedDates);
                         skippedDays = 0;
@@ -516,7 +530,7 @@ public class BacktestEngine {
                 resolvedEndDate = maxUnion;
                 parsedStart = LocalDate.parse(minUnion);
                 parsedEnd = LocalDate.parse(maxUnion);
-                markets = datasetService.discoverMarkets(sym, resolvedStartDate, resolvedEndDate);
+                markets = datasetService.discoverMarkets(sym, timeframe, resolvedStartDate, resolvedEndDate);
                 marketsByDay = groupMarketsByDay(markets);
                 overwrittenDates.addAll(storedDates);
                 skippedDays = 0;

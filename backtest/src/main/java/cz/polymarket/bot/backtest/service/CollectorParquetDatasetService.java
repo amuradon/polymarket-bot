@@ -3,6 +3,7 @@ package cz.polymarket.bot.backtest.service;
 import cz.polymarket.bot.backtest.data.CollectorMarketMetadata;
 import cz.polymarket.bot.backtest.data.DatasetSymbolSummary;
 import cz.polymarket.bot.backtest.stream.BacktestEvent;
+import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.strategy.TradeDirection;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -23,6 +24,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -34,14 +36,14 @@ import java.util.stream.Stream;
  * in {@code /data/polymarket/collector}.
  * <p>
  * Mirrors the exact subdirectory hierarchy produced by the {@code data} collector module and
- * {@code scripts/convert-to-parquet.ps1}, reading the typed 10-column CLOB Parquet metadata header
- * ({@code event_code = 0}) and evaluating binary market resolution strictly via opening and closing
- * 60-second Chainlink TWAP prices ({@code twapClose >= twapOpen}).
+ * {@code scripts/convert-to-parquet.sh}, reading the typed 10-column CLOB Parquet metadata header
+ * ({@code event_code = 0}) across configured {@link Timeframe} intervals ({@code 15m}, {@code 5m}) and
+ * evaluating binary market resolution strictly via opening and closing 60-second Chainlink TWAP prices
+ * ({@code twapClose >= twapOpen}).
  */
 @ApplicationScoped
 public class CollectorParquetDatasetService {
 
-    private static final long CANDLE_DURATION_SEC = 900L;
     private static final long MAX_TWAP_SAMPLE_DRIFT_MS = 10_000L;
     private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ISO_LOCAL_DATE.withZone(ZoneOffset.UTC);
 
@@ -111,42 +113,51 @@ public class CollectorParquetDatasetService {
     }
 
     /**
-     * Resolves the Polymarket 15-minute market directory for the given symbol
-     * (e.g. {@code <collectorDir>/polymarket/btc-updown-15m}).
+     * Resolves the Polymarket market directory for the given symbol and candle timeframe
+     * (e.g. {@code <collectorDir>/polymarket/btc-updown-15m} or {@code btc-updown-5m}).
      *
      * @param symbol trading symbol
+     * @param timeframe target candle timeframe
      * @return directory path
      */
-    public Path getPolymarket15mDir(String symbol) {
+    public Path getPolymarketMarketDir(String symbol, Timeframe timeframe) {
+        if (timeframe == null) {
+            throw new IllegalArgumentException("timeframe cannot be null");
+        }
         String assetLower = extractBaseAsset(symbol).toLowerCase(Locale.ROOT);
-        return collectorRootDir.resolve("polymarket").resolve(assetLower + "-updown-15m");
+        return collectorRootDir.resolve("polymarket").resolve(assetLower + "-updown-" + timeframe.getCode());
     }
 
     /**
-     * Resolves the UTC daily subdirectory for a 15-minute Polymarket market series
+     * Resolves the UTC daily subdirectory for a Polymarket market series and candle timeframe
      * (e.g. {@code <collectorDir>/polymarket/btc-updown-15m/2026-10-15}).
      *
-     * @param symbol  trading symbol
+     * @param symbol trading symbol
+     * @param timeframe target candle timeframe
      * @param dateStr UTC date string ({@code yyyy-MM-dd})
      * @return daily subdirectory path
      */
-    public Path getPolymarket15mDayDir(String symbol, String dateStr) {
-        return getPolymarket15mDir(symbol).resolve(dateStr);
+    public Path getPolymarketMarketDayDir(String symbol, Timeframe timeframe, String dateStr) {
+        return getPolymarketMarketDir(symbol, timeframe).resolve(dateStr);
     }
 
     /**
-     * Resolves the 15-minute Polymarket market Parquet file path inside its UTC daily subdirectory
+     * Resolves the Polymarket market Parquet file path inside its UTC daily subdirectory
      * (e.g. {@code <collectorDir>/polymarket/btc-updown-15m/2026-10-15/btc-updown-15m-1792022400.parquet}).
      *
      * @param symbol trading symbol
+     * @param timeframe target candle timeframe
      * @param tStart candle start timestamp in epoch seconds UTC
      * @return Parquet file path
      */
-    public Path getPolymarket15mFile(String symbol, long tStart) {
+    public Path getPolymarketMarketFile(String symbol, Timeframe timeframe, long tStart) {
+        if (timeframe == null) {
+            throw new IllegalArgumentException("timeframe cannot be null");
+        }
         String assetLower = extractBaseAsset(symbol).toLowerCase(Locale.ROOT);
         String dateStr = DATE_FORMATTER.format(Instant.ofEpochSecond(tStart));
-        return getPolymarket15mDayDir(symbol, dateStr)
-                .resolve(assetLower + "-updown-15m-" + tStart + ".parquet");
+        return getPolymarketMarketDayDir(symbol, timeframe, dateStr)
+                .resolve(assetLower + "-updown-" + timeframe.getCode() + "-" + tStart + ".parquet");
     }
 
     /**
@@ -250,34 +261,45 @@ public class CollectorParquetDatasetService {
     }
 
     /**
-     * Discovers all 15-minute Polymarket market archives for the requested symbol and date range
+     * Discovers all Polymarket market archives for the requested symbol, candle timeframe, and date range
      * across daily {@code yyyy-MM-dd} subdirectories, sorted chronologically by candle start timestamp
      * {@code tStart} ascending.
      * <p>
-     * Discovery relies strictly on {@code <yyyy-MM-dd>/<asset>-updown-15m-<timestamp>.parquet} paths
+     * Discovery relies strictly on {@code <yyyy-MM-dd>/<asset>-updown-<timeframe>-<timestamp>.parquet} paths
      * without reading any Parquet metadata. Market metadata is read lazily via
      * {@link #loadMarketMetadata(CollectorMarketMetadata, BacktestEvent[])} when each market is processed.
      *
      * @param symbol trading symbol (e.g. {@code "BTCUSDT"})
+     * @param timeframe target candle timeframe (e.g. {@link Timeframe#FIFTEEN_MINUTES} or {@link Timeframe#FIVE_MINUTES})
      * @param startDate optional start date filter ({@code yyyy-MM-dd}, inclusive)
      * @param endDate optional end date filter ({@code yyyy-MM-dd}, inclusive)
      * @return chronologically ordered list of discovered market descriptors
      */
-    public List<CollectorMarketMetadata> discoverMarkets(String symbol, String startDate, String endDate) {
-        Path marketDir = getPolymarket15mDir(symbol);
+    public List<CollectorMarketMetadata> discoverMarkets(
+            String symbol,
+            Timeframe timeframe,
+            String startDate,
+            String endDate) {
+        if (timeframe == null) {
+            throw new IllegalArgumentException("timeframe cannot be null");
+        }
+        Path marketDir = getPolymarketMarketDir(symbol, timeframe);
         if (!Files.isDirectory(marketDir)) {
-            Log.warnf("Collector market directory does not exist for symbol %s: %s", symbol, marketDir);
+            Log.warnf("Collector market directory does not exist for symbol %s (%s): %s",
+                    symbol, timeframe.getCode(), marketDir);
             return List.of();
         }
 
         if (Log.isInfoEnabled()) {
-            Log.infof("Discovering markets for symbol=%s in %s (startDate=%s, endDate=%s)",
-                    symbol, marketDir, startDate != null ? startDate : "ALL", endDate != null ? endDate : "ALL");
+            Log.infof("Discovering markets for symbol=%s, timeframe=%s in %s (startDate=%s, endDate=%s)",
+                    symbol, timeframe.getCode(), marketDir,
+                    startDate != null ? startDate : "ALL", endDate != null ? endDate : "ALL");
         }
 
         String assetLower = extractBaseAsset(symbol).toLowerCase(Locale.ROOT);
-        String filePrefix = assetLower + "-updown-15m-";
+        String filePrefix = assetLower + "-updown-" + timeframe.getCode() + "-";
         String fileSuffix = ".parquet";
+        long candleDurationSec = timeframe.getDurationSeconds();
 
         LocalDate startLocalDate = (startDate != null && !startDate.isBlank())
                 ? LocalDate.parse(startDate.trim())
@@ -335,8 +357,8 @@ public class CollectorParquetDatasetService {
         }
 
         if (candidates.isEmpty()) {
-            Log.warnf("No candidate market files found for symbol %s in date range [%s, %s]",
-                    symbol, startDate, endDate);
+            Log.warnf("No candidate market files found for symbol %s (%s) in date range [%s, %s]",
+                    symbol, timeframe.getCode(), startDate, endDate);
             return List.of();
         }
 
@@ -345,7 +367,7 @@ public class CollectorParquetDatasetService {
         List<CollectorMarketMetadata> result = new ArrayList<>(candidates.size());
         for (CandidateFile candidate : candidates) {
             long tStart = candidate.tStart();
-            long tEnd = tStart + CANDLE_DURATION_SEC;
+            long tEnd = tStart + candleDurationSec;
             Instant startInstant = Instant.ofEpochSecond(tStart);
             String datetimeUtc = startInstant.toString();
             String dateStr = DATE_FORMATTER.format(startInstant);
@@ -360,14 +382,16 @@ public class CollectorParquetDatasetService {
         }
 
         if (Log.isInfoEnabled()) {
-            Log.infof("Discovered %d markets for symbol=%s", result.size(), symbol);
+            Log.infof("Discovered %d markets for symbol=%s, timeframe=%s",
+                    result.size(), symbol, timeframe.getCode());
         }
         return result;
     }
 
     /**
-     * Scans {@code <collectorDir>/polymarket/*-updown-15m} directories to discover all available symbols
-     * together with their earliest/latest UTC dates, market counts, and day counts.
+     * Scans {@code <collectorDir>/polymarket/*-updown-<timeframe>} directories to discover all available symbols
+     * together with their earliest/latest UTC dates, market counts, and day counts (preferring {@code 15m}
+     * bounds when present and falling back to other supported timeframes otherwise).
      *
      * @return list of discovered {@link DatasetSymbolSummary} sorted with BTCUSDT first, then alphabetically
      */
@@ -377,28 +401,48 @@ public class CollectorParquetDatasetService {
             return List.of();
         }
 
-        List<DatasetSymbolSummary> summaries = new ArrayList<>();
+        Set<String> discoveredBaseAssets = new LinkedHashSet<>();
+        Timeframe[] timeframes = Timeframe.values();
         try (Stream<Path> dirs = Files.list(polymarketDir)) {
             dirs.filter(Files::isDirectory).forEach(dir -> {
                 String dirName = dir.getFileName().toString();
-                if (!dirName.endsWith("-updown-15m") || dirName.length() <= "-updown-15m".length()) {
-                    return;
+                for (Timeframe tf : timeframes) {
+                    String suffix = "-updown-" + tf.getCode();
+                    if (dirName.endsWith(suffix) && dirName.length() > suffix.length()) {
+                        String assetLower = dirName.substring(0, dirName.length() - suffix.length());
+                        discoveredBaseAssets.add(assetLower.toUpperCase(Locale.ROOT));
+                        break;
+                    }
                 }
-                String assetLower = dirName.substring(0, dirName.length() - "-updown-15m".length());
-                String baseAsset = assetLower.toUpperCase(Locale.ROOT);
-                String symbol = baseAsset + "USDT";
-                resolveDateBounds(symbol).ifPresent(bounds -> summaries.add(new DatasetSymbolSummary(
-                        symbol,
-                        baseAsset,
-                        bounds.minDate(),
-                        bounds.maxDate(),
-                        bounds.marketCount(),
-                        bounds.dayCount()
-                )));
             });
         } catch (IOException e) {
             Log.warnf("Failed scanning available datasets in %s: %s", polymarketDir, e.getMessage());
             return List.of();
+        }
+
+        List<DatasetSymbolSummary> summaries = new ArrayList<>(discoveredBaseAssets.size());
+        for (String baseAsset : discoveredBaseAssets) {
+            String symbol = baseAsset + "USDT";
+            Optional<DateBounds> boundsOpt = resolveDateBounds(symbol, Timeframe.FIFTEEN_MINUTES);
+            if (boundsOpt.isEmpty()) {
+                for (Timeframe tf : timeframes) {
+                    if (tf == Timeframe.FIFTEEN_MINUTES) {
+                        continue;
+                    }
+                    boundsOpt = resolveDateBounds(symbol, tf);
+                    if (boundsOpt.isPresent()) {
+                        break;
+                    }
+                }
+            }
+            boundsOpt.ifPresent(bounds -> summaries.add(new DatasetSymbolSummary(
+                    symbol,
+                    baseAsset,
+                    bounds.minDate(),
+                    bounds.maxDate(),
+                    bounds.marketCount(),
+                    bounds.dayCount()
+            )));
         }
 
         summaries.sort((a, b) -> {
@@ -414,20 +458,24 @@ public class CollectorParquetDatasetService {
     }
 
     /**
-     * Resolves the inclusive earliest and latest UTC dates available for the specified symbol
-     * purely from {@code <yyyy-MM-dd>/<asset>-updown-15m-<epoch>.parquet} paths.
+     * Resolves the inclusive earliest and latest UTC dates available for the specified symbol and timeframe
+     * purely from {@code <yyyy-MM-dd>/<asset>-updown-<timeframe>-<epoch>.parquet} paths.
      *
      * @param symbol trading symbol (e.g. {@code "BTCUSDT"})
+     * @param timeframe target candle timeframe
      * @return optional {@link DateBounds}, or empty if no market files exist
      */
-    public Optional<DateBounds> resolveDateBounds(String symbol) {
-        Path marketDir = getPolymarket15mDir(symbol);
+    public Optional<DateBounds> resolveDateBounds(String symbol, Timeframe timeframe) {
+        if (timeframe == null) {
+            throw new IllegalArgumentException("timeframe cannot be null");
+        }
+        Path marketDir = getPolymarketMarketDir(symbol, timeframe);
         if (!Files.isDirectory(marketDir)) {
             return Optional.empty();
         }
 
         String assetLower = extractBaseAsset(symbol).toLowerCase(Locale.ROOT);
-        String filePrefix = assetLower + "-updown-15m-";
+        String filePrefix = assetLower + "-updown-" + timeframe.getCode() + "-";
         String fileSuffix = ".parquet";
 
         long minEpoch = Long.MAX_VALUE;
@@ -497,11 +545,11 @@ public class CollectorParquetDatasetService {
     }
 
     /**
-     * Summary of date bounds and file counts for a single symbol's 15-minute Polymarket archives.
+     * Summary of date bounds and file counts for a single symbol and timeframe's Polymarket archives.
      *
      * @param minDate earliest UTC date ({@code yyyy-MM-dd})
      * @param maxDate latest UTC date ({@code yyyy-MM-dd})
-     * @param marketCount count of 15-minute market Parquet files
+     * @param marketCount count of market Parquet files for the timeframe
      * @param dayCount count of distinct UTC days
      */
     public record DateBounds(String minDate, String maxDate, int marketCount, int dayCount) {

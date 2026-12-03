@@ -7,6 +7,7 @@ import cz.polymarket.bot.backtest.data.ExchangeDelays;
 import cz.polymarket.bot.backtest.engine.BacktestEngine;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService;
 import cz.polymarket.bot.backtest.service.DuckDbSessionManager;
+import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import cz.polymarket.bot.strategy.TradeDirection;
 import org.junit.jupiter.api.DisplayName;
@@ -54,7 +55,7 @@ class ChronologicalEventStreamerTest {
             long baseMs = tStart * 1000L;
             String dateStr = "2026-08-01";
 
-            Path pmFile = datasetService.getPolymarket15mFile("BTCUSDT", tStart);
+            Path pmFile = datasetService.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, tStart);
             Path cryptoPriceFile = datasetService.getPolymarketCryptoPriceFile("BTCUSDT", dateStr);
             Path twap60sFile = datasetService.getPolymarketCryptoTwap60sFile("BTCUSDT", dateStr);
             Path spotFile = datasetService.getBinanceSpotAggTradesFile("BTCUSDT", dateStr);
@@ -318,8 +319,8 @@ class ChronologicalEventStreamerTest {
             long endMs = tEnd * 1000L;
             String dateStr = "2026-08-01";
 
-            Path pmFile1 = datasetService.getPolymarket15mFile("BTCUSDT", tStart);
-            Path pmFile2 = datasetService.getPolymarket15mFile("BTCUSDT", tEnd);
+            Path pmFile1 = datasetService.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, tStart);
+            Path pmFile2 = datasetService.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, tEnd);
             Path binanceSpotFile = datasetService.getBinanceSpotAggTradesFile("BTCUSDT", dateStr);
             Path coinbaseSpotFile = datasetService.getCoinbaseSpotTradesFile("BTCUSDT", dateStr);
             Path krakenSpotFile = datasetService.getKrakenSpotTradesFile("BTCUSDT", dateStr);
