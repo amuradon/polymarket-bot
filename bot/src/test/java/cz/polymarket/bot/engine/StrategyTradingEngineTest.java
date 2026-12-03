@@ -381,8 +381,11 @@ class StrategyTradingEngineTest {
         // paperGw.isSimulated() == true must NOT subtract our 10 simulated resting shares @ 0.49 from the 100 peer shares!
         assertThat(paperCore.computePeerBookImbalance(cz.polymarket.bot.strategy.TradeDirection.UP, 300, 100.0, 25.0))
                 .isCloseTo((150.0 - 80.0) / (150.0 + 80.0 + 25.0), org.assertj.core.api.Assertions.within(1e-9));
-        // Raw 5m book still has 50 ask shares untouched even though 5m PAPER depleted 20 on paper book
-        assertThat(engine.getMarketStatuses().get("5m").depth1cUp()).isEqualTo(50.0);
+        // Raw 5m book still has full 150 canonical 1c ask shares (50 UP @ 0.51 + 100 mirrored DOWN bid @ 0.48 => UP ask @ 0.52)
+        // untouched even though 5m PAPER depleted 20 on its private paper book (leaving 30 @ 0.51)
+        assertThat(paperCore.getRestingDepthAtTick(cz.polymarket.bot.strategy.TradeDirection.UP, false, 5100))
+                .isCloseTo(30.0, org.assertj.core.api.Assertions.within(1e-9));
+        assertThat(engine.getMarketStatuses().get("5m").depth1cUp()).isEqualTo(150.0);
 
         // Wait for async 300ms LIVE POST /order response to arrive
         Awaitility.await()

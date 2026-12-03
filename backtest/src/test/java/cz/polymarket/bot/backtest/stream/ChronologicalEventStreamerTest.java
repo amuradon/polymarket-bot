@@ -235,7 +235,7 @@ class ChronologicalEventStreamerTest {
                 ClobRow.discovered(baseMs - 2000L, "1001", "1002"),
                 ClobRow.bookLevel(baseMs + 5_000L, baseMs + 4_990L, 4, true, false, 6000, 100.0),
                 ClobRow.priceChange(baseMs + 10_000L, baseMs + 9_990L, 8, true, false, 6100, 100.0),
-                ClobRow.bookLevel(baseMs + 818_000L, baseMs + 817_985L, 12, false, false, 4700, 250.0),
+                ClobRow.bookLevel(baseMs + 818_000L, baseMs + 817_985L, 12, false, false, 5100, 250.0),
                 ClobRow.bookLevel(baseMs + 820_000L, baseMs + 819_985L, 16, true, false, 5300, 200.0),
                 ClobRow.priceChange(baseMs + 822_000L, baseMs + 821_988L, 20, true, false, 5200, 180.0),
                 ClobRow.priceChange(baseMs + 850_000L, baseMs + 849_990L, 24, true, true, 5000, 150.0)
@@ -289,7 +289,7 @@ class ChronologicalEventStreamerTest {
             );
             assertThat(book.getBestAskUp()).isCloseTo(0.52, within(0.0001));
             assertThat(book.getBestBidUp()).isCloseTo(0.50, within(0.0001));
-            assertThat(book.getBestAskDown()).isCloseTo(0.47, within(0.0001));
+            assertThat(book.getBestAskDown()).isCloseTo(0.50, within(0.0001));
 
             // Boundary 60080.0 at exact endMs belongs strictly to candle 2 [endMs, endMs + 900s), never duplicated in candle 1!
             assertThat(candle1TwapPrices).containsExactly(60000.0);

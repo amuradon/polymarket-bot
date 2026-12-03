@@ -52,13 +52,11 @@ public class PolymarketOrderBook {
 
     // Symmetric dirty-flag caches for 1-cent ask depth
     private boolean upCacheDirty = true;
-    private boolean upUsesDownBidsComplement = false;
     private int upAskWatchMaxTick = MAX_TICK;
     private int downBidWatchMinTick = 0;
     private double cachedDepth1cUp = 0.0;
 
     private boolean downCacheDirty = true;
-    private boolean downUsesUpBidsComplement = false;
     private int downAskWatchMaxTick = MAX_TICK;
     private int upBidWatchMinTick = 0;
     private double cachedDepth1cDown = 0.0;
@@ -330,17 +328,8 @@ public class PolymarketOrderBook {
     public void clearSideForSnapshot(boolean isUp) {
         mutationVersion++;
         clearSideInternal(isUp, false);
-        if (isUp) {
-            upCacheDirty = true;
-            if (downUsesUpBidsComplement) {
-                downCacheDirty = true;
-            }
-        } else {
-            downCacheDirty = true;
-            if (upUsesDownBidsComplement) {
-                upCacheDirty = true;
-            }
-        }
+        upCacheDirty = true;
+        downCacheDirty = true;
     }
 
     /**
@@ -426,20 +415,14 @@ public class PolymarketOrderBook {
             reconcileConsumed(upAsks, upAsksConsumed, upAskConsumedMask);
             bestUpBidTick = findNextBidFrom(MAX_TICK, upBids, upBidMask, upBidsConsumed);
             bestUpAskTick = findNextAskFrom(0, upAsks, upAskMask, upAsksConsumed);
-            upCacheDirty = true;
-            if (downUsesUpBidsComplement || bestDownAskTick > MAX_TICK) {
-                downCacheDirty = true;
-            }
         } else {
             reconcileConsumed(downBids, downBidsConsumed, downBidConsumedMask);
             reconcileConsumed(downAsks, downAsksConsumed, downAskConsumedMask);
             bestDownBidTick = findNextBidFrom(MAX_TICK, downBids, downBidMask, downBidsConsumed);
             bestDownAskTick = findNextAskFrom(0, downAsks, downAskMask, downAsksConsumed);
-            downCacheDirty = true;
-            if (upUsesDownBidsComplement || bestUpAskTick > MAX_TICK) {
-                upCacheDirty = true;
-            }
         }
+        upCacheDirty = true;
+        downCacheDirty = true;
     }
 
     /**
@@ -472,9 +455,7 @@ public class PolymarketOrderBook {
                 if (cleanSize > 0.0 && bestUpAskTick <= tick) {
                     pruneRawAsksBelowTick(upAsks, upAskMask, upAsksConsumed, upAskConsumedMask, tick + 1, true);
                 }
-                if (downUsesUpBidsComplement && tick >= upBidWatchMinTick) {
-                    downCacheDirty = true;
-                } else if (bestDownAskTick > MAX_TICK) {
+                if (tick >= upBidWatchMinTick) {
                     downCacheDirty = true;
                 }
             } else {
@@ -482,9 +463,7 @@ public class PolymarketOrderBook {
                 if (cleanSize > 0.0 && bestUpBidTick >= tick) {
                     pruneRawBidsAboveTick(upBids, upBidMask, upBidsConsumed, upBidConsumedMask, tick - 1, true);
                 }
-                if (!upUsesDownBidsComplement && tick <= upAskWatchMaxTick) {
-                    upCacheDirty = true;
-                } else if (upUsesDownBidsComplement) {
+                if (tick <= upAskWatchMaxTick) {
                     upCacheDirty = true;
                 }
             }
@@ -494,9 +473,7 @@ public class PolymarketOrderBook {
                 if (cleanSize > 0.0 && bestDownAskTick <= tick) {
                     pruneRawAsksBelowTick(downAsks, downAskMask, downAsksConsumed, downAskConsumedMask, tick + 1, false);
                 }
-                if (upUsesDownBidsComplement && tick >= downBidWatchMinTick) {
-                    upCacheDirty = true;
-                } else if (bestUpAskTick > MAX_TICK) {
+                if (tick >= downBidWatchMinTick) {
                     upCacheDirty = true;
                 }
             } else {
@@ -504,9 +481,7 @@ public class PolymarketOrderBook {
                 if (cleanSize > 0.0 && bestDownBidTick >= tick) {
                     pruneRawBidsAboveTick(downBids, downBidMask, downBidsConsumed, downBidConsumedMask, tick - 1, false);
                 }
-                if (!downUsesUpBidsComplement && tick <= downAskWatchMaxTick) {
-                    downCacheDirty = true;
-                } else if (downUsesUpBidsComplement) {
+                if (tick <= downAskWatchMaxTick) {
                     downCacheDirty = true;
                 }
             }
@@ -550,123 +525,99 @@ public class PolymarketOrderBook {
     }
 
     /**
-     * Returns best bid price for UP (YES) token from explicit UP book if populated,
-     * or derived via symmetric binary complementarity {@code P_bid_up = 1 - P_ask_down}.
+     * Returns effective best bid price for UP (YES) token incorporating symmetric binary complementarity
+     * ({@code P_bid_up = 1 - P_ask_down}).
      *
      * @return best UP bid price, or {@link Double#NaN} when neither UP bids nor DOWN asks exist
      */
     public double getBestBidUp() {
-        if (bestUpBidTick >= 0) {
-            return bestUpBidTick * TICK_INV;
+        int bestTick = getEffectiveBestBidTick(true);
+        if (bestTick < 0) {
+            return Double.NaN;
         }
-        return bestDownAskTick <= MAX_TICK
-                ? Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - bestDownAskTick) * TICK_INV)
-                : Double.NaN;
+        return (bestTick == 0 && bestUpBidTick < 0) ? MIN_COMPLEMENT_PRICE : (bestTick * TICK_INV);
     }
 
     /**
-     * Returns best ask price for UP (YES) token from explicit UP book if populated,
-     * or derived via symmetric binary complementarity {@code P_ask_up = 1 - P_bid_down}.
+     * Returns effective best ask price for UP (YES) token incorporating symmetric binary complementarity
+     * ({@code P_ask_up = 1 - P_bid_down}).
      *
      * @return best UP ask price, or {@link Double#NaN} when neither UP asks nor DOWN bids exist
      */
     public double getBestAskUp() {
-        if (bestUpAskTick <= MAX_TICK) {
-            return bestUpAskTick * TICK_INV;
+        int bestTick = getEffectiveBestAskTick(true);
+        if (bestTick > MAX_TICK) {
+            return Double.NaN;
         }
-        return bestDownBidTick >= 0
-                ? Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - bestDownBidTick) * TICK_INV)
-                : Double.NaN;
+        return (bestTick == 0 && bestUpAskTick > MAX_TICK) ? MIN_COMPLEMENT_PRICE : (bestTick * TICK_INV);
     }
 
     /**
-     * Returns best bid price for DOWN (NO) token from explicit DOWN book if populated,
-     * or derived via symmetric binary complementarity {@code P_bid_down = 1 - P_ask_up}.
+     * Returns effective best bid price for DOWN (NO) token incorporating symmetric binary complementarity
+     * ({@code P_bid_down = 1 - P_ask_up}).
      *
      * @return best DOWN bid price, or {@link Double#NaN} when neither DOWN bids nor UP asks exist
      */
     public double getBestBidDown() {
-        if (bestDownBidTick >= 0) {
-            return bestDownBidTick * TICK_INV;
+        int bestTick = getEffectiveBestBidTick(false);
+        if (bestTick < 0) {
+            return Double.NaN;
         }
-        return bestUpAskTick <= MAX_TICK
-                ? Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - bestUpAskTick) * TICK_INV)
-                : Double.NaN;
+        return (bestTick == 0 && bestDownBidTick < 0) ? MIN_COMPLEMENT_PRICE : (bestTick * TICK_INV);
     }
 
     /**
-     * Returns best ask price for DOWN (NO) token from explicit DOWN book if populated,
-     * or derived via symmetric binary complementarity {@code P_ask_down = 1 - P_bid_up}.
+     * Returns effective best ask price for DOWN (NO) token incorporating symmetric binary complementarity
+     * ({@code P_ask_down = 1 - P_bid_up}).
      *
      * @return best DOWN ask price, or {@link Double#NaN} when neither DOWN asks nor UP bids exist
      */
     public double getBestAskDown() {
-        if (bestDownAskTick <= MAX_TICK) {
-            return bestDownAskTick * TICK_INV;
+        int bestTick = getEffectiveBestAskTick(false);
+        if (bestTick > MAX_TICK) {
+            return Double.NaN;
         }
-        return bestUpBidTick >= 0
-                ? Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - bestUpBidTick) * TICK_INV)
-                : Double.NaN;
+        return (bestTick == 0 && bestDownAskTick > MAX_TICK) ? MIN_COMPLEMENT_PRICE : (bestTick * TICK_INV);
     }
 
     /**
-     * Returns top-of-book effective bid size for UP (or complementary DOWN ask size if UP bids empty).
+     * Returns top-of-book effective bid size for UP across both explicit and complementary legs.
      *
      * @return top-of-book UP bid size in shares
      */
     public double getBestBidSizeUp() {
-        if (bestUpBidTick >= 0) {
-            return Math.max(0.0, upBids[bestUpBidTick] - upBidsConsumed[bestUpBidTick]);
-        }
-        if (bestDownAskTick <= MAX_TICK) {
-            return Math.max(0.0, downAsks[bestDownAskTick] - downAsksConsumed[bestDownAskTick]);
-        }
-        return 0.0;
+        int bestTick = getEffectiveBestBidTick(true);
+        return bestTick >= 0 ? getRestingDepthAtTick(true, true, bestTick) : 0.0;
     }
 
     /**
-     * Returns top-of-book effective ask size for UP (or complementary DOWN bid size if UP asks empty).
+     * Returns top-of-book effective ask size for UP across both explicit and complementary legs.
      *
      * @return top-of-book UP ask size in shares
      */
     public double getBestAskSizeUp() {
-        if (bestUpAskTick <= MAX_TICK) {
-            return Math.max(0.0, upAsks[bestUpAskTick] - upAsksConsumed[bestUpAskTick]);
-        }
-        if (bestDownBidTick >= 0) {
-            return Math.max(0.0, downBids[bestDownBidTick] - downBidsConsumed[bestDownBidTick]);
-        }
-        return 0.0;
+        int bestTick = getEffectiveBestAskTick(true);
+        return bestTick <= MAX_TICK ? getRestingDepthAtTick(true, false, bestTick) : 0.0;
     }
 
     /**
-     * Returns top-of-book effective bid size for DOWN (or complementary UP ask size if DOWN bids empty).
+     * Returns top-of-book effective bid size for DOWN across both explicit and complementary legs.
      *
      * @return top-of-book DOWN bid size in shares
      */
     public double getBestBidSizeDown() {
-        if (bestDownBidTick >= 0) {
-            return Math.max(0.0, downBids[bestDownBidTick] - downBidsConsumed[bestDownBidTick]);
-        }
-        if (bestUpAskTick <= MAX_TICK) {
-            return Math.max(0.0, upAsks[bestUpAskTick] - upAsksConsumed[bestUpAskTick]);
-        }
-        return 0.0;
+        int bestTick = getEffectiveBestBidTick(false);
+        return bestTick >= 0 ? getRestingDepthAtTick(false, true, bestTick) : 0.0;
     }
 
     /**
-     * Returns top-of-book effective ask size for DOWN (or complementary UP bid size if DOWN asks empty).
+     * Returns top-of-book effective ask size for DOWN across both explicit and complementary legs.
      *
      * @return top-of-book DOWN ask size in shares
      */
     public double getBestAskSizeDown() {
-        if (bestDownAskTick <= MAX_TICK) {
-            return Math.max(0.0, downAsks[bestDownAskTick] - downAsksConsumed[bestDownAskTick]);
-        }
-        if (bestUpBidTick >= 0) {
-            return Math.max(0.0, upBids[bestUpBidTick] - upBidsConsumed[bestUpBidTick]);
-        }
-        return 0.0;
+        int bestTick = getEffectiveBestAskTick(false);
+        return bestTick <= MAX_TICK ? getRestingDepthAtTick(false, false, bestTick) : 0.0;
     }
 
     /**
@@ -679,7 +630,7 @@ public class PolymarketOrderBook {
     public int getEffectiveBestBidTick(boolean isUp) {
         int explicit = isUp ? bestUpBidTick : bestDownBidTick;
         int oppAsk = isUp ? bestDownAskTick : bestUpAskTick;
-        int comp = oppAsk <= MAX_TICK ? Math.max(1, MAX_TICK - oppAsk) : -1;
+        int comp = oppAsk <= MAX_TICK ? (MAX_TICK - oppAsk) : -1;
         return Math.max(explicit, comp);
     }
 
@@ -693,8 +644,44 @@ public class PolymarketOrderBook {
     public int getEffectiveBestAskTick(boolean isUp) {
         int explicit = isUp ? bestUpAskTick : bestDownAskTick;
         int oppBid = isUp ? bestDownBidTick : bestUpBidTick;
-        int comp = oppBid >= 0 ? Math.max(1, MAX_TICK - oppBid) : (MAX_TICK + 1);
+        int comp = oppBid >= 0 ? (MAX_TICK - oppBid) : (MAX_TICK + 1);
         return Math.min(explicit, comp);
+    }
+
+    /**
+     * Returns the highest active canonical {@code UP} bid tick strictly below {@code exclusiveUpperTick}
+     * across both explicit {@code UP} bids and complementary {@code DOWN} asks, or {@code -1} if none exists.
+     *
+     * @param exclusiveUpperTick exclusive upper tick bound on the canonical {@code UP} grid
+     * @return next canonical {@code UP} bid tick below {@code exclusiveUpperTick}, or {@code -1}
+     */
+    public int getNextCanonicalUpBidTickBelow(int exclusiveUpperTick) {
+        if (exclusiveUpperTick <= 0) {
+            return -1;
+        }
+        int cur = Math.min(MAX_TICK, exclusiveUpperTick - 1);
+        int tExp = findNextBidFrom(cur, upBids, upBidMask, upBidsConsumed);
+        int ctComp = findNextAskFrom(MAX_TICK - cur, downAsks, downAskMask, downAsksConsumed);
+        int tComp = ctComp <= MAX_TICK ? (MAX_TICK - ctComp) : -1;
+        return Math.max(tExp, tComp);
+    }
+
+    /**
+     * Returns the lowest active canonical {@code UP} ask tick strictly above {@code exclusiveLowerTick}
+     * across both explicit {@code UP} asks and complementary {@code DOWN} bids, or {@code MAX_TICK + 1} if none exists.
+     *
+     * @param exclusiveLowerTick exclusive lower tick bound on the canonical {@code UP} grid
+     * @return next canonical {@code UP} ask tick above {@code exclusiveLowerTick}, or {@code MAX_TICK + 1}
+     */
+    public int getNextCanonicalUpAskTickAbove(int exclusiveLowerTick) {
+        if (exclusiveLowerTick >= MAX_TICK) {
+            return MAX_TICK + 1;
+        }
+        int cur = Math.max(0, exclusiveLowerTick + 1);
+        int tExp = findNextAskFrom(cur, upAsks, upAskMask, upAsksConsumed);
+        int ctComp = findNextBidFrom(MAX_TICK - cur, downBids, downBidMask, downBidsConsumed);
+        int tComp = ctComp >= 0 ? (MAX_TICK - ctComp) : (MAX_TICK + 1);
+        return Math.min(tExp, tComp);
     }
 
     /**
@@ -978,7 +965,7 @@ public class PolymarketOrderBook {
 
     /**
      * Zero-allocation query returning the total effective share quantity fillable for a marketable
-     * {@code BUY} order at or below {@code limitPrice}.
+     * {@code BUY} order at or below {@code limitPrice}, unifying explicit and complementary book legs.
      *
      * @param isUpToken  {@code true} for UP contract, {@code false} for DOWN contract
      * @param limitPrice maximum acceptable execution price in {@code (0.0, 1.0]}
@@ -990,29 +977,17 @@ public class PolymarketOrderBook {
         }
         int limitTick = priceToTick(limitPrice);
         if (isUpToken) {
-            if (bestUpAskTick <= MAX_TICK) {
-                return sumAskDepthUpTo(bestUpAskTick, Math.min(MAX_TICK, limitTick), upAsks, upAskMask, upAsksConsumed);
-            }
-            if (bestDownBidTick >= 0) {
-                int minCompBidTick = Math.max(0, MAX_TICK - limitTick);
-                return sumBidDepthDownTo(bestDownBidTick, minCompBidTick, downBids, downBidMask, downBidsConsumed);
-            }
-            return 0.0;
+            int startTick = getEffectiveBestAskTick(true);
+            return sumCanonicalUpAskDepth(startTick, Math.min(MAX_TICK, limitTick));
         } else {
-            if (bestDownAskTick <= MAX_TICK) {
-                return sumAskDepthUpTo(bestDownAskTick, Math.min(MAX_TICK, limitTick), downAsks, downAskMask, downAsksConsumed);
-            }
-            if (bestUpBidTick >= 0) {
-                int minCompBidTick = Math.max(0, MAX_TICK - limitTick);
-                return sumBidDepthDownTo(bestUpBidTick, minCompBidTick, upBids, upBidMask, upBidsConsumed);
-            }
-            return 0.0;
+            int startTick = getEffectiveBestBidTick(true);
+            return sumCanonicalUpBidDepth(startTick, Math.max(0, MAX_TICK - limitTick));
         }
     }
 
     /**
      * Zero-allocation query returning the total effective share quantity fillable for a marketable
-     * {@code SELL} order at or above {@code limitPrice}.
+     * {@code SELL} order at or above {@code limitPrice}, unifying explicit and complementary book legs.
      *
      * @param isUpToken  {@code true} for UP contract, {@code false} for DOWN contract
      * @param limitPrice minimum acceptable execution price in {@code (0.0, 1.0]}
@@ -1024,30 +999,18 @@ public class PolymarketOrderBook {
         }
         int limitTick = priceToTick(limitPrice);
         if (isUpToken) {
-            if (bestUpBidTick >= 0) {
-                return sumBidDepthDownTo(bestUpBidTick, Math.max(0, limitTick), upBids, upBidMask, upBidsConsumed);
-            }
-            if (bestDownAskTick <= MAX_TICK) {
-                int maxCompAskTick = Math.min(MAX_TICK, MAX_TICK - limitTick);
-                return sumAskDepthUpTo(bestDownAskTick, maxCompAskTick, downAsks, downAskMask, downAsksConsumed);
-            }
-            return 0.0;
+            int startTick = getEffectiveBestBidTick(true);
+            return sumCanonicalUpBidDepth(startTick, Math.max(0, limitTick));
         } else {
-            if (bestDownBidTick >= 0) {
-                return sumBidDepthDownTo(bestDownBidTick, Math.max(0, limitTick), downBids, downBidMask, downBidsConsumed);
-            }
-            if (bestUpAskTick <= MAX_TICK) {
-                int maxCompAskTick = Math.min(MAX_TICK, MAX_TICK - limitTick);
-                return sumAskDepthUpTo(bestUpAskTick, maxCompAskTick, upAsks, upAskMask, upAsksConsumed);
-            }
-            return 0.0;
+            int startTick = getEffectiveBestAskTick(true);
+            return sumCanonicalUpAskDepth(startTick, Math.min(MAX_TICK, MAX_TICK - limitTick));
         }
     }
 
     /**
      * Zero-allocation query returning the volume-weighted average fill price (VWAP) for a marketable
-     * {@code BUY} order of {@code requestedShares} capped at {@code limitPrice}, or {@link Double#NaN}
-     * if zero shares are available at or below {@code limitPrice}.
+     * {@code BUY} order of {@code requestedShares} capped at {@code limitPrice}, unifying explicit and
+     * complementary book legs, or {@link Double#NaN} if zero shares are available.
      *
      * @param isUpToken       {@code true} for UP contract, {@code false} for DOWN contract
      * @param requestedShares desired share quantity
@@ -1061,22 +1024,87 @@ public class PolymarketOrderBook {
         }
         int limitTick = priceToTick(limitPrice);
         if (isUpToken) {
-            if (bestUpAskTick <= MAX_TICK) {
-                return computeAskVwap(bestUpAskTick, Math.min(MAX_TICK, limitTick), requestedShares, upAsks, upAskMask, upAsksConsumed);
-            }
-            if (bestDownBidTick >= 0) {
-                return computeComplementBidVwap(bestDownBidTick, limitPrice, requestedShares, downBids, downBidMask, downBidsConsumed);
-            }
-            return Double.NaN;
+            return computeCanonicalUpAskVwap(Math.min(MAX_TICK, limitTick), requestedShares, false);
         } else {
-            if (bestDownAskTick <= MAX_TICK) {
-                return computeAskVwap(bestDownAskTick, Math.min(MAX_TICK, limitTick), requestedShares, downAsks, downAskMask, downAsksConsumed);
-            }
-            if (bestUpBidTick >= 0) {
-                return computeComplementBidVwap(bestUpBidTick, limitPrice, requestedShares, upBids, upBidMask, upBidsConsumed);
-            }
-            return Double.NaN;
+            return computeCanonicalUpBidVwap(Math.max(0, MAX_TICK - limitTick), requestedShares, true);
         }
+    }
+
+    /**
+     * Zero-allocation strict cross-through counterparty liquidity consumption for a resting passive maker order
+     * expressed on the canonical {@code UP} tick grid ({@code UP_BID} sweeps opposite {@code UP_ASK} strictly
+     * below {@code makerCanonicalUpTick}; {@code UP_ASK} sweeps opposite {@code UP_BID} strictly above
+     * {@code makerCanonicalUpTick}), marking every consumed share on both explicit and complementary legs.
+     *
+     * @param makerIsUpBid         {@code true} if the resting maker order sits on canonical {@code UP_BID}
+     * @param makerCanonicalUpTick maker limit tick on the canonical {@code UP} grid in {@code [0, 10_000]}
+     * @param maxShares            maximum remaining shares the resting maker order can absorb
+     * @return actual share quantity consumed from strictly crossed opposite-side book levels ({@code >= 0.0})
+     */
+    public double consumeMakerCrossedLiquidity(boolean makerIsUpBid, int makerCanonicalUpTick, double maxShares) {
+        if (!Double.isFinite(maxShares) || maxShares <= EPS) {
+            return 0.0;
+        }
+        double remaining = maxShares;
+        double consumedTotal = 0.0;
+        if (makerIsUpBid) {
+            int maxAskTick = makerCanonicalUpTick - 1;
+            if (maxAskTick < 0) {
+                return 0.0;
+            }
+            int cur = Math.max(0, getEffectiveBestAskTick(true));
+            while (cur <= maxAskTick && remaining > EPS) {
+                int tExp = findNextAskFrom(cur, upAsks, upAskMask, upAsksConsumed);
+                int ctComp = findNextBidFrom(MAX_TICK - cur, downBids, downBidMask, downBidsConsumed);
+                int tComp = ctComp >= 0 ? (MAX_TICK - ctComp) : (MAX_TICK + 1);
+                int t = Math.min(tExp, tComp);
+                if (t > maxAskTick) {
+                    break;
+                }
+                double available = getRestingDepthAtTick(true, false, t);
+                if (available > EPS) {
+                    double take = Math.min(remaining, available);
+                    consumeCanonicalUpTick(false, t, take);
+                    consumedTotal += take;
+                    remaining -= take;
+                }
+                cur = t + 1;
+            }
+            if (consumedTotal > 0.0) {
+                advanceBestUpAsk();
+                advanceBestDownBid();
+                invalidateQuoteCache();
+            }
+        } else {
+            int minBidTick = makerCanonicalUpTick + 1;
+            if (minBidTick > MAX_TICK) {
+                return 0.0;
+            }
+            int cur = Math.min(MAX_TICK, getEffectiveBestBidTick(true));
+            while (cur >= minBidTick && remaining > EPS) {
+                int tExp = findNextBidFrom(cur, upBids, upBidMask, upBidsConsumed);
+                int ctComp = findNextAskFrom(MAX_TICK - cur, downAsks, downAskMask, downAsksConsumed);
+                int tComp = ctComp <= MAX_TICK ? (MAX_TICK - ctComp) : -1;
+                int t = Math.max(tExp, tComp);
+                if (t < minBidTick) {
+                    break;
+                }
+                double available = getRestingDepthAtTick(true, true, t);
+                if (available > EPS) {
+                    double take = Math.min(remaining, available);
+                    consumeCanonicalUpTick(true, t, take);
+                    consumedTotal += take;
+                    remaining -= take;
+                }
+                cur = t - 1;
+            }
+            if (consumedTotal > 0.0) {
+                advanceBestUpBid();
+                advanceBestDownAsk();
+                invalidateQuoteCache();
+            }
+        }
+        return consumedTotal;
     }
 
     /**
@@ -1114,7 +1142,8 @@ public class PolymarketOrderBook {
             double limitPrice,
             boolean consumeLiquidity) {
 
-        if (!Double.isFinite(requestedShares) || requestedShares <= 0.0) {
+        if (!Double.isFinite(requestedShares) || requestedShares <= 0.0
+                || !Double.isFinite(limitPrice) || limitPrice <= 0.0) {
             return new FillResult(0.0, 0.0, 0.0);
         }
 
@@ -1122,358 +1151,70 @@ public class PolymarketOrderBook {
         double cost = 0.0;
         double executedShares = 0.0;
         int limitTick = priceToTick(limitPrice);
+        boolean sweepUpAsk = (isUpToken == isBuy);
+        boolean priceAsDown = !isUpToken;
 
-        if (isUpToken) {
-            if (isBuy) {
-                if (bestUpAskTick <= MAX_TICK) {
-                    int maxTick = Math.min(MAX_TICK, limitTick);
-                    if (bestUpAskTick <= maxTick) {
-                        int w = bestUpAskTick >>> 6;
-                        int maxW = maxTick >>> 6;
-                        long bits = upAskMask[w] & (-1L << (bestUpAskTick & 63));
-                        outer:
-                        while (true) {
-                            while (bits != 0L) {
-                                int bit = Long.numberOfTrailingZeros(bits);
-                                int t = (w << 6) + bit;
-                                if (t > maxTick) {
-                                    break outer;
-                                }
-                                bits &= (bits - 1L);
-                                double available = upAsks[t] - upAsksConsumed[t];
-                                if (available <= EPS) {
-                                    continue;
-                                }
-                                double take = Math.min(remainingShares, available);
-                                cost += take * (t * TICK_INV);
-                                executedShares += take;
-                                remainingShares -= take;
-                                if (consumeLiquidity) {
-                                    upAsksConsumed[t] += take;
-                                    upAskConsumedMask[w] |= (1L << bit);
-                                    int compTick = MAX_TICK - t;
-                                    if (downBids[compTick] > 0.0) {
-                                        downBidsConsumed[compTick] = Math.min(downBids[compTick], downBidsConsumed[compTick] + take);
-                                        downBidConsumedMask[compTick >>> 6] |= (1L << (compTick & 63));
-                                    }
-                                }
-                                if (remainingShares <= EPS) {
-                                    break outer;
-                                }
-                            }
-                            if (++w > maxW) {
-                                break;
-                            }
-                            bits = upAskMask[w];
-                        }
-                    }
-                    if (consumeLiquidity && executedShares > 0.0) {
-                        advanceBestUpAsk();
-                        advanceBestDownBid();
-                        invalidateQuoteCache();
-                    }
-                } else if (bestDownBidTick >= 0) {
-                    int w = bestDownBidTick >>> 6;
-                    long bits = downBidMask[w] & (-1L >>> (63 - (bestDownBidTick & 63)));
-                    outer:
-                    while (true) {
-                        while (bits != 0L) {
-                            int bit = 63 - Long.numberOfLeadingZeros(bits);
-                            int t = (w << 6) + bit;
-                            bits &= ~(1L << bit);
-                            double available = downBids[t] - downBidsConsumed[t];
-                            if (available <= EPS) {
-                                continue;
-                            }
-                            double upPrice = Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - t) * TICK_INV);
-                            if (upPrice > limitPrice + EPS) {
-                                break outer;
-                            }
-                            double take = Math.min(remainingShares, available);
-                            cost += take * upPrice;
-                            executedShares += take;
-                            remainingShares -= take;
-                            if (consumeLiquidity) {
-                                downBidsConsumed[t] += take;
-                                downBidConsumedMask[w] |= (1L << bit);
-                            }
-                            if (remainingShares <= EPS) {
-                                break outer;
-                            }
-                        }
-                        if (--w < 0) {
-                            break;
-                        }
-                        bits = downBidMask[w];
-                    }
-                    if (consumeLiquidity && executedShares > 0.0) {
-                        advanceBestDownBid();
-                        invalidateQuoteCache();
+        if (sweepUpAsk) {
+            int maxUpTick = isUpToken ? Math.min(MAX_TICK, limitTick) : Math.min(MAX_TICK, MAX_TICK - limitTick);
+            int cur = Math.max(0, getEffectiveBestAskTick(true));
+            while (cur <= maxUpTick && remainingShares > EPS) {
+                int tExp = findNextAskFrom(cur, upAsks, upAskMask, upAsksConsumed);
+                int ctComp = findNextBidFrom(MAX_TICK - cur, downBids, downBidMask, downBidsConsumed);
+                int tComp = ctComp >= 0 ? (MAX_TICK - ctComp) : (MAX_TICK + 1);
+                int t = Math.min(tExp, tComp);
+                if (t > maxUpTick) {
+                    break;
+                }
+                double available = getRestingDepthAtTick(true, false, t);
+                if (available > EPS) {
+                    double price = priceAsDown
+                            ? Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - t) * TICK_INV)
+                            : (t * TICK_INV);
+                    double take = Math.min(remainingShares, available);
+                    cost += take * price;
+                    executedShares += take;
+                    remainingShares -= take;
+                    if (consumeLiquidity) {
+                        consumeCanonicalUpTick(false, t, take);
                     }
                 }
-            } else {
-                if (bestUpBidTick >= 0) {
-                    int minTick = Math.max(0, limitTick);
-                    if (bestUpBidTick >= minTick) {
-                        int w = bestUpBidTick >>> 6;
-                        int minW = minTick >>> 6;
-                        long bits = upBidMask[w] & (-1L >>> (63 - (bestUpBidTick & 63)));
-                        outer:
-                        while (true) {
-                            while (bits != 0L) {
-                                int bit = 63 - Long.numberOfLeadingZeros(bits);
-                                int t = (w << 6) + bit;
-                                if (t < minTick) {
-                                    break outer;
-                                }
-                                bits &= ~(1L << bit);
-                                double available = upBids[t] - upBidsConsumed[t];
-                                if (available <= EPS) {
-                                    continue;
-                                }
-                                double take = Math.min(remainingShares, available);
-                                cost += take * (t * TICK_INV);
-                                executedShares += take;
-                                remainingShares -= take;
-                                if (consumeLiquidity) {
-                                    upBidsConsumed[t] += take;
-                                    upBidConsumedMask[w] |= (1L << bit);
-                                    int compTick = MAX_TICK - t;
-                                    if (downAsks[compTick] > 0.0) {
-                                        downAsksConsumed[compTick] = Math.min(downAsks[compTick], downAsksConsumed[compTick] + take);
-                                        downAskConsumedMask[compTick >>> 6] |= (1L << (compTick & 63));
-                                    }
-                                }
-                                if (remainingShares <= EPS) {
-                                    break outer;
-                                }
-                            }
-                            if (--w < minW) {
-                                break;
-                            }
-                            bits = upBidMask[w];
-                        }
-                    }
-                    if (consumeLiquidity && executedShares > 0.0) {
-                        advanceBestUpBid();
-                        advanceBestDownAsk();
-                        invalidateQuoteCache();
-                    }
-                } else if (bestDownAskTick <= MAX_TICK) {
-                    int w = bestDownAskTick >>> 6;
-                    long bits = downAskMask[w] & (-1L << (bestDownAskTick & 63));
-                    outer:
-                    while (true) {
-                        while (bits != 0L) {
-                            int bit = Long.numberOfTrailingZeros(bits);
-                            int t = (w << 6) + bit;
-                            bits &= (bits - 1L);
-                            double available = downAsks[t] - downAsksConsumed[t];
-                            if (available <= EPS) {
-                                continue;
-                            }
-                            double upPrice = Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - t) * TICK_INV);
-                            if (upPrice + EPS < limitPrice) {
-                                break outer;
-                            }
-                            double take = Math.min(remainingShares, available);
-                            cost += take * upPrice;
-                            executedShares += take;
-                            remainingShares -= take;
-                            if (consumeLiquidity) {
-                                downAsksConsumed[t] += take;
-                                downAskConsumedMask[w] |= (1L << bit);
-                            }
-                            if (remainingShares <= EPS) {
-                                break outer;
-                            }
-                        }
-                        if (++w >= MASK_WORDS) {
-                            break;
-                        }
-                        bits = downAskMask[w];
-                    }
-                    if (consumeLiquidity && executedShares > 0.0) {
-                        advanceBestDownAsk();
-                        invalidateQuoteCache();
-                    }
-                }
+                cur = t + 1;
+            }
+            if (consumeLiquidity && executedShares > 0.0) {
+                advanceBestUpAsk();
+                advanceBestDownBid();
+                invalidateQuoteCache();
             }
         } else {
-            if (isBuy) {
-                if (bestDownAskTick <= MAX_TICK) {
-                    int maxTick = Math.min(MAX_TICK, limitTick);
-                    if (bestDownAskTick <= maxTick) {
-                        int w = bestDownAskTick >>> 6;
-                        int maxW = maxTick >>> 6;
-                        long bits = downAskMask[w] & (-1L << (bestDownAskTick & 63));
-                        outer:
-                        while (true) {
-                            while (bits != 0L) {
-                                int bit = Long.numberOfTrailingZeros(bits);
-                                int t = (w << 6) + bit;
-                                if (t > maxTick) {
-                                    break outer;
-                                }
-                                bits &= (bits - 1L);
-                                double available = downAsks[t] - downAsksConsumed[t];
-                                if (available <= EPS) {
-                                    continue;
-                                }
-                                double take = Math.min(remainingShares, available);
-                                cost += take * (t * TICK_INV);
-                                executedShares += take;
-                                remainingShares -= take;
-                                if (consumeLiquidity) {
-                                    downAsksConsumed[t] += take;
-                                    downAskConsumedMask[w] |= (1L << bit);
-                                    int compTick = MAX_TICK - t;
-                                    if (upBids[compTick] > 0.0) {
-                                        upBidsConsumed[compTick] = Math.min(upBids[compTick], upBidsConsumed[compTick] + take);
-                                        upBidConsumedMask[compTick >>> 6] |= (1L << (compTick & 63));
-                                    }
-                                }
-                                if (remainingShares <= EPS) {
-                                    break outer;
-                                }
-                            }
-                            if (++w > maxW) {
-                                break;
-                            }
-                            bits = downAskMask[w];
-                        }
-                    }
-                    if (consumeLiquidity && executedShares > 0.0) {
-                        advanceBestDownAsk();
-                        advanceBestUpBid();
-                        invalidateQuoteCache();
-                    }
-                } else if (bestUpBidTick >= 0) {
-                    int w = bestUpBidTick >>> 6;
-                    long bits = upBidMask[w] & (-1L >>> (63 - (bestUpBidTick & 63)));
-                    outer:
-                    while (true) {
-                        while (bits != 0L) {
-                            int bit = 63 - Long.numberOfLeadingZeros(bits);
-                            int t = (w << 6) + bit;
-                            bits &= ~(1L << bit);
-                            double available = upBids[t] - upBidsConsumed[t];
-                            if (available <= EPS) {
-                                continue;
-                            }
-                            double downPrice = Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - t) * TICK_INV);
-                            if (downPrice > limitPrice + EPS) {
-                                break outer;
-                            }
-                            double take = Math.min(remainingShares, available);
-                            cost += take * downPrice;
-                            executedShares += take;
-                            remainingShares -= take;
-                            if (consumeLiquidity) {
-                                upBidsConsumed[t] += take;
-                                upBidConsumedMask[w] |= (1L << bit);
-                            }
-                            if (remainingShares <= EPS) {
-                                break outer;
-                            }
-                        }
-                        if (--w < 0) {
-                            break;
-                        }
-                        bits = upBidMask[w];
-                    }
-                    if (consumeLiquidity && executedShares > 0.0) {
-                        advanceBestUpBid();
-                        invalidateQuoteCache();
+            int minUpTick = isUpToken ? Math.max(0, limitTick) : Math.max(0, MAX_TICK - limitTick);
+            int cur = Math.min(MAX_TICK, getEffectiveBestBidTick(true));
+            while (cur >= minUpTick && remainingShares > EPS) {
+                int tExp = findNextBidFrom(cur, upBids, upBidMask, upBidsConsumed);
+                int ctComp = findNextAskFrom(MAX_TICK - cur, downAsks, downAskMask, downAsksConsumed);
+                int tComp = ctComp <= MAX_TICK ? (MAX_TICK - ctComp) : -1;
+                int t = Math.max(tExp, tComp);
+                if (t < minUpTick) {
+                    break;
+                }
+                double available = getRestingDepthAtTick(true, true, t);
+                if (available > EPS) {
+                    double price = priceAsDown
+                            ? Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - t) * TICK_INV)
+                            : (t * TICK_INV);
+                    double take = Math.min(remainingShares, available);
+                    cost += take * price;
+                    executedShares += take;
+                    remainingShares -= take;
+                    if (consumeLiquidity) {
+                        consumeCanonicalUpTick(true, t, take);
                     }
                 }
-            } else {
-                if (bestDownBidTick >= 0) {
-                    int minTick = Math.max(0, limitTick);
-                    if (bestDownBidTick >= minTick) {
-                        int w = bestDownBidTick >>> 6;
-                        int minW = minTick >>> 6;
-                        long bits = downBidMask[w] & (-1L >>> (63 - (bestDownBidTick & 63)));
-                        outer:
-                        while (true) {
-                            while (bits != 0L) {
-                                int bit = 63 - Long.numberOfLeadingZeros(bits);
-                                int t = (w << 6) + bit;
-                                if (t < minTick) {
-                                    break outer;
-                                }
-                                bits &= ~(1L << bit);
-                                double available = downBids[t] - downBidsConsumed[t];
-                                if (available <= EPS) {
-                                    continue;
-                                }
-                                double take = Math.min(remainingShares, available);
-                                cost += take * (t * TICK_INV);
-                                executedShares += take;
-                                remainingShares -= take;
-                                if (consumeLiquidity) {
-                                    downBidsConsumed[t] += take;
-                                    downBidConsumedMask[w] |= (1L << bit);
-                                    int compTick = MAX_TICK - t;
-                                    if (upAsks[compTick] > 0.0) {
-                                        upAsksConsumed[compTick] = Math.min(upAsks[compTick], upAsksConsumed[compTick] + take);
-                                        upAskConsumedMask[compTick >>> 6] |= (1L << (compTick & 63));
-                                    }
-                                }
-                                if (remainingShares <= EPS) {
-                                    break outer;
-                                }
-                            }
-                            if (--w < minW) {
-                                break;
-                            }
-                            bits = downBidMask[w];
-                        }
-                    }
-                    if (consumeLiquidity && executedShares > 0.0) {
-                        advanceBestDownBid();
-                        advanceBestUpAsk();
-                        invalidateQuoteCache();
-                    }
-                } else if (bestUpAskTick <= MAX_TICK) {
-                    int w = bestUpAskTick >>> 6;
-                    long bits = upAskMask[w] & (-1L << (bestUpAskTick & 63));
-                    outer:
-                    while (true) {
-                        while (bits != 0L) {
-                            int bit = Long.numberOfTrailingZeros(bits);
-                            int t = (w << 6) + bit;
-                            bits &= (bits - 1L);
-                            double available = upAsks[t] - upAsksConsumed[t];
-                            if (available <= EPS) {
-                                continue;
-                            }
-                            double downPrice = Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - t) * TICK_INV);
-                            if (downPrice + EPS < limitPrice) {
-                                break outer;
-                            }
-                            double take = Math.min(remainingShares, available);
-                            cost += take * downPrice;
-                            executedShares += take;
-                            remainingShares -= take;
-                            if (consumeLiquidity) {
-                                upAsksConsumed[t] += take;
-                                upAskConsumedMask[w] |= (1L << bit);
-                            }
-                            if (remainingShares <= EPS) {
-                                break outer;
-                            }
-                        }
-                        if (++w >= MASK_WORDS) {
-                            break;
-                        }
-                        bits = upAskMask[w];
-                    }
-                    if (consumeLiquidity && executedShares > 0.0) {
-                        advanceBestUpAsk();
-                        invalidateQuoteCache();
-                    }
-                }
+                cur = t - 1;
+            }
+            if (consumeLiquidity && executedShares > 0.0) {
+                advanceBestUpBid();
+                advanceBestDownAsk();
+                invalidateQuoteCache();
             }
         }
 
@@ -1483,209 +1224,156 @@ public class PolymarketOrderBook {
         return new FillResult(avgPrice, executedShares, fee);
     }
 
-    private static double sumAskDepthUpTo(
-            int startTick,
-            int maxTick,
-            double[] asks,
-            long[] askMask,
-            double[] consumed) {
+    private void consumeCanonicalUpTick(boolean isUpBid, int upTick, double take) {
+        int compTick = MAX_TICK - upTick;
+        if (isUpBid) {
+            if (upBids[upTick] > upBidsConsumed[upTick] + EPS) {
+                upBidsConsumed[upTick] = Math.min(upBids[upTick], upBidsConsumed[upTick] + take);
+                upBidConsumedMask[upTick >>> 6] |= (1L << (upTick & 63));
+            }
+            if (downAsks[compTick] > downAsksConsumed[compTick] + EPS) {
+                downAsksConsumed[compTick] = Math.min(downAsks[compTick], downAsksConsumed[compTick] + take);
+                downAskConsumedMask[compTick >>> 6] |= (1L << (compTick & 63));
+            }
+        } else {
+            if (upAsks[upTick] > upAsksConsumed[upTick] + EPS) {
+                upAsksConsumed[upTick] = Math.min(upAsks[upTick], upAsksConsumed[upTick] + take);
+                upAskConsumedMask[upTick >>> 6] |= (1L << (upTick & 63));
+            }
+            if (downBids[compTick] > downBidsConsumed[compTick] + EPS) {
+                downBidsConsumed[compTick] = Math.min(downBids[compTick], downBidsConsumed[compTick] + take);
+                downBidConsumedMask[compTick >>> 6] |= (1L << (compTick & 63));
+            }
+        }
+    }
+
+    private double sumCanonicalUpAskDepth(int startTick, int maxTick) {
         if (startTick > maxTick || startTick > MAX_TICK) {
             return 0.0;
         }
         double sum = 0.0;
-        int w = startTick >>> 6;
-        int maxW = maxTick >>> 6;
-        long bits = askMask[w] & (-1L << (startTick & 63));
-        outer:
-        while (true) {
-            while (bits != 0L) {
-                int bit = Long.numberOfTrailingZeros(bits);
-                int t = (w << 6) + bit;
-                if (t > maxTick) {
-                    break outer;
-                }
-                bits &= (bits - 1L);
-                double eff = asks[t] - consumed[t];
-                if (eff > EPS) {
-                    sum += eff;
-                }
-            }
-            if (++w > maxW) {
+        int cur = Math.max(0, startTick);
+        while (cur <= maxTick) {
+            int tExp = findNextAskFrom(cur, upAsks, upAskMask, upAsksConsumed);
+            int ctComp = findNextBidFrom(MAX_TICK - cur, downBids, downBidMask, downBidsConsumed);
+            int tComp = ctComp >= 0 ? (MAX_TICK - ctComp) : (MAX_TICK + 1);
+            int t = Math.min(tExp, tComp);
+            if (t > maxTick) {
                 break;
             }
-            bits = askMask[w];
+            sum += getRestingDepthAtTick(true, false, t);
+            cur = t + 1;
         }
         return sum;
     }
 
-    private static double sumBidDepthDownTo(
-            int startTick,
-            int minTick,
-            double[] bids,
-            long[] bidMask,
-            double[] consumed) {
+    private double sumCanonicalUpBidDepth(int startTick, int minTick) {
         if (startTick < minTick || startTick < 0) {
             return 0.0;
         }
         double sum = 0.0;
-        int w = startTick >>> 6;
-        int minW = minTick >>> 6;
-        long bits = bidMask[w] & (-1L >>> (63 - (startTick & 63)));
-        outer:
-        while (true) {
-            while (bits != 0L) {
-                int bit = 63 - Long.numberOfLeadingZeros(bits);
-                int t = (w << 6) + bit;
-                if (t < minTick) {
-                    break outer;
-                }
-                bits &= ~(1L << bit);
-                double eff = bids[t] - consumed[t];
-                if (eff > EPS) {
-                    sum += eff;
-                }
-            }
-            if (--w < minW) {
+        int cur = Math.min(MAX_TICK, startTick);
+        while (cur >= minTick) {
+            int tExp = findNextBidFrom(cur, upBids, upBidMask, upBidsConsumed);
+            int ctComp = findNextAskFrom(MAX_TICK - cur, downAsks, downAskMask, downAsksConsumed);
+            int tComp = ctComp <= MAX_TICK ? (MAX_TICK - ctComp) : -1;
+            int t = Math.max(tExp, tComp);
+            if (t < minTick) {
                 break;
             }
-            bits = bidMask[w];
+            sum += getRestingDepthAtTick(true, true, t);
+            cur = t - 1;
         }
         return sum;
     }
 
-    private static double computeAskVwap(
-            int startTick,
-            int maxTick,
-            double requestedShares,
-            double[] asks,
-            long[] askMask,
-            double[] consumed) {
-        if (startTick > maxTick || startTick > MAX_TICK) {
-            return Double.NaN;
-        }
+    private double computeCanonicalUpAskVwap(int maxUpTick, double requestedShares, boolean priceAsDown) {
         double remaining = requestedShares;
         double cost = 0.0;
         double executed = 0.0;
-        int w = startTick >>> 6;
-        int maxW = maxTick >>> 6;
-        long bits = askMask[w] & (-1L << (startTick & 63));
-        outer:
-        while (true) {
-            while (bits != 0L) {
-                int bit = Long.numberOfTrailingZeros(bits);
-                int t = (w << 6) + bit;
-                if (t > maxTick) {
-                    break outer;
-                }
-                bits &= (bits - 1L);
-                double eff = asks[t] - consumed[t];
-                if (eff <= EPS) {
-                    continue;
-                }
-                double take = Math.min(remaining, eff);
-                cost += take * (t * TICK_INV);
-                executed += take;
-                remaining -= take;
-                if (remaining <= EPS) {
-                    break outer;
-                }
-            }
-            if (++w > maxW) {
+        int cur = Math.max(0, getEffectiveBestAskTick(true));
+        while (cur <= maxUpTick && remaining > EPS) {
+            int tExp = findNextAskFrom(cur, upAsks, upAskMask, upAsksConsumed);
+            int ctComp = findNextBidFrom(MAX_TICK - cur, downBids, downBidMask, downBidsConsumed);
+            int tComp = ctComp >= 0 ? (MAX_TICK - ctComp) : (MAX_TICK + 1);
+            int t = Math.min(tExp, tComp);
+            if (t > maxUpTick) {
                 break;
             }
-            bits = askMask[w];
+            double eff = getRestingDepthAtTick(true, false, t);
+            if (eff > EPS) {
+                double price = priceAsDown
+                        ? Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - t) * TICK_INV)
+                        : (t * TICK_INV);
+                double take = Math.min(remaining, eff);
+                cost += take * price;
+                executed += take;
+                remaining -= take;
+            }
+            cur = t + 1;
         }
         return executed > EPS ? (cost / executed) : Double.NaN;
     }
 
-    private static double computeComplementBidVwap(
-            int startBidTick,
-            double limitPrice,
-            double requestedShares,
-            double[] bids,
-            long[] bidMask,
-            double[] consumed) {
-        if (startBidTick < 0) {
-            return Double.NaN;
-        }
+    private double computeCanonicalUpBidVwap(int minUpTick, double requestedShares, boolean priceAsDown) {
         double remaining = requestedShares;
         double cost = 0.0;
         double executed = 0.0;
-        int w = startBidTick >>> 6;
-        long bits = bidMask[w] & (-1L >>> (63 - (startBidTick & 63)));
-        outer:
-        while (true) {
-            while (bits != 0L) {
-                int bit = 63 - Long.numberOfLeadingZeros(bits);
-                int t = (w << 6) + bit;
-                bits &= ~(1L << bit);
-                double eff = bids[t] - consumed[t];
-                if (eff <= EPS) {
-                    continue;
-                }
-                double compAskPrice = Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - t) * TICK_INV);
-                if (compAskPrice > limitPrice + EPS) {
-                    break outer;
-                }
-                double take = Math.min(remaining, eff);
-                cost += take * compAskPrice;
-                executed += take;
-                remaining -= take;
-                if (remaining <= EPS) {
-                    break outer;
-                }
-            }
-            if (--w < 0) {
+        int cur = Math.min(MAX_TICK, getEffectiveBestBidTick(true));
+        while (cur >= minUpTick && remaining > EPS) {
+            int tExp = findNextBidFrom(cur, upBids, upBidMask, upBidsConsumed);
+            int ctComp = findNextAskFrom(MAX_TICK - cur, downAsks, downAskMask, downAsksConsumed);
+            int tComp = ctComp <= MAX_TICK ? (MAX_TICK - ctComp) : -1;
+            int t = Math.max(tExp, tComp);
+            if (t < minUpTick) {
                 break;
             }
-            bits = bidMask[w];
+            double eff = getRestingDepthAtTick(true, true, t);
+            if (eff > EPS) {
+                double price = priceAsDown
+                        ? Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - t) * TICK_INV)
+                        : (t * TICK_INV);
+                double take = Math.min(remaining, eff);
+                cost += take * price;
+                executed += take;
+                remaining -= take;
+            }
+            cur = t - 1;
         }
         return executed > EPS ? (cost / executed) : Double.NaN;
     }
 
     private void refreshUpQuoteCache() {
-        if (bestUpAskTick <= MAX_TICK) {
-            upUsesDownBidsComplement = false;
-            int depthLimitTick = Math.min(MAX_TICK, bestUpAskTick + ONE_CENT_TICKS);
-            cachedDepth1cUp = sumAskDepthUpTo(bestUpAskTick, depthLimitTick, upAsks, upAskMask, upAsksConsumed);
-            upAskWatchMaxTick = depthLimitTick;
-            upCacheDirty = false;
-            return;
-        }
-        upUsesDownBidsComplement = true;
-        upAskWatchMaxTick = MAX_TICK;
-        if (bestDownBidTick < 0) {
+        int effUpAsk = getEffectiveBestAskTick(true);
+        if (effUpAsk > MAX_TICK) {
             cachedDepth1cUp = 0.0;
+            upAskWatchMaxTick = MAX_TICK;
             downBidWatchMinTick = 0;
             upCacheDirty = false;
             return;
         }
-        int depthFloorTick = Math.max(0, bestDownBidTick - ONE_CENT_TICKS);
-        cachedDepth1cUp = sumBidDepthDownTo(bestDownBidTick, depthFloorTick, downBids, downBidMask, downBidsConsumed);
-        downBidWatchMinTick = depthFloorTick;
+        int depthLimitTick = Math.min(MAX_TICK, effUpAsk + ONE_CENT_TICKS);
+        cachedDepth1cUp = sumCanonicalUpAskDepth(effUpAsk, depthLimitTick);
+        upAskWatchMaxTick = depthLimitTick;
+        downBidWatchMinTick = MAX_TICK - depthLimitTick;
         upCacheDirty = false;
     }
 
     private void refreshDownQuoteCache() {
-        if (bestDownAskTick <= MAX_TICK) {
-            downUsesUpBidsComplement = false;
-            int depthLimitTick = Math.min(MAX_TICK, bestDownAskTick + ONE_CENT_TICKS);
-            cachedDepth1cDown = sumAskDepthUpTo(bestDownAskTick, depthLimitTick, downAsks, downAskMask, downAsksConsumed);
-            downAskWatchMaxTick = depthLimitTick;
-            downCacheDirty = false;
-            return;
-        }
-        downUsesUpBidsComplement = true;
-        downAskWatchMaxTick = MAX_TICK;
-        if (bestUpBidTick < 0) {
+        int effDownAsk = getEffectiveBestAskTick(false);
+        if (effDownAsk > MAX_TICK) {
             cachedDepth1cDown = 0.0;
+            downAskWatchMaxTick = MAX_TICK;
             upBidWatchMinTick = 0;
             downCacheDirty = false;
             return;
         }
-        int depthFloorTick = Math.max(0, bestUpBidTick - ONE_CENT_TICKS);
-        cachedDepth1cDown = sumBidDepthDownTo(bestUpBidTick, depthFloorTick, upBids, upBidMask, upBidsConsumed);
-        upBidWatchMinTick = depthFloorTick;
+        int depthLimitTick = Math.min(MAX_TICK, effDownAsk + ONE_CENT_TICKS);
+        int startUpBid = MAX_TICK - effDownAsk;
+        int minUpBid = MAX_TICK - depthLimitTick;
+        cachedDepth1cDown = sumCanonicalUpBidDepth(startUpBid, minUpBid);
+        downAskWatchMaxTick = depthLimitTick;
+        upBidWatchMinTick = minUpBid;
         downCacheDirty = false;
     }
 

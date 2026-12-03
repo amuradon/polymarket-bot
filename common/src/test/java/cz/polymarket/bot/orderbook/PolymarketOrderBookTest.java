@@ -219,4 +219,50 @@ class PolymarketOrderBookTest {
         assertThat(source.getLastTradeServerTimestampMs()).isEqualTo(Long.MIN_VALUE);
         assertThat(source.getLastTradeReceiptTimestampMs()).isEqualTo(Long.MIN_VALUE);
     }
+
+    @Test
+    @DisplayName("Should unify explicit and complementary legs in sweeps, VWAP, and strict cross-through depletion across snapshots")
+    void shouldUnifyComplementarySweepAndMakerCrossDepletionAcrossSnapshots() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        // Distant explicit UP ask @ 0.58 (100 sh), plus better complementary DOWN bid @ 0.49 (= UP ask @ 0.51, 30 sh)
+        book.applyTickDelta(true, false, 5800, 100.0, 1_000L);
+        book.applyTickDelta(false, true, 4900, 30.0, 1_000L);
+
+        assertThat(book.getBestAskUp()).isCloseTo(0.51, within(1e-6));
+        assertThat(book.getBestAskSizeUp()).isCloseTo(30.0, within(1e-6));
+        assertThat(book.estimateBuyFillableShares(true, 0.52)).isCloseTo(30.0, within(1e-6));
+        assertThat(book.estimateBuyFillVwap(true, 50.0, 0.60))
+                .isCloseTo((30.0 * 0.51 + 20.0 * 0.58) / 50.0, within(1e-6));
+
+        // Large taker sweep of 50 shares consumes 30 from complementary DOWN bid @ 0.49 + 20 from UP ask @ 0.58
+        PolymarketOrderBook.FillResult fill = book.executeFill(true, true, 50.0, 0.60);
+        assertThat(fill.executedShares()).isCloseTo(50.0, within(1e-9));
+        assertThat(book.getRestingDepthAtTick(false, true, 4900)).isCloseTo(0.0, within(1e-9));
+        assertThat(book.getBestAskUp()).isCloseTo(0.58, within(1e-6));
+        assertThat(book.getRestingDepthAtTick(true, false, 5800)).isCloseTo(80.0, within(1e-9));
+
+        // Periodic full snapshot repeating raw 100 @ 0.58 must keep the 20 consumed shares dead!
+        book.clearSideForSnapshot(true);
+        book.setSnapshotLevel(true, false, 5800, 100.0);
+        book.finishBookSnapshot(true, 1_500L);
+        assertThat(book.getRestingDepthAtTick(true, false, 5800)).isCloseTo(80.0, within(1e-9));
+
+        // Fresh maker adds +25 shares (raw 100 -> 125) -> unlocks strictly +25 shares (80 -> 105)
+        book.applyTickDelta(true, false, 5800, 125.0, 1_600L);
+        assertThat(book.getRestingDepthAtTick(true, false, 5800)).isCloseTo(105.0, within(1e-9));
+
+        // Strict maker cross-through on UP_BID @ 0.59 consumes only up to available asks strictly below 0.59 (105 sh)
+        double crossed = book.consumeMakerCrossedLiquidity(true, 5900, 250.0);
+        assertThat(crossed).isCloseTo(105.0, within(1e-9));
+        assertThat(book.getRestingDepthAtTick(true, false, 5800)).isCloseTo(0.0, within(1e-9));
+        assertThat(book.consumeMakerCrossedLiquidity(true, 5900, 100.0)).isCloseTo(0.0, within(1e-9));
+
+        // Boundary tick 10_000 on DOWN bid maps cleanly to tick 0 on UP ask without skipping depth
+        PolymarketOrderBook edgeBook = new PolymarketOrderBook();
+        edgeBook.applyTickDelta(false, true, PolymarketOrderBook.MAX_TICK, 42.0, 2_000L);
+        assertThat(edgeBook.getEffectiveBestAskTick(true)).isEqualTo(0);
+        assertThat(edgeBook.getBestAskSizeUp()).isCloseTo(42.0, within(1e-9));
+        assertThat(edgeBook.getBestAskUp()).isCloseTo(0.0001, within(1e-9));
+        assertThat(edgeBook.consumeMakerCrossedLiquidity(true, 100, 100.0)).isCloseTo(42.0, within(1e-9));
+    }
 }

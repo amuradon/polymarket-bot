@@ -65,23 +65,28 @@ class BacktestEngineHistoricalEc3Test {
                  Statement stmt = conn.createStatement()) {
                 TypedClobParquetTestHelper.writeParquet(stmt, pmFile, List.of(
                         ClobRow.discovered(cStartMs - 5_000L, "UP-HIST", "DOWN-HIST"),
-                        // Initial book: UP bid @ 0.48 (queue 20), UP ask @ 0.52 (100)
+                        // Initial book: UP bid @ 0.48 (queue 20) & @ 0.47 (90), UP ask @ 0.52 (100)
                         ClobRow.bookLevel(cStartMs + 5_000L, cStartMs + 4_990L, 1, true, true, 4800, 20.0),
+                        ClobRow.bookLevel(cStartMs + 5_000L, cStartMs + 4_990L, 1, true, true, 4700, 90.0),
                         ClobRow.bookLevel(cStartMs + 5_000L, cStartMs + 4_990L, 1, true, false, 5200, 100.0),
                         ClobRow.bookLevel(cStartMs + 5_000L, cStartMs + 4_990L, 1, false, true, 4800, 100.0),
-                        ClobRow.bookLevel(cStartMs + 5_000L, cStartMs + 4_990L, 1, false, false, 5300, 100.0),
+                        ClobRow.bookLevel(cStartMs + 5_000L, cStartMs + 4_990L, 1, false, false, 5200, 20.0),
+                        ClobRow.bookLevel(cStartMs + 5_000L, cStartMs + 4_990L, 1, false, false, 5300, 90.0),
 
                         // Uncorrelated maker cancel (no event_code=3): 4800 drops 20 -> 10
                         ClobRow.priceChange(cStartMs + 15_000L, cStartMs + 14_990L, 2, true, true, 4800, 10.0),
+                        ClobRow.priceChange(cStartMs + 15_000L, cStartMs + 14_990L, 2, false, false, 5200, 10.0),
 
-                        // Historical untyped event_code=3 (NULL tick/size/is_up!) paired with price_change sweeping 4800 -> 0
-                        // (price_change arrives 4ms BEFORE event_code=3 to test the 41.17% ordering!)
+                        // Historical untyped event_code=3 (NULL tick/size/is_up!) paired with a 20-share sweep across
+                        // 4800 (10 -> 0) and 4700 (90 -> 80) arriving 25ms before event_code=3 (median real lag!)
                         ClobRow.priceChange(cStartMs + 25_000L, cStartMs + 24_990L, 3, true, true, 4800, 0.0),
+                        ClobRow.priceChange(cStartMs + 25_000L, cStartMs + 24_990L, 3, false, false, 5200, 0.0),
                         ClobRow.priceChange(cStartMs + 25_000L, cStartMs + 24_990L, 3, true, true, 4700, 80.0),
-                        ClobRow.lastTrade(cStartMs + 25_004L, cStartMs + 24_992L, 4),
+                        ClobRow.priceChange(cStartMs + 25_000L, cStartMs + 24_990L, 3, false, false, 5300, 80.0),
+                        ClobRow.lastTrade(cStartMs + 25_025L, cStartMs + 25_015L, 4),
 
-                        // Later at +40s, bestAsk touches 0.48 (triggers CONSERVATIVE_LOWER_BOUND if still resting)
-                        ClobRow.priceChange(cStartMs + 40_000L, cStartMs + 39_990L, 5, true, false, 4800, 50.0)
+                        // Later at +40s, bestAsk strictly crosses below 0.48 to 0.47 (triggers CONSERVATIVE_LOWER_BOUND)
+                        ClobRow.priceChange(cStartMs + 40_000L, cStartMs + 39_990L, 5, true, false, 4700, 50.0)
                 ));
 
                 String normTwap = twapFile.toAbsolutePath().toString().replace('\\', '/');

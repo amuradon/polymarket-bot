@@ -90,8 +90,9 @@ class CoreTradingEngineTest {
                 "BUY", new BigDecimal("0.510"), new BigDecimal("25"), OrderType.FAK
         ));
 
-        // At t = 1_120ms (before tMatch = 1_196ms), maker cancels 0.50 ask and moves to 0.58!
+        // At t = 1_120ms (before tMatch = 1_196ms), maker pulls both UP ask @ 0.50 and complementary DOWN bid @ 0.49 (UP ask 0.51)
         book.applyTickDelta(true, false, 5000, 0.0, 1_120L);
+        book.applyTickDelta(false, true, 4900, 0.0, 1_120L);
         book.applyTickDelta(true, false, 5800, 200.0, 1_120L);
 
         while (!pq.isEmpty()) {
