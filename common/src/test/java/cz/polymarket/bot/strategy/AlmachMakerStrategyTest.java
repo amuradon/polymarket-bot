@@ -23,24 +23,27 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 /**
- * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 20):
+ * Deterministic unit tests for {@link AlmachMakerStrategy} ({@code almach++} Iteration 21):
  * <ul>
  *   <li>Parameter introspection, fail-fast config validation (including {@code minSigma1sBps = 0.65},
  *       {@code compoundProfits = false}, {@code useDynamicVolatility = true},
- *       {@code preQuoteLeadMs = 8000}, {@code preQuoteMinZ = 1.15}, {@code ladderLevels = 1}, {@code ladderStepCents = 1},
+ *       {@code preQuoteLeadMs = 8000}, {@code preQuoteMinZ = 1.35}, {@code preQuoteClipScale = 1.0},
+ *       {@code ladderLevels = 1}, {@code ladderStepCents = 1},
  *       default {@code pre60MaxUnpairedShares = 0} pure {@code tau <= 60s} mode, {@code minLockInZTwap = 0.72},
  *       {@code minLockInEdge = 0.018}, {@code maxClipShares = 1800}, {@code maxUnpairedSharesPerSide = 3000},
  *       {@code clipEquityFraction = 0.046}, {@code maxUnpairedEquityFraction = 0.320}, {@code convictionSizingPower = 1.75},
- *       {@code maxFreshEntryPrice = 0.97}, {@code calcTwapWeight = 0.25}, and {@code requireCalcTwapConfirm = true}),
+ *       {@code maxFreshEntryPrice = 0.97}, {@code lockInFlipMode = 2}, {@code lockInFlipMinZ = 0.90},
+ *       {@code calcTwapWeight = 0.25}, and {@code requireCalcTwapConfirm = true}),
  *       {@code [$0.38..$0.55]} Pair-Harvesting cap when enabled, and CLOB Disagreement Guard</li>
  *   <li>{@code $0.49} {@code bestBid} joining at {@code 50/50}, {@code lastNetInventorySign} reset across
  *       {@code 2+} {@code MERGE} cycles, {@code < 5 sh} dust non-hedging, and two-tier {@code Profit <= $0.990}
  *       + {@code Adverse-Breakout Escape <= $1.030} pairing</li>
  *   <li>Cross-candle {@link SpotVolatilityIndicator} preserving {@code 180s} whipsaw protection across rollovers</li>
  *   <li>Blocking negative-EV {@code < $0.72} Lock-In quotes, forbidding premature high-price Lock-In before
- *       {@code tau <= 60s}, enforcing {@code Winner-Hold} &amp; {@code $0.96} deep Lock-In inside {@code tau <= 60s},
+ *       {@code tau <= 60s}, enforcing {@code Winner-Hold} &amp; {@code $0.96 / $0.97} deep Lock-In inside {@code tau <= 60s},
  *       and {@code < 3s} cutoff</li>
- *   <li>Sunk-cost-free {@code Lock-In Reversal} rescue plus pre-60s and tau-weighted {@code 50 ms} Cancel Shield</li>
+ *   <li>Sunk-cost-free {@code Lock-In Reversal} modes ({@code HOLD}, {@code RESCUE_CLOSE_ONLY}, {@code RESCUE_AND_FLIP})
+ *       plus pre-60s and tau-weighted {@code 50 ms} Cancel Shield</li>
  * </ul>
  */
 class AlmachMakerStrategyTest {
@@ -88,7 +91,7 @@ class AlmachMakerStrategyTest {
                 && Long.valueOf(8_000L).equals(p.defaultValue())
                 && "Timing".equals(p.group()));
         assertThat(meta.parameters()).anyMatch(p -> "preQuoteMinZ".equals(p.name())
-                && Double.valueOf(1.15).equals(p.defaultValue())
+                && Double.valueOf(1.35).equals(p.defaultValue())
                 && "Signal & Edge".equals(p.group()));
         assertThat(meta.parameters()).anyMatch(p -> "ladderLevels".equals(p.name())
                 && Integer.valueOf(1).equals(p.defaultValue())
@@ -129,8 +132,29 @@ class AlmachMakerStrategyTest {
         assertThat(meta.parameters()).anyMatch(p -> "convictionSizingPower".equals(p.name())
                 && Double.valueOf(1.75).equals(p.defaultValue())
                 && "Risk & Sizing".equals(p.group()));
+        assertThat(meta.parameters()).anyMatch(p -> "lockInFlipMode".equals(p.name())
+                && Integer.valueOf(2).equals(p.defaultValue())
+                && "Risk & Sizing".equals(p.group()));
+        assertThat(meta.parameters()).anyMatch(p -> "lockInFlipMinZ".equals(p.name())
+                && Double.valueOf(0.90).equals(p.defaultValue())
+                && "Signal & Edge".equals(p.group()));
+        assertThat(meta.parameters()).anyMatch(p -> "preQuoteClipScale".equals(p.name())
+                && Double.valueOf(1.0).equals(p.defaultValue())
+                && "Risk & Sizing".equals(p.group()));
 
         // Fail-fast validation on negative minLockInEdge, out-of-range calcTwapWeight / clobImbalanceLogitWeight, maxUnpairedSharesPerSide > 3000, and invalid maxEscapePairCostSum < maxPairCostSum
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("lockInFlipMode", -1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("lockInFlipMode", 3)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("lockInFlipMinZ", 0.0)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("lockInFlipMinZ", 5.1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("preQuoteClipScale", 0.0)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("preQuoteClipScale", 2.1)))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("minLockInEdge", -0.005)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("AlmachMakerStrategy", Map.of("calcTwapWeight", 1.05)))
@@ -408,9 +432,9 @@ class AlmachMakerStrategyTest {
         engine.onOrderBookUpdated(tWeakLock);
         assertThat(engine.getOpenOrderCount()).isZero();
 
-        // 1b. Exact minLockInZTwap = 0.65 boundary at tau = 30s (sigRem ≈ $11.67):
-        //     - z_TWAP ≈ 0.43 (< 0.65, projTwap ≈ 90,005) on $0.72/$0.74 book -> rejected!
-        //     - z_TWAP ≈ 0.86 (in [0.65, 1.05), projTwap ≈ 90,010) with strong buy OFI on $0.72/$0.74 book -> accepted!
+        // 1b. Exact minLockInZTwap = 0.72 boundary at tau = 30s (sigRem ≈ $11.67):
+        //     - z_TWAP ≈ 0.43 (< 0.72, projTwap ≈ 90,005) on $0.72/$0.74 book -> rejected!
+        //     - z_TWAP ≈ 0.86 (>= 0.72, projTwap ≈ 90,010) with strong buy OFI on $0.72/$0.74 book -> accepted!
         long tZ30 = cEndMs - 30_000L;
         engine.onPolyBoltCryptoPrice(tZ30 - 500L, "btcusd", "chainlink", 90_005.0, tZ30 - 500L);
         engine.onCoinbaseUsdTrade(tZ30 - 500L, 90_005.0, 2.0, true);
@@ -478,7 +502,7 @@ class AlmachMakerStrategyTest {
         assertThat(engine.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.DOWN);
 
         // 4. Advance into deep Final Lock-In at tau = 20s (z_TWAP >= 2.2, UP book $0.96/$0.97): scales up to $0.96
-        //    and reloads past 500 shares under maxUnpairedSharesPerSide = 1000!
+        //    and reloads past 500 shares under maxUnpairedSharesPerSide = 3000!
         for (long ts = c2EndMs - 44_000L; ts <= c2EndMs - 20_000L; ts += 1_000L) {
             engine.onCoinbaseUsdTrade(ts, 90_100.0, 0.3, true);
             engine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_100.0, ts - 50L);
@@ -1125,7 +1149,7 @@ class AlmachMakerStrategyTest {
         pqEngine.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
         pqEngine.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
 
-        // 1. Weak lead (+$15 at tau=66s -> z_Pre60 ≈ 0.31 < 1.15): defaultPreQuoteStrat stays flat
+        // 1. Weak lead (+$15 at tau=66s -> z_Pre60 ≈ 0.31 < 1.35): defaultPreQuoteStrat stays flat
         for (long ts = t66 - 30_000L; ts <= t66; ts += 1_000L) {
             disEngine.onCoinbaseUsdTrade(ts, 90_015.0, 0.5, true);
             disEngine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_015.0, ts - 50L);
@@ -1139,7 +1163,7 @@ class AlmachMakerStrategyTest {
         assertThat(disEngine.getOpenOrders()).isEmpty();
         assertThat(pqEngine.getOpenOrders()).isEmpty();
 
-        // 2. Strong calm lead (+$68 at tau=64s -> z_Pre60 ≈ 1.45 >= 1.15): defaultPreQuoteStrat (8s lead) pre-stages @ >= $0.72,
+        // 2. Strong calm lead (+$68 at tau=64s -> z_Pre60 ≈ 1.45 >= 1.35): defaultPreQuoteStrat (8s lead) pre-stages @ >= $0.72,
         //    while disabledPreQuoteStrat (preQuoteLeadMs=0) remains strictly flat until tau <= 60s!
         for (long ts = t66 + 400L; ts <= cEndMs - 64_000L; ts += 400L) {
             double px = 90_015.0 + 53.0 * ((ts - t66) / 2_000.0);
@@ -1854,8 +1878,8 @@ class AlmachMakerStrategyTest {
         double margShares = margEng.getOpenOrders().getFirst().originalShares();
         assertThat(margShares).isBetween(290.0, 330.0);
 
-        // 2. Ultra-deep slam-dunk Lock-In (z_TWAP >= 2.60 & bankedSigma >= 1.50, ask = $0.98):
-        //    unlocks $0.97 tick AND scales single clip past the old 1,000-share limit (> 1,100 shares)!
+        // 2a. Ultra-deep slam-dunk Lock-In (z_TWAP >= 2.60 & bankedSigma >= 1.50, ask = $0.98):
+        //     unlocks $0.97 tick AND scales single clip past the old 1,000-share limit (> 1,100 shares)!
         AlmachMakerStrategy ultraStrat = (AlmachMakerStrategy) svc.instantiateStrategy(
                 "AlmachMakerStrategy",
                 Map.of(
@@ -1866,6 +1890,33 @@ class AlmachMakerStrategyTest {
                         "convictionSizingPower", 1.65,
                         "maxFreshEntryPrice", 0.97,
                         "minLockInEdge", 0.015)).strategy();
+
+        // When z_TWAP >= 2.60 on a $0.97/$0.98 book at tau = 40s (smooth +$1.50/s ramp from t-70s -> bankedSigma ≈ 0.69 < 1.50),
+        // resolveFinalLockInCapMc MUST still clamp the quote at $0.96 (not $0.97)!
+        PolymarketOrderBook unbankedBook = new PolymarketOrderBook();
+        CoreTradingEngine unbankedEng = createFixture(
+                unbankedBook, new AlmachMakerStrategy(ultraStrat.getConfig()), 10_000.0).engine();
+        long t40 = cEndMs - 40_000L;
+        unbankedEng.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        unbankedEng.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+        double twapSum = 0.0;
+        for (long ts = cEndMs - 100_000L; ts <= t40; ts += 1_000L) {
+            double secFrom70 = (ts - (cEndMs - 70_000L)) / 1_000.0;
+            double px = secFrom70 <= 0.0 ? 90_000.0 : (90_000.0 + 1.5 * secFrom70);
+            if (ts > t40 - 60_000L) {
+                twapSum += px;
+            }
+            unbankedEng.onCoinbaseUsdTrade(ts, px, 0.5, true);
+            unbankedEng.onBinanceUsdtTrade(ts, px, 0.5, true);
+            unbankedEng.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", px, ts - 50L);
+        }
+        unbankedEng.onPolyBoltCryptoTwap60s(t40, "btcusd", "chainlink", twapSum / 60.0, 60, t40 - 500L);
+        setBook(unbankedBook, t40, 9700, 9800, 200, 300);
+        unbankedEng.onOrderBookUpdated(t40);
+        assertThat(unbankedEng.getOpenOrders()).hasSize(1);
+        assertThat(unbankedEng.getOpenOrders().getFirst().limitPrice()).isCloseTo(0.96, within(1e-6));
+
+        // 2b. Once bankedSigma >= 1.50 at tau = 15s, $0.97 tick unlocks cleanly!
         PolymarketOrderBook ultraBook = new PolymarketOrderBook();
         CoreTradingEngine ultraEng = createFixture(ultraBook, ultraStrat, 10_000.0).engine();
         long t15 = cEndMs - 15_000L;
@@ -1883,6 +1934,226 @@ class AlmachMakerStrategyTest {
         assertThat(ultraEng.getOpenOrders()).hasSize(1);
         assertThat(ultraEng.getOpenOrders().getFirst().limitPrice()).isCloseTo(0.97, within(1e-6));
         assertThat(ultraEng.getOpenOrders().getFirst().originalShares()).isGreaterThan(1_100.0);
+    }
+
+    @Test
+    void shouldEnforceLockInFlipModesDualModelConfirmAndPreQuoteClipScale() {
+        AlmachMakerStrategy base = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        StrategyParameterService svc = new StrategyParameterService(
+                new StrategyRegistry(Map.of(base.getName(), base)));
+
+        long cStartSec = 1_795_199_400L;
+        long cStartMs = cStartSec * 1_000L;
+        long cEndMs = (cStartSec + 900L) * 1_000L;
+
+        // 1a. Paired control isolating dual-model confirmation on Lock-In reversals (computeFreshOrAddBidMc):
+        //     With calcTwapWeight = 0.0, stale PolyBolt TWAP + Coinbase sit at $90,020 (z_PB = lastZTwap >= 1.15, pUp > 0.85),
+        //     while Binance Spot drops to $89,850 (dragging SpotTwapIndicator z_Calc < 1.15):
+        //     requireCalcTwapConfirm = false submits the 80-share rescue bid, whereas requireCalcTwapConfirm = true rejects it!
+        AlmachMakerStrategy unconfFlipStrat = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of(
+                        "lockInFlipMode", AlmachMakerStrategy.FLIP_MODE_RESCUE_CLOSE_ONLY,
+                        "lockInFlipMinZ", 1.15,
+                        "calcTwapWeight", 0.0,
+                        "requireCalcTwapConfirm", false)).strategy();
+        AlmachMakerStrategy confFlipStrat = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of(
+                        "lockInFlipMode", AlmachMakerStrategy.FLIP_MODE_RESCUE_CLOSE_ONLY,
+                        "lockInFlipMinZ", 1.15,
+                        "calcTwapWeight", 0.0,
+                        "requireCalcTwapConfirm", true)).strategy();
+        for (AlmachMakerStrategy strat : List.of(unconfFlipStrat, confFlipStrat)) {
+            PolymarketOrderBook book = new PolymarketOrderBook();
+            EngineFixture fx = createFixture(book, strat, 10_000.0);
+            CoreTradingEngine eng = fx.engine();
+            SimulatedClobExecutionEngine sim = fx.sim();
+            eng.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+            eng.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+
+            long tSeed = cStartMs + 300_000L;
+            eng.setCurrentClockMs(tSeed);
+            setBook(book, tSeed, 1300, 1500, 8500, 8700);
+            eng.submitOrder(new OrderCommand(
+                    "seed-down-80", "pm-btc-15m", DOWN_TOKEN, strat.getTimeframe(),
+                    "BUY", BigDecimal.valueOf(0.85), BigDecimal.valueOf(80), OrderType.GTC_POST_ONLY));
+            sim.onLastTrade(false, false, 8500, 200.0, tSeed + 10L);
+            assertThat(eng.getOpenShares(TradeDirection.DOWN)).isCloseTo(80.0, within(1e-6));
+
+            for (long ts = cEndMs - 95_000L; ts <= cEndMs - 31_000L; ts += 1_000L) {
+                eng.onCoinbaseUsdTrade(ts, 90_020.0, 0.5, true);
+                eng.onBinanceUsdtTrade(ts, 90_020.0, 0.5, true);
+                eng.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_020.0, ts - 50L);
+            }
+            long t30 = cEndMs - 30_000L;
+            eng.onPolyBoltCryptoTwap60s(t30 - 500L, "btcusd", "chainlink", 90_020.0, 60, cEndMs - 32_000L);
+            eng.onCoinbaseUsdTrade(t30, 90_020.0, 0.5, true);
+            eng.onBinanceUsdtTrade(t30, 89_850.0, 6.0, false);
+            setBook(book, t30 + 50L, 8000, 8300, 1700, 2000);
+            eng.onOrderBookUpdated(t30 + 50L);
+            if (strat == unconfFlipStrat) {
+                assertThat(eng.getOpenOrders())
+                        .filteredOn(o -> o.side() == TradeDirection.UP)
+                        .singleElement()
+                        .satisfies(o -> assertThat(o.originalShares()).isCloseTo(80.0, within(1e-6)));
+            } else {
+                assertThat(eng.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.UP);
+            }
+        }
+
+        // 1b. Held banked cushion guard (heldBankedSigma >= 0.35 blocks RESCUE_CLOSE_ONLY while RESCUE_AND_FLIP proceeds):
+        AlmachMakerStrategy rescueStaticVol = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of(
+                        "lockInFlipMode", AlmachMakerStrategy.FLIP_MODE_RESCUE_CLOSE_ONLY,
+                        "lockInFlipMinZ", 0.90,
+                        "useDynamicVolatility", false)).strategy();
+        AlmachMakerStrategy flipStaticVol = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of(
+                        "lockInFlipMode", AlmachMakerStrategy.FLIP_MODE_RESCUE_AND_FLIP,
+                        "lockInFlipMinZ", 0.90,
+                        "useDynamicVolatility", false)).strategy();
+        for (AlmachMakerStrategy strat : List.of(rescueStaticVol, flipStaticVol)) {
+            PolymarketOrderBook book = new PolymarketOrderBook();
+            EngineFixture fx = createFixture(book, strat, 10_000.0);
+            CoreTradingEngine eng = fx.engine();
+            SimulatedClobExecutionEngine sim = fx.sim();
+            eng.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+            eng.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+
+            long tSeed = cStartMs + 300_000L;
+            eng.setCurrentClockMs(tSeed);
+            setBook(book, tSeed, 1300, 1500, 8500, 8700);
+            eng.submitOrder(new OrderCommand(
+                    "seed-down-80", "pm-btc-15m", DOWN_TOKEN, strat.getTimeframe(),
+                    "BUY", BigDecimal.valueOf(0.85), BigDecimal.valueOf(80), OrderType.GTC_POST_ONLY));
+            sim.onLastTrade(false, false, 8500, 200.0, tSeed + 10L);
+
+            // DOWN banks strong -$25 cushion across [t-60s .. t-15s] (-lastBankedSigma >> 0.35), then late jump at t-14s..t-12s:
+            for (long ts = cEndMs - 95_000L; ts <= cEndMs - 15_000L; ts += 1_000L) {
+                eng.onCoinbaseUsdTrade(ts, 89_975.0, 0.5, false);
+                eng.onBinanceUsdtTrade(ts, 89_975.0, 0.5, false);
+                eng.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 89_975.0, ts - 50L);
+            }
+            long t12 = cEndMs - 12_000L;
+            for (long ts = cEndMs - 14_000L; ts <= t12; ts += 1_000L) {
+                eng.onCoinbaseUsdTrade(ts, 90_140.0, 0.8, true);
+                eng.onBinanceUsdtTrade(ts, 90_140.0, 0.8, true);
+                eng.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_140.0, ts - 50L);
+            }
+            eng.onPolyBoltCryptoTwap60s(t12, "btcusd", "chainlink", 89_983.25, 60, t12 - 200L);
+            setBook(book, t12, 8200, 8500, 1500, 1800);
+            eng.onOrderBookUpdated(t12);
+            if (strat == rescueStaticVol) {
+                assertThat(eng.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.UP);
+            } else {
+                assertThat(eng.getOpenOrders())
+                        .filteredOn(o -> o.side() == TradeDirection.UP)
+                        .singleElement()
+                        .satisfies(o -> assertThat(o.originalShares()).isGreaterThan(80.0));
+            }
+        }
+
+        // 1c. Confirmed reversal when heldBankedSigma < 0.35:
+        //     HOLD (0) stays flat, RESCUE_CLOSE_ONLY (1) bids EXACTLY 80 shares, and RESCUE_AND_FLIP (2) adds netFlipSh (> 80)!
+        AlmachMakerStrategy holdStrat = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of("lockInFlipMode", AlmachMakerStrategy.FLIP_MODE_HOLD, "lockInFlipMinZ", 1.25)).strategy();
+        AlmachMakerStrategy rescueOnlyStrat = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of("lockInFlipMode", AlmachMakerStrategy.FLIP_MODE_RESCUE_CLOSE_ONLY, "lockInFlipMinZ", 1.25)).strategy();
+        AlmachMakerStrategy fullFlipStrat = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of("lockInFlipMode", AlmachMakerStrategy.FLIP_MODE_RESCUE_AND_FLIP, "lockInFlipMinZ", 1.25)).strategy();
+        for (AlmachMakerStrategy strat : List.of(holdStrat, rescueOnlyStrat, fullFlipStrat)) {
+            PolymarketOrderBook book = new PolymarketOrderBook();
+            EngineFixture fx = createFixture(book, strat, 10_000.0);
+            CoreTradingEngine eng = fx.engine();
+            SimulatedClobExecutionEngine sim = fx.sim();
+            eng.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+            eng.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+
+            long tSeed = cStartMs + 300_000L;
+            eng.setCurrentClockMs(tSeed);
+            setBook(book, tSeed, 1300, 1500, 8500, 8700);
+            eng.submitOrder(new OrderCommand(
+                    "seed-down-80", "pm-btc-15m", DOWN_TOKEN, strat.getTimeframe(),
+                    "BUY", BigDecimal.valueOf(0.85), BigDecimal.valueOf(80), OrderType.GTC_POST_ONLY));
+            sim.onLastTrade(false, false, 8500, 200.0, tSeed + 10L);
+
+            long t12 = cEndMs - 12_000L;
+            for (long ts = cEndMs - 95_000L; ts <= t12; ts += 1_000L) {
+                double px = ts <= (cEndMs - 35_000L) ? 90_000.0 : 90_028.0;
+                eng.onCoinbaseUsdTrade(ts, px, 0.8, true);
+                eng.onBinanceUsdtTrade(ts, px, 0.8, true);
+                eng.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", px, ts - 50L);
+            }
+            eng.onPolyBoltCryptoTwap60s(t12, "btcusd", "chainlink", 90_011.0, 60, t12 - 200L);
+            setBook(book, t12, 8200, 8500, 1500, 1800);
+            eng.onOrderBookUpdated(t12);
+            if (strat == holdStrat) {
+                assertThat(eng.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.UP);
+            } else if (strat == rescueOnlyStrat) {
+                assertThat(eng.getOpenOrders())
+                        .filteredOn(o -> o.side() == TradeDirection.UP)
+                        .singleElement()
+                        .satisfies(o -> assertThat(o.originalShares()).isCloseTo(80.0, within(1e-6)));
+            } else {
+                assertThat(eng.getOpenOrders())
+                        .filteredOn(o -> o.side() == TradeDirection.UP)
+                        .singleElement()
+                        .satisfies(o -> assertThat(o.originalShares()).isGreaterThan(80.0));
+            }
+        }
+
+        // 2. preQuoteClipScale = 0.50 halves pre-60s clip at tau = 64s vs default 1.0, then restores full size at tau = 50s!
+        AlmachMakerStrategy halfPreStrat = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of("preQuoteClipScale", 0.50)).strategy();
+        AlmachMakerStrategy fullPreStrat = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+
+        long t64 = cEndMs - 64_000L;
+        PolymarketOrderBook halfBook = new PolymarketOrderBook();
+        CoreTradingEngine halfEng = createFixture(halfBook, halfPreStrat, 10_000.0).engine();
+        PolymarketOrderBook fullBook = new PolymarketOrderBook();
+        CoreTradingEngine fullEng = createFixture(fullBook, fullPreStrat, 10_000.0).engine();
+        for (var pair : List.of(Map.entry(halfEng, halfBook), Map.entry(fullEng, fullBook))) {
+            CoreTradingEngine e = pair.getKey();
+            PolymarketOrderBook b = pair.getValue();
+            e.beginCandleCycle(cStartSec, cStartSec + 900L, 90_000.0, UP_TOKEN, DOWN_TOKEN, true);
+            e.onPolyBoltCryptoTwap60s(cStartMs, "btcusd", "chainlink", 90_000.0, 60, cStartMs);
+            for (long ts = cEndMs - 100_000L; ts <= t64; ts += 1_000L) {
+                e.onCoinbaseUsdTrade(ts, 90_070.0, 0.5, true);
+                e.onBinanceUsdtTrade(ts, 90_070.0, 0.5, true);
+                e.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_070.0, ts - 50L);
+            }
+            setBook(b, t64, 7400, 7700, 2300, 2600);
+            e.onOrderBookUpdated(t64);
+        }
+        double halfPreSh = halfEng.getOpenOrders().getFirst().originalShares();
+        double fullPreSh = fullEng.getOpenOrders().getFirst().originalShares();
+        assertThat(halfPreSh).isBetween(fullPreSh * 0.48, fullPreSh * 0.52);
+
+        // Advance both engines into Final Lock-In (tau = 50s <= 60s) on a fresh slot -> full Lock-In sizing restored!
+        long t50 = cEndMs - 50_000L;
+        for (var pair : List.of(Map.entry(halfEng, halfBook), Map.entry(fullEng, fullBook))) {
+            CoreTradingEngine e = pair.getKey();
+            PolymarketOrderBook b = pair.getValue();
+            e.getOpenOrders().forEach(o -> e.cancelOrder(o.clientOrderId()));
+            for (long ts = t64 + 1_000L; ts <= t50; ts += 1_000L) {
+                e.onCoinbaseUsdTrade(ts, 90_070.0, 0.5, true);
+                e.onBinanceUsdtTrade(ts, 90_070.0, 0.5, true);
+                e.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_070.0, ts - 50L);
+            }
+            e.onPolyBoltCryptoTwap60s(t50, "btcusd", "chainlink", 90_070.0, 60, t50 - 200L);
+            setBook(b, t50, 8200, 8500, 1500, 1800);
+            e.onOrderBookUpdated(t50);
+        }
+        double halfLockSh = halfEng.getOpenOrders().getFirst().originalShares();
+        double fullLockSh = fullEng.getOpenOrders().getFirst().originalShares();
+        assertThat(halfLockSh).isCloseTo(fullLockSh, within(1e-6));
     }
 
     private static void drainScheduled(

@@ -6,17 +6,18 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
- * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 20).
+ * Immutable configuration bean for {@link AlmachMakerStrategy} ({@code almach++} Iteration 21).
  * <p>
  * Combines configurable dynamic vs. static volatility ({@code useDynamicVolatility = true}, {@code minSigma1sBps = 0.65}),
  * non-compounding base-equity sizing by default ({@code compoundProfits = false}) for time-uniform risk,
- * calibrated 8-second FIFO queue-priority pre-quoting ({@code preQuoteLeadMs = 8000}, {@code preQuoteMinZ = 1.15},
- * {@code ladderLevels}, {@code ladderStepCents}), optional speed-bump-resilient {@code OrderType.FAK} taker
- * opposite-leg pairing &amp; rescue ({@code enableTakerPairing}) and structural banked-TWAP taker Lock-In
- * ({@code enableTakerLockIn}), optional cross-venue Binance-vs-DirectUSD lead-lag &amp; 5s institutional OFI
+ * calibrated 8-second FIFO queue-priority pre-quoting ({@code preQuoteLeadMs = 8000}, {@code preQuoteMinZ = 1.35},
+ * {@code preQuoteClipScale = 1.0}, {@code ladderLevels}, {@code ladderStepCents}), optional speed-bump-resilient
+ * {@code OrderType.FAK} taker opposite-leg pairing &amp; rescue ({@code enableTakerPairing}) and structural banked-TWAP
+ * taker Lock-In ({@code enableTakerLockIn}), optional cross-venue Binance-vs-DirectUSD lead-lag &amp; 5s institutional OFI
  * ({@code crossVenueLeadBeta}, {@code ofi5sLogitWeight}), adaptive toxic-flow Cancel Shield
  * ({@code toxicSurgeShieldFactor}), causal CLOB own-tick queue-collapse disambiguation
- * ({@code queueCollapseCancelRatio}, {@code queueCollapseMode}), pure {@code tau <= 60s} default focus
+ * ({@code queueCollapseCancelRatio}, {@code queueCollapseMode}), dual-model confirmed Lock-In reversal modes
+ * ({@code lockInFlipMode = 2}, {@code lockInFlipMinZ = 0.90}), pure {@code tau <= 60s} default focus
  * ({@code pre60MaxUnpairedShares = 0}), optional CLOB L2 peer orderbook imbalance log-odds skew
  * ({@code clobImbalanceLogitWeight = 0.0} default), and conviction-scaled {@code tau <= 60s} TWAP Lock-In
  * ({@code minLockInZTwap = 0.72}, {@code minLockInEdge = 0.018}, {@code calcTwapWeight = 0.25},
@@ -86,6 +87,9 @@ public class AlmachMakerStrategyConfig {
     private final double queueCollapseCancelRatio;
     private final int queueCollapseMode;
     private final double convictionSizingPower;
+    private final int lockInFlipMode;
+    private final double lockInFlipMinZ;
+    private final double preQuoteClipScale;
     private final String defaultMarketId;
     private final String upToken;
     private final String downToken;
@@ -134,7 +138,7 @@ public class AlmachMakerStrategyConfig {
      * @param compoundProfits                {@code true} to scale clips with realized profits, {@code false} to cap sizing equity at initial account capital (default {@code false})
      * @param useDynamicVolatility           {@code true} to blend {@code minSigma1sBps} with live {@code SpotVolatilityIndicator}, {@code false} for pure static {@code minSigma1sBps} (default {@code true})
      * @param preQuoteLeadMs                 lead window in ms in {@code [0, 60000]} before {@code tau = 60s} allowing high-conviction Lock-In pre-staging (default {@code 8000})
-     * @param preQuoteMinZ                   minimum {@code |z_Pre60|} required for pre-60s Lock-In pre-staging when {@code preQuoteLeadMs > 0} (default {@code 1.15})
+     * @param preQuoteMinZ                   minimum {@code |z_Pre60|} required for pre-60s Lock-In pre-staging when {@code preQuoteLeadMs > 0} (default {@code 1.35})
      * @param ladderLevels                   number of passive FIFO bid ladder levels per side in {@code [1, 3]} (default {@code 1})
      * @param ladderStepCents                price spacing in cents in {@code [1, 3]} between adjacent passive FIFO bid ladder levels (default {@code 1})
      * @param enableTakerPairing             {@code true} to enable opposite-leg {@code OrderType.FAK} taker {@code Profit-Merge} and optional {@code Escape-Merge} (default {@code false})
@@ -153,6 +157,9 @@ public class AlmachMakerStrategyConfig {
      * @param queueCollapseCancelRatio       fractional peer-depth drop threshold in {@code [0.0, 0.99]} on the resting quote tick triggering the CLOB Queue-Collapse Shield (default {@code 0.0})
      * @param queueCollapseMode              CLOB own-tick queue-collapse disambiguation mode in {@code [0, 3]} ({@code 0 = OFF}, {@code 1 = ANY}, {@code 2 = MAKER_CANCEL_ONLY}, {@code 3 = TRADE_ONLY}; default {@code 0})
      * @param convictionSizingPower          exponent in {@code [0.25, 3.0]} scaling Lock-In conviction clip multipliers and high-vs-marginal risk ceilings (default {@code 1.75})
+     * @param lockInFlipMode                 Lock-In reversal/rescue mode in {@code [0, 2]} ({@code 0 = HOLD_TO_SETTLEMENT}, {@code 1 = RESCUE_CLOSE_ONLY}, {@code 2 = RESCUE_AND_FLIP}; default {@code 2})
+     * @param lockInFlipMinZ                 minimum opposite-side {@code |z_TWAP|} in {@code (0.0, 5.0]} required to trigger Lock-In reversal/rescue (default {@code 0.90})
+     * @param preQuoteClipScale              clip and risk scale factor in {@code (0.0, 2.0]} applied during the pre-60s FIFO pre-quoting window (default {@code 1.0})
      * @param defaultMarketId                logical market identifier (default {@code "pm-btc-15m"})
      * @param upToken                        logical UP token identifier (default {@code "BTC-UP"})
      * @param downToken                      logical DOWN token identifier (default {@code "BTC-DOWN"})
@@ -241,7 +248,7 @@ public class AlmachMakerStrategyConfig {
             boolean useDynamicVolatility,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.pre-quote-lead-ms", defaultValue = "8000")
             long preQuoteLeadMs,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.pre-quote-min-z", defaultValue = "1.15")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.pre-quote-min-z", defaultValue = "1.35")
             double preQuoteMinZ,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.ladder-levels", defaultValue = "1")
             int ladderLevels,
@@ -279,6 +286,12 @@ public class AlmachMakerStrategyConfig {
             int queueCollapseMode,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.conviction-sizing-power", defaultValue = "1.75")
             double convictionSizingPower,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.lock-in-flip-mode", defaultValue = "2")
+            int lockInFlipMode,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.lock-in-flip-min-z", defaultValue = "0.90")
+            double lockInFlipMinZ,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.pre-quote-clip-scale", defaultValue = "1.0")
+            double preQuoteClipScale,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.default-market-id", defaultValue = "pm-btc-15m")
             String defaultMarketId,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.up-token", defaultValue = "BTC-UP")
@@ -478,6 +491,18 @@ public class AlmachMakerStrategyConfig {
             throw new IllegalArgumentException(
                     "convictionSizingPower must be in [0.25, 3.0], got " + convictionSizingPower);
         }
+        if (lockInFlipMode < 0 || lockInFlipMode > 2) {
+            throw new IllegalArgumentException(
+                    "lockInFlipMode must be in [0, 2], got " + lockInFlipMode);
+        }
+        if (!Double.isFinite(lockInFlipMinZ) || lockInFlipMinZ <= 0.0 || lockInFlipMinZ > 5.0) {
+            throw new IllegalArgumentException(
+                    "lockInFlipMinZ must be in (0.0, 5.0], got " + lockInFlipMinZ);
+        }
+        if (!Double.isFinite(preQuoteClipScale) || preQuoteClipScale <= 0.0 || preQuoteClipScale > 2.0) {
+            throw new IllegalArgumentException(
+                    "preQuoteClipScale must be in (0.0, 2.0], got " + preQuoteClipScale);
+        }
 
         this.timeframe = tf;
         this.minTauMs = minTauMs;
@@ -539,12 +564,15 @@ public class AlmachMakerStrategyConfig {
         this.queueCollapseCancelRatio = queueCollapseCancelRatio;
         this.queueCollapseMode = queueCollapseMode;
         this.convictionSizingPower = convictionSizingPower;
+        this.lockInFlipMode = lockInFlipMode;
+        this.lockInFlipMinZ = lockInFlipMinZ;
+        this.preQuoteClipScale = preQuoteClipScale;
         this.defaultMarketId = (defaultMarketId != null && !defaultMarketId.isBlank()) ? defaultMarketId.trim() : "pm-btc-15m";
         this.upToken = (upToken != null && !upToken.isBlank()) ? upToken.trim() : "BTC-UP";
         this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "BTC-DOWN";
     }
 
-    /** Returns the default calibrated {@code almach++} Iteration 20 ({@code S13.D5}) configuration. */
+    /** Returns the default calibrated {@code almach++} Iteration 21 ({@code S14.B2}) configuration. */
     public static AlmachMakerStrategyConfig defaults() {
         return new AlmachMakerStrategyConfig(
                 "15m",
@@ -588,7 +616,7 @@ public class AlmachMakerStrategyConfig {
                 false,
                 true,
                 8_000L,
-                1.15,
+                1.35,
                 1,
                 1,
                 false,
@@ -607,6 +635,9 @@ public class AlmachMakerStrategyConfig {
                 0.0,
                 0,
                 1.75,
+                2,
+                0.90,
+                1.0,
                 "pm-btc-15m",
                 "BTC-UP",
                 "BTC-DOWN"
@@ -681,6 +712,9 @@ public class AlmachMakerStrategyConfig {
                         config.queueCollapseCancelRatio(),
                         config.queueCollapseMode(),
                         config.convictionSizingPower(),
+                        config.lockInFlipMode(),
+                        config.lockInFlipMinZ(),
+                        config.preQuoteClipScale(),
                         config.defaultMarketId(),
                         config.upToken(),
                         config.downToken()
@@ -809,6 +843,12 @@ public class AlmachMakerStrategyConfig {
     public int queueCollapseMode() { return queueCollapseMode; }
     /** Returns the exponent in {@code [0.25, 3.0]} scaling Lock-In conviction multipliers and high-vs-marginal risk ceilings. */
     public double convictionSizingPower() { return convictionSizingPower; }
+    /** Returns the Lock-In reversal/rescue mode ({@code 0 = HOLD_TO_SETTLEMENT, 1 = RESCUE_CLOSE_ONLY, 2 = RESCUE_AND_FLIP}). */
+    public int lockInFlipMode() { return lockInFlipMode; }
+    /** Returns the minimum opposite-side {@code |z_TWAP|} in {@code (0.0, 5.0]} required to trigger Lock-In reversal/rescue. */
+    public double lockInFlipMinZ() { return lockInFlipMinZ; }
+    /** Returns the clip and risk scale factor in {@code (0.0, 2.0]} applied during the pre-60s FIFO pre-quoting window. */
+    public double preQuoteClipScale() { return preQuoteClipScale; }
     /** Returns the default logical market identifier. */
     public String defaultMarketId() { return defaultMarketId; }
     /** Returns the logical UP outcome token identifier. */
