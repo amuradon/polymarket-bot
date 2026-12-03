@@ -1,5 +1,7 @@
 package cz.polymarket.bot.state;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+
 /**
  * Persisted active-candle checkpoint for a single trading {@link cz.polymarket.bot.domain.Timeframe}
  * inside {@link RuntimeStateSnapshot} schema v2.
@@ -12,6 +14,7 @@ package cz.polymarket.bot.state;
  * @param upTokenId Polymarket UP conditional token ID
  * @param downTokenId Polymarket DOWN conditional token ID
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public record TimeframeStateSnapshot(
         String timeframe,
         long candleStartSec,

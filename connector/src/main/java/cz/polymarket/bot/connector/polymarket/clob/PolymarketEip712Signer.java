@@ -17,26 +17,34 @@ import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * Cryptographic EIP-712 + EIP-1271 Deposit Wallet ({@code signatureType = 3}) order signer
- * for the Polymarket CTF Exchange on Polygon Mainnet ({@code chainId = 137}).
+ * Cryptographic EIP-712 + EIP-1271 Deposit Wallet ({@code signatureType = 3}) order and Relayer signer
+ * for the Polymarket CTF Exchange (V2 {@code 0xE11118...} &amp; Protocol V2 ExchangeV3 {@code 0xe33337...})
+ * on Polygon Mainnet ({@code chainId = 137}).
  * <p>
  * Produces deterministic RFC 6979 recoverable {@code secp256k1} signatures with the 252-byte
- * EIP-1271 DepositWallet trailer (total 317 bytes = {@code "0x"} + 634 lowercase hex characters),
- * matching the verified Rust reference implementation byte-for-byte.
+ * EIP-1271 {@code TypedDataSign} DepositWallet trailer (317 bytes for direct {@code OWNER} keys,
+ * or 480 bytes with the {@code 0x6492...} {@code SESSION_KEY} envelope when the configured EOA
+ * is a delegated session signer rather than the CREATE2 wallet owner).
  */
 public final class PolymarketEip712Signer {
 
     /** Polygon Mainnet chain ID (137). */
     public static final long POLYGON_CHAIN_ID = 137L;
 
-    /** Polymarket CTF Exchange v2 verifying contract on Polygon Mainnet. */
+    /** Legacy Polymarket CTF Exchange v2 verifying contract on Polygon Mainnet. */
     public static final String POLYMARKET_CTF_EXCHANGE_ADDR = "0xE111180000d2663C0091e4f400237545B87B996B";
+
+    /** Polymarket Protocol V2 ExchangeV3 verifying contract on Polygon Mainnet. */
+    public static final String POLYMARKET_EXCHANGE_V3_ADDR = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa";
 
     /** Polymarket CTF Exchange EIP-712 protocol name. */
     public static final String PROTOCOL_NAME = "Polymarket CTF Exchange";
 
-    /** Polymarket CTF Exchange EIP-712 protocol version. */
+    /** Polymarket CTF Exchange v2 EIP-712 protocol version. */
     public static final String PROTOCOL_VERSION = "2";
+
+    /** Polymarket ExchangeV3 (Protocol V2) EIP-712 protocol version. */
+    public static final String PROTOCOL_VERSION_V3 = "3";
 
     /** 32-byte zero hex string used for {@code metadata} and {@code builder}. */
     public static final String BYTES32_ZERO = "0x0000000000000000000000000000000000000000000000000000000000000000";
@@ -69,7 +77,10 @@ public final class PolymarketEip712Signer {
     );
     private static final BigInteger HALF_CURVE_ORDER = CURVE_PARAMS.getN().shiftRight(1);
 
-    private static final byte[] DOMAIN_SEPARATOR = computeCtfExchangeDomainSeparator();
+    private static final byte[] DOMAIN_SEPARATOR_V2 =
+            computeCtfExchangeDomainSeparator(POLYMARKET_CTF_EXCHANGE_ADDR, PROTOCOL_VERSION);
+    private static final byte[] DOMAIN_SEPARATOR_V3 =
+            computeCtfExchangeDomainSeparator(POLYMARKET_EXCHANGE_V3_ADDR, PROTOCOL_VERSION_V3);
     private static final byte[] ORDER_TYPE_HASH = keccak256(ORDER_TYPE_BYTES);
     private static final byte[] TYPED_DATA_SIGN_TYPE_HASH =
             keccak256(TYPED_DATA_SIGN_TYPE_STRING.getBytes(StandardCharsets.US_ASCII));
@@ -103,17 +114,19 @@ public final class PolymarketEip712Signer {
     private static final byte[] ERC1967_BEACON_CONST3 =
             HexFormat.of().parseHex("60195155f3363d3d373d3d363d602036600436635c60da");
 
+    private record MakerCache(String input, String checksummed, byte[] bytes, boolean isOwner) {
+    }
+
+    private record TokenWordCache(String id, byte[] word, boolean isV2) {
+    }
+
     private final BigInteger privateKeyScalar;
     private final String signerEoaAddress;
+    private final byte[] signerEoaBytes;
 
-    private volatile String cachedMakerInput;
-    private volatile String cachedMakerChecksummed;
-    private volatile byte[] cachedMakerBytes;
-
-    private volatile String cachedTokenId1;
-    private volatile byte[] cachedTokenWord1;
-    private volatile String cachedTokenId2;
-    private volatile byte[] cachedTokenWord2;
+    private volatile MakerCache cachedMaker;
+    private volatile TokenWordCache cachedToken1;
+    private volatile TokenWordCache cachedToken2;
 
     /**
      * Constructs a new {@link PolymarketEip712Signer} from a 32-byte hex-encoded secp256k1 private key.
@@ -127,6 +140,7 @@ public final class PolymarketEip712Signer {
             throw new IllegalArgumentException("Invalid secp256k1 private key scalar");
         }
         this.signerEoaAddress = deriveEip55AddressFromPrivateKeyScalar(this.privateKeyScalar);
+        this.signerEoaBytes = decodeHexStrict(this.signerEoaAddress, 20, "signerEoaAddress");
     }
 
     /**
@@ -331,7 +345,8 @@ public final class PolymarketEip712Signer {
     /**
      * Deterministically computes the Polymarket CTF Exchange EIP-712 {@code orderID} hash
      * ({@code keccak256(0x1901 || DOMAIN_SEPARATOR || structHash(order))}) before HTTP submission,
-     * allowing {@code /ws/user} fills arriving ahead of the HTTP response to be matched without races.
+     * automatically selecting {@code ExchangeV3} ({@code version = "3"}) for Protocol V2 {@code PositionId}s
+     * or {@code CTF Exchange v2} ({@code version = "2"}) for legacy CTF token IDs.
      *
      * @param order signed or unsigned order payload
      * @return {@code 0x}-prefixed 64-character lowercase hex order ID
@@ -340,24 +355,31 @@ public final class PolymarketEip712Signer {
         if (order == null) {
             throw new IllegalArgumentException("order must not be null");
         }
-        byte[] contentsHash = computeOrderStructHash(order);
+        TokenWordCache token = resolveToken(order.tokenId());
+        byte[] contentsHash = computeOrderStructHash(order, token.word());
+        byte[] domainSeparator = token.isV2() ? DOMAIN_SEPARATOR_V3 : DOMAIN_SEPARATOR_V2;
         byte[] eip712Input = new byte[2 + 32 + 32];
         eip712Input[0] = 0x19;
         eip712Input[1] = 0x01;
-        System.arraycopy(DOMAIN_SEPARATOR, 0, eip712Input, 2, 32);
+        System.arraycopy(domainSeparator, 0, eip712Input, 2, 32);
         System.arraycopy(contentsHash, 0, eip712Input, 34, 32);
         return "0x" + HexFormat.of().formatHex(keccak256(eip712Input));
     }
 
     /**
-     * Computes the 636-character EIP-712 + EIP-1271 DepositWallet signature ({@code "0x" + 634 hex chars})
-     * for the given {@link ClobOrderPayload}.
+     * Computes the EIP-712 + EIP-1271 DepositWallet signature for the given {@link ClobOrderPayload},
+     * automatically selecting {@code ExchangeV3} ({@code version = "3"}) for Protocol V2 {@code PositionId}s
+     * vs. {@code CTF Exchange v2} ({@code version = "2"}) for legacy tokens, and automatically wrapping
+     * the 317-byte {@code TypedDataSign} payload with the {@code 0x6492...} {@code SESSION_KEY} envelope
+     * (480 bytes total) when the configured EOA key is a session signer rather than the DepositWallet owner.
      *
      * @param order order payload to sign
-     * @return {@code 0x}-prefixed 636-character hex signature
+     * @return {@code 0x}-prefixed hex signature (636 chars for OWNER, 962 chars for SESSION_KEY)
      */
     public String signOrder(ClobOrderPayload order) {
-        byte[] contentsHash = computeOrderStructHash(order);
+        TokenWordCache token = resolveToken(order.tokenId());
+        byte[] domainSeparator = token.isV2() ? DOMAIN_SEPARATOR_V3 : DOMAIN_SEPARATOR_V2;
+        byte[] contentsHash = computeOrderStructHash(order, token.word());
         byte[] signerAddrBytes = resolveAddressBytes(order.signer(), "order.signer");
 
         // TypedDataSign(Order contents,string name,string version,uint256 chainId,address verifyingContract,bytes32 salt)
@@ -375,56 +397,28 @@ public final class PolymarketEip712Signer {
         byte[] eip712Payload = new byte[2 + 32 + 32];
         eip712Payload[0] = 0x19;
         eip712Payload[1] = 0x01;
-        System.arraycopy(DOMAIN_SEPARATOR, 0, eip712Payload, 2, 32);
+        System.arraycopy(domainSeparator, 0, eip712Payload, 2, 32);
         System.arraycopy(typedDataSignStructHash, 0, eip712Payload, 34, 32);
 
         byte[] signingDigest = keccak256(eip712Payload);
+        byte[] rawSig65 = signDigestRecoverable65(signingDigest);
 
-        // Deterministic RFC 6979 recoverable secp256k1 signature (65 bytes) + 252-byte EIP-1271 trailer = 317 bytes
-        HMacDSAKCalculator kCalculator = new HMacDSAKCalculator(new SHA256Digest());
-        kCalculator.init(CURVE.getN(), privateKeyScalar, signingDigest);
-        BigInteger n = CURVE.getN();
-        BigInteger z = new BigInteger(1, signingDigest);
-
-        BigInteger r;
-        BigInteger s;
-        int recId;
-        while (true) {
-            BigInteger k = kCalculator.nextK();
-            ECPoint p = new FixedPointCombMultiplier().multiply(CURVE.getG(), k).normalize();
-            BigInteger xR = p.getAffineXCoord().toBigInteger();
-            BigInteger yR = p.getAffineYCoord().toBigInteger();
-            r = xR.mod(n);
-            if (r.signum() == 0) {
-                continue;
-            }
-            recId = (yR.testBit(0) ? 1 : 0) | (xR.compareTo(n) >= 0 ? 2 : 0);
-            s = k.modInverse(n).multiply(z.add(privateKeyScalar.multiply(r))).mod(n);
-            if (s.signum() == 0) {
-                continue;
-            }
-            if (s.compareTo(HALF_CURVE_ORDER) > 0) {
-                s = n.subtract(s);
-                recId ^= 1;
-            }
-            break;
-        }
-
-        byte[] fullSig = new byte[65 + 32 + 32 + ORDER_TYPE_BYTES.length + 2];
-        encodeUint256(r, fullSig, 0);
-        encodeUint256(s, fullSig, 32);
-        fullSig[64] = (byte) (recId + 27);
+        byte[] fullSig317 = new byte[65 + 32 + 32 + ORDER_TYPE_BYTES.length + 2];
+        System.arraycopy(rawSig65, 0, fullSig317, 0, 65);
 
         // Append 252-byte EIP-1271 DepositWallet trailer
-        System.arraycopy(DOMAIN_SEPARATOR, 0, fullSig, 65, 32);
-        System.arraycopy(contentsHash, 0, fullSig, 97, 32);
-        System.arraycopy(ORDER_TYPE_BYTES, 0, fullSig, 129, ORDER_TYPE_BYTES.length);
+        System.arraycopy(domainSeparator, 0, fullSig317, 65, 32);
+        System.arraycopy(contentsHash, 0, fullSig317, 97, 32);
+        System.arraycopy(ORDER_TYPE_BYTES, 0, fullSig317, 129, ORDER_TYPE_BYTES.length);
         int lenOffset = 129 + ORDER_TYPE_BYTES.length;
         int typeLen = ORDER_TYPE_BYTES.length;
-        fullSig[lenOffset] = (byte) ((typeLen >>> 8) & 0xFF);
-        fullSig[lenOffset + 1] = (byte) (typeLen & 0xFF);
+        fullSig317[lenOffset] = (byte) ((typeLen >>> 8) & 0xFF);
+        fullSig317[lenOffset + 1] = (byte) (typeLen & 0xFF);
 
-        return "0x" + HexFormat.of().formatHex(fullSig);
+        if (resolveMakerIsOwner(order.maker())) {
+            return "0x" + HexFormat.of().formatHex(fullSig317);
+        }
+        return "0x" + HexFormat.of().formatHex(wrapSessionSignerSignature(fullSig317));
     }
 
     /**
@@ -508,17 +502,66 @@ public final class PolymarketEip712Signer {
         if (isDepositWalletOwner(this.signerEoaAddress, depositWallet)) {
             return "0x" + HexFormat.of().formatHex(rawSig65);
         }
+        return "0x" + HexFormat.of().formatHex(wrapSessionSignerSignature(rawSig65));
+    }
 
-        // SESSION_KEY wrapper: abi.encode(bytes32(signerId), bytes32(0), bytes(rawSig65)) || SESSION_SIGNER_MAGIC_BYTES
-        byte[] signerBytes = decodeHexStrict(this.signerEoaAddress, 20, "signerEoaAddress");
-        byte[] wrapped = new byte[7 * 32 + SESSION_SIGNER_MAGIC_BYTES.length];
-        encodeAddressWord(signerBytes, wrapped, 0);
+    /**
+     * Checks whether {@code assetId} (decimal or {@code 0x}-hex uint256) occupies Polymarket's
+     * Protocol V2 {@code PositionManager} ID namespace (bits {@code 40..103} all zero).
+     *
+     * @param assetId conditional token ID or Protocol V2 position ID
+     * @return {@code true} if {@code assetId} is a Protocol V2 position ID targeting {@code ExchangeV3}
+     */
+    public static boolean isV2PositionId(String assetId) {
+        byte[] word = parseUint256WordOrNull(assetId);
+        return word != null && isV2PositionTokenWord(word);
+    }
+
+    /**
+     * Extracts the 31-byte Protocol V2 condition ID ({@code bytes31}) from either a 31-byte hex condition ID
+     * ({@code 0x} + 62 hex chars), a 32-byte outcome-padded condition ID ({@code 0x} + 64 hex chars ending in
+     * {@code 00} or {@code 01}), or a decimal Protocol V2 {@code positionId}.
+     *
+     * @param conditionOrPositionId Protocol V2 condition ID or decimal {@code positionId}
+     * @return 31-byte Protocol V2 {@code conditionId}
+     */
+    public static byte[] decodeV2ConditionId31(String conditionOrPositionId) {
+        if (conditionOrPositionId == null || conditionOrPositionId.isBlank()) {
+            throw new IllegalArgumentException("conditionOrPositionId must not be blank");
+        }
+        String clean = conditionOrPositionId.trim();
+        if (clean.startsWith("0x") || clean.startsWith("0X")) {
+            String hex = clean.substring(2);
+            if (hex.length() == 62) {
+                return HexFormat.of().parseHex(hex);
+            }
+            if (hex.length() == 64 && (hex.endsWith("00") || hex.endsWith("01"))) {
+                return HexFormat.of().parseHex(hex.substring(0, 62));
+            }
+            throw new IllegalArgumentException(
+                    "Protocol V2 conditionId must be 31-byte hex or 32-byte hex ending in 00/01, got " + clean);
+        }
+        byte[] word = parseUint256WordOrNull(clean);
+        if (word == null || !isV2PositionTokenWord(word)) {
+            throw new IllegalArgumentException("Not a valid Protocol V2 positionId: " + clean);
+        }
+        byte[] cond31 = new byte[31];
+        System.arraycopy(word, 0, cond31, 0, 31);
+        return cond31;
+    }
+
+    private byte[] wrapSessionSignerSignature(byte[] innerSig) {
+        // SESSION_KEY wrapper: abi.encode(bytes32(signerId), bytes32(0), bytes(innerSig)) || SESSION_SIGNER_MAGIC_BYTES
+        int sigLen = innerSig.length;
+        int paddedSigLen = ((sigLen + 31) / 32) * 32;
+        byte[] wrapped = new byte[4 * 32 + paddedSigLen + SESSION_SIGNER_MAGIC_BYTES.length];
+        encodeAddressWord(this.signerEoaBytes, wrapped, 0);
         // word 1 (offset 32) = bytes32(0)
         encodeUint64(96L, wrapped, 64); // dynamic offset to bytes = 3 * 32 = 96
-        encodeUint64(65L, wrapped, 96); // bytes length = 65
-        System.arraycopy(rawSig65, 0, wrapped, 128, 65);
-        System.arraycopy(SESSION_SIGNER_MAGIC_BYTES, 0, wrapped, 224, SESSION_SIGNER_MAGIC_BYTES.length);
-        return "0x" + HexFormat.of().formatHex(wrapped);
+        encodeUint64(sigLen, wrapped, 96);
+        System.arraycopy(innerSig, 0, wrapped, 128, sigLen);
+        System.arraycopy(SESSION_SIGNER_MAGIC_BYTES, 0, wrapped, 128 + paddedSigLen, SESSION_SIGNER_MAGIC_BYTES.length);
+        return wrapped;
     }
 
     /**
@@ -728,14 +771,14 @@ public final class PolymarketEip712Signer {
         return toEip55ChecksumAddress(HexFormat.of().formatHex(addrBytes));
     }
 
-    private static byte[] computeCtfExchangeDomainSeparator() {
+    private static byte[] computeCtfExchangeDomainSeparator(String verifyingContractAddr, String version) {
         byte[] typeHash = keccak256(
                 "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
                         .getBytes(StandardCharsets.US_ASCII)
         );
         byte[] nameHash = keccak256(PROTOCOL_NAME.getBytes(StandardCharsets.US_ASCII));
-        byte[] versionHash = keccak256(PROTOCOL_VERSION.getBytes(StandardCharsets.US_ASCII));
-        byte[] contractBytes = decodeHexStrict(POLYMARKET_CTF_EXCHANGE_ADDR, 20, "verifyingContract");
+        byte[] versionHash = keccak256(version.getBytes(StandardCharsets.US_ASCII));
+        byte[] contractBytes = decodeHexStrict(verifyingContractAddr, 20, "verifyingContract");
 
         byte[] buf = new byte[5 * 32];
         System.arraycopy(typeHash, 0, buf, 0, 32);
@@ -746,12 +789,11 @@ public final class PolymarketEip712Signer {
         return keccak256(buf);
     }
 
-    private byte[] computeOrderStructHash(ClobOrderPayload order) {
+    private byte[] computeOrderStructHash(ClobOrderPayload order, byte[] tokenWord) {
         byte[] makerBytes = resolveAddressBytes(order.maker(), "order.maker");
         byte[] signerBytes = order.maker().equals(order.signer())
                 ? makerBytes
                 : resolveAddressBytes(order.signer(), "order.signer");
-        byte[] tokenWord = resolveTokenWord(order.tokenId());
         int sideCode = "BUY".equalsIgnoreCase(order.side()) ? 0 : 1;
 
         byte[] buf = new byte[12 * 32];
@@ -777,51 +819,103 @@ public final class PolymarketEip712Signer {
     }
 
     private String resolveChecksummedMaker(String makerAddress) {
-        if (makerAddress != null && makerAddress.equals(this.cachedMakerInput)) {
-            String cached = this.cachedMakerChecksummed;
-            if (cached != null) {
-                return cached;
-            }
+        MakerCache cache = resolveOrCacheMaker(makerAddress);
+        return cache.checksummed();
+    }
+
+    private boolean resolveMakerIsOwner(String makerAddress) {
+        MakerCache cache = resolveOrCacheMaker(makerAddress);
+        return cache.isOwner();
+    }
+
+    private MakerCache resolveOrCacheMaker(String makerAddress) {
+        MakerCache cache = this.cachedMaker;
+        if (cache != null && makerAddress != null
+                && (makerAddress.equals(cache.input()) || makerAddress.equals(cache.checksummed()))) {
+            return cache;
         }
         String checksummed = toEip55ChecksumAddress(makerAddress);
         byte[] bytes = decodeHexStrict(checksummed, 20, "makerAddress");
-        this.cachedMakerBytes = bytes;
-        this.cachedMakerChecksummed = checksummed;
-        this.cachedMakerInput = makerAddress;
-        return checksummed;
+        boolean isOwner = isDepositWalletOwner(this.signerEoaAddress, checksummed);
+        MakerCache updated = new MakerCache(makerAddress, checksummed, bytes, isOwner);
+        this.cachedMaker = updated;
+        return updated;
     }
 
     private byte[] resolveAddressBytes(String addressHex, String fieldName) {
-        if (addressHex != null
-                && (addressHex.equals(this.cachedMakerChecksummed) || addressHex.equals(this.cachedMakerInput))) {
-            byte[] cached = this.cachedMakerBytes;
-            if (cached != null) {
-                return cached;
-            }
+        MakerCache cache = this.cachedMaker;
+        if (cache != null && addressHex != null
+                && (addressHex.equals(cache.checksummed()) || addressHex.equals(cache.input()))) {
+            return cache.bytes();
         }
         return decodeHexStrict(addressHex, 20, fieldName);
     }
 
-    private byte[] resolveTokenWord(String tokenId) {
+    private TokenWordCache resolveToken(String tokenId) {
+        if (tokenId == null) {
+            throw new IllegalArgumentException("tokenId must not be null");
+        }
         String clean = tokenId.trim();
-        if (clean.equals(this.cachedTokenId1)) {
-            byte[] word = this.cachedTokenWord1;
-            if (word != null) {
-                return word;
+        TokenWordCache t1 = this.cachedToken1;
+        if (t1 != null && clean.equals(t1.id())) {
+            return t1;
+        }
+        TokenWordCache t2 = this.cachedToken2;
+        if (t2 != null && clean.equals(t2.id())) {
+            return t2;
+        }
+        byte[] word = parseUint256WordOrThrow(clean);
+        boolean v2 = isV2PositionTokenWord(word);
+        TokenWordCache created = new TokenWordCache(clean, word, v2);
+        this.cachedToken2 = t1;
+        this.cachedToken1 = created;
+        return created;
+    }
+
+    private static boolean isV2PositionTokenWord(byte[] tokenWord32) {
+        // Equivalent to (uint256 & (((1 << 64) - 1) << 40)) == 0 with non-zero conditionId31 in upper bits [0..18]
+        for (int i = 19; i <= 26; i++) {
+            if (tokenWord32[i] != 0) {
+                return false;
             }
         }
-        if (clean.equals(this.cachedTokenId2)) {
-            byte[] word = this.cachedTokenWord2;
-            if (word != null) {
-                return word;
+        for (int i = 0; i <= 18; i++) {
+            if (tokenWord32[i] != 0) {
+                return true;
             }
         }
+        return false;
+    }
+
+    private static byte[] parseUint256WordOrNull(String assetId) {
+        if (assetId == null) {
+            return null;
+        }
+        String clean = assetId.trim();
+        if (clean.isEmpty()) {
+            return null;
+        }
+        try {
+            BigInteger val = (clean.startsWith("0x") || clean.startsWith("0X"))
+                    ? new BigInteger(clean.substring(2), 16)
+                    : new BigInteger(clean, 10);
+            if (val.signum() < 0 || val.bitLength() > 256) {
+                return null;
+            }
+            byte[] word = new byte[32];
+            encodeUint256(val, word, 0);
+            return word;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] parseUint256WordOrThrow(String cleanTokenId) {
+        BigInteger val = (cleanTokenId.startsWith("0x") || cleanTokenId.startsWith("0X"))
+                ? new BigInteger(cleanTokenId.substring(2), 16)
+                : new BigInteger(cleanTokenId, 10);
         byte[] word = new byte[32];
-        encodeUint256(new BigInteger(clean), word, 0);
-        this.cachedTokenId2 = this.cachedTokenId1;
-        this.cachedTokenWord2 = this.cachedTokenWord1;
-        this.cachedTokenId1 = clean;
-        this.cachedTokenWord1 = word;
+        encodeUint256(val, word, 0);
         return word;
     }
 

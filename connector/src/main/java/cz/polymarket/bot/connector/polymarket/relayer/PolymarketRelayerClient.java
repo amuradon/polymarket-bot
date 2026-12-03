@@ -21,6 +21,8 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -34,8 +36,12 @@ import java.util.regex.Pattern;
 
 /**
  * Gasless Polymarket Relayer v2 client ({@code https://relayer-v2.polymarket.com}) executing
- * {@code DepositWallet} EIP-712 {@code Batch} transactions for mid-candle {@code MERGE} and
- * post-resolution {@code REDEEM} via {@code collateral_adapter} ({@code 0xAdA100Db00Ca00073811820692005400218FcE1f})
+ * {@code DepositWallet} EIP-712 {@code Batch} transactions for mid-candle {@code MERGE}, post-resolution
+ * {@code REDEEM}, and on-chain ERC-20 / ERC-1155 trading approvals across both:
+ * <ul>
+ *   <li><b>Legacy CTF</b>: {@code collateral_adapter} ({@code 0xAdA100Db...}) + {@code ConditionalTokens} ({@code 0x4D97DCd9...})</li>
+ *   <li><b>Protocol V2</b>: {@code PROTOCOL_V2_ROUTER} ({@code 0x12121212...}) + {@code PositionManager} ({@code 0x006F54F7...})</li>
+ * </ul>
  * into {@code pUSD} ({@code 0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB}).
  */
 @ApplicationScoped
@@ -49,17 +55,34 @@ public class PolymarketRelayerClient {
     public static final String CONDITIONAL_TOKENS_CTF = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045";
     /** Polymarket standard CTF Collateral Adapter on Polygon Mainnet. */
     public static final String COLLATERAL_ADAPTER = "0xAdA100Db00Ca00073811820692005400218FcE1f";
+    /** Polymarket Protocol V2 ExchangeV3 contract on Polygon Mainnet. */
+    public static final String EXCHANGE_V3 = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa";
+    /** Polymarket Protocol V2 Router contract ({@code merge}/{@code redeem}) on Polygon Mainnet. */
+    public static final String PROTOCOL_V2_ROUTER = "0x12121212006e4CD160D18e3f00711DA5c3372600";
+    /** Polymarket Protocol V2 ERC-1155 PositionManager contract on Polygon Mainnet. */
+    public static final String POSITION_MANAGER_V2 = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF";
 
     private static final long DEPOSIT_WALLET_DEADLINE_SEC = 600L;
     private static final int MAX_SUBMIT_RETRIES = 6;
+    private static final BigInteger MIN_ERC20_ALLOWANCE_THRESHOLD = BigInteger.TEN.pow(18);
     private static final byte[] SELECTOR_MERGE_POSITIONS =
             selector4("mergePositions(address,bytes32,bytes32,uint256[],uint256)");
     private static final byte[] SELECTOR_REDEEM_POSITIONS =
             selector4("redeemPositions(address,bytes32,bytes32,uint256[])");
+    private static final byte[] SELECTOR_V2_MERGE =
+            selector4("merge(bytes31,uint256)");
+    private static final byte[] SELECTOR_V2_REDEEM =
+            selector4("redeem(bytes31,uint256,uint256)");
+    private static final byte[] SELECTOR_ERC20_APPROVE =
+            selector4("approve(address,uint256)");
+    private static final byte[] SELECTOR_ERC20_ALLOWANCE =
+            selector4("allowance(address,address)");
     private static final byte[] SELECTOR_SET_APPROVAL_FOR_ALL =
             selector4("setApprovalForAll(address,bool)");
     private static final byte[] SELECTOR_IS_APPROVED_FOR_ALL =
             selector4("isApprovedForAll(address,address)");
+    private static final byte[] SELECTOR_ERC1155_BALANCE_OF_BATCH =
+            selector4("balanceOfBatch(address[],uint256[])");
 
     private static final Pattern NONCE_MISMATCH_PATTERN = Pattern.compile(
             "batch nonce\\s+(\\d+)\\s+does not match on-chain nonce\\s+(\\d+)",
@@ -77,6 +100,8 @@ public class PolymarketRelayerClient {
     private volatile PolymarketCredentials cachedCredentials;
     private volatile PolymarketEip712Signer cachedSigner;
     private final AtomicBoolean collateralAdapterApproved = new AtomicBoolean(false);
+    private final AtomicBoolean v2RouterApproved = new AtomicBoolean(false);
+    private final AtomicBoolean v2TradingApprovalsEnsured = new AtomicBoolean(false);
 
     /**
      * Constructs the Polymarket Relayer v2 client via CDI.
@@ -143,32 +168,211 @@ public class PolymarketRelayerClient {
     }
 
     /**
-     * Asynchronously merges {@code amountMicroShares} balanced {@code UP + DOWN} conditional tokens for
-     * {@code conditionId} back into {@code pUSD} via {@code collateral_adapter}.
+     * Checks whether a market uses Polymarket Protocol V2 ({@code PositionManager} + {@code PROTOCOL_V2_ROUTER})
+     * rather than legacy Gnosis CTF ({@code ConditionalTokens} + {@code collateral_adapter}).
      *
-     * @param conditionId       32-byte hex market condition ID ({@code 0x...})
+     * @param conditionId market condition ID ({@code 0x...}, optional)
+     * @param yesAssetId  UP/YES outcome token or position ID (optional)
+     * @param noAssetId   DOWN/NO outcome token or position ID (optional)
+     * @return {@code true} if the market belongs to Protocol V2
+     */
+    public static boolean isProtocolV2Market(String conditionId, String yesAssetId, String noAssetId) {
+        if (PolymarketEip712Signer.isV2PositionId(yesAssetId) || PolymarketEip712Signer.isV2PositionId(noAssetId)) {
+            return true;
+        }
+        if ((yesAssetId == null || yesAssetId.isBlank())
+                && (noAssetId == null || noAssetId.isBlank())
+                && conditionId != null) {
+            String clean = conditionId.trim();
+            if (clean.startsWith("0x") || clean.startsWith("0X")) {
+                return clean.length() == 64; // 31-byte bytes31 condition ID
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Asynchronously merges {@code amountMicroShares} balanced {@code UP + DOWN} conditional tokens
+     * back into {@code pUSD}, routing automatically between Protocol V2 ({@link #PROTOCOL_V2_ROUTER})
+     * and legacy CTF ({@link #COLLATERAL_ADAPTER}).
+     *
+     * @param conditionId       market condition ID ({@code 0x...})
+     * @param yesAssetId        UP/YES outcome token or Protocol V2 {@code positionId}
+     * @param noAssetId         DOWN/NO outcome token or Protocol V2 {@code positionId}
      * @param amountMicroShares balanced share amount in micro-units ({@code 1 share = 1_000_000})
      * @return future completing with {@link RelayerTransactionResult}
      */
     public CompletableFuture<RelayerTransactionResult> mergePositionsAsync(
             String conditionId,
+            String yesAssetId,
+            String noAssetId,
             long amountMicroShares) {
-        RelayerCall mergeCall = encodeMergePositionsCall(conditionId, amountMicroShares);
-        String meta = "Merge " + amountMicroShares + " positions for condition " + conditionId;
-        return executeWithApprovalCheckAsync(mergeCall, meta);
+        if (!isProtocolV2Market(conditionId, yesAssetId, noAssetId)) {
+            RelayerCall mergeCall = encodeMergePositionsCall(conditionId, amountMicroShares);
+            String meta = "Merge " + amountMicroShares + " positions for condition " + conditionId;
+            return executeWithApprovalCheckAsync(
+                    CONDITIONAL_TOKENS_CTF, COLLATERAL_ADAPTER, collateralAdapterApproved, List.of(mergeCall), meta);
+        }
+
+        PolymarketCredentials creds;
+        try {
+            creds = requireRelayerCredentials();
+        } catch (Exception e) {
+            return CompletableFuture.failedFuture(e);
+        }
+        String idForCondition = (yesAssetId != null && !yesAssetId.isBlank())
+                ? yesAssetId
+                : (noAssetId != null && !noAssetId.isBlank() ? noAssetId : conditionId);
+        if (polygonRpcUrl.isEmpty()
+                || yesAssetId == null || yesAssetId.isBlank()
+                || noAssetId == null || noAssetId.isBlank()) {
+            try {
+                RelayerCall v2Merge = encodeV2RouterMergeCall(idForCondition, amountMicroShares);
+                String meta = "Merge " + amountMicroShares + " V2 positions for condition " + idForCondition;
+                return executeWithApprovalCheckAsync(
+                        POSITION_MANAGER_V2, PROTOCOL_V2_ROUTER, v2RouterApproved, List.of(v2Merge), meta);
+            } catch (Exception e) {
+                return CompletableFuture.failedFuture(e);
+            }
+        }
+
+        return queryErc1155BalanceOfBatchAsync(POSITION_MANAGER_V2, creds.makerAddress(), List.of(yesAssetId, noAssetId))
+                .thenCompose(balances -> {
+                    long available = balances.get(0).min(balances.get(1))
+                            .min(BigInteger.valueOf(Long.MAX_VALUE))
+                            .longValueExact();
+                    long effectiveAmount = Math.min(amountMicroShares, available);
+                    if (effectiveAmount <= 0L) {
+                        return CompletableFuture.completedFuture(new RelayerTransactionResult(
+                                false, "", "", "NO_BALANCE",
+                                "No complementary Protocol V2 position balance to merge on-chain yet"));
+                    }
+                    RelayerCall v2Merge = encodeV2RouterMergeCall(idForCondition, effectiveAmount);
+                    String meta = "Merge " + effectiveAmount + " V2 positions for condition " + idForCondition;
+                    return executeWithApprovalCheckAsync(
+                            POSITION_MANAGER_V2, PROTOCOL_V2_ROUTER, v2RouterApproved, List.of(v2Merge), meta);
+                });
     }
 
     /**
-     * Asynchronously redeems resolved winning conditional tokens for {@code conditionId} into {@code pUSD}
-     * via {@code collateral_adapter}.
+     * Asynchronously redeems resolved conditional tokens back into {@code pUSD}, routing automatically
+     * between Protocol V2 ({@link #PROTOCOL_V2_ROUTER}) and legacy CTF ({@link #COLLATERAL_ADAPTER}).
      *
-     * @param conditionId 32-byte hex market condition ID ({@code 0x...})
+     * @param conditionId market condition ID ({@code 0x...})
+     * @param yesAssetId  UP/YES outcome token or Protocol V2 {@code positionId}
+     * @param noAssetId   DOWN/NO outcome token or Protocol V2 {@code positionId}
      * @return future completing with {@link RelayerTransactionResult}
      */
-    public CompletableFuture<RelayerTransactionResult> redeemPositionsAsync(String conditionId) {
-        RelayerCall redeemCall = encodeRedeemPositionsCall(conditionId);
-        String meta = "Redeem positions for condition " + conditionId;
-        return executeWithApprovalCheckAsync(redeemCall, meta);
+    public CompletableFuture<RelayerTransactionResult> redeemPositionsAsync(
+            String conditionId,
+            String yesAssetId,
+            String noAssetId) {
+        if (!isProtocolV2Market(conditionId, yesAssetId, noAssetId)) {
+            RelayerCall redeemCall = encodeRedeemPositionsCall(conditionId);
+            String meta = "Redeem positions for condition " + conditionId;
+            return executeWithApprovalCheckAsync(
+                    CONDITIONAL_TOKENS_CTF, COLLATERAL_ADAPTER, collateralAdapterApproved, List.of(redeemCall), meta);
+        }
+
+        PolymarketCredentials creds;
+        try {
+            creds = requireRelayerCredentials();
+        } catch (Exception e) {
+            return CompletableFuture.failedFuture(e);
+        }
+        if (polygonRpcUrl.isEmpty()
+                || yesAssetId == null || yesAssetId.isBlank()
+                || noAssetId == null || noAssetId.isBlank()) {
+            return CompletableFuture.completedFuture(new RelayerTransactionResult(
+                    false, "", "", "MISSING_RPC_OR_ASSETS",
+                    "Protocol V2 redeem requires polygonRpcUrl and both outcome positionIds"));
+        }
+
+        String idForCondition = yesAssetId;
+        return queryErc1155BalanceOfBatchAsync(POSITION_MANAGER_V2, creds.makerAddress(), List.of(yesAssetId, noAssetId))
+                .thenCompose(balances -> {
+                    List<RelayerCall> calls = new ArrayList<>(2);
+                    for (int outcomeIndex = 0; outcomeIndex < 2; outcomeIndex++) {
+                        long bal = balances.get(outcomeIndex)
+                                .min(BigInteger.valueOf(Long.MAX_VALUE))
+                                .longValueExact();
+                        if (bal > 0L) {
+                            calls.add(encodeV2RouterRedeemCall(idForCondition, outcomeIndex, bal));
+                        }
+                    }
+                    if (calls.isEmpty()) {
+                        return CompletableFuture.completedFuture(new RelayerTransactionResult(
+                                false, "", "", "NO_BALANCE",
+                                "No Protocol V2 position balance to redeem on-chain yet"));
+                    }
+                    String meta = "Redeem V2 positions for condition " + idForCondition;
+                    return executeWithApprovalCheckAsync(
+                            POSITION_MANAGER_V2, PROTOCOL_V2_ROUTER, v2RouterApproved, calls, meta);
+                });
+    }
+
+    /**
+     * Ensures the configured DepositWallet has granted on-chain ERC-20 ({@link #COLLATERAL_TOKEN_PUSD})
+     * and ERC-1155 ({@link #POSITION_MANAGER_V2}) approvals to both {@link #EXCHANGE_V3} and
+     * {@link #PROTOCOL_V2_ROUTER}, submitting a single gasless Relayer batch if any are missing.
+     *
+     * @return future completing with {@code true} if a new approval batch was submitted and confirmed,
+     * or {@code false} if all approvals were already present (or Relayer/RPC is not configured)
+     */
+    public CompletableFuture<Boolean> ensureV2TradingApprovalsAsync() {
+        if (v2TradingApprovalsEnsured.get() || polygonRpcUrl.isEmpty() || !isConfigured()) {
+            return CompletableFuture.completedFuture(false);
+        }
+        PolymarketCredentials creds = resolveRelayerCredentials();
+        String wallet = creds.makerAddress();
+
+        CompletableFuture<BigInteger> pusdExV3 = queryUint256EthCallAsync(
+                COLLATERAL_TOKEN_PUSD, encodeErc20AllowanceCalldata(wallet, EXCHANGE_V3));
+        CompletableFuture<BigInteger> pusdRouter = queryUint256EthCallAsync(
+                COLLATERAL_TOKEN_PUSD, encodeErc20AllowanceCalldata(wallet, PROTOCOL_V2_ROUTER));
+        CompletableFuture<Boolean> pmExV3 = queryBoolEthCallAsync(
+                POSITION_MANAGER_V2, encodeIsApprovedForAllCalldata(wallet, EXCHANGE_V3));
+        CompletableFuture<Boolean> pmRouter = queryBoolEthCallAsync(
+                POSITION_MANAGER_V2, encodeIsApprovedForAllCalldata(wallet, PROTOCOL_V2_ROUTER));
+
+        return CompletableFuture.allOf(pusdExV3, pusdRouter, pmExV3, pmRouter)
+                .thenCompose(ignored -> {
+                    List<RelayerCall> missing = new ArrayList<>(4);
+                    if (pusdExV3.join().compareTo(MIN_ERC20_ALLOWANCE_THRESHOLD) < 0) {
+                        missing.add(encodeErc20ApproveMaxCall(COLLATERAL_TOKEN_PUSD, EXCHANGE_V3));
+                    }
+                    if (pusdRouter.join().compareTo(MIN_ERC20_ALLOWANCE_THRESHOLD) < 0) {
+                        missing.add(encodeErc20ApproveMaxCall(COLLATERAL_TOKEN_PUSD, PROTOCOL_V2_ROUTER));
+                    }
+                    if (!Boolean.TRUE.equals(pmExV3.join())) {
+                        missing.add(encodeSetApprovalForAllCall(POSITION_MANAGER_V2, EXCHANGE_V3, true));
+                    }
+                    if (!Boolean.TRUE.equals(pmRouter.join())) {
+                        v2RouterApproved.set(false);
+                        missing.add(encodeSetApprovalForAllCall(POSITION_MANAGER_V2, PROTOCOL_V2_ROUTER, true));
+                    } else {
+                        v2RouterApproved.set(true);
+                    }
+                    if (missing.isEmpty()) {
+                        v2TradingApprovalsEnsured.set(true);
+                        return CompletableFuture.completedFuture(false);
+                    }
+                    Log.infof("Submitting %d missing Protocol V2 on-chain trading approval(s) via gasless Relayer",
+                            missing.size());
+                    return executeBatchAsync(missing, "Approve Polymarket Protocol V2 trading contracts")
+                            .thenApply(res -> {
+                                if (res != null && res.confirmed()) {
+                                    v2RouterApproved.set(true);
+                                    v2TradingApprovalsEnsured.set(true);
+                                    return true;
+                                }
+                                throw new IllegalStateException(
+                                        "Protocol V2 trading approval batch failed: state="
+                                                + (res == null ? "null" : res.state())
+                                                + ", txId=" + (res == null ? "" : res.transactionId())
+                                                + ", error=" + (res == null ? "null result" : res.errorMessage()));
+                            });
+                });
     }
 
     /**
@@ -198,6 +402,75 @@ public class PolymarketRelayerClient {
         return submitWithRetryAsync(creds, signer, List.copyOf(calls), safeMeta, null, 0)
                 .thenCompose(submitResp -> pollTransactionAsync(
                         creds, submitResp.transactionId(), submitResp.transactionHash(), submitResp.state(), 0));
+    }
+
+    /**
+     * ABI-encodes Protocol V2 Router {@code merge(bytes31,uint256)} targeting {@link #PROTOCOL_V2_ROUTER}.
+     *
+     * @param conditionOrPositionId 31-byte/32-byte V2 condition ID or decimal V2 {@code positionId}
+     * @param amountMicroShares     merge amount in micro-shares ({@code > 0})
+     * @return encoded {@link RelayerCall}
+     */
+    public static RelayerCall encodeV2RouterMergeCall(String conditionOrPositionId, long amountMicroShares) {
+        if (amountMicroShares <= 0L) {
+            throw new IllegalArgumentException("amountMicroShares must be > 0, got " + amountMicroShares);
+        }
+        byte[] cond31 = PolymarketEip712Signer.decodeV2ConditionId31(conditionOrPositionId);
+        byte[] out = new byte[4 + 2 * 32];
+        System.arraycopy(SELECTOR_V2_MERGE, 0, out, 0, 4);
+        // word 0: bytes31 right-padded with 1 zero byte
+        System.arraycopy(cond31, 0, out, 4, 31);
+        // word 1: uint256 amount
+        putUint64Word(amountMicroShares, out, 4 + 32);
+        return new RelayerCall(PROTOCOL_V2_ROUTER, "0x" + HexFormat.of().formatHex(out));
+    }
+
+    /**
+     * ABI-encodes Protocol V2 Router {@code redeem(bytes31,uint256,uint256)} targeting {@link #PROTOCOL_V2_ROUTER}.
+     *
+     * @param conditionOrPositionId 31-byte/32-byte V2 condition ID or decimal V2 {@code positionId}
+     * @param outcomeIndex          binary outcome index ({@code 0} = UP/YES, {@code 1} = DOWN/NO)
+     * @param amountMicroShares     redeem amount in micro-shares ({@code > 0})
+     * @return encoded {@link RelayerCall}
+     */
+    public static RelayerCall encodeV2RouterRedeemCall(
+            String conditionOrPositionId,
+            int outcomeIndex,
+            long amountMicroShares) {
+        if (outcomeIndex != 0 && outcomeIndex != 1) {
+            throw new IllegalArgumentException("outcomeIndex must be 0 or 1, got " + outcomeIndex);
+        }
+        if (amountMicroShares <= 0L) {
+            throw new IllegalArgumentException("amountMicroShares must be > 0, got " + amountMicroShares);
+        }
+        byte[] cond31 = PolymarketEip712Signer.decodeV2ConditionId31(conditionOrPositionId);
+        byte[] out = new byte[4 + 3 * 32];
+        System.arraycopy(SELECTOR_V2_REDEEM, 0, out, 0, 4);
+        // word 0: bytes31 right-padded with 1 zero byte
+        System.arraycopy(cond31, 0, out, 4, 31);
+        // word 1: uint256 outcomeIndex
+        putUint64Word(outcomeIndex, out, 4 + 32);
+        // word 2: uint256 amount
+        putUint64Word(amountMicroShares, out, 4 + 64);
+        return new RelayerCall(PROTOCOL_V2_ROUTER, "0x" + HexFormat.of().formatHex(out));
+    }
+
+    /**
+     * ABI-encodes ERC-20 {@code approve(address,uint256)} with {@code MAX_UINT256}.
+     *
+     * @param tokenAddress   ERC-20 contract address (e.g. {@link #COLLATERAL_TOKEN_PUSD})
+     * @param spenderAddress spender contract address
+     * @return encoded {@link RelayerCall}
+     */
+    public static RelayerCall encodeErc20ApproveMaxCall(String tokenAddress, String spenderAddress) {
+        byte[] spender20 = parseAddress20(spenderAddress, "spenderAddress");
+        byte[] out = new byte[4 + 2 * 32];
+        System.arraycopy(SELECTOR_ERC20_APPROVE, 0, out, 0, 4);
+        System.arraycopy(spender20, 0, out, 4 + 12, 20);
+        Arrays.fill(out, 4 + 32, 4 + 64, (byte) 0xFF);
+        return new RelayerCall(
+                PolymarketEip712Signer.toEip55ChecksumAddress(tokenAddress),
+                "0x" + HexFormat.of().formatHex(out));
     }
 
     /**
@@ -296,17 +569,89 @@ public class PolymarketRelayerClient {
      * @return {@code 0x}-prefixed calldata
      */
     public static String encodeIsApprovedForAllCalldata(String ownerAddress, String operatorAddress) {
+        return encodeTwoAddressCalldata(
+                SELECTOR_IS_APPROVED_FOR_ALL, ownerAddress, "ownerAddress", operatorAddress, "operatorAddress");
+    }
+
+    /**
+     * ABI-encodes ERC-20 {@code allowance(address,address)} calldata for JSON-RPC {@code eth_call}.
+     *
+     * @param ownerAddress   token owner address
+     * @param spenderAddress spender address
+     * @return {@code 0x}-prefixed calldata
+     */
+    public static String encodeErc20AllowanceCalldata(String ownerAddress, String spenderAddress) {
+        return encodeTwoAddressCalldata(
+                SELECTOR_ERC20_ALLOWANCE, ownerAddress, "ownerAddress", spenderAddress, "spenderAddress");
+    }
+
+    /**
+     * ABI-encodes ERC-1155 {@code balanceOfBatch(address[],uint256[])} calldata targeting a single {@code ownerAddress}.
+     *
+     * @param ownerAddress token holder address
+     * @param assetIds     non-empty list of decimal or {@code 0x}-hex uint256 asset IDs
+     * @return {@code 0x}-prefixed calldata
+     */
+    public static String encodeErc1155BalanceOfBatchCalldata(String ownerAddress, List<String> assetIds) {
+        if (assetIds == null || assetIds.isEmpty()) {
+            throw new IllegalArgumentException("assetIds must be non-empty");
+        }
         byte[] owner20 = parseAddress20(ownerAddress, "ownerAddress");
-        byte[] op20 = parseAddress20(operatorAddress, "operatorAddress");
-        byte[] out = new byte[4 + 2 * 32];
-        System.arraycopy(SELECTOR_IS_APPROVED_FOR_ALL, 0, out, 0, 4);
-        System.arraycopy(owner20, 0, out, 4 + 12, 20);
-        System.arraycopy(op20, 0, out, 4 + 32 + 12, 20);
+        int count = assetIds.size();
+        long ownersOffset = 64L;
+        long idsOffset = ownersOffset + 32L + (count * 32L);
+        int totalWords = 2 + (1 + count) + (1 + count);
+        byte[] out = new byte[4 + totalWords * 32];
+        System.arraycopy(SELECTOR_ERC1155_BALANCE_OF_BATCH, 0, out, 0, 4);
+        putUint64Word(ownersOffset, out, 4);
+        putUint64Word(idsOffset, out, 4 + 32);
+
+        int ownersLenPos = 4 + (int) ownersOffset;
+        putUint64Word(count, out, ownersLenPos);
+        for (int i = 0; i < count; i++) {
+            System.arraycopy(owner20, 0, out, ownersLenPos + 32 + (i * 32) + 12, 20);
+        }
+
+        int idsLenPos = 4 + (int) idsOffset;
+        putUint64Word(count, out, idsLenPos);
+        for (int i = 0; i < count; i++) {
+            putUint256DecimalOrHex(assetIds.get(i), out, idsLenPos + 32 + (i * 32));
+        }
         return "0x" + HexFormat.of().formatHex(out);
     }
 
+    /**
+     * Decodes an ABI-encoded {@code uint256[]} return payload from {@code balanceOfBatch}.
+     *
+     * @param hexResult {@code 0x}-prefixed hex return data
+     * @return decoded list of unsigned {@link BigInteger} values
+     */
+    public static List<BigInteger> decodeUint256ArrayResult(String hexResult) {
+        if (hexResult == null || !hexResult.startsWith("0x") || hexResult.length() < 2 + 128) {
+            throw new IllegalStateException("Malformed uint256[] RPC return data: " + hexResult);
+        }
+        byte[] raw = HexFormat.of().parseHex(hexResult.substring(2));
+        if (raw.length < 64) {
+            throw new IllegalStateException("Truncated uint256[] RPC return data");
+        }
+        int arrayOffset = readUint256(raw, 0).intValueExact();
+        int len = readUint256(raw, arrayOffset).intValueExact();
+        int elementsStart = arrayOffset + 32;
+        if (raw.length < elementsStart + (len * 32)) {
+            throw new IllegalStateException("Truncated uint256[] elements in RPC return data");
+        }
+        List<BigInteger> values = new ArrayList<>(len);
+        for (int i = 0; i < len; i++) {
+            values.add(readUint256(raw, elementsStart + (i * 32)));
+        }
+        return Collections.unmodifiableList(values);
+    }
+
     private CompletableFuture<RelayerTransactionResult> executeWithApprovalCheckAsync(
-            RelayerCall primaryCall,
+            String erc1155TokenAddress,
+            String operatorAddress,
+            AtomicBoolean approvedCacheFlag,
+            List<RelayerCall> primaryCalls,
             String metadata) {
         PolymarketCredentials creds;
         try {
@@ -314,33 +659,80 @@ public class PolymarketRelayerClient {
         } catch (Exception e) {
             return CompletableFuture.failedFuture(e);
         }
-        return resolveCallsWithOptionalApprovalAsync(creds, primaryCall)
+        return resolveCallsWithOptionalApprovalAsync(
+                creds, erc1155TokenAddress, operatorAddress, approvedCacheFlag, primaryCalls)
                 .thenCompose(calls -> executeBatchAsync(calls, metadata))
                 .whenComplete((res, ex) -> {
                     if (ex == null && res != null && res.confirmed()) {
-                        collateralAdapterApproved.set(true);
+                        approvedCacheFlag.set(true);
                     }
                 });
     }
 
     private CompletableFuture<List<RelayerCall>> resolveCallsWithOptionalApprovalAsync(
             PolymarketCredentials creds,
-            RelayerCall primaryCall) {
-        if (collateralAdapterApproved.get() || polygonRpcUrl.isEmpty()) {
-            return CompletableFuture.completedFuture(List.of(primaryCall));
+            String erc1155TokenAddress,
+            String operatorAddress,
+            AtomicBoolean approvedCacheFlag,
+            List<RelayerCall> primaryCalls) {
+        if (approvedCacheFlag.get() || polygonRpcUrl.isEmpty()) {
+            return CompletableFuture.completedFuture(primaryCalls);
         }
-        String calldata = encodeIsApprovedForAllCalldata(creds.makerAddress(), COLLATERAL_ADAPTER);
+        String calldata = encodeIsApprovedForAllCalldata(creds.makerAddress(), operatorAddress);
+        return sendEthCallHexAsync(erc1155TokenAddress, calldata)
+                .handle((resultHex, ex) -> {
+                    if (ex == null && resultHex != null && resultHex.length() >= 66) {
+                        boolean approved = new BigInteger(resultHex.substring(2), 16).signum() > 0;
+                        if (approved) {
+                            approvedCacheFlag.set(true);
+                            return primaryCalls;
+                        }
+                        Log.infof("ERC-1155 approval %s -> %s missing on DepositWallet; prepending setApprovalForAll in gasless Batch",
+                                erc1155TokenAddress, operatorAddress);
+                        List<RelayerCall> withApprove = new ArrayList<>(1 + primaryCalls.size());
+                        withApprove.add(encodeSetApprovalForAllCall(erc1155TokenAddress, operatorAddress, true));
+                        withApprove.addAll(primaryCalls);
+                        return Collections.unmodifiableList(withApprove);
+                    }
+                    return primaryCalls;
+                });
+    }
+
+    private CompletableFuture<List<BigInteger>> queryErc1155BalanceOfBatchAsync(
+            String tokenAddress,
+            String ownerAddress,
+            List<String> assetIds) {
+        String calldata = encodeErc1155BalanceOfBatchCalldata(ownerAddress, assetIds);
+        return sendEthCallHexAsync(tokenAddress, calldata)
+                .thenApply(PolymarketRelayerClient::decodeUint256ArrayResult);
+    }
+
+    private CompletableFuture<BigInteger> queryUint256EthCallAsync(String contractAddress, String calldata) {
+        return sendEthCallHexAsync(contractAddress, calldata)
+                .thenApply(resultHex -> {
+                    if (resultHex == null || resultHex.length() < 66) {
+                        throw new IllegalStateException("Malformed uint256 RPC return data: " + resultHex);
+                    }
+                    return new BigInteger(resultHex.substring(2, 66), 16);
+                });
+    }
+
+    private CompletableFuture<Boolean> queryBoolEthCallAsync(String contractAddress, String calldata) {
+        return queryUint256EthCallAsync(contractAddress, calldata).thenApply(v -> v.signum() > 0);
+    }
+
+    private CompletableFuture<String> sendEthCallHexAsync(String toAddress, String calldata) {
         Map<String, Object> rpcReq = Map.of(
                 "jsonrpc", "2.0",
                 "id", 1,
                 "method", "eth_call",
-                "params", List.of(Map.of("to", CONDITIONAL_TOKENS_CTF, "data", calldata), "latest")
+                "params", List.of(Map.of("to", toAddress, "data", calldata), "latest")
         );
         byte[] reqBytes;
         try {
             reqBytes = objectMapper.writeValueAsBytes(rpcReq);
         } catch (Exception e) {
-            return CompletableFuture.completedFuture(List.of(primaryCall));
+            return CompletableFuture.failedFuture(e);
         }
         HttpRequest req = HttpRequest.newBuilder()
                 .uri(URI.create(polygonRpcUrl))
@@ -349,28 +741,68 @@ public class PolymarketRelayerClient {
                 .POST(HttpRequest.BodyPublishers.ofByteArray(reqBytes))
                 .build();
         return httpClient.sendAsync(req, HttpResponse.BodyHandlers.ofString())
-                .handle((resp, ex) -> {
-                    if (ex == null && resp != null && resp.statusCode() == 200 && resp.body() != null) {
-                        try {
-                            JsonNode root = objectMapper.readTree(resp.body());
-                            String resultHex = root.path("result").asText("");
-                            if (resultHex.length() >= 66) {
-                                boolean approved = new BigInteger(resultHex.substring(2), 16).signum() > 0;
-                                if (approved) {
-                                    collateralAdapterApproved.set(true);
-                                    return List.of(primaryCall);
-                                }
-                                Log.info("CTF collateral_adapter approval missing on DepositWallet; prepending setApprovalForAll in gasless Batch");
-                                RelayerCall approveCall = encodeSetApprovalForAllCall(
-                                        CONDITIONAL_TOKENS_CTF, COLLATERAL_ADAPTER, true);
-                                return List.of(approveCall, primaryCall);
-                            }
-                        } catch (Exception ignored) {
-                            // fall through to primary call
-                        }
+                .thenApply(resp -> {
+                    if (resp.statusCode() != 200 || resp.body() == null) {
+                        throw new IllegalStateException("Polygon RPC HTTP " + resp.statusCode());
                     }
-                    return List.of(primaryCall);
+                    try {
+                        JsonNode root = objectMapper.readTree(resp.body());
+                        JsonNode errNode = root.get("error");
+                        if (errNode != null && !errNode.isNull()) {
+                            throw new IllegalStateException("Polygon RPC error: " + errNode.toString());
+                        }
+                        return root.path("result").asText("");
+                    } catch (RuntimeException re) {
+                        throw re;
+                    } catch (Exception e) {
+                        throw new IllegalStateException("Failed parsing Polygon RPC response", e);
+                    }
                 });
+    }
+
+    private static String encodeTwoAddressCalldata(
+            byte[] selector,
+            String firstAddr,
+            String firstField,
+            String secondAddr,
+            String secondField) {
+        byte[] first20 = parseAddress20(firstAddr, firstField);
+        byte[] second20 = parseAddress20(secondAddr, secondField);
+        byte[] out = new byte[4 + 2 * 32];
+        System.arraycopy(selector, 0, out, 0, 4);
+        System.arraycopy(first20, 0, out, 4 + 12, 20);
+        System.arraycopy(second20, 0, out, 4 + 32 + 12, 20);
+        return "0x" + HexFormat.of().formatHex(out);
+    }
+
+    private static void putUint256DecimalOrHex(String valueStr, byte[] dest, int offset) {
+        if (valueStr == null || valueStr.isBlank()) {
+            throw new IllegalArgumentException("uint256 assetId must not be blank");
+        }
+        String clean = valueStr.trim();
+        BigInteger val = (clean.startsWith("0x") || clean.startsWith("0X"))
+                ? new BigInteger(clean.substring(2), 16)
+                : new BigInteger(clean, 10);
+        if (val.signum() < 0) {
+            throw new IllegalArgumentException("uint256 cannot be negative: " + valueStr);
+        }
+        byte[] raw = val.toByteArray();
+        if (raw.length == 33 && raw[0] == 0) {
+            System.arraycopy(raw, 1, dest, offset, 32);
+        } else if (raw.length <= 32) {
+            System.arraycopy(raw, 0, dest, offset + (32 - raw.length), raw.length);
+        } else {
+            throw new IllegalArgumentException("uint256 overflows 32 bytes: " + valueStr);
+        }
+    }
+
+    private static BigInteger readUint256(byte[] buf, int offset) {
+        if (offset < 0 || offset + 32 > buf.length) {
+            throw new IllegalStateException("Out-of-bounds uint256 offset: " + offset);
+        }
+        byte[] slice = new byte[32];
+        System.arraycopy(buf, offset, slice, 0, 32);
+        return new BigInteger(1, slice);
     }
 
     private record SubmitAck(String transactionId, String transactionHash, String state) {

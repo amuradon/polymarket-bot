@@ -111,6 +111,9 @@ public class PolymarketGammaClient {
             long endSec = startSec > 0 ? startSec + durationSeconds : 0L;
             List<String> clobTokens = parseStringListField(item.get("clobTokenIds"));
             if (clobTokens.isEmpty()) {
+                clobTokens = parseStringListField(item.get("positionIds"));
+            }
+            if (clobTokens.isEmpty()) {
                 return Optional.empty();
             }
             boolean closed = item.path("closed").asBoolean(false);

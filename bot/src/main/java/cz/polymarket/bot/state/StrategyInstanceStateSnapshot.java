@@ -1,5 +1,6 @@
 package cz.polymarket.bot.state;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import cz.polymarket.bot.engine.Position;
 import cz.polymarket.bot.engine.StrategyInstanceConfig;
 
@@ -18,6 +19,7 @@ import java.util.List;
  * @param openPositions          open positions belonging to this instance
  * @param reconciliationWarning  optional fail-safe warning set when startup CLOB reconciliation detected a discrepancy
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public record StrategyInstanceStateSnapshot(
         StrategyInstanceConfig config,
         double cashBalanceUsd,

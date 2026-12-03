@@ -45,6 +45,7 @@ public class PolymarketClobRestClient {
     private static final byte[] PATH_CANCEL_ALL_BYTES = "/cancel-all".getBytes(StandardCharsets.UTF_8);
     private static final byte[] PATH_DATA_ORDERS_BYTES = "/data/orders".getBytes(StandardCharsets.UTF_8);
     private static final byte[] PATH_BALANCE_ALLOWANCE_BYTES = "/balance-allowance".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] PATH_BALANCE_ALLOWANCE_UPDATE_BYTES = "/balance-allowance/update".getBytes(StandardCharsets.UTF_8);
     private static final byte[] PATH_HEARTBEATS_BYTES = "/v1/heartbeats".getBytes(StandardCharsets.UTF_8);
     private static final byte[] EMPTY_BODY_BYTES = new byte[0];
     private static final int MAX_BATCH_CANCEL_IDS = 1_000;
@@ -523,50 +524,80 @@ public class PolymarketClobRestClient {
     }
 
     /**
-     * Queries {@code GET /balance-allowance?asset_type=CONDITIONAL&signature_type=3&token_id={tokenId}}
-     * and returns the conditional token balance in micro-shares ({@code 1 share = 1,000,000}).
+     * Queries {@code GET /balance-allowance?asset_type={CONDITIONAL|CONDITIONAL-V2}&signature_type=3&token_id={tokenId}}
+     * and returns the conditional token balance in micro-shares ({@code 1 share = 1,000,000}),
+     * automatically selecting {@code CONDITIONAL-V2} for Protocol V2 {@code PositionId}s.
      * <p>
      * Note: Polymarket L2 HMAC authentication signs only the base path {@code /balance-allowance}
      * without the query string.
      *
-     * @param tokenId 256-bit decimal conditional token ID
+     * @param tokenId 256-bit decimal conditional token ID or Protocol V2 {@code PositionId}
      * @return balance in micro-shares
      */
     public long getConditionalTokenBalanceMicroShares(String tokenId) {
         if (tokenId == null || tokenId.isBlank()) {
             throw new IllegalArgumentException("tokenId must not be blank");
         }
-        String querySuffix = "?asset_type=CONDITIONAL&signature_type=3&token_id="
-                + URLEncoder.encode(tokenId.trim(), StandardCharsets.UTF_8);
-        return queryBalanceAllowanceMicroUnits(querySuffix, "conditional token " + tokenId);
+        String cleanId = tokenId.trim();
+        String assetType = PolymarketEip712Signer.isV2PositionId(cleanId) ? "CONDITIONAL-V2" : "CONDITIONAL";
+        String querySuffix = "?asset_type=" + assetType + "&signature_type=3&token_id="
+                + URLEncoder.encode(cleanId, StandardCharsets.UTF_8);
+        return queryBalanceAllowanceMicroUnits(querySuffix, "conditional token " + cleanId);
+    }
+
+    /**
+     * Asynchronously notifies the Polymarket CLOB server ({@code GET /balance-allowance/update})
+     * to refresh its cached on-chain balance and allowance state for the given asset type.
+     *
+     * @param assetType {@code "COLLATERAL"}, {@code "CONDITIONAL"}, or {@code "CONDITIONAL-V2"}
+     * @param tokenId   optional 256-bit token/position ID (required for conditional assets, {@code null} for collateral)
+     * @return future completing with {@code true} when CLOB returned HTTP 200
+     */
+    public CompletableFuture<Boolean> updateBalanceAllowanceAsync(String assetType, String tokenId) {
+        if (assetType == null || assetType.isBlank()) {
+            throw new IllegalArgumentException("assetType must not be blank");
+        }
+        PolymarketCredentials creds = requireL2Credentials();
+        StringBuilder query = new StringBuilder(96);
+        query.append("?asset_type=").append(URLEncoder.encode(assetType.trim(), StandardCharsets.UTF_8));
+        query.append("&signature_type=3");
+        if (tokenId != null && !tokenId.isBlank()) {
+            query.append("&token_id=").append(URLEncoder.encode(tokenId.trim(), StandardCharsets.UTF_8));
+        }
+        URI targetUri = URI.create(baseUrl + "/balance-allowance/update" + query);
+        HttpRequest request = signedRequestBuilder(
+                targetUri, creds, METHOD_GET_BYTES, PATH_BALANCE_ALLOWANCE_UPDATE_BYTES, EMPTY_BODY_BYTES)
+                .GET()
+                .build();
+        return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                .handle((resp, ex) -> {
+                    if (ex != null || resp == null) {
+                        Log.warnf("CLOB GET /balance-allowance/update failed for %s: %s",
+                                assetType, ex != null ? ex.getMessage() : "null response");
+                        return false;
+                    }
+                    if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                        Log.warnf("CLOB GET /balance-allowance/update returned HTTP %d for %s: %s",
+                                resp.statusCode(), assetType, resp.body());
+                        return false;
+                    }
+                    return true;
+                });
     }
 
     private long queryBalanceAllowanceMicroUnits(String querySuffix, String description) {
         PolymarketCredentials creds = requireL2Credentials();
-        String cleanPath = "/balance-allowance";
-        String fullPathWithQuery = cleanPath + querySuffix;
-        String timestampStr = String.valueOf(Instant.now().getEpochSecond());
-        String signature = computeL2HmacSignatureFast(
-                requireHmacKeySpec(creds),
-                timestampStr,
-                METHOD_GET_BYTES,
-                PATH_BALANCE_ALLOWANCE_BYTES,
-                EMPTY_BODY_BYTES
-        );
-
+        String fullPathWithQuery = "/balance-allowance" + querySuffix;
         try {
             if (Log.isTraceEnabled()) {
                 Log.tracef("CLOB GET %s", fullPathWithQuery);
             }
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(baseUrl + fullPathWithQuery))
-                    .timeout(Duration.ofSeconds(10))
-                    .header("Accept", "application/json")
-                    .header("POLY_ADDRESS", creds.signerAddress())
-                    .header("POLY_API_KEY", creds.apiKey())
-                    .header("POLY_PASSPHRASE", creds.passphrase())
-                    .header("POLY_TIMESTAMP", timestampStr)
-                    .header("POLY_SIGNATURE", signature)
+            HttpRequest request = signedRequestBuilder(
+                    URI.create(baseUrl + fullPathWithQuery),
+                    creds,
+                    METHOD_GET_BYTES,
+                    PATH_BALANCE_ALLOWANCE_BYTES,
+                    EMPTY_BODY_BYTES)
                     .GET()
                     .build();
 

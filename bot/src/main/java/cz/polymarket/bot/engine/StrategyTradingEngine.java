@@ -150,6 +150,7 @@ public class StrategyTradingEngine {
     private final AtomicBoolean workersRunning = new AtomicBoolean(false);
     private final AtomicBoolean balanceSyncRequested = new AtomicBoolean(false);
     private final AtomicBoolean balanceSyncInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean v2ApprovalsChecked = new AtomicBoolean(false);
     private final AtomicLong conflatedQuotesCount = new AtomicLong(0L);
     private final AtomicLong polyBoltMarketMsgCount = new AtomicLong(0L);
     private final AtomicLong clobMarketMsgCount = new AtomicLong(0L);
@@ -355,6 +356,7 @@ public class StrategyTradingEngine {
                             savedTf.upTokenId().isBlank() ? List.of() : List.of(savedTf.upTokenId(), savedTf.downTokenId()),
                             false, null);
                     tfCtx.activeMarketInfo.set(restoredMarket);
+                    tfCtx.rememberMarketInfo(restoredMarket);
                     tfCtx.liveOrderBook.setMarketTokenIds(savedTf.upTokenId(), savedTf.downTokenId());
                     tfCtx.clobBookSink.updateTokens(savedTf.upTokenId(), savedTf.downTokenId());
                 }
@@ -1176,6 +1178,17 @@ public class StrategyTradingEngine {
         if (credentials != null && credentials.hasL2Credentials()) {
             clobWsClient.openUserStream(credentials, this::onRawUserFrame, this.clobUserWorkerThread);
         }
+        if (streamsEnabled && relayerClient.isConfigured() && v2ApprovalsChecked.compareAndSet(false, true)) {
+            relayerClient.ensureV2TradingApprovalsAsync().whenComplete((submittedNew, ex) -> {
+                if (ex != null) {
+                    v2ApprovalsChecked.set(false);
+                    Log.warnf("Protocol V2 trading approval check failed: %s", ex.getMessage());
+                } else if (Boolean.TRUE.equals(submittedNew)) {
+                    Log.info("Protocol V2 trading approvals confirmed on-chain; refreshing CLOB COLLATERAL allowance cache");
+                    clobRestClient.updateBalanceAllowanceAsync("COLLATERAL", null);
+                }
+            });
+        }
     }
 
     private synchronized void stopLiveUserWorkerAndStream() {
@@ -1740,6 +1753,7 @@ public class StrategyTradingEngine {
 
         PolymarketMarketInfo current = tfCtx.activeMarketInfo.get();
         if (current != null && expectedSlug.equals(current.slug())) {
+            tfCtx.rememberMarketInfo(current);
             if (!expectedSlug.equals(tfCtx.subscribedMarketSlug)) {
                 openStrategyClobStreamForMarket(tfCtx, current);
             }
@@ -1777,7 +1791,7 @@ public class StrategyTradingEngine {
             }
 
             tfCtx.activeMarketInfo.set(nextMarket);
-            tfCtx.rememberConditionId(nextMarket);
+            tfCtx.rememberMarketInfo(nextMarket);
             synchronized (strategyLock) {
                 boolean tokensChanged = !Objects.equals(nextMarket.yesTokenId(), tfCtx.liveOrderBook.getUpTokenId())
                         || !Objects.equals(nextMarket.noTokenId(), tfCtx.liveOrderBook.getDownTokenId());
@@ -1882,7 +1896,7 @@ public class StrategyTradingEngine {
         }
         TimeframeMarketContext tfCtx = timeframeContexts.get(timeframe);
         tfCtx.activeMarketInfo.set(marketInfo);
-        tfCtx.rememberConditionId(marketInfo);
+        tfCtx.rememberMarketInfo(marketInfo);
         synchronized (strategyLock) {
             boolean tokensChanged = !Objects.equals(marketInfo.yesTokenId(), tfCtx.liveOrderBook.getUpTokenId())
                     || !Objects.equals(marketInfo.noTokenId(), tfCtx.liveOrderBook.getDownTokenId());
@@ -3007,7 +3021,7 @@ public class StrategyTradingEngine {
         final TimeframeClobBookSink clobBookSink;
         final AtomicReference<PolymarketMarketInfo> activeMarketInfo = new AtomicReference<>();
         final AtomicReference<PolymarketMarketInfo> prefetchedNextMarketInfo = new AtomicReference<>();
-        final ConcurrentHashMap<Long, String> conditionIdByStartSec = new ConcurrentHashMap<>(8);
+        final ConcurrentHashMap<Long, PolymarketMarketInfo> marketInfoByStartSec = new ConcurrentHashMap<>(8);
         final AtomicLong stagedBookEvalTsMs = new AtomicLong(0L);
         final CopyOnWriteArrayList<ManagedStrategyInstance> activeInstances = new CopyOnWriteArrayList<>();
         final CopyOnWriteArrayList<ManagedStrategyInstance> activePaperInstances = new CopyOnWriteArrayList<>();
@@ -3024,18 +3038,18 @@ public class StrategyTradingEngine {
             this.clobBookSink = new TimeframeClobBookSink(this);
         }
 
-        void rememberConditionId(PolymarketMarketInfo info) {
-            if (info != null && info.startSec() > 0L && info.conditionId() != null && !info.conditionId().isBlank()) {
-                conditionIdByStartSec.put(info.startSec(), info.conditionId().trim());
-                if (conditionIdByStartSec.size() > 32) {
+        void rememberMarketInfo(PolymarketMarketInfo info) {
+            if (info != null && info.startSec() > 0L) {
+                marketInfoByStartSec.put(info.startSec(), info);
+                if (marketInfoByStartSec.size() > 32) {
                     long minKey = Long.MAX_VALUE;
-                    for (Long k : conditionIdByStartSec.keySet()) {
+                    for (Long k : marketInfoByStartSec.keySet()) {
                         if (k < minKey) {
                             minKey = k;
                         }
                     }
                     if (minKey < Long.MAX_VALUE) {
-                        conditionIdByStartSec.remove(minKey);
+                        marketInfoByStartSec.remove(minKey);
                     }
                 }
             }
@@ -3136,24 +3150,32 @@ public class StrategyTradingEngine {
         @Override
         public void executeMergePositions(long wholeShares, long timestampMs) {
             long mergeCandleStartSec = inst.coreEngine.getActiveCandleStartSec();
-            String condId = resolveConditionIdForCandle(tfCtx, mergeCandleStartSec);
-            if (condId.isEmpty() || !relayerClient.isConfigured()) {
+            PolymarketMarketInfo info = resolveMarketInfoForCandle(tfCtx, mergeCandleStartSec);
+            String condId = info != null && info.conditionId() != null ? info.conditionId().trim() : "";
+            String yesId = info != null ? info.yesTokenId() : "";
+            String noId = info != null ? info.noTokenId() : "";
+            boolean hasIdentifiers = PolymarketRelayerClient.isProtocolV2Market(condId, yesId, noId) || !condId.isEmpty();
+            if (!hasIdentifiers || !relayerClient.isConfigured()) {
                 deliverSettlementActionToInstance(inst, () -> inst.coreEngine.onLiveMergeCompleted(wholeShares * 1.00, false));
                 return;
             }
             long initialDelayMs = streamsEnabled ? 5_000L : 25L;
-            scheduleMergeAttempt(inst, mergeCandleStartSec, condId, wholeShares, initialDelayMs, 0);
+            scheduleMergeAttempt(inst, mergeCandleStartSec, condId, yesId, noId, wholeShares, initialDelayMs, 0);
         }
 
         @Override
         public void scheduleRedeemPositions(long settledCandleStartSec, double expectedPayoutUsd, long resolutionTimestampMs) {
-            String condId = resolveConditionIdForCandle(tfCtx, settledCandleStartSec);
-            if (condId.isEmpty() || !relayerClient.isConfigured()) {
+            PolymarketMarketInfo info = resolveMarketInfoForCandle(tfCtx, settledCandleStartSec);
+            String condId = info != null && info.conditionId() != null ? info.conditionId().trim() : "";
+            String yesId = info != null ? info.yesTokenId() : "";
+            String noId = info != null ? info.noTokenId() : "";
+            boolean hasIdentifiers = PolymarketRelayerClient.isProtocolV2Market(condId, yesId, noId) || !condId.isEmpty();
+            if (!hasIdentifiers || !relayerClient.isConfigured()) {
                 deliverSettlementActionToInstance(inst, () -> inst.coreEngine.onLiveRedeemCompleted(expectedPayoutUsd));
                 return;
             }
             long initialDelayMs = streamsEnabled ? 20_000L : 50L;
-            scheduleRedeemAttempt(inst, condId, expectedPayoutUsd, initialDelayMs, 0);
+            scheduleRedeemAttempt(inst, condId, yesId, noId, expectedPayoutUsd, initialDelayMs, 0);
         }
 
         private String resolveClobTokenId(OrderCommand command, TradeDirection side, boolean isBuy) {
@@ -3180,27 +3202,30 @@ public class StrategyTradingEngine {
         }
     }
 
-    private String resolveConditionIdForCandle(TimeframeMarketContext tfCtx, long candleStartSec) {
-        String saved = tfCtx.conditionIdByStartSec.get(candleStartSec);
-        if (saved != null && !saved.isBlank()) {
+    private PolymarketMarketInfo resolveMarketInfoForCandle(TimeframeMarketContext tfCtx, long candleStartSec) {
+        PolymarketMarketInfo saved = tfCtx.marketInfoByStartSec.get(candleStartSec);
+        if (saved != null) {
             return saved;
         }
-        PolymarketMarketInfo cur = tfCtx.activeMarketInfo.get();
-        if (cur != null && cur.conditionId() != null && !cur.conditionId().isBlank()) {
-            return cur.conditionId().trim();
+        PolymarketMarketInfo active = tfCtx.activeMarketInfo.get();
+        if (active != null && (candleStartSec <= 0L || active.startSec() == candleStartSec)) {
+            return active;
         }
-        return "";
+        return null;
     }
 
     private void scheduleMergeAttempt(
             ManagedStrategyInstance inst,
             long mergeCandleStartSec,
             String conditionId,
+            String yesAssetId,
+            String noAssetId,
             long wholeShares,
             long delayMs,
             int attempt) {
         double proceedsUsd = wholeShares * 1.00;
-        Runnable trigger = () -> relayerClient.mergePositionsAsync(conditionId, wholeShares * 1_000_000L)
+        Runnable trigger = () -> relayerClient.mergePositionsAsync(
+                        conditionId, yesAssetId, noAssetId, wholeShares * 1_000_000L)
                 .whenComplete((res, ex) -> {
                     boolean ok = ex == null && res != null && res.confirmed();
                     if (ok) {
@@ -3210,7 +3235,9 @@ public class StrategyTradingEngine {
                                 () -> inst.coreEngine.onLiveMergeCompleted(proceedsUsd, true));
                     } else if (attempt < 6) {
                         long retryDelay = streamsEnabled ? 5_000L : 25L;
-                        scheduleMergeAttempt(inst, mergeCandleStartSec, conditionId, wholeShares, retryDelay, attempt + 1);
+                        scheduleMergeAttempt(
+                                inst, mergeCandleStartSec, conditionId, yesAssetId, noAssetId,
+                                wholeShares, retryDelay, attempt + 1);
                     } else {
                         Log.warnf("[%s] Live MERGE exhausted retries (%d shares on %s); deferring to post-resolution REDEEM: %s",
                                 inst.config.instanceId(), wholeShares, conditionId,
@@ -3221,7 +3248,8 @@ public class StrategyTradingEngine {
                             if (candleAlreadyClosed) {
                                 inst.coreEngine.reclassifyFailedMergeToPendingRedeem(proceedsUsd);
                                 long redeemDelay = streamsEnabled ? 15_000L : 50L;
-                                scheduleRedeemAttempt(inst, conditionId, proceedsUsd, redeemDelay, 0);
+                                scheduleRedeemAttempt(
+                                        inst, conditionId, yesAssetId, noAssetId, proceedsUsd, redeemDelay, 0);
                             } else {
                                 inst.coreEngine.onLiveMergeCompleted(proceedsUsd, false);
                             }
@@ -3239,11 +3267,13 @@ public class StrategyTradingEngine {
     private void scheduleRedeemAttempt(
             ManagedStrategyInstance inst,
             String conditionId,
+            String yesAssetId,
+            String noAssetId,
             double expectedPayoutUsd,
             long delayMs,
             int attempt) {
         int maxRedeemRetries = streamsEnabled ? 20 : 8;
-        Runnable trigger = () -> relayerClient.redeemPositionsAsync(conditionId)
+        Runnable trigger = () -> relayerClient.redeemPositionsAsync(conditionId, yesAssetId, noAssetId)
                 .whenComplete((res, ex) -> {
                     boolean ok = ex == null && res != null && res.confirmed();
                     if (ok) {
@@ -3253,7 +3283,8 @@ public class StrategyTradingEngine {
                                 () -> inst.coreEngine.onLiveRedeemCompleted(expectedPayoutUsd));
                     } else if (attempt < maxRedeemRetries) {
                         long retryDelay = streamsEnabled ? (attempt < 8 ? 10_000L : 20_000L) : 50L;
-                        scheduleRedeemAttempt(inst, conditionId, expectedPayoutUsd, retryDelay, attempt + 1);
+                        scheduleRedeemAttempt(
+                                inst, conditionId, yesAssetId, noAssetId, expectedPayoutUsd, retryDelay, attempt + 1);
                     } else {
                         Log.warnf("[%s] Live REDEEM exhausted retries for condition %s: %s",
                                 inst.config.instanceId(), conditionId,

@@ -1,5 +1,6 @@
 package cz.polymarket.bot.engine;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import cz.polymarket.bot.strategy.TradeDirection;
 
 /**
@@ -23,6 +24,7 @@ import cz.polymarket.bot.strategy.TradeDirection;
  * @param maxObservedPrice  highest observed bid price since entry
  * @param trailingStopArmed whether trailing stop has been armed
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public record Position(
         String clientOrderId,
         String clobOrderId,

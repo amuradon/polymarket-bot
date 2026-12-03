@@ -1,5 +1,7 @@
 package cz.polymarket.bot.state;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -16,6 +18,7 @@ import java.util.Map;
  * @param timeframes       per-timeframe ({@code "5m"}, {@code "15m"}) active candle checkpoints
  * @param instances        ordered list of configured strategy instances and their state
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public record RuntimeStateSnapshot(
         int schemaVersion,
         String symbol,

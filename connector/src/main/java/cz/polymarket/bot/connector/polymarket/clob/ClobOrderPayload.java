@@ -15,7 +15,7 @@ package cz.polymarket.bot.connector.polymarket.clob;
  * @param metadata      32-byte zero hex string ({@code 0x00...00})
  * @param builder       32-byte zero hex string ({@code 0x00...00})
  * @param signatureType Polymarket signature type ({@code 3} for Deposit Wallet EIP-1271)
- * @param signature     636-character EIP-712 + EIP-1271 hex signature ({@code "0x" + 634 hex chars})
+ * @param signature     EIP-712 + EIP-1271 hex signature (636 chars for direct OWNER, 962 chars with 0x6492 SESSION_KEY wrapper)
  */
 public record ClobOrderPayload(
         long salt,

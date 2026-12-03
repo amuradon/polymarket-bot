@@ -46,6 +46,8 @@ class PolymarketClobRestClientContractTest {
             "test_passphrase_123";
     private static final String TEST_TOKEN_ID_NO =
             "100885549506856203411133717430816201540241829528439305131467520579115934905068";
+    private static final String TEST_V2_POSITION_ID_UP = new java.math.BigInteger(
+            "0135f08f990fbcf81d994d8dbbe5a3f477000000000000000000000000000000", 16).toString(10);
 
     private Vertx vertx;
     private HttpServer server;
@@ -201,8 +203,7 @@ class PolymarketClobRestClientContractTest {
                                               }
                                             }
                                             """);
-                        } else {
-                            assertThat(query).isEqualTo("asset_type=CONDITIONAL&signature_type=3&token_id=" + TEST_TOKEN_ID_NO);
+                        } else if (("asset_type=CONDITIONAL&signature_type=3&token_id=" + TEST_TOKEN_ID_NO).equals(query)) {
                             req.response()
                                     .putHeader("Content-Type", "application/json")
                                     .end("""
@@ -213,7 +214,25 @@ class PolymarketClobRestClientContractTest {
                                               }
                                             }
                                             """);
+                        } else {
+                            assertThat(query).isEqualTo("asset_type=CONDITIONAL-V2&signature_type=3&token_id=" + TEST_V2_POSITION_ID_UP);
+                            req.response()
+                                    .putHeader("Content-Type", "application/json")
+                                    .end("""
+                                            {
+                                              "balance": "9000000",
+                                              "allowances": {
+                                                "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa": "1"
+                                              }
+                                            }
+                                            """);
                         }
+                    } else if ("GET".equals(method) && "/balance-allowance/update".equals(path)) {
+                        String ts = req.getHeader("POLY_TIMESTAMP");
+                        String sig = req.getHeader("POLY_SIGNATURE");
+                        assertThat(verifyL2Hmac("GET", "/balance-allowance/update", ts, sig, new byte[0])).isTrue();
+                        assertThat(query).isEqualTo("asset_type=COLLATERAL&signature_type=3");
+                        req.response().putHeader("Content-Type", "application/json").end("{}");
                     } else if ("GET".equals(method) && "/time".equals(path)) {
                         req.response()
                                 .putHeader("Content-Type", "application/json")
@@ -235,6 +254,11 @@ class PolymarketClobRestClientContractTest {
 
         long microShares = client.getConditionalTokenBalanceMicroShares(TEST_TOKEN_ID_NO);
         assertThat(microShares).isEqualTo(5_000_000L);
+
+        long v2MicroShares = client.getConditionalTokenBalanceMicroShares(TEST_V2_POSITION_ID_UP);
+        assertThat(v2MicroShares).isEqualTo(9_000_000L);
+
+        assertThat(client.updateBalanceAllowanceAsync("COLLATERAL", null).get(5, TimeUnit.SECONDS)).isTrue();
 
         long collateralMicroUsdc = client.getCollateralBalanceMicroUsdc();
         assertThat(collateralMicroUsdc).isEqualTo(2_328_000_000L);

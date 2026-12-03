@@ -82,8 +82,24 @@ class PolymarketGammaClientTest {
                                           "question": "Bitcoin Up or Down - 15m",
                                           "outcomes": "[\\"Up\\", \\"Down\\"]",
                                           "clobTokenIds": "[\\"token_up_100\\", \\"token_down_100\\"]",
+                                          "positionIds": "[\\"ignored_pos_0\\", \\"ignored_pos_1\\"]",
                                           "outcomePrices": "[\\"1\\", \\"0\\"]",
                                           "closed": true
+                                        }
+                                        """);
+                    } else if ("/markets/slug/btc-updown-5m-1796200000".equals(path)) {
+                        req.response()
+                                .putHeader("Content-Type", "application/json")
+                                .end("""
+                                        {
+                                          "id": "m-v2-pos",
+                                          "slug": "btc-updown-5m-1796200000",
+                                          "conditionId": "0x0135f08f990fbcf81d994d8dbbe5a3f4770000000000000000000000000000",
+                                          "question": "Bitcoin Up or Down - 5m V2",
+                                          "outcomes": "[\\"Up\\", \\"Down\\"]",
+                                          "clobTokenIds": "[]",
+                                          "positionIds": "[\\"5515916420422405602607978519901843165239895240026330750976\\", \\"5515916420422405602607978519901843165239895240026330750977\\"]",
+                                          "closed": false
                                         }
                                         """);
                     } else {
@@ -125,6 +141,14 @@ class PolymarketGammaClientTest {
         assertThat(resolved.get().noTokenId()).isEqualTo("token_down_100");
         assertThat(resolved.get().closed()).isTrue();
         assertThat(resolved.get().rawJson()).contains("\"outcomePrices\"");
+
+        Optional<PolymarketMarketInfo> v2Fallback = client.fetchMarketBySlug("btc-updown-5m-1796200000", 300L);
+        assertThat(v2Fallback).isPresent();
+        assertThat(v2Fallback.get().yesTokenId())
+                .isEqualTo("5515916420422405602607978519901843165239895240026330750976");
+        assertThat(v2Fallback.get().noTokenId())
+                .isEqualTo("5515916420422405602607978519901843165239895240026330750977");
+        assertThat(v2Fallback.get().endSec()).isEqualTo(1796200300L);
 
         Optional<PolymarketMarketInfo> missing = client.fetchMarketBySlug("btc-updown-15m-9999999999", 900L);
         assertThat(missing).isEmpty();

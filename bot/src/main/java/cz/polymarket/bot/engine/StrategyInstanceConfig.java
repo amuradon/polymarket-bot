@@ -1,5 +1,6 @@
 package cz.polymarket.bot.engine;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import cz.polymarket.bot.domain.Timeframe;
 
 import java.util.Collections;
@@ -21,6 +22,7 @@ import java.util.Map;
  * @param paperMakerOrderLatencyMs simulated maker place/cancel RTT in milliseconds for {@code PAPER} mode
  * @param strategyParams          optional map of strategy parameter overrides
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public record StrategyInstanceConfig(
         String instanceId,
         String label,

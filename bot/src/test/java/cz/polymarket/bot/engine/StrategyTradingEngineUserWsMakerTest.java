@@ -47,6 +47,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.net.http.HttpClient;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -56,6 +57,7 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -86,6 +88,10 @@ class StrategyTradingEngineUserWsMakerTest {
             "70942702967128588059751532145364262040082665861951814492817689719364041142318";
     private static final String TOKEN_DOWN_C2 =
             "70942702967128588059751532145364262040082665861951814492817689719364041142319";
+    private static final String V2_COND31_C1_HEX =
+            "0135f08f990fbcf81d994d8dbbe5a3f4770000000000000000000000000000";
+    private static final String V2_POS_UP_C1 = new BigInteger(V2_COND31_C1_HEX + "00", 16).toString(10);
+    private static final String V2_POS_DOWN_C1 = new BigInteger(V2_COND31_C1_HEX + "01", 16).toString(10);
 
     @TempDir
     Path tempDir;
@@ -112,6 +118,9 @@ class StrategyTradingEngineUserWsMakerTest {
     private final List<ExecutionReport> recordedReports = new CopyOnWriteArrayList<>();
     private final List<String> batchOrderBodies = new CopyOnWriteArrayList<>();
     private final List<String> relayerSubmitBodies = new CopyOnWriteArrayList<>();
+    private final List<String> balanceAllowanceUpdateQueries = new CopyOnWriteArrayList<>();
+    private final AtomicBoolean mockV2ApprovalsConfirmed = new AtomicBoolean(true);
+    private final AtomicBoolean mockV2MergedYet = new AtomicBoolean(false);
     private final AtomicInteger relayerFailuresRemaining = new AtomicInteger(0);
     private final AtomicLong relayerSubmitDelayMs = new AtomicLong(0L);
 
@@ -120,6 +129,9 @@ class StrategyTradingEngineUserWsMakerTest {
         recordedReports.clear();
         batchOrderBodies.clear();
         relayerSubmitBodies.clear();
+        balanceAllowanceUpdateQueries.clear();
+        mockV2ApprovalsConfirmed.set(true);
+        mockV2MergedYet.set(false);
         relayerFailuresRemaining.set(0);
         relayerSubmitDelayMs.set(0L);
         createdEngines.clear();
@@ -148,7 +160,23 @@ class StrategyTradingEngineUserWsMakerTest {
 
         router.get("/markets/slug/:slug").handler(ctx -> {
             String slug = ctx.pathParam("slug");
-            boolean secondCandle = slug.endsWith("-1795200300");
+            if (slug.endsWith("-1795400100")) {
+                ctx.response()
+                        .putHeader("Content-Type", "application/json")
+                        .end("""
+                                {
+                                  "id": "15002",
+                                  "slug": "%s",
+                                  "conditionId": "0x%s00",
+                                  "clobTokenIds": "[]",
+                                  "positionIds": "[\\"%s\\", \\"%s\\"]",
+                                  "outcomes": "[\\"Up\\", \\"Down\\"]",
+                                  "closed": false
+                                }
+                                """.formatted(slug, V2_COND31_C1_HEX, V2_POS_UP_C1, V2_POS_DOWN_C1));
+                return;
+            }
+            boolean secondCandle = slug.endsWith("-1795200300") || slug.endsWith("-1795401000");
             String upTok = secondCandle ? TOKEN_UP_C2 : TOKEN_UP_C1;
             String downTok = secondCandle ? TOKEN_DOWN_C2 : TOKEN_DOWN_C1;
             ctx.response()
@@ -276,17 +304,61 @@ class StrategyTradingEngineUserWsMakerTest {
             }
         });
 
+        router.get("/balance-allowance/update").handler(ctx -> {
+            balanceAllowanceUpdateQueries.add(ctx.request().query() == null ? "" : ctx.request().query());
+            ctx.response()
+                    .putHeader("Content-Type", "application/json")
+                    .end("{\"updated\":true}");
+        });
+        router.post("/rpc").handler(ctx -> {
+            try {
+                JsonNode rpc = objectMapper.readTree(ctx.body().asString());
+                String data = rpc.path("params").get(0).path("data").asText("").toLowerCase();
+                String resultHex;
+                if (data.startsWith("0x4e1273f4")) {
+                    // Protocol V2 balanceOfBatch: before merge 5M UP / 10M DOWN; after merge 0 UP / 5M DOWN
+                    resultHex = mockV2MergedYet.get()
+                            ? "0x0000000000000000000000000000000000000000000000000000000000000020"
+                                + "0000000000000000000000000000000000000000000000000000000000000002"
+                                + "0000000000000000000000000000000000000000000000000000000000000000"
+                                + "00000000000000000000000000000000000000000000000000000000004c4b40"
+                            : "0x0000000000000000000000000000000000000000000000000000000000000020"
+                                + "0000000000000000000000000000000000000000000000000000000000000002"
+                                + "00000000000000000000000000000000000000000000000000000000004c4b40"
+                                + "0000000000000000000000000000000000000000000000000000000000989680";
+                } else if (data.startsWith("0xdd62ed3e")) {
+                    resultHex = mockV2ApprovalsConfirmed.get()
+                            ? "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                            : "0x0000000000000000000000000000000000000000000000000000000000000000";
+                } else if (data.startsWith("0xe985e9c5")) {
+                    resultHex = mockV2ApprovalsConfirmed.get()
+                            ? "0x0000000000000000000000000000000000000000000000000000000000000001"
+                            : "0x0000000000000000000000000000000000000000000000000000000000000000";
+                } else {
+                    resultHex = "0x0000000000000000000000000000000000000000000000000000000000000000";
+                }
+                ctx.response().putHeader("Content-Type", "application/json")
+                        .end("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"" + resultHex + "\"}");
+            } catch (Exception e) {
+                ctx.response().setStatusCode(500).end(e.getMessage());
+            }
+        });
         router.get("/v1/account/transactions/params").handler(ctx -> ctx.response()
                 .putHeader("Content-Type", "application/json")
                 .end("{\"address\":\"%s\",\"nonce\":\"1\"}".formatted(TEST_EOA_ADDRESS)));
         router.post("/submit").handler(ctx -> {
-            relayerSubmitBodies.add(ctx.body().asString());
+            String rawBody = ctx.body().asString();
+            relayerSubmitBodies.add(rawBody);
             int remainingFail = relayerFailuresRemaining.getAndUpdate(v -> v > 0 ? v - 1 : 0);
             if (remainingFail > 0) {
                 ctx.response().setStatusCode(400)
                         .putHeader("Content-Type", "application/json")
                         .end("{\"error\":\"execution reverted: ERC1155: insufficient balance for transfer\"}");
                 return;
+            }
+            mockV2ApprovalsConfirmed.set(true);
+            if (rawBody.contains("5b63685e")) {
+                mockV2MergedYet.set(true);
             }
             String okBody = "{\"state\":\"STATE_CONFIRMED\",\"transactionID\":\"relayer-tx-1\",\"transactionHash\":\"0xfeedface\"}";
             long delay = relayerSubmitDelayMs.get();
@@ -633,7 +705,8 @@ class StrategyTradingEngineUserWsMakerTest {
     @Test
     void shouldEvaluatePaperBookMutationOnceAtEndOfMultiLevelPriceChangeFrame() {
         AtomicInteger quoteCallbacks = new AtomicInteger(0);
-        StrategyTradingEngine engine = createEngineWithCustomStrategy(new ProbeStrategy(recordedReports, quoteCallbacks));
+        StrategyTradingEngine engine = createEngineWithCustomStrategy(
+                new ProbeStrategy(recordedReports, quoteCallbacks), false, "");
         StrategyInstanceStatusDto paper = engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-frame-1", "Paper-Frame", "ProbeStrategy", "15m", "PAPER", 100.0,
                 0.0, 5_000L, 0L, 0L, Map.of()
@@ -807,6 +880,95 @@ class StrategyTradingEngineUserWsMakerTest {
         });
     }
 
+    @Test
+    void shouldEnsureV2TradingApprovalsAndRefreshClobCollateralAllowanceOnLiveStart() {
+        mockV2ApprovalsConfirmed.set(false);
+        StrategyTradingEngine engine = createEngineWithCustomStrategy(
+                new ProbeStrategy(recordedReports, new AtomicInteger()),
+                true,
+                "http://localhost:" + port + "/rpc");
+        engine.initializeCredentialsAndSigner();
+        engine.syncAccountBalance(200.0);
+
+        createLiveProbeInstance(engine, 200.0);
+
+        Awaitility.await().atMost(Duration.ofSeconds(3)).untilAsserted(() -> {
+            assertThat(relayerSubmitBodies).hasSize(1);
+            JsonNode submitJson = objectMapper.readTree(relayerSubmitBodies.getFirst());
+            assertThat(submitJson.path("depositWalletParams").path("calls").size()).isEqualTo(4);
+            assertThat(balanceAllowanceUpdateQueries).anyMatch(q -> q.contains("asset_type=COLLATERAL"));
+        });
+    }
+
+    @Test
+    void shouldRouteProtocolV2MergeAndRedeemViaRouterAcrossCandleRollover() throws Exception {
+        mockV2ApprovalsConfirmed.set(true);
+        mockV2MergedYet.set(false);
+        StrategyTradingEngine engine = createEngineWithCustomStrategy(
+                new ProbeStrategy(recordedReports, new AtomicInteger()),
+                false,
+                "http://localhost:" + port + "/rpc");
+        engine.initializeCredentialsAndSigner();
+        engine.syncAccountBalance(200.0);
+
+        String instId = createLiveProbeInstance(engine, 200.0);
+        // Candle 1 uses Gamma `positionIds` fallback with Protocol V2 PositionIds
+        rotateAndSeedBook(engine, 1795400100L, V2_POS_UP_C1, V2_POS_DOWN_C1);
+        CoreTradingEngine core = engine.getCoreEngine(instId);
+
+        core.submitOrders(List.of(
+                new OrderCommand("v2-up-1", "mkt-15m", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                        "BUY", BigDecimal.valueOf(0.47), BigDecimal.valueOf(5.0), OrderType.GTC_POST_ONLY),
+                new OrderCommand("v2-down-1", "mkt-15m", "BTC-DOWN", Timeframe.FIFTEEN_MINUTES,
+                        "BUY", BigDecimal.valueOf(0.47), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY)
+        ));
+        Awaitility.await().atMost(Duration.ofSeconds(2)).untilAsserted(() ->
+                assertThat(core.getOpenOrders()).filteredOn(o -> o.status() == OpenOrder.OrderStatus.OPEN).hasSize(2));
+
+        String upClobId = core.getOpenOrders().stream()
+                .filter(o -> "v2-up-1".equals(o.clientOrderId())).findFirst().orElseThrow().clobOrderId();
+        String downClobId = core.getOpenOrders().stream()
+                .filter(o -> "v2-down-1".equals(o.clientOrderId())).findFirst().orElseThrow().clobOrderId();
+
+        engine.onRawUserFrame("""
+                {
+                  "event_type": "trade",
+                  "id": "tx-v2-pair-1",
+                  "status": "MATCHED",
+                  "maker_orders": [
+                    {"order_id":"%s","maker_address":"%s","matched_amount":"5","price":"0.47","fee_rate_bps":"0","side":"BUY"},
+                    {"order_id":"%s","maker_address":"%s","matched_amount":"10","price":"0.47","fee_rate_bps":"0","side":"BUY"}
+                  ]
+                }
+                """.formatted(upClobId, TEST_MAKER_ADDRESS, downClobId, TEST_MAKER_ADDRESS), System.currentTimeMillis());
+
+        long merged = core.requestMergePairedPositions();
+        assertThat(merged).isEqualTo(5L);
+        Awaitility.await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> {
+            assertThat(relayerSubmitBodies).hasSize(1);
+            JsonNode mergeCall = objectMapper.readTree(relayerSubmitBodies.getFirst())
+                    .path("depositWalletParams").path("calls").get(0);
+            assertThat(mergeCall.path("target").asText()).isEqualTo(PolymarketRelayerClient.PROTOCOL_V2_ROUTER);
+            assertThat(mergeCall.path("data").asText())
+                    .isEqualTo(PolymarketRelayerClient.encodeV2RouterMergeCall(V2_POS_UP_C1, 5_000_000L).dataHex());
+        });
+
+        // Resolve candle 1 and immediately rotate activeMarketInfo to candle 2 (legacy tokens) before delayed REDEEM runs!
+        core.resolveCandle(TradeDirection.DOWN, 90_000.0, System.currentTimeMillis());
+        rotateAndSeedBook(engine, 1795401000L, TOKEN_UP_C2, TOKEN_DOWN_C2);
+
+        Awaitility.await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> {
+            assertThat(relayerSubmitBodies).hasSize(2);
+            JsonNode redeemCalls = objectMapper.readTree(relayerSubmitBodies.get(1))
+                    .path("depositWalletParams").path("calls");
+            assertThat(redeemCalls.size()).isEqualTo(1);
+            assertThat(redeemCalls.get(0).path("target").asText())
+                    .isEqualTo(PolymarketRelayerClient.PROTOCOL_V2_ROUTER);
+            assertThat(redeemCalls.get(0).path("data").asText())
+                    .isEqualTo(PolymarketRelayerClient.encodeV2RouterRedeemCall(V2_POS_UP_C1, 1, 5_000_000L).dataHex());
+        });
+    }
+
     private String createLiveProbeInstance(StrategyTradingEngine engine, double capitalUsd) {
         StrategyInstanceStatusDto dto = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Probe-Live", "ProbeStrategy", "15m", "LIVE", capitalUsd,
@@ -827,10 +989,13 @@ class StrategyTradingEngineUserWsMakerTest {
     }
 
     private StrategyTradingEngine createEngine() {
-        return createEngineWithCustomStrategy(new ProbeStrategy(recordedReports, new AtomicInteger()));
+        return createEngineWithCustomStrategy(new ProbeStrategy(recordedReports, new AtomicInteger()), false, "");
     }
 
-    private StrategyTradingEngine createEngineWithCustomStrategy(TradingStrategy probe) {
+    private StrategyTradingEngine createEngineWithCustomStrategy(
+            TradingStrategy probe,
+            boolean streamsEnabled,
+            String polygonRpcUrl) {
         PolymarketSecretsResolver secretsResolver = new PolymarketSecretsResolver(
                 Optional.of(TEST_PRIVATE_KEY),
                 Optional.of(TEST_API_KEY),
@@ -848,7 +1013,7 @@ class StrategyTradingEngineUserWsMakerTest {
                 paramService,
                 secretsResolver,
                 new PolymarketClobRestClient(baseHttpUrl, httpClient, objectMapper, secretsResolver),
-                new PolymarketRelayerClient(baseHttpUrl, "", httpClient, objectMapper, secretsResolver, 20L, 5),
+                new PolymarketRelayerClient(baseHttpUrl, polygonRpcUrl, httpClient, objectMapper, secretsResolver, 20L, 5),
                 new PolymarketGammaClient(baseHttpUrl, httpClient, objectMapper),
                 new PolymarketClobClient(vertx, marketWsRuntime, "ws://localhost:" + port + "/ws/clob", 1000L, 10000L),
                 new PolymarketPolyBoltClient(
@@ -867,7 +1032,7 @@ class StrategyTradingEngineUserWsMakerTest {
                 new SystemNetworkTelemetryMonitor(),
                 vertx,
                 "BTCUSDT",
-                false,
+                streamsEnabled,
                 0.0,
                 5_000L,
                 1_000.0,

@@ -106,4 +106,81 @@ class RuntimeStateStoreTest {
         RuntimeStateStore store = new RuntimeStateStore(stateFile.toString(), new ObjectMapper());
         assertThat(store.load()).isEmpty();
     }
+
+    @Test
+    void shouldIgnoreUnrecognizedExtraFieldsInsideSchemaV2Snapshot() throws Exception {
+        Path stateFile = tempDir.resolve("runtime-state.json");
+        Files.writeString(stateFile, """
+                {
+                  "schemaVersion": 2,
+                  "symbol": "BTCUSDT",
+                  "savedAtTimestampMs": 1795000000000,
+                  "savedAtEpochMs": 1795000000000,
+                  "timeframes": {
+                    "15m": {
+                      "timeframe": "15m",
+                      "candleStartSec": 1795000000,
+                      "candleEndSec": 1795000900,
+                      "twapOpenPrice": 91000.0,
+                      "spotPrice": 91010.0,
+                      "upTokenId": "101",
+                      "downTokenId": "102",
+                      "legacyField": "ignored"
+                    }
+                  },
+                  "instances": [
+                    {
+                      "config": {
+                        "instanceId": "inst-5m",
+                        "label": "inst-5m",
+                        "strategyName": "AlmachMakerStrategy",
+                        "timeframe": "5m",
+                        "mode": "OFF",
+                        "allocatedCapitalUsd": 500.0,
+                        "makerFeeRate": 0.0,
+                        "maxQuoteAgeMs": 5000,
+                        "paperOrderLatencyMs": 0,
+                        "paperMakerOrderLatencyMs": 0,
+                        "strategyParams": {},
+                        "legacyConfigExtra": true
+                      },
+                      "cashBalanceUsd": 500.0,
+                      "openPositions": [
+                        {
+                          "clientOrderId": "ord-1",
+                          "clobOrderId": "0x123",
+                          "side": "UP",
+                          "entryPrice": 0.5,
+                          "shares": 10.0,
+                          "sizeUsd": 5.0,
+                          "entryFee": 0.0,
+                          "entryTimestampMs": 1795000001000,
+                          "intervalStartSec": 1795000000,
+                          "token": "BTC-UP",
+                          "clobTokenId": "101",
+                          "modelProbability": 0.55,
+                          "marketPrice": 0.5,
+                          "edge": 0.05,
+                          "maxObservedPrice": 0.5,
+                          "trailingStopArmed": false,
+                          "legacyPositionExtra": "ignored"
+                        }
+                      ],
+                      "closedTrades": [],
+                      "totalRealizedPnlUsd": 0.0,
+                      "reconciliationWarning": false,
+                      "legacyInstanceExtra": 42
+                    }
+                  ]
+                }
+                """);
+        RuntimeStateStore store = new RuntimeStateStore(stateFile.toString(), new ObjectMapper());
+        Optional<RuntimeStateSnapshot> loaded = store.load();
+        assertThat(loaded).isPresent();
+        assertThat(loaded.get().schemaVersion()).isEqualTo(2);
+        assertThat(loaded.get().timeframes().get("15m").twapOpenPrice()).isEqualTo(91_000.0);
+        assertThat(loaded.get().instances()).hasSize(1);
+        assertThat(loaded.get().instances().getFirst().config().instanceId()).isEqualTo("inst-5m");
+        assertThat(loaded.get().instances().getFirst().openPositions()).hasSize(1);
+    }
 }
