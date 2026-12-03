@@ -6,8 +6,8 @@
     1. Determines the release version {x.y.z} from .\bot\target\quarkus-app\app\bot-{x.y.z}.jar.
     2. Verifies Quarkus CDI bean entries inside .\bot\target\quarkus-app\quarkus\generated-bytecode.jar.
     3. Resolves the S3 Artifact Bucket name from the Base Infrastructure stack in eu-west-1 (default: polymarket-bot-base).
-    4. Packages .\bot\target\quarkus-app into .\bot\target\bot-{x.y.z}.tar.gz and uploads it to s3://<ArtifactBucketName>/releases/bot-{x.y.z}.tar.gz.
-    5. Executes /usr/local/bin/deploy-polymarket-bot.sh via AWS Systems Manager (SSM), preserving runtime-state.json (twapOpenPrice, strategyMode, openPositions), verifying /api/health, and automatically rolling back to .previous on failure.
+    4. Packages .\bot\target\quarkus-app into .\bot\target\bot-{x.y.z}.tar.gz and uploads it alongside infra\deploy-polymarket-bot.sh under s3://<ArtifactBucketName>/releases/.
+    5. Atomically syncs /usr/local/bin/deploy-polymarket-bot.sh via AWS Systems Manager (SSM) and executes it (-DrainTimeoutSec / -Force), preserving runtime-state.json, verifying /api/health, and automatically rolling back to .previous on failure.
 
 .PARAMETER Region
     Target AWS Region (default: eu-west-1).
@@ -140,12 +140,22 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path $ArchivePath)) {
     throw "Failed to create release archive '$ArchivePath' using tar."
 }
 
+$HostDeployScript = Join-Path $PSScriptRoot "deploy-polymarket-bot.sh"
+if (-not (Test-Path $HostDeployScript)) {
+    throw "Missing host deployment script '$HostDeployScript'."
+}
+
 $S3ArtifactUri = "s3://$ArtifactBucket/releases/bot-$ReleaseVersion.tar.gz"
+$S3DeployScriptUri = "s3://$ArtifactBucket/releases/deploy-polymarket-bot.sh"
 aws s3 cp $ArchivePath $S3ArtifactUri --region $Region --only-show-errors
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to upload '$ArchivePath' to '$S3ArtifactUri' (Exit code: $LASTEXITCODE)"
 }
-Write-Host "SUCCESS: Uploaded release archive to $S3ArtifactUri." -ForegroundColor Green
+aws s3 cp $HostDeployScript $S3DeployScriptUri --region $Region --only-show-errors
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to upload '$HostDeployScript' to '$S3DeployScriptUri' (Exit code: $LASTEXITCODE)"
+}
+Write-Host "SUCCESS: Uploaded release archive to $S3ArtifactUri and synced $S3DeployScriptUri." -ForegroundColor Green
 
 # 4. Deploy Bare-OS systemd Service on EC2 via AWS Systems Manager (SSM)
 Write-Host "[4/4] Deploying systemd service on EC2 instance via AWS Systems Manager..." -ForegroundColor Yellow
@@ -177,7 +187,12 @@ if ($Force.IsPresent) {
 $Commands = @(
     "set -euxo pipefail",
     "export AWS_REGION=$Region",
-    "sudo /usr/local/bin/deploy-polymarket-bot.sh $DeployFlags `"$S3ArtifactUri`"",
+    "TMP_SCRIPT=`$(mktemp /tmp/deploy-polymarket-bot.XXXXXX)",
+    "aws s3 cp `"$S3DeployScriptUri`" `"`$TMP_SCRIPT`" --region `"$Region`" --only-show-errors",
+    "tr -d '\r' < `"`$TMP_SCRIPT`" > `"`${TMP_SCRIPT}.lf`"",
+    "sudo install -m 0755 -o root -g root `"`${TMP_SCRIPT}.lf`" /usr/local/bin/deploy-polymarket-bot.sh",
+    "rm -f `"`$TMP_SCRIPT`" `"`${TMP_SCRIPT}.lf`"",
+    "sudo AWS_REGION=`"$Region`" /usr/local/bin/deploy-polymarket-bot.sh $DeployFlags `"$S3ArtifactUri`"",
     "sudo systemctl status polymarket-bot --no-pager",
     "curl -fsS http://127.0.0.1:443/api/health"
 )

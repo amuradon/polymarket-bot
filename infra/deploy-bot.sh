@@ -150,15 +150,22 @@ if [ -z "$ARTIFACT_BUCKET" ]; then
 fi
 echo "      S3 Artifact Bucket: ${ARTIFACT_BUCKET}"
 
-# 3. Package ./bot/target/quarkus-app into bot-{x.y.z}.tar.gz and upload to S3
+# 3. Package ./bot/target/quarkus-app into bot-{x.y.z}.tar.gz and upload to S3 (alongside canonical host deploy script)
 echo "[3/4] Packaging quarkus-app and uploading to S3..."
+HOST_DEPLOY_SCRIPT="${SCRIPT_DIR}/deploy-polymarket-bot.sh"
+if [ ! -f "$HOST_DEPLOY_SCRIPT" ]; then
+    echo "Error: Missing host deployment script '${HOST_DEPLOY_SCRIPT}'." >&2
+    exit 1
+fi
 ARCHIVE_PATH="${REPO_ROOT}/bot/target/bot-${RELEASE_VERSION}.tar.gz"
 rm -f "$ARCHIVE_PATH"
 tar -czf "$ARCHIVE_PATH" -C "$QUARKUS_APP_DIR" .
 
 S3_ARTIFACT_URI="s3://${ARTIFACT_BUCKET}/releases/bot-${RELEASE_VERSION}.tar.gz"
+S3_DEPLOY_SCRIPT_URI="s3://${ARTIFACT_BUCKET}/releases/deploy-polymarket-bot.sh"
 aws s3 cp "$ARCHIVE_PATH" "$S3_ARTIFACT_URI" --region "${REGION}" --only-show-errors
-echo "SUCCESS: Uploaded release archive to ${S3_ARTIFACT_URI}."
+aws s3 cp "$HOST_DEPLOY_SCRIPT" "$S3_DEPLOY_SCRIPT_URI" --region "${REGION}" --only-show-errors
+echo "SUCCESS: Uploaded release archive to ${S3_ARTIFACT_URI} and synced ${S3_DEPLOY_SCRIPT_URI}."
 
 # 4. Deploy Bare-OS systemd Service on EC2 via AWS Systems Manager (SSM)
 echo "[4/4] Deploying systemd service on EC2 instance via AWS Systems Manager..."
@@ -184,17 +191,27 @@ if [ "$FORCE_RESTART" = "true" ]; then
 fi
 
 TEMP_PARAMS=$(mktemp)
-cat << EOF > "${TEMP_PARAMS}"
-{
-  "commands": [
-    "set -euxo pipefail",
-    "export AWS_REGION=${REGION}",
-    "sudo /usr/local/bin/deploy-polymarket-bot.sh ${DEPLOY_FLAGS} \"${S3_ARTIFACT_URI}\"",
-    "sudo systemctl status polymarket-bot --no-pager",
-    "curl -fsS http://127.0.0.1:443/api/health"
-  ]
+python3 - "$REGION" "$S3_DEPLOY_SCRIPT_URI" "$DEPLOY_FLAGS" "$S3_ARTIFACT_URI" > "${TEMP_PARAMS}" << 'PYEOF'
+import json
+import sys
+
+region, script_uri, deploy_flags, artifact_uri = sys.argv[1:5]
+payload = {
+    "commands": [
+        "set -euxo pipefail",
+        f"export AWS_REGION={region}",
+        "TMP_SCRIPT=$(mktemp /tmp/deploy-polymarket-bot.XXXXXX)",
+        f'aws s3 cp "{script_uri}" "$TMP_SCRIPT" --region "{region}" --only-show-errors',
+        'tr -d "\\r" < "$TMP_SCRIPT" > "${TMP_SCRIPT}.lf"',
+        'sudo install -m 0755 -o root -g root "${TMP_SCRIPT}.lf" /usr/local/bin/deploy-polymarket-bot.sh',
+        'rm -f "$TMP_SCRIPT" "${TMP_SCRIPT}.lf"',
+        f'sudo AWS_REGION="{region}" /usr/local/bin/deploy-polymarket-bot.sh {deploy_flags} "{artifact_uri}"',
+        "sudo systemctl status polymarket-bot --no-pager",
+        "curl -fsS http://127.0.0.1:443/api/health",
+    ]
 }
-EOF
+print(json.dumps(payload))
+PYEOF
 
 SSM_COMMAND_ID=$(aws ssm send-command \
     --instance-ids "${INSTANCE_ID}" \

@@ -349,6 +349,8 @@ Resources:
               cat << 'EOF' > /usr/local/bin/deploy-polymarket-bot.sh
               #!/bin/bash
               set -euo pipefail
+              DEFAULT_AWS_REGION="${AWS::Region}"
+              AWS_REGION="${!AWS_REGION:-$DEFAULT_AWS_REGION}"
               DRAIN_TIMEOUT_SEC="${!POLYMARKET_DRAIN_TIMEOUT_SEC:-960}"
               FORCE_RESTART="${!POLYMARKET_FORCE_RESTART:-false}"
               S3_ARTIFACT_URI=""
@@ -356,12 +358,20 @@ Resources:
               while [[ $# -gt 0 ]]; do
                 case "$1" in
                   --drain-timeout-sec)
+                    if [[ $# -lt 2 ]]; then
+                      echo "Missing value for --drain-timeout-sec" >&2
+                      exit 1
+                    fi
                     DRAIN_TIMEOUT_SEC="$2"
                     shift 2
                     ;;
                   --force)
                     FORCE_RESTART="true"
                     shift 1
+                    ;;
+                  -*)
+                    echo "Unknown option: $1" >&2
+                    exit 1
                     ;;
                   *)
                     if [ -z "$S3_ARTIFACT_URI" ]; then
@@ -379,9 +389,9 @@ Resources:
               SERVICE_NAME="${!POLYMARKET_SERVICE_NAME:-polymarket-bot}"
               HEALTH_URL="${!POLYMARKET_HEALTH_URL:-http://127.0.0.1:443/api/health}"
               BASE_URL="${!HEALTH_URL%/api/health}"
-              PREPARE_URL="${!POLYMARKET_PREPARE_RESTART_URL:-${!BASE_URL}/api/deploy/prepare-restart}"
-              RESTART_STATUS_URL="${!POLYMARKET_RESTART_STATUS_URL:-${!BASE_URL}/api/deploy/restart-status}"
-              CANCEL_RESTART_URL="${!POLYMARKET_CANCEL_RESTART_URL:-${!BASE_URL}/api/deploy/cancel-restart}"
+              PREPARE_URL="${!POLYMARKET_PREPARE_RESTART_URL:-$BASE_URL/api/deploy/prepare-restart}"
+              RESTART_STATUS_URL="${!POLYMARKET_RESTART_STATUS_URL:-$BASE_URL/api/deploy/restart-status}"
+              CANCEL_RESTART_URL="${!POLYMARKET_CANCEL_RESTART_URL:-$BASE_URL/api/deploy/cancel-restart}"
               MAX_ATTEMPTS="${!POLYMARKET_HEALTH_MAX_ATTEMPTS:-40}"
               APP_DIR="${!POLYMARKET_APP_DIR:-/opt/polymarket-bot}"
               STAGING_DIR="${!APP_DIR}.staging"
@@ -396,7 +406,7 @@ Resources:
 
               # 1. Pre-stage new release while existing service continues running uninterrupted
               if [[ "$S3_ARTIFACT_URI" == s3://* ]]; then
-                aws s3 cp "$S3_ARTIFACT_URI" "$TMP_ARCHIVE" --region "${AWS::Region}"
+                aws s3 cp "$S3_ARTIFACT_URI" "$TMP_ARCHIVE" --region "$AWS_REGION" --only-show-errors
               else
                 cp "$S3_ARTIFACT_URI" "$TMP_ARCHIVE"
               fi
@@ -458,7 +468,7 @@ Resources:
               systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
               systemctl start "$SERVICE_NAME"
 
-              # 3. Verify new release reaches healthy=true twice consecutively
+              # 4. Verify new release reaches healthy=true twice consecutively
               echo "Verifying new release health at ${!HEALTH_URL}..."
               CONSECUTIVE_OK=0
               LAST_HEALTH=""
@@ -481,7 +491,7 @@ Resources:
                 sleep 1
               done
 
-              # 4. Health check failed -> automatically roll back to previous working version
+              # 5. Health check failed -> automatically roll back to previous working version
               echo "ERROR: New release failed health verification after ${!MAX_ATTEMPTS} attempts (last response: ${!LAST_HEALTH:-none})." >&2
               [ -f "$LOG_FILE" ] && tail -n 50 "$LOG_FILE" >&2 || true
 

@@ -27,6 +27,8 @@ class PolymarketBotInfraVerificationTest {
         Path repoRoot = resolveRepoRoot();
         String baseYaml = Files.readString(repoRoot.resolve("infra/polymarket-bot-base.yaml"));
         String ec2Yaml = Files.readString(repoRoot.resolve("infra/polymarket-bot-ec2.yaml"));
+        String deploySh = Files.readString(repoRoot.resolve("infra/deploy-bot.sh"));
+        String deployPs1 = Files.readString(repoRoot.resolve("infra/deploy-bot.ps1"));
 
         assertThat(baseYaml)
                 .contains("EbsVolumeSizeGb:")
@@ -35,8 +37,22 @@ class PolymarketBotInfraVerificationTest {
                 .contains("Encrypted: true")
                 .contains("DeletionPolicy: Retain")
                 .contains("/polymarket-bot/${AWS::StackName}/bot")
+                .contains("${PolymarketBotArtifactBucket.Arn}/releases/*")
                 .contains("LogGroupName:")
                 .contains("LogGroupArn:");
+
+        // Verify both deploy wrappers sync deploy-polymarket-bot.sh under the IAM-authorized releases/ prefix
+        // and forward AWS_REGION across sudo env_reset
+        assertThat(deploySh)
+                .contains("releases/deploy-polymarket-bot.sh")
+                .doesNotContain("scripts/deploy-polymarket-bot.sh")
+                .contains("sudo AWS_REGION=")
+                .contains("sudo install -m 0755 -o root -g root");
+        assertThat(deployPs1)
+                .contains("releases/deploy-polymarket-bot.sh")
+                .doesNotContain("scripts/deploy-polymarket-bot.sh")
+                .contains("sudo AWS_REGION=")
+                .contains("sudo install -m 0755 -o root -g root");
 
         assertThat(ec2Yaml)
                 .contains("Default: polymarket-bot-base")
@@ -73,6 +89,9 @@ class PolymarketBotInfraVerificationTest {
     void shouldVerifyExtractedDeployScriptSucceedsWhenHealthyAndRollsBackToPreviousReleaseWhenHealthCheckFails() throws Exception {
         Path repoRoot = resolveRepoRoot();
         String ec2Yaml = Files.readString(repoRoot.resolve("infra/polymarket-bot-ec2.yaml"));
+        String canonicalScript = Files.readString(repoRoot.resolve("infra/deploy-polymarket-bot.sh"))
+                .replace("\r\n", "\n")
+                .trim();
 
         Pattern scriptPattern = Pattern.compile(
                 "cat << 'EOF' > /usr/local/bin/deploy-polymarket-bot\\.sh\\R(.*?)\\R\\s*EOF",
@@ -81,21 +100,31 @@ class PolymarketBotInfraVerificationTest {
         Matcher matcher = scriptPattern.matcher(ec2Yaml);
         assertThat(matcher.find()).isTrue();
 
-        // Normalize CloudFormation Sub ${!VAR} escapes to standard Bash ${VAR} and strip indentation
-        String rawScript = matcher.group(1)
-                .replaceAll("(?m)^ {14}", "")
-                .replace("${!", "${")
-                .replace("${AWS::Region}", "eu-west-1");
+        // Simulate strict single-brace CloudFormation Fn::Sub (stops at the first '}', catching nested ${!...${...}} bugs)
+        String unindentedCfn = matcher.group(1).replaceAll("(?m)^ {14}", "").replace("\r\n", "\n");
+        assertThat(unindentedCfn)
+                .as("Fn::Sub ${!...} literal blocks must never contain nested ${...} substitutions")
+                .doesNotContainPattern("\\$\\{![^}]*\\$\\{");
+        String renderedCfnScript = Pattern.compile("\\$\\{!([^}]+)\\}")
+                .matcher(unindentedCfn)
+                .replaceAll(mr -> Matcher.quoteReplacement("${" + mr.group(1) + "}"))
+                .replace("${AWS::Region}", "eu-west-1")
+                .trim();
+
+        assertThat(renderedCfnScript)
+                .doesNotContain("${!")
+                .doesNotContain("${AWS::")
+                .isEqualTo(canonicalScript);
 
         if (!isBashWithJqAndTarAvailable()) {
-            assertThat(rawScript).contains("mv \"$PREVIOUS_DIR\" \"$APP_DIR\"");
+            assertThat(canonicalScript).contains("mv \"$PREVIOUS_DIR\" \"$APP_DIR\"");
             return;
         }
 
         Path binDir = tempDir.resolve("bin");
         Files.createDirectories(binDir);
         Path deployScript = tempDir.resolve("deploy-polymarket-bot.sh");
-        Files.writeString(deployScript, rawScript.replace("\r\n", "\n"), StandardCharsets.UTF_8);
+        Files.writeString(deployScript, canonicalScript + "\n", StandardCharsets.UTF_8);
 
         Path appDir = tempDir.resolve("opt/polymarket-bot");
         Path logFile = tempDir.resolve("bot.log");
@@ -137,14 +166,23 @@ class PolymarketBotInfraVerificationTest {
         Path release100 = buildReleaseTarball("1.0.0");
         Path release101Broken = buildReleaseTarball("1.0.1-broken");
 
-        // 1. Deploy healthy 1.0.0 -> exits 0, APP_DIR contains 1.0.0
-        Process p1 = runDeployScript(deployScript, release100, binDir, appDir, logFile);
+        // 0. Fail-fast CLI validation: missing --drain-timeout-sec value & unknown option
+        Process badOpt1 = runDeployScriptWithArgs(deployScript, binDir, appDir, logFile, "--drain-timeout-sec");
+        assertThat(badOpt1.waitFor(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(badOpt1.exitValue()).isEqualTo(1);
+
+        Process badOpt2 = runDeployScriptWithArgs(deployScript, binDir, appDir, logFile, "--unknown-flag", toBashPath(release100));
+        assertThat(badOpt2.waitFor(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(badOpt2.exitValue()).isEqualTo(1);
+
+        // 1. Deploy healthy 1.0.0 with --drain-timeout-sec -> exits 0, APP_DIR contains 1.0.0
+        Process p1 = runDeployScriptWithArgs(deployScript, binDir, appDir, logFile, "--drain-timeout-sec", "5", toBashPath(release100));
         assertThat(p1.waitFor(20, TimeUnit.SECONDS)).isTrue();
         assertThat(p1.exitValue()).isZero();
         assertThat(Files.readString(appDir.resolve("version.txt")).trim()).isEqualTo("1.0.0");
 
-        // 2. Deploy broken 1.0.1-broken -> fails health check, exits 1, and rolls APP_DIR back to 1.0.0!
-        Process p2 = runDeployScript(deployScript, release101Broken, binDir, appDir, logFile);
+        // 2. Deploy broken 1.0.1-broken with --drain-timeout-sec and --force -> fails health check, exits 1, and rolls APP_DIR back to 1.0.0!
+        Process p2 = runDeployScriptWithArgs(deployScript, binDir, appDir, logFile, "--drain-timeout-sec", "5", "--force", toBashPath(release101Broken));
         assertThat(p2.waitFor(20, TimeUnit.SECONDS)).isTrue();
         String stderr = new String(p2.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
         assertThat(p2.exitValue()).isEqualTo(1);
@@ -168,12 +206,12 @@ class PolymarketBotInfraVerificationTest {
         return tarball;
     }
 
-    private Process runDeployScript(Path script, Path archive, Path binDir, Path appDir, Path logFile) throws Exception {
-        ProcessBuilder pb = new ProcessBuilder(
-                "bash",
-                toBashPath(script),
-                toBashPath(archive)
-        );
+    private Process runDeployScriptWithArgs(Path script, Path binDir, Path appDir, Path logFile, String... extraArgs) throws Exception {
+        java.util.List<String> cmd = new java.util.ArrayList<>();
+        cmd.add("bash");
+        cmd.add(toBashPath(script));
+        java.util.Collections.addAll(cmd, extraArgs);
+        ProcessBuilder pb = new ProcessBuilder(cmd);
         String currentPath = pb.environment().getOrDefault("PATH", "");
         pb.environment().put("PATH", toBashPath(binDir) + ":" + currentPath);
         pb.environment().put("POLYMARKET_APP_DIR", toBashPath(appDir));
