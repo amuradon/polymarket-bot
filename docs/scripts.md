@@ -169,5 +169,6 @@ python download_binance_futures_aggtrades.py -Symbol BTCUSDT -From 2026-11-15 -T
 ```
 
 ```
+./mvnw package -pl backtest -am -DskipTests
 java -Xms2g -Xmx4g -XX:+UseZGC -jar backtest/target/quarkus-app/quarkus-run.jar
 ```
