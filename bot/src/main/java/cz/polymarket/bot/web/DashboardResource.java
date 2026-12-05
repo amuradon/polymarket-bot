@@ -3,6 +3,8 @@ package cz.polymarket.bot.web;
 import cz.polymarket.bot.collector.DataCollectorService;
 import cz.polymarket.bot.engine.StrategyMode;
 import cz.polymarket.bot.engine.StrategyTradingEngine;
+import cz.polymarket.bot.monitoring.ClobLatencyProbeService;
+import cz.polymarket.bot.monitoring.OrderLatencyTracker;
 import cz.polymarket.bot.service.RuntimeCoordinator;
 import cz.polymarket.bot.storage.PaperTradeRepository;
 import cz.polymarket.bot.strategy.StrategyMetadata;
@@ -46,6 +48,8 @@ public class DashboardResource {
     private final StrategyParameterService strategyParameterService;
     private final DataCollectorService collectorService;
     private final PaperTradeRepository paperRepository;
+    private final OrderLatencyTracker orderLatencyTracker;
+    private final ClobLatencyProbeService latencyProbeService;
     private final Template dashboardTemplate;
 
     /**
@@ -56,6 +60,8 @@ public class DashboardResource {
      * @param strategyParameterService shared strategy metadata &amp; instantiation service
      * @param collectorService         Data Collector orchestrator service
      * @param paperRepository          per-instance paper trade repository
+     * @param orderLatencyTracker      central CLOB order &amp; probe latency tracker
+     * @param latencyProbeService      10-second CLOB latency probe scheduler
      * @param dashboardTemplate        Qute HTML dashboard template ({@code dashboard.html})
      */
     @Inject
@@ -65,9 +71,13 @@ public class DashboardResource {
             StrategyParameterService strategyParameterService,
             DataCollectorService collectorService,
             PaperTradeRepository paperRepository,
+            OrderLatencyTracker orderLatencyTracker,
+            ClobLatencyProbeService latencyProbeService,
             @Location("dashboard.html") Template dashboardTemplate) {
         if (coordinator == null || tradingEngine == null || strategyParameterService == null
-                || collectorService == null || paperRepository == null || dashboardTemplate == null) {
+                || collectorService == null || paperRepository == null
+                || orderLatencyTracker == null || latencyProbeService == null
+                || dashboardTemplate == null) {
             throw new IllegalArgumentException("DashboardResource dependencies cannot be null");
         }
         this.coordinator = coordinator;
@@ -75,6 +85,8 @@ public class DashboardResource {
         this.strategyParameterService = strategyParameterService;
         this.collectorService = collectorService;
         this.paperRepository = paperRepository;
+        this.orderLatencyTracker = orderLatencyTracker;
+        this.latencyProbeService = latencyProbeService;
         this.dashboardTemplate = dashboardTemplate;
     }
 
@@ -125,6 +137,57 @@ public class DashboardResource {
     @Produces(MediaType.APPLICATION_JSON)
     public Response getTelemetry() {
         return Response.ok(tradingEngine.getTelemetry()).build();
+    }
+
+    /**
+     * Queries current-day Polymarket CLOB order and probe latency samples with CloudWatch-style
+     * time-window filtering, percentile aggregation, and per-category summary KPIs.
+     *
+     * @param fromMs    optional UTC epoch window start in milliseconds
+     * @param toMs      optional UTC epoch window end in milliseconds
+     * @param source    source filter ({@code "ALL"}, {@code "PROBE"}, or {@code "LIVE_ORDER"})
+     * @param stat      aggregation statistic ({@code "RAW"}, {@code "AVG"}, {@code "P50"}, {@code "P95"}, {@code "P99"}, or {@code "MAX"})
+     * @param bucketSec optional time-bucket size in seconds ({@code 0} for raw or auto-bucketed)
+     * @return HTTP 200 with {@link OrderLatencyQueryDto}
+     */
+    @GET
+    @Path("/api/telemetry/order-latency")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response getOrderLatencyTelemetry(
+            @QueryParam("fromMs") Long fromMs,
+            @QueryParam("toMs") Long toMs,
+            @QueryParam("source") String source,
+            @QueryParam("stat") String stat,
+            @QueryParam("bucketSec") Integer bucketSec) {
+        int resolvedBucket = bucketSec != null ? Math.max(0, bucketSec) : 0;
+        OrderLatencyQueryDto dto = orderLatencyTracker.query(
+                fromMs,
+                toMs,
+                source,
+                stat,
+                resolvedBucket,
+                latencyProbeService.isEnabled(),
+                latencyProbeService.getProbeIntervalSec()
+        );
+        return Response.ok(dto).build();
+    }
+
+    /**
+     * Toggles the 10-second automated CLOB latency probe loop at runtime.
+     *
+     * @param enabled desired probe state ({@code true} or {@code false}); when omitted, toggles current state
+     * @return HTTP 200 with updated probe state
+     */
+    @POST
+    @Path("/api/telemetry/order-latency/probe")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response setOrderLatencyProbeEnabled(@QueryParam("enabled") Boolean enabled) {
+        boolean target = enabled != null ? enabled : !latencyProbeService.isEnabled();
+        latencyProbeService.setEnabled(target);
+        return Response.ok(Map.of(
+                "enabled", latencyProbeService.isEnabled(),
+                "intervalSec", latencyProbeService.getProbeIntervalSec()
+        )).build();
     }
 
     /**

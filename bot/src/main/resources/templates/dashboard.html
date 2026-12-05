@@ -542,6 +542,97 @@
             font-weight: 600;
             color: var(--text-secondary);
         }
+
+        .latency-toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 12px;
+        }
+
+        .latency-btn-group {
+            display: inline-flex;
+            flex-wrap: wrap;
+            gap: 4px;
+            background: rgba(15, 23, 42, 0.55);
+            border: 1px solid var(--border);
+            border-radius: 7px;
+            padding: 3px;
+        }
+
+        .latency-preset-btn, .latency-ctrl-btn {
+            background: transparent;
+            color: var(--text-secondary);
+            border: none;
+            border-radius: 5px;
+            padding: 4px 9px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
+        .latency-preset-btn:hover, .latency-ctrl-btn:hover {
+            color: var(--text-primary);
+            background: rgba(51, 65, 85, 0.55);
+        }
+
+        .latency-preset-btn.active {
+            background: var(--blue);
+            color: #fff;
+        }
+
+        .latency-ctrl-btn.active-live {
+            background: var(--green-bg);
+            color: var(--green);
+            border: 1px solid rgba(16, 185, 129, 0.4);
+        }
+
+        .latency-ctrl-btn.active-probe {
+            background: var(--blue-bg);
+            color: var(--blue);
+            border: 1px solid rgba(59, 130, 246, 0.4);
+        }
+
+        .latency-controls-right {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .latency-select {
+            background: rgba(15, 23, 42, 0.75);
+            color: var(--text-primary);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 5px 8px;
+            font-size: 12px;
+        }
+
+        .latency-kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+            gap: 10px;
+            margin-bottom: 14px;
+        }
+
+        .latency-kpi-card {
+            padding: 10px 12px;
+            background: rgba(15, 23, 42, 0.45);
+        }
+
+        .latency-chart-main {
+            width: 100%;
+            height: 310px;
+        }
+
+        .latency-chart-sub {
+            width: 100%;
+            height: 150px;
+            margin-top: 6px;
+        }
     </style>
 </head>
 <body>
@@ -788,6 +879,59 @@
                 </span>
             </div>
         </div>
+    </div>
+
+    <!-- CLOB Order & Network Latency Monitor (CloudWatch-Style Live View) -->
+    <div class="section-card" id="orderLatencySection">
+        <div class="section-header">
+            <div>
+                <span class="section-title">CLOB Order &amp; Network Latency Monitor (Live)</span>
+                <div id="latencyMetaInfo" style="font-size: 11px; color: var(--text-secondary); margin-top: 2px;">
+                    Loading today's latency stream...
+                </div>
+            </div>
+            <div class="latency-controls-right">
+                <button type="button" class="latency-ctrl-btn active-live" id="latencyLiveBtn" title="Toggle 5s auto-follow">● Live (5s)</button>
+                <button type="button" class="latency-ctrl-btn" id="latencyResetZoomBtn" title="Reset zoom to selected preset">Reset Zoom</button>
+                <button type="button" class="latency-ctrl-btn active-probe" id="latencyProbeBtn" title="Toggle 10s canary probes">Probe 10s: ON</button>
+            </div>
+        </div>
+
+        <div class="latency-toolbar">
+            <div class="latency-btn-group" role="group" aria-label="Time Range Presets">
+                <button type="button" class="latency-preset-btn" data-latency-preset="1m">1m</button>
+                <button type="button" class="latency-preset-btn" data-latency-preset="5m">5m</button>
+                <button type="button" class="latency-preset-btn active" data-latency-preset="15m">15m</button>
+                <button type="button" class="latency-preset-btn" data-latency-preset="1h">1h</button>
+                <button type="button" class="latency-preset-btn" data-latency-preset="3h">3h</button>
+                <button type="button" class="latency-preset-btn" data-latency-preset="6h">6h</button>
+                <button type="button" class="latency-preset-btn" data-latency-preset="today">Today</button>
+            </div>
+            <div class="latency-controls-right">
+                <select id="latencyMetricSelect" class="latency-select" aria-label="Metric View">
+                    <option value="TOTAL" selected>Metric: Total RTT</option>
+                    <option value="HTTP">Metric: HTTP Transit</option>
+                    <option value="WS">Metric: /ws/user Ack</option>
+                </select>
+                <select id="latencyStatSelect" class="latency-select" aria-label="Statistic">
+                    <option value="RAW" selected>Stat: Raw</option>
+                    <option value="AVG">Stat: Avg</option>
+                    <option value="P50">Stat: p50</option>
+                    <option value="P95">Stat: p95</option>
+                    <option value="P99">Stat: p99</option>
+                    <option value="MAX">Stat: Max</option>
+                </select>
+                <select id="latencySourceSelect" class="latency-select" aria-label="Source Filter">
+                    <option value="ALL" selected>Source: All (Probes + Live)</option>
+                    <option value="LIVE_ORDER">Source: Live Orders</option>
+                    <option value="PROBE">Source: Probes Only</option>
+                </select>
+            </div>
+        </div>
+
+        <div id="latencyKpiStrip" class="latency-kpi-grid"></div>
+        <div id="orderLatencyMainChart" class="latency-chart-main"></div>
+        <div id="orderLatencyAppChart" class="latency-chart-sub"></div>
     </div>
 
     <!-- System & Kernel Telemetry -->
@@ -1503,5 +1647,7 @@
         }, 3000);
     });
 </script>
+<script src="/vendor/echarts.min.js"></script>
+<script src="/js/latency-monitor.js"></script>
 </body>
 </html>

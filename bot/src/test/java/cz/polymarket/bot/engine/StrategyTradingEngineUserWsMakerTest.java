@@ -3,6 +3,7 @@ package cz.polymarket.bot.engine;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
+import cz.polymarket.bot.collector.storage.DailyOrderLatencyStorageManager;
 import cz.polymarket.bot.connector.binance.BinanceStreamConnector;
 import cz.polymarket.bot.connector.coinbase.CoinbaseStreamConnector;
 import cz.polymarket.bot.connector.kraken.KrakenStreamConnector;
@@ -21,6 +22,7 @@ import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
+import cz.polymarket.bot.monitoring.OrderLatencyTracker;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor;
 import cz.polymarket.bot.state.RuntimeStateSnapshot;
 import cz.polymarket.bot.state.RuntimeStateStore;
@@ -1030,9 +1032,11 @@ class StrategyTradingEngineUserWsMakerTest {
                 paperRepository,
                 stateStore,
                 new SystemNetworkTelemetryMonitor(),
+                new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-ws").toString(), objectMapper)),
                 vertx,
                 "BTCUSDT",
                 streamsEnabled,
+                false,
                 0.0,
                 5_000L,
                 1_000.0,

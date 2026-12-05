@@ -2,6 +2,7 @@ package cz.polymarket.bot.engine;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
+import cz.polymarket.bot.collector.storage.DailyOrderLatencyStorageManager;
 import cz.polymarket.bot.connector.binance.BinanceStreamConnector;
 import cz.polymarket.bot.connector.coinbase.CoinbaseStreamConnector;
 import cz.polymarket.bot.connector.kraken.KrakenStreamConnector;
@@ -17,6 +18,7 @@ import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
+import cz.polymarket.bot.monitoring.OrderLatencyTracker;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor;
 import cz.polymarket.bot.state.RuntimeStateSnapshot;
 import cz.polymarket.bot.state.RuntimeStateStore;
@@ -650,8 +652,10 @@ class StrategyTradingEngineTest {
                 binanceConnector, krakenConnector, coinbaseConnector,
                 new PolymarketStreamParser(objectMapper, "BTCUSDT"),
                 spotStreamProcessor, paperRepository, stateStore,
-                new SystemNetworkTelemetryMonitor(), vertx,
-                "BTCUSDT", false, 0.0, 250L, 1000.0, 0L, 0L, 0L, 15L
+                new SystemNetworkTelemetryMonitor(),
+                new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-1").toString(), objectMapper)),
+                vertx,
+                "BTCUSDT", false, false, 0.0, 250L, 1000.0, 0L, 0L, 0L, 15L
         );
         createdEngines.add(unconfiguredEngine);
         assertThatThrownBy(() -> unconfiguredEngine.createInstance(new StrategyInstanceRequestDto(
@@ -913,9 +917,11 @@ class StrategyTradingEngineTest {
                 paperRepository,
                 stateStore,
                 new SystemNetworkTelemetryMonitor(),
+                new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-2").toString(), objectMapper)),
                 vertx,
                 "BTCUSDT",
                 streamsEnabled,
+                false,
                 0.0,
                 maxQuoteAgeMs,
                 1000.0,

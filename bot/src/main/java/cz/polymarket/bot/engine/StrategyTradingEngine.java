@@ -36,8 +36,10 @@ import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.engine.LiveOrderExecutionManager.CompletedExecution;
 import cz.polymarket.bot.engine.LiveOrderExecutionManager.LiveExecutionTask;
+import cz.polymarket.bot.engine.LiveOrderExecutionManager.LiveMarketTelemetryContext;
 import cz.polymarket.bot.engine.LiveOrderExecutionManager.LocalRestFill;
 import cz.polymarket.bot.engine.LiveOrderExecutionManager.OrderOwner;
+import cz.polymarket.bot.monitoring.OrderLatencyTracker;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor.MonitoredThreadSpec;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor.SystemTelemetrySnapshot;
@@ -89,6 +91,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -129,10 +132,12 @@ public class StrategyTradingEngine {
     private final PaperTradeRepository paperRepository;
     private final RuntimeStateStore stateStore;
     private final SystemNetworkTelemetryMonitor telemetryMonitor;
+    private final OrderLatencyTracker latencyTracker;
     private final Vertx vertx;
 
     private final String symbol;
     private final boolean streamsEnabled;
+    private final AtomicBoolean latencyProbeEnabled;
     private final double defaultMakerFeeRate;
     private final long defaultMaxQuoteAgeMs;
     private final double defaultPaperCapital;
@@ -151,6 +156,7 @@ public class StrategyTradingEngine {
     private final LiveOrderExecutionManager liveOrderExecutionManager;
 
     private final AtomicBoolean workersRunning = new AtomicBoolean(false);
+    private final AtomicBoolean probeUserStreamActive = new AtomicBoolean(false);
     private final AtomicBoolean balanceSyncRequested = new AtomicBoolean(false);
     private final AtomicBoolean balanceSyncInFlight = new AtomicBoolean(false);
     private final AtomicBoolean v2ApprovalsChecked = new AtomicBoolean(false);
@@ -165,6 +171,9 @@ public class StrategyTradingEngine {
     private volatile boolean polyBoltStartedByEngine = false;
     private volatile PolymarketCredentials credentials;
     private volatile PolymarketEip712Signer eip712Signer;
+    private final Object heartbeatLock = new Object();
+    private CompletableFuture<PolymarketClobRestClient.HeartbeatResult> heartbeatChain =
+            CompletableFuture.completedFuture(null);
     private volatile String activeClobHeartbeatId = "";
 
     private volatile Thread clobUserWorkerThread;
@@ -222,9 +231,11 @@ public class StrategyTradingEngine {
             PaperTradeRepository paperRepository,
             RuntimeStateStore stateStore,
             SystemNetworkTelemetryMonitor telemetryMonitor,
+            OrderLatencyTracker latencyTracker,
             Vertx vertx,
             @ConfigProperty(name = "polymarket.trading.symbol", defaultValue = "BTCUSDT") String symbol,
             @ConfigProperty(name = "polymarket.trading.streams-enabled", defaultValue = "true") boolean streamsEnabled,
+            @ConfigProperty(name = "polymarket.latency-probe.enabled", defaultValue = "true") boolean latencyProbeEnabled,
             @ConfigProperty(name = "polymarket.trading.maker-fee-rate", defaultValue = "0.0") double defaultMakerFeeRate,
             @ConfigProperty(name = "polymarket.trading.max-quote-age-ms", defaultValue = "250") long defaultMaxQuoteAgeMs,
             @ConfigProperty(name = "polymarket.paper.initial-capital", defaultValue = "10000.0") double defaultPaperCapital,
@@ -236,7 +247,7 @@ public class StrategyTradingEngine {
                 || relayerClient == null || gammaClient == null || clobWsClient == null || polyBoltClient == null
                 || binanceConnector == null || krakenConnector == null || coinbaseConnector == null
                 || streamParser == null || spotStreamProcessor == null || paperRepository == null
-                || stateStore == null || telemetryMonitor == null) {
+                || stateStore == null || telemetryMonitor == null || latencyTracker == null) {
             throw new IllegalArgumentException("StrategyTradingEngine dependencies cannot be null");
         }
         this.strategyParameterService = strategyParameterService;
@@ -254,9 +265,11 @@ public class StrategyTradingEngine {
         this.paperRepository = paperRepository;
         this.stateStore = stateStore;
         this.telemetryMonitor = telemetryMonitor;
+        this.latencyTracker = latencyTracker;
         this.vertx = vertx;
         this.symbol = (symbol != null && !symbol.isBlank()) ? symbol.trim() : "BTCUSDT";
         this.streamsEnabled = streamsEnabled;
+        this.latencyProbeEnabled = new AtomicBoolean(latencyProbeEnabled);
         this.defaultMakerFeeRate = Double.isFinite(defaultMakerFeeRate) ? defaultMakerFeeRate : 0.0;
         this.defaultMaxQuoteAgeMs = Math.max(10L, defaultMaxQuoteAgeMs);
         this.defaultPaperCapital = (Double.isFinite(defaultPaperCapital) && defaultPaperCapital > 0.0)
@@ -285,7 +298,8 @@ public class StrategyTradingEngine {
                 },
                 executionReportQueue,
                 this::onAsyncExecutionQueued,
-                this::recordLocalRestFill
+                this::recordLocalRestFill,
+                latencyTracker
         );
 
         this.clobWsClient.setDisconnectListener(this::onStreamUnexpectedDisconnect);
@@ -493,10 +507,24 @@ public class StrategyTradingEngine {
             if (streamsEnabled) {
                 reconcileLiveStateOnStartup();
             }
+        } else if (latencyProbeEnabled.get() && streamsEnabled) {
+            tryInitializeCredentialsForProbes();
         }
         reconcileWorkersAndStreams(nowEpochSec);
         Log.infof("Initialized StrategyTradingEngine (symbol=%s, totalInstances=%d, active=%d, live=%d, paper=%d)",
                 symbol, instances.size(), countActiveInstances(), countLiveInstances(), countPaperInstances());
+    }
+
+    private void tryInitializeCredentialsForProbes() {
+        try {
+            PolymarketCredentials resolved = secretsResolver.resolveCredentials();
+            this.credentials = resolved;
+            if (resolved.signerKeyHex() != null && !resolved.signerKeyHex().isBlank()) {
+                this.eip712Signer = new PolymarketEip712Signer(resolved.signerKeyHex());
+            }
+        } catch (Exception e) {
+            Log.debugf("Latency probe credentials unavailable (running without authenticated probes): %s", e.getMessage());
+        }
     }
 
     /**
@@ -1041,9 +1069,15 @@ public class StrategyTradingEngine {
         }
         boolean anyActive = countActiveInstances() > 0;
         boolean anyLive = hasAnyLiveInstance();
+        boolean probeActive = latencyProbeEnabled.get();
+        boolean userStreamNeeded = anyLive || (probeActive && hasProbeCredentials());
 
         if (!anyActive) {
             stopStrategyStreams();
+            if (userStreamNeeded) {
+                probeUserStreamActive.set(true);
+                ensureLiveUserWorkerAndStreamRunning();
+            }
             return;
         }
 
@@ -1109,9 +1143,14 @@ public class StrategyTradingEngine {
 
         if (anyLive) {
             liveOrderExecutionManager.start();
-            ensureLiveUserWorkerAndStreamRunning();
         } else {
             liveOrderExecutionManager.stop();
+        }
+        if (userStreamNeeded) {
+            probeUserStreamActive.set(probeActive && hasProbeCredentials());
+            ensureLiveUserWorkerAndStreamRunning();
+        } else {
+            probeUserStreamActive.set(false);
             stopLiveUserWorkerAndStream();
         }
 
@@ -1123,6 +1162,7 @@ public class StrategyTradingEngine {
             } else if (tfCtx.subscribedMarketSlug != null) {
                 clobWsClient.closeMarketStream(tfCtx.subscribedMarketSlug);
                 tfCtx.subscribedMarketSlug = null;
+                tfCtx.publishedProbeState = null;
             }
         }
     }
@@ -1154,6 +1194,7 @@ public class StrategyTradingEngine {
             liveOrderExecutionManager.awaitDrain(2_000L);
         }
         workersRunning.set(false);
+        probeUserStreamActive.set(false);
         liveOrderExecutionManager.stop();
         polyBoltClient.detachStrategyConsumer();
         if (polyBoltStartedByEngine) {
@@ -1163,6 +1204,7 @@ public class StrategyTradingEngine {
         clobWsClient.stopAllStrategyStreams();
         for (TimeframeMarketContext tfCtx : timeframeContexts.values()) {
             tfCtx.subscribedMarketSlug = null;
+            tfCtx.publishedProbeState = null;
             tfCtx.stagedBookEvalTsMs.set(0L);
         }
         binanceConnector.stopSpotAggTrades();
@@ -1185,7 +1227,7 @@ public class StrategyTradingEngine {
     }
 
     private synchronized void ensureLiveUserWorkerAndStreamRunning() {
-        if (!workersRunning.get()) {
+        if (!workersRunning.get() && !probeUserStreamActive.get()) {
             return;
         }
         if (this.clobUserWorkerThread == null || !this.clobUserWorkerThread.isAlive()) {
@@ -1230,7 +1272,8 @@ public class StrategyTradingEngine {
     private void clobUserWorkerLoop() {
         LinuxCpuAffinity.pinCurrentThreadIfSupported(0, "vCPU #0: User WS & Control");
         List<TimestampedFrame> scratchBatch = new ArrayList<>(32);
-        while (workersRunning.get() && this.clobUserWorkerThread == Thread.currentThread()) {
+        while ((workersRunning.get() || probeUserStreamActive.get())
+                && this.clobUserWorkerThread == Thread.currentThread()) {
             long startNs = System.nanoTime();
             int userDrained = clobWsClient.drainUserStream(scratchBatch);
             if (userDrained > 0) {
@@ -1238,10 +1281,10 @@ public class StrategyTradingEngine {
                 continue;
             }
             ReconnectingWebSocketStream.spinWaitBeforePark(
-                    () -> !workersRunning.get()
+                    () -> (!workersRunning.get() && !probeUserStreamActive.get())
                             || this.clobUserWorkerThread != Thread.currentThread()
                             || clobWsClient.hasQueuedUserFrames());
-            if (!workersRunning.get()
+            if ((!workersRunning.get() && !probeUserStreamActive.get())
                     || this.clobUserWorkerThread != Thread.currentThread()
                     || clobWsClient.hasQueuedUserFrames()) {
                 continue;
@@ -1249,7 +1292,8 @@ public class StrategyTradingEngine {
             if (clobWsClient.prepareUserStreamToPark()) {
                 continue;
             }
-            if (!workersRunning.get() || this.clobUserWorkerThread != Thread.currentThread()) {
+            if ((!workersRunning.get() && !probeUserStreamActive.get())
+                    || this.clobUserWorkerThread != Thread.currentThread()) {
                 break;
             }
             LockSupport.parkNanos(this, ReconnectingWebSocketStream.IDLE_PARK_TIMEOUT_NS);
@@ -1426,6 +1470,7 @@ public class StrategyTradingEngine {
         if (rawJson == null || rawJson.isBlank() || "PONG".equalsIgnoreCase(rawJson)) {
             return;
         }
+        long recvNs = System.nanoTime();
         PolymarketCredentials creds = this.credentials;
         String ownMaker = creds != null ? creds.makerAddress() : "";
         String ownApiKey = creds != null ? creds.apiKey() : "";
@@ -1434,6 +1479,12 @@ public class StrategyTradingEngine {
         for (PolymarketUserTradeEvent event : tradeEvents) {
             String rawOrderId = event.orderId() != null ? event.orderId().trim() : "";
             String normOrderId = rawOrderId.toLowerCase(Locale.ROOT);
+            if (!normOrderId.isEmpty()) {
+                latencyTracker.onUserWsEvent(normOrderId, "TRADE", recvNs);
+                if (latencyTracker.isProbeOrderId(normOrderId)) {
+                    continue;
+                }
+            }
             if (event.isMaker()) {
                 String status = event.status() != null ? event.status().trim() : "";
                 String tradeId = event.tradeId() != null ? event.tradeId().trim() : "";
@@ -1473,10 +1524,18 @@ public class StrategyTradingEngine {
         }
         List<PolymarketUserOrderEvent> orderEvents = streamParser.parseUserOrderEvents(rawJson);
         for (PolymarketUserOrderEvent orderEv : orderEvents) {
-            if ("CANCELLATION".equalsIgnoreCase(orderEv.eventSubType())
+            boolean isCancellation = "CANCELLATION".equalsIgnoreCase(orderEv.eventSubType())
                     || "CANCELED".equalsIgnoreCase(orderEv.status())
                     || "CANCELLED".equalsIgnoreCase(orderEv.status())
-                    || (orderEv.status() != null && orderEv.status().toUpperCase(Locale.ROOT).startsWith("CANCELED_"))) {
+                    || (orderEv.status() != null && orderEv.status().toUpperCase(Locale.ROOT).startsWith("CANCELED_"));
+            if (orderEv.orderId() != null && !orderEv.orderId().isBlank()) {
+                String canonicalSubType = isCancellation ? "CANCELLATION" : orderEv.eventSubType();
+                latencyTracker.onUserWsEvent(orderEv.orderId(), canonicalSubType, recvNs);
+                if (latencyTracker.isProbeOrderId(orderEv.orderId())) {
+                    continue;
+                }
+            }
+            if (isCancellation) {
                 OrderOwner owner = liveOrderExecutionManager.resolveOwner(orderEv.orderId());
                 if (owner != null) {
                     liveOrderExecutionManager.markOrderTerminatedViaWs(owner.clientOrderId(), orderEv.orderId());
@@ -1546,18 +1605,39 @@ public class StrategyTradingEngine {
         return appliedMakerFills.remove(key);
     }
 
+    /**
+     * Sends a serialized {@code POST /v1/heartbeats} request sharing {@code activeClobHeartbeatId}
+     * between live open-order keepalive maintenance and 10s latency probes without racing the server chain.
+     *
+     * @return future completing with {@link PolymarketClobRestClient.HeartbeatResult}
+     */
+    public CompletableFuture<PolymarketClobRestClient.HeartbeatResult> sendCoordinatedHeartbeatAsync() {
+        PolymarketCredentials creds = this.credentials;
+        if (creds == null || !creds.hasL2Credentials()) {
+            return CompletableFuture.completedFuture(
+                    new PolymarketClobRestClient.HeartbeatResult(-1, "", 0.0, 0.0, "Missing L2 credentials"));
+        }
+        synchronized (heartbeatLock) {
+            CompletableFuture<PolymarketClobRestClient.HeartbeatResult> next = heartbeatChain.handle((ignored, ex) -> null)
+                    .thenCompose(ignored -> clobRestClient.sendOrderHeartbeatAsync(this.activeClobHeartbeatId)
+                            .whenComplete((res, ex) -> {
+                                if (ex == null && res != null && res.isSuccess()) {
+                                    this.activeClobHeartbeatId = res.nextHeartbeatId();
+                                }
+                            }));
+            heartbeatChain = next;
+            return next;
+        }
+    }
+
     private void sendLiveOrderHeartbeatIfNeeded() {
         if (!hasAnyLiveOpenOrders()) {
             return;
         }
-        PolymarketCredentials creds = this.credentials;
-        if (creds == null || !creds.hasL2Credentials()) {
+        if (!hasProbeCredentials()) {
             return;
         }
-        String nextId = clobRestClient.sendOrderHeartbeat(this.activeClobHeartbeatId);
-        if (nextId != null && !nextId.isEmpty()) {
-            this.activeClobHeartbeatId = nextId;
-        }
+        sendCoordinatedHeartbeatAsync().join();
     }
 
     private boolean hasAnyLiveOpenOrders() {
@@ -1958,9 +2038,11 @@ public class StrategyTradingEngine {
                         || !Objects.equals(nextMarket.noTokenId(), tfCtx.liveOrderBook.getDownTokenId());
                 if (tokensChanged) {
                     tfCtx.liveOrderBook.clear();
+                    tfCtx.publishedProbeState = null;
                 }
                 tfCtx.liveOrderBook.setMarketTokenIds(nextMarket.yesTokenId(), nextMarket.noTokenId());
                 tfCtx.clobBookSink.updateTokens(nextMarket.yesTokenId(), nextMarket.noTokenId());
+                publishProbeStateLocked(tfCtx, nextMarket);
                 for (ManagedStrategyInstance inst : tfCtx.activeInstances) {
                     try {
                         if (tokensChanged) {
@@ -2068,9 +2150,11 @@ public class StrategyTradingEngine {
                     || !Objects.equals(marketInfo.noTokenId(), tfCtx.liveOrderBook.getDownTokenId());
             if (tokensChanged) {
                 tfCtx.liveOrderBook.clear();
+                tfCtx.publishedProbeState = null;
             }
             tfCtx.liveOrderBook.setMarketTokenIds(marketInfo.yesTokenId(), marketInfo.noTokenId());
             tfCtx.clobBookSink.updateTokens(marketInfo.yesTokenId(), marketInfo.noTokenId());
+            publishProbeStateLocked(tfCtx, marketInfo);
             for (ManagedStrategyInstance inst : tfCtx.activeInstances) {
                 if (tokensChanged) {
                     inst.coreEngine.invalidateLatestDispatchedQuote();
@@ -2376,6 +2460,7 @@ public class StrategyTradingEngine {
     }
 
     private void dispatchOrderBookUpdateLocked(TimeframeMarketContext tfCtx, long evalTimestampMs) {
+        publishProbeStateLocked(tfCtx, tfCtx.activeMarketInfo.get());
         for (int i = 0, n = tfCtx.activeInstances.size(); i < n; i++) {
             ManagedStrategyInstance inst = tfCtx.activeInstances.get(i);
             if (inst.runtimeState == StrategyRuntimeState.WAITING_FOR_RESTART) {
@@ -2781,6 +2866,164 @@ public class StrategyTradingEngine {
     }
 
     /**
+     * Immutable market snapshot used by {@link cz.polymarket.bot.monitoring.ClobLatencyProbeService}
+     * to verify BBO safety thresholds before dispatching {@code $0.01} canary orders.
+     *
+     * @param timeframe     timeframe code (e.g. {@code "5m"} or {@code "15m"})
+     * @param upTokenId     active UP conditional token ID
+     * @param downTokenId   active DOWN conditional token ID
+     * @param bestBidUp     current best bid on UP token
+     * @param bestAskUp     current best ask on UP token
+     * @param bestBidDown   current best bid on DOWN token
+     * @param bestAskDown   current best ask on DOWN token
+     * @param tauMs         remaining candle time in milliseconds
+     * @param wsMarketLagMs observed Polymarket CLOB market WS one-way lag in ms
+     */
+    public record ProbeTargetSnapshot(
+            String timeframe,
+            String upTokenId,
+            String downTokenId,
+            double bestBidUp,
+            double bestAskUp,
+            double bestBidDown,
+            double bestAskDown,
+            long tauMs,
+            long wsMarketLagMs
+    ) {
+    }
+
+    /**
+     * Returns whether streams are enabled and L2/EIP-712 credentials are ready for latency probing.
+     *
+     * @return {@code true} if baseline and canary probes can run
+     */
+    public boolean isLatencyProbeReady() {
+        return streamsEnabled && hasProbeCredentials();
+    }
+
+    /**
+     * Returns whether Polymarket L2 credentials have been initialized.
+     *
+     * @return {@code true} if L2 credentials are present
+     */
+    public boolean hasProbeCredentials() {
+        PolymarketCredentials creds = this.credentials;
+        return creds != null && creds.hasL2Credentials();
+    }
+
+    /**
+     * Returns the currently initialized Polymarket credentials (or {@code null} if not initialized).
+     *
+     * @return credentials or {@code null}
+     */
+    public PolymarketCredentials getCredentials() {
+        return this.credentials;
+    }
+
+    /**
+     * Returns the currently initialized EIP-712 signer (or {@code null} if not initialized).
+     *
+     * @return signer or {@code null}
+     */
+    public PolymarketEip712Signer getEip712Signer() {
+        return this.eip712Signer;
+    }
+
+    /**
+     * Synchronizes runtime latency probe enablement, lazily initializing probe credentials
+     * and opening or closing the {@code /ws/user} stream when no {@code LIVE} strategy is active.
+     *
+     * @param enabled desired probe state
+     */
+    public synchronized void setLatencyProbeEnabled(boolean enabled) {
+        this.latencyProbeEnabled.set(enabled);
+        if (!streamsEnabled) {
+            return;
+        }
+        if (enabled && !hasProbeCredentials()) {
+            tryInitializeCredentialsForProbes();
+        }
+        boolean anyLive = hasAnyLiveInstance();
+        boolean userStreamNeeded = anyLive || (enabled && hasProbeCredentials());
+        if (userStreamNeeded) {
+            probeUserStreamActive.set(enabled && hasProbeCredentials());
+            ensureLiveUserWorkerAndStreamRunning();
+        } else {
+            probeUserStreamActive.set(false);
+            stopLiveUserWorkerAndStream();
+        }
+    }
+
+    /**
+     * Returns an active market snapshot with live L2 BBOs (preferring {@code 5m}, falling back to {@code 15m})
+     * for {@link cz.polymarket.bot.monitoring.ClobLatencyProbeService}, or {@code null} if no live book is active.
+     * Reads a single {@code volatile} immutable snapshot published by {@code CPU #2} with zero cross-thread races.
+     *
+     * @return {@link ProbeTargetSnapshot} or {@code null}
+     */
+    public ProbeTargetSnapshot getActiveProbeTarget() {
+        if (!workersRunning.get()) {
+            return null;
+        }
+        long nowMs = System.currentTimeMillis();
+        Timeframe[] preferredOrder = {Timeframe.FIVE_MINUTES, Timeframe.FIFTEEN_MINUTES};
+        for (Timeframe tf : preferredOrder) {
+            TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+            if (tfCtx == null || tfCtx.subscribedMarketSlug == null) {
+                continue;
+            }
+            PublishedProbeState published = tfCtx.publishedProbeState;
+            if (published == null) {
+                continue;
+            }
+            if (published.endSec() > 0L && nowMs >= published.endSec() * 1_000L) {
+                continue;
+            }
+            long tauMs = published.endSec() > 0L ? Math.max(0L, published.endSec() * 1_000L - nowMs) : -1L;
+            ProbeTargetSnapshot s = published.snapshot();
+            return new ProbeTargetSnapshot(
+                    s.timeframe(),
+                    s.upTokenId(),
+                    s.downTokenId(),
+                    s.bestBidUp(),
+                    s.bestAskUp(),
+                    s.bestBidDown(),
+                    s.bestAskDown(),
+                    tauMs,
+                    s.wsMarketLagMs()
+            );
+        }
+        return null;
+    }
+
+    private void publishProbeStateLocked(TimeframeMarketContext tfCtx, PolymarketMarketInfo info) {
+        if (tfCtx == null || info == null || info.yesTokenId().isBlank() || info.noTokenId().isBlank()) {
+            if (tfCtx != null) {
+                tfCtx.publishedProbeState = null;
+            }
+            return;
+        }
+        PolymarketOrderBook book = tfCtx.liveOrderBook;
+        if (!Objects.equals(info.yesTokenId(), book.getUpTokenId())
+                || !Objects.equals(info.noTokenId(), book.getDownTokenId())) {
+            tfCtx.publishedProbeState = null;
+            return;
+        }
+        ProbeTargetSnapshot snap = new ProbeTargetSnapshot(
+                tfCtx.timeframe.getCode(),
+                info.yesTokenId(),
+                info.noTokenId(),
+                book.getBestBidUp(),
+                book.getBestAskUp(),
+                book.getBestBidDown(),
+                book.getBestAskDown(),
+                -1L,
+                book.getLastObservedOneWayLatencyMs()
+        );
+        tfCtx.publishedProbeState = new PublishedProbeState(snap, info.endSec());
+    }
+
+    /**
      * Resolves or exposes internal {@link CoreTradingEngine} for test verification.
      */
     public CoreTradingEngine getCoreEngine(String instanceId) {
@@ -3009,7 +3252,18 @@ public class StrategyTradingEngine {
     private int cancelInstanceOrdersInternal(ManagedStrategyInstance inst, String reason) {
         List<String> clientIds = new ArrayList<>();
         List<String> clobIds = new ArrayList<>();
+        LiveMarketTelemetryContext mktCtx = LiveMarketTelemetryContext.EMPTY;
         synchronized (strategyLock) {
+            TimeframeMarketContext tfCtx = timeframeContexts.get(inst.config.timeframe());
+            if (tfCtx != null) {
+                PolymarketMarketInfo info = tfCtx.activeMarketInfo.get();
+                long nowMs = System.currentTimeMillis();
+                long tauMs = (info != null && info.endSec() > 0L)
+                        ? Math.max(0L, info.endSec() * 1_000L - nowMs)
+                        : -1L;
+                mktCtx = new LiveMarketTelemetryContext(
+                        tfCtx.timeframe.getCode(), tauMs, tfCtx.liveOrderBook.getLastObservedOneWayLatencyMs());
+            }
             List<OpenOrder> open = inst.coreEngine.getOpenOrders();
             for (OpenOrder o : open) {
                 clientIds.add(o.clientOrderId());
@@ -3026,7 +3280,8 @@ public class StrategyTradingEngine {
                     inst.config.instanceId(),
                     clientIds,
                     clobIds,
-                    System.currentTimeMillis()
+                    System.currentTimeMillis(),
+                    mktCtx
             ));
         } else if (inst.config.mode() == StrategyMode.PAPER && inst.paperExecutionEngine != null && clientIds.isEmpty()) {
             inst.paperExecutionEngine.clearAllRestingOrders();
@@ -3225,6 +3480,9 @@ public class StrategyTradingEngine {
     // Internal Supporting Types
     // -------------------------------------------------------------------------
 
+    private record PublishedProbeState(ProbeTargetSnapshot snapshot, long endSec) {
+    }
+
     private final class TimeframeMarketContext {
         final Timeframe timeframe;
         final long durationSeconds;
@@ -3237,6 +3495,7 @@ public class StrategyTradingEngine {
         final CopyOnWriteArrayList<ManagedStrategyInstance> activeInstances = new CopyOnWriteArrayList<>();
         final CopyOnWriteArrayList<ManagedStrategyInstance> activePaperInstances = new CopyOnWriteArrayList<>();
         volatile String subscribedMarketSlug;
+        volatile PublishedProbeState publishedProbeState;
         volatile long lastBoundaryTwapStartSec = 0L;
         volatile double lastBoundaryTwapPrice = 0.0;
         volatile long lastBoundaryTwapOffsetMs = Long.MAX_VALUE;
@@ -3318,7 +3577,8 @@ public class StrategyTradingEngine {
             String clobTokenId = resolveClobTokenId(command, side, isBuy);
             liveOrderExecutionManager.enqueueSubmit(new LiveExecutionTask.SubmitOrderTask(
                     inst.config.instanceId(), command, side, isBuy,
-                    limitPriceMc, normalizedShares, submitTimestampMs, clobTokenId));
+                    limitPriceMc, normalizedShares, submitTimestampMs, clobTokenId,
+                    captureMarketContext()));
         }
 
         @Override
@@ -3332,12 +3592,13 @@ public class StrategyTradingEngine {
                         single.limitPriceMc(), single.normalizedShares(), submitTimestampMs);
                 return;
             }
+            LiveMarketTelemetryContext mktCtx = captureMarketContext();
             List<LiveExecutionTask.SubmitOrderTask> tasks = new ArrayList<>(items.size());
             for (BatchOrderItem item : items) {
                 String tokId = resolveClobTokenId(item.command(), item.side(), item.isBuy());
                 tasks.add(new LiveExecutionTask.SubmitOrderTask(
                         inst.config.instanceId(), item.command(), item.side(), item.isBuy(),
-                        item.limitPriceMc(), item.normalizedShares(), submitTimestampMs, tokId));
+                        item.limitPriceMc(), item.normalizedShares(), submitTimestampMs, tokId, mktCtx));
             }
             liveOrderExecutionManager.enqueueSubmitBatch(new LiveExecutionTask.SubmitOrdersBatchTask(
                     inst.config.instanceId(), Collections.unmodifiableList(tasks), submitTimestampMs));
@@ -3346,13 +3607,25 @@ public class StrategyTradingEngine {
         @Override
         public void cancelOrder(String clientOrderId, String clobOrderId, long cancelTimestampMs) {
             liveOrderExecutionManager.enqueueCancel(new LiveExecutionTask.CancelOrderTask(
-                    inst.config.instanceId(), clientOrderId, clobOrderId, cancelTimestampMs));
+                    inst.config.instanceId(), clientOrderId, clobOrderId, cancelTimestampMs,
+                    captureMarketContext()));
         }
 
         @Override
         public void cancelAllOrders(List<String> clientOrderIds, List<String> clobOrderIds, long cancelTimestampMs) {
             liveOrderExecutionManager.enqueueCancelStrategy(new LiveExecutionTask.CancelStrategyOrdersTask(
-                    inst.config.instanceId(), clientOrderIds, clobOrderIds, cancelTimestampMs));
+                    inst.config.instanceId(), clientOrderIds, clobOrderIds, cancelTimestampMs,
+                    captureMarketContext()));
+        }
+
+        private LiveMarketTelemetryContext captureMarketContext() {
+            PolymarketMarketInfo info = tfCtx.activeMarketInfo.get();
+            long nowMs = System.currentTimeMillis();
+            long tauMs = (info != null && info.endSec() > 0L)
+                    ? Math.max(0L, info.endSec() * 1_000L - nowMs)
+                    : -1L;
+            long wsLag = tfCtx.liveOrderBook.getLastObservedOneWayLatencyMs();
+            return new LiveMarketTelemetryContext(tfCtx.timeframe.getCode(), tauMs, wsLag);
         }
 
         @Override

@@ -8,6 +8,10 @@ import cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketClobRestClient;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketEip712Signer;
 import cz.polymarket.bot.domain.PolymarketFeeSchedule;
+import cz.polymarket.bot.monitoring.OrderLatencyCategory;
+import cz.polymarket.bot.monitoring.OrderLatencySample;
+import cz.polymarket.bot.monitoring.OrderLatencySource;
+import cz.polymarket.bot.monitoring.OrderLatencyTracker;
 import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.OrderCommand;
 import cz.polymarket.bot.strategy.TradeDirection;
@@ -81,6 +85,18 @@ public final class LiveOrderExecutionManager {
     }
 
     /**
+     * Active market context metadata attached to live order latency samples.
+     *
+     * @param timeframe     active candle timeframe code (e.g. {@code "5m"}, {@code "15m"})
+     * @param tauMs         remaining candle time in ms ({@code -1} if unavailable)
+     * @param wsMarketLagMs observed Polymarket market WS one-way lag in ms ({@code -1} if unknown)
+     */
+    public record LiveMarketTelemetryContext(String timeframe, long tauMs, long wsMarketLagMs) {
+        /** Empty context fallback when no active market snapshot is available. */
+        public static final LiveMarketTelemetryContext EMPTY = new LiveMarketTelemetryContext("", -1L, -1L);
+    }
+
+    /**
      * Routing owner metadata for a CLOB order ID.
      *
      * @param instanceId owning strategy instance ID
@@ -107,8 +123,12 @@ public final class LiveOrderExecutionManager {
                 int limitPriceMc,
                 double normalizedShares,
                 long submitTimestampMs,
-                String clobTokenId
+                String clobTokenId,
+                LiveMarketTelemetryContext marketContext
         ) implements LiveExecutionTask {
+            public SubmitOrderTask {
+                marketContext = marketContext != null ? marketContext : LiveMarketTelemetryContext.EMPTY;
+            }
         }
 
         record SubmitOrdersBatchTask(
@@ -122,16 +142,24 @@ public final class LiveOrderExecutionManager {
                 String instanceId,
                 String clientOrderId,
                 String clobOrderId,
-                long cancelTimestampMs
+                long cancelTimestampMs,
+                LiveMarketTelemetryContext marketContext
         ) implements LiveExecutionTask {
+            public CancelOrderTask {
+                marketContext = marketContext != null ? marketContext : LiveMarketTelemetryContext.EMPTY;
+            }
         }
 
         record CancelStrategyOrdersTask(
                 String instanceId,
                 List<String> clientOrderIds,
                 List<String> knownClobOrderIds,
-                long cancelTimestampMs
+                long cancelTimestampMs,
+                LiveMarketTelemetryContext marketContext
         ) implements LiveExecutionTask {
+            public CancelStrategyOrdersTask {
+                marketContext = marketContext != null ? marketContext : LiveMarketTelemetryContext.EMPTY;
+            }
         }
 
         record CancelAllGlobalOrdersTask(long cancelTimestampMs) implements LiveExecutionTask {
@@ -159,6 +187,7 @@ public final class LiveOrderExecutionManager {
     private final ConcurrentLinkedQueue<CompletedExecution> reportQueue;
     private final Runnable reportQueueWakeup;
     private final Consumer<LocalRestFill> localFillListener;
+    private final OrderLatencyTracker latencyTracker;
 
     private final ArrayBlockingQueue<LiveExecutionTask> taskQueue = new ArrayBlockingQueue<>(4096);
     private final ConcurrentHashMap<String, PendingOrderState> pendingByClientId = new ConcurrentHashMap<>(32);
@@ -173,12 +202,13 @@ public final class LiveOrderExecutionManager {
     /**
      * Constructs a live asynchronous order execution manager.
      *
-     * @param clobRestClient async-capable CLOB REST client
-     * @param credentialsSupplier supplier providing initialized Polymarket API/L2 credentials
-     * @param signerSupplier supplier providing initialized EIP-712 signer
-     * @param reportQueue destination queue for completed execution reports consumed on {@code CPU #2}
-     * @param reportQueueWakeup callback invoked after enqueuing a completed execution report
-     * @param localFillListener listener invoked on local REST fills for {@code /ws/user} dedup
+     * @param clobRestClient       async-capable CLOB REST client
+     * @param credentialsSupplier  supplier providing initialized Polymarket API/L2 credentials
+     * @param signerSupplier       supplier providing initialized EIP-712 signer
+     * @param reportQueue          destination queue for completed execution reports consumed on {@code CPU #2}
+     * @param reportQueueWakeup    callback invoked after enqueuing a completed execution report
+     * @param localFillListener    listener invoked on local REST fills for {@code /ws/user} dedup
+     * @param latencyTracker       central order latency tracker recording separated sign/transit/WS timings
      */
     public LiveOrderExecutionManager(
             PolymarketClobRestClient clobRestClient,
@@ -186,13 +216,15 @@ public final class LiveOrderExecutionManager {
             Supplier<PolymarketEip712Signer> signerSupplier,
             ConcurrentLinkedQueue<CompletedExecution> reportQueue,
             Runnable reportQueueWakeup,
-            Consumer<LocalRestFill> localFillListener) {
+            Consumer<LocalRestFill> localFillListener,
+            OrderLatencyTracker latencyTracker) {
         this.clobRestClient = clobRestClient;
         this.credentialsSupplier = credentialsSupplier;
         this.signerSupplier = signerSupplier;
         this.reportQueue = reportQueue;
         this.reportQueueWakeup = reportQueueWakeup;
         this.localFillListener = localFillListener;
+        this.latencyTracker = latencyTracker;
     }
 
     /**
@@ -485,6 +517,7 @@ public final class LiveOrderExecutionManager {
                 continue;
             }
             long startMs = System.currentTimeMillis();
+            long batchT0Ns = System.nanoTime();
             List<LiveExecutionTask.SubmitOrderTask> signedTasks = new ArrayList<>(chunk.size());
             List<PendingOrderState> signedPendings = new ArrayList<>(chunk.size());
             List<String> precomputedIds = new ArrayList<>(chunk.size());
@@ -563,14 +596,45 @@ public final class LiveOrderExecutionManager {
                 continue;
             }
 
+            long batchT1Ns = System.nanoTime();
+            long perOrderSignNs = Math.max(0L, (batchT1Ns - batchT0Ns) / Math.max(1, signedTasks.size()));
+            long itemT0Ns = batchT1Ns - perOrderSignNs;
+            if (latencyTracker != null) {
+                for (int i = 0; i < signedTasks.size(); i++) {
+                    LiveExecutionTask.SubmitOrderTask t = signedTasks.get(i);
+                    LiveMarketTelemetryContext mktCtx = t.marketContext();
+                    OrderLatencyCategory cat = classifyOrderCategory(t.command());
+                    latencyTracker.registerInFlight(
+                            precomputedIds.get(i),
+                            cat,
+                            OrderLatencySource.LIVE_ORDER,
+                            t.instanceId(),
+                            mktCtx.timeframe(),
+                            mktCtx.tauMs(),
+                            mktCtx.wsMarketLagMs(),
+                            itemT0Ns,
+                            batchT1Ns,
+                            true
+                    );
+                }
+            }
+
             inFlightHttpCount.incrementAndGet();
             clobRestClient.submitOrdersAsync(envelopes).whenComplete((responses, ex) -> {
+                long t2Ns = System.nanoTime();
                 inFlightHttpCount.decrementAndGet();
                 long finishMs = System.currentTimeMillis();
                 long rttMs = Math.max(0L, finishMs - startMs);
                 for (int i = 0; i < signedTasks.size(); i++) {
                     ClobOrderResponse resp = (ex == null && responses != null && i < responses.size())
                             ? responses.get(i) : null;
+                    if (latencyTracker != null) {
+                        OrderLatencyCategory cat = classifyOrderCategory(signedTasks.get(i).command());
+                        boolean ok = ex == null && resp != null && resp.success();
+                        String outcome = OrderLatencyTracker.classifyOrderOutcome(
+                                resp, ex, cat == OrderLatencyCategory.TAKER_ORDER, false);
+                        latencyTracker.onHttpCompleted(precomputedIds.get(i), cat, t2Ns, ok, outcome);
+                    }
                     handleSubmitCompletion(
                             signedTasks.get(i), signedPendings.get(i), precomputedIds.get(i),
                             startMs, finishMs, rttMs, resp, ex);
@@ -597,6 +661,7 @@ public final class LiveOrderExecutionManager {
         }
 
         long startMs = System.currentTimeMillis();
+        long t0Ns = System.nanoTime();
         PendingOrderState pending = pendingByClientId.computeIfAbsent(
                 command.clientOrderId(),
                 id -> new PendingOrderState(task.instanceId(), id));
@@ -659,11 +724,36 @@ public final class LiveOrderExecutionManager {
             clobToOwner.put(normalizeClobId(precomputedOrderId), new OrderOwner(task.instanceId(), command.clientOrderId()));
         }
 
+        long t1Ns = System.nanoTime();
+        OrderLatencyCategory orderCategory = classifyOrderCategory(command);
+        if (latencyTracker != null) {
+            LiveMarketTelemetryContext mktCtx = task.marketContext();
+            latencyTracker.registerInFlight(
+                    precomputedOrderId,
+                    orderCategory,
+                    OrderLatencySource.LIVE_ORDER,
+                    task.instanceId(),
+                    mktCtx.timeframe(),
+                    mktCtx.tauMs(),
+                    mktCtx.wsMarketLagMs(),
+                    t0Ns,
+                    t1Ns,
+                    true
+            );
+        }
+
         inFlightHttpCount.incrementAndGet();
         clobRestClient.submitOrderAsync(envelope).whenComplete((response, ex) -> {
+            long t2Ns = System.nanoTime();
             inFlightHttpCount.decrementAndGet();
             long finishMs = System.currentTimeMillis();
             long rttMs = Math.max(0L, finishMs - startMs);
+            if (latencyTracker != null) {
+                boolean ok = ex == null && response != null && response.success();
+                String outcome = OrderLatencyTracker.classifyOrderOutcome(
+                        response, ex, orderCategory == OrderLatencyCategory.TAKER_ORDER, false);
+                latencyTracker.onHttpCompleted(precomputedOrderId, orderCategory, t2Ns, ok, outcome);
+            }
             handleSubmitCompletion(task, pending, precomputedOrderId, startMs, finishMs, rttMs, response, ex);
         });
     }
@@ -776,7 +866,8 @@ public final class LiveOrderExecutionManager {
             ), rttMs);
 
             if (partialWithRest && cancelWasRequested) {
-                dispatchAutoCancelAfterInFlight(task.instanceId(), command.clientOrderId(), effectiveClobId);
+                dispatchAutoCancelAfterInFlight(
+                        task.instanceId(), command.clientOrderId(), effectiveClobId, task.marketContext());
             }
             return;
         }
@@ -794,7 +885,8 @@ public final class LiveOrderExecutionManager {
                     false
             ), rttMs);
             if (cancelWasRequested) {
-                dispatchAutoCancelAfterInFlight(task.instanceId(), command.clientOrderId(), effectiveClobId);
+                dispatchAutoCancelAfterInFlight(
+                        task.instanceId(), command.clientOrderId(), effectiveClobId, task.marketContext());
             }
             return;
         }
@@ -815,13 +907,40 @@ public final class LiveOrderExecutionManager {
         ), rttMs);
     }
 
-    private void dispatchAutoCancelAfterInFlight(String instanceId, String clientOrderId, String clobOrderId) {
+    private void dispatchAutoCancelAfterInFlight(
+            String instanceId,
+            String clientOrderId,
+            String clobOrderId,
+            LiveMarketTelemetryContext mktCtx) {
         long startMs = System.currentTimeMillis();
+        long t1Ns = System.nanoTime();
+        if (latencyTracker != null) {
+            LiveMarketTelemetryContext ctx = mktCtx != null ? mktCtx : LiveMarketTelemetryContext.EMPTY;
+            latencyTracker.registerInFlight(
+                    clobOrderId,
+                    OrderLatencyCategory.MAKER_CANCEL,
+                    OrderLatencySource.LIVE_ORDER,
+                    instanceId,
+                    ctx.timeframe(),
+                    ctx.tauMs(),
+                    ctx.wsMarketLagMs(),
+                    t1Ns,
+                    t1Ns,
+                    true
+            );
+        }
         inFlightHttpCount.incrementAndGet();
         clobRestClient.cancelOrderAsync(clobOrderId).whenComplete((resp, ex) -> {
+            long t2Ns = System.nanoTime();
             inFlightHttpCount.decrementAndGet();
             long finishMs = System.currentTimeMillis();
             long rttMs = Math.max(0L, finishMs - startMs);
+            if (latencyTracker != null) {
+                boolean cancelOk = ex == null && resp != null
+                        && (resp.isCanceled(clobOrderId) || resp.isAlreadyGoneFromBook(clobOrderId));
+                String outcome = cancelOk ? "OK" : (ex != null ? "ERROR" : "CANCEL_REJECTED");
+                latencyTracker.onHttpCompleted(clobOrderId, OrderLatencyCategory.MAKER_CANCEL, t2Ns, cancelOk, outcome);
+            }
             if (ex != null) {
                 emitReport(instanceId, new ExecutionReport(
                         clientOrderId,
@@ -876,11 +995,34 @@ public final class LiveOrderExecutionManager {
             return;
         }
         long startMs = System.currentTimeMillis();
+        long t1Ns = System.nanoTime();
+        if (latencyTracker != null) {
+            LiveMarketTelemetryContext mktCtx = task.marketContext();
+            latencyTracker.registerInFlight(
+                    clobOrderId,
+                    OrderLatencyCategory.MAKER_CANCEL,
+                    OrderLatencySource.LIVE_ORDER,
+                    task.instanceId(),
+                    mktCtx.timeframe(),
+                    mktCtx.tauMs(),
+                    mktCtx.wsMarketLagMs(),
+                    t1Ns,
+                    t1Ns,
+                    true
+            );
+        }
         inFlightHttpCount.incrementAndGet();
         clobRestClient.cancelOrderAsync(clobOrderId).whenComplete((resp, ex) -> {
+            long t2Ns = System.nanoTime();
             inFlightHttpCount.decrementAndGet();
             long finishMs = System.currentTimeMillis();
             long rttMs = Math.max(0L, finishMs - startMs);
+            if (latencyTracker != null) {
+                boolean cancelOk = ex == null && resp != null
+                        && (resp.isCanceled(clobOrderId) || resp.isAlreadyGoneFromBook(clobOrderId));
+                String outcome = cancelOk ? "OK" : (ex != null ? "ERROR" : "CANCEL_REJECTED");
+                latencyTracker.onHttpCompleted(clobOrderId, OrderLatencyCategory.MAKER_CANCEL, t2Ns, cancelOk, outcome);
+            }
             if (ex != null) {
                 Log.errorf("Failed to cancel CLOB order %s (%s): %s", task.clientOrderId(), clobOrderId, ex.getMessage());
                 emitReport(task.instanceId(), new ExecutionReport(
@@ -965,11 +1107,38 @@ public final class LiveOrderExecutionManager {
 
         List<String> batch = new ArrayList<>(clobIds);
         long startMs = System.currentTimeMillis();
+        long t1Ns = System.nanoTime();
+        if (latencyTracker != null) {
+            LiveMarketTelemetryContext mktCtx = task.marketContext();
+            for (String reqClobId : batch) {
+                latencyTracker.registerInFlight(
+                        reqClobId,
+                        OrderLatencyCategory.MAKER_CANCEL,
+                        OrderLatencySource.LIVE_ORDER,
+                        task.instanceId(),
+                        mktCtx.timeframe(),
+                        mktCtx.tauMs(),
+                        mktCtx.wsMarketLagMs(),
+                        t1Ns,
+                        t1Ns,
+                        true
+                );
+            }
+        }
         inFlightHttpCount.incrementAndGet();
         clobRestClient.cancelOrdersAsync(batch).whenComplete((resp, ex) -> {
+            long t2Ns = System.nanoTime();
             inFlightHttpCount.decrementAndGet();
             long finishMs = System.currentTimeMillis();
             long rttMs = Math.max(0L, finishMs - startMs);
+            if (latencyTracker != null) {
+                for (String reqClobId : batch) {
+                    boolean cancelOk = ex == null && resp != null
+                            && (resp.isCanceled(reqClobId) || resp.isAlreadyGoneFromBook(reqClobId));
+                    String outcome = cancelOk ? "OK" : (ex != null ? "ERROR" : "CANCEL_REJECTED");
+                    latencyTracker.onHttpCompleted(reqClobId, OrderLatencyCategory.MAKER_CANCEL, t2Ns, cancelOk, outcome);
+                }
+            }
             if (ex != null) {
                 Log.errorf("Failed to batch-cancel orders for instance %s via DELETE /orders: %s",
                         task.instanceId(), ex.getMessage());
@@ -1031,11 +1200,33 @@ public final class LiveOrderExecutionManager {
 
     private void handleCancelAllGlobal(LiveExecutionTask.CancelAllGlobalOrdersTask task) {
         long startMs = System.currentTimeMillis();
+        long t1Ns = System.nanoTime();
         inFlightHttpCount.incrementAndGet();
         clobRestClient.cancelAllOrdersAsync().whenComplete((resp, ex) -> {
+            long t2Ns = System.nanoTime();
             inFlightHttpCount.decrementAndGet();
             long finishMs = System.currentTimeMillis();
             long rttMs = Math.max(0L, finishMs - startMs);
+            if (latencyTracker != null) {
+                double httpMs = Math.round(Math.max(0.0, (t2Ns - t1Ns) * 1e-6) * 100.0) / 100.0;
+                boolean ok = ex == null && resp != null;
+                String outcome = ok ? "CANCEL_ALL" : (ex != null ? "ERROR" : "NULL");
+                latencyTracker.recordImmediate(new OrderLatencySample(
+                        startMs,
+                        OrderLatencyCategory.MAKER_CANCEL,
+                        OrderLatencySource.LIVE_ORDER,
+                        "GLOBAL",
+                        "",
+                        -1L,
+                        0.0,
+                        httpMs,
+                        httpMs,
+                        null,
+                        -1L,
+                        ok,
+                        outcome
+                ));
+            }
             if (ex != null) {
                 Log.errorf("Failed to cancel all global CLOB orders via DELETE /cancel-all: %s", ex.getMessage());
                 return;
@@ -1090,6 +1281,12 @@ public final class LiveOrderExecutionManager {
     private void registerOrderOwner(String instanceId, String clientOrderId, String clobOrderId) {
         clientToClobOrderId.put(clientOrderId, clobOrderId);
         clobToOwner.put(normalizeClobId(clobOrderId), new OrderOwner(instanceId, clientOrderId));
+    }
+
+    private static OrderLatencyCategory classifyOrderCategory(OrderCommand command) {
+        return (command != null && command.orderType() != null && command.orderType().isRestingCapable())
+                ? OrderLatencyCategory.MAKER_PLACE
+                : OrderLatencyCategory.TAKER_ORDER;
     }
 
     private static String normalizeClobId(String id) {

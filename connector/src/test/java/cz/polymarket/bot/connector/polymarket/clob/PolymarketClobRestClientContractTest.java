@@ -457,8 +457,8 @@ class PolymarketClobRestClientContractTest {
         int port = server.listen(0).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS).actualPort();
         PolymarketClobRestClient client = createClient(port);
 
-        assertThat(client.sendOrderHeartbeat("")).isEqualTo("initial-hb-1");
-        assertThat(client.sendOrderHeartbeat("stale-hb")).isEqualTo("next-hb-43");
+        assertThat(client.sendOrderHeartbeatAsync("").join().nextHeartbeatId()).isEqualTo("initial-hb-1");
+        assertThat(client.sendOrderHeartbeatAsync("stale-hb").join().nextHeartbeatId()).isEqualTo("next-hb-43");
         assertThat(heartbeatBodies).hasSize(3);
     }
 

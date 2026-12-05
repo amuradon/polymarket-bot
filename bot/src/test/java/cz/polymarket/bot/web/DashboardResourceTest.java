@@ -246,5 +246,46 @@ class DashboardResourceTest {
                 .then()
                 .statusCode(200)
                 .body("size()", equalTo(0));
+
+        // 6. Order & Network Latency Monitor API, runtime probe toggle, and static ECharts assets
+        given()
+                .when().get("/")
+                .then()
+                .statusCode(200)
+                .body(containsString("CLOB Order &amp; Network Latency Monitor"))
+                .body(containsString("/vendor/echarts.min.js"))
+                .body(containsString("/js/latency-monitor.js"));
+
+        given()
+                .when().get("/vendor/echarts.min.js")
+                .then()
+                .statusCode(200);
+
+        given()
+                .when().get("/js/latency-monitor.js")
+                .then()
+                .statusCode(200)
+                .body(containsString("orderLatencyMainChart"));
+
+        given()
+                .when().get("/api/telemetry/order-latency?source=ALL&stat=P95&bucketSec=60")
+                .then()
+                .statusCode(200)
+                .body("stat", equalTo("P95"))
+                .body("probeIntervalSec", equalTo(10))
+                .body("summary.MAKER_PLACE", notNullValue())
+                .body("summary.BASELINE_TIME", notNullValue());
+
+        given()
+                .when().post("/api/telemetry/order-latency/probe?enabled=true")
+                .then()
+                .statusCode(200)
+                .body("enabled", equalTo(true));
+
+        given()
+                .when().post("/api/telemetry/order-latency/probe?enabled=false")
+                .then()
+                .statusCode(200)
+                .body("enabled", equalTo(false));
     }
 }

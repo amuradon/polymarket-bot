@@ -623,55 +623,113 @@ public class PolymarketClobRestClient {
     }
 
     /**
-     * Sends an authenticated CLOB dead-man's-switch order heartbeat ({@code POST /v1/heartbeats}).
-     * If Polymarket CLOB returns HTTP 400 {@code "Invalid Heartbeat ID"} carrying the expected {@code heartbeat_id},
-     * automatically retries once with the server's expected {@code heartbeat_id}.
+     * Result of an asynchronous {@code POST /v1/heartbeats} dead-man's-switch request.
      *
-     * @param heartbeatId previous {@code heartbeat_id} (or {@code ""} / {@code null} on first send)
-     * @return next {@code heartbeat_id} returned by CLOB, or {@code ""} if the request failed
+     * @param httpStatus      HTTP status code (or {@code -1} on transport/local error)
+     * @param nextHeartbeatId next {@code heartbeat_id} returned by CLOB (empty string on failure)
+     * @param appSignMs       local L2 HMAC signing + serialization duration in milliseconds
+     * @param httpTransitMs   external HTTP round-trip duration in milliseconds
+     * @param error           optional error description when unsuccessful
      */
-    public String sendOrderHeartbeat(String heartbeatId) {
-        String cleanId = heartbeatId != null ? heartbeatId : "";
-        return sendOrderHeartbeatAttempt(cleanId, true);
-    }
-
-    private String sendOrderHeartbeatAttempt(String heartbeatId, boolean retryOnMismatch) {
-        PolymarketCredentials creds = requireL2Credentials();
-        try {
-            byte[] bodyBytes = objectMapper.writeValueAsBytes(Map.of("heartbeat_id", heartbeatId));
-            HttpRequest request = signedRequestBuilder(
-                    heartbeatsUri, creds, METHOD_POST_BYTES, PATH_HEARTBEATS_BYTES, bodyBytes)
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes))
-                    .build();
-
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-            int status = response.statusCode();
-            String body = response.body() != null ? response.body() : "";
-            if (status == 200 && !body.isBlank()) {
-                JsonNode root = objectMapper.readTree(body);
-                return root.path("heartbeat_id").asText("");
-            }
-            if (status == 400 && retryOnMismatch && body.contains("Invalid Heartbeat ID")) {
-                JsonNode errNode = objectMapper.readTree(body);
-                String expectedId = errNode.path("heartbeat_id").asText("");
-                Log.debugf("CLOB POST /v1/heartbeats mismatch, resynchronizing with server heartbeat_id=%s", expectedId);
-                return sendOrderHeartbeatAttempt(expectedId, false);
-            }
-            Log.warnf("CLOB POST /v1/heartbeats returned HTTP %d: %s", status, body);
-            return "";
-        } catch (Exception e) {
-            Log.warnf("CLOB POST /v1/heartbeats failed: %s", e.getMessage());
-            return "";
+    public record HeartbeatResult(
+            int httpStatus,
+            String nextHeartbeatId,
+            double appSignMs,
+            double httpTransitMs,
+            String error
+    ) {
+        /** Returns {@code true} when CLOB acknowledged the heartbeat with HTTP 200 and a non-empty ID. */
+        public boolean isSuccess() {
+            return httpStatus == 200 && nextHeartbeatId != null && !nextHeartbeatId.isEmpty();
         }
     }
 
     /**
-     * Sends a lightweight unauthenticated {@code GET /time} keepalive heartbeat to keep the HTTP connection warm.
+     * Sends an authenticated CLOB dead-man's-switch order heartbeat asynchronously ({@code POST /v1/heartbeats}),
+     * measuring local L2 HMAC preparation ({@code appSignMs}) separately from external HTTP transit ({@code httpTransitMs}).
+     * If Polymarket CLOB returns HTTP 400 {@code "Invalid Heartbeat ID"} carrying the expected {@code heartbeat_id},
+     * automatically retries once asynchronously with the server's expected {@code heartbeat_id}.
      *
-     * @return true if the CLOB server responded with HTTP 200
+     * @param heartbeatId previous {@code heartbeat_id} (or {@code ""} / {@code null} on first send)
+     * @return future completing with {@link HeartbeatResult}
      */
-    public boolean pingKeepalive() {
+    public CompletableFuture<HeartbeatResult> sendOrderHeartbeatAsync(String heartbeatId) {
+        String cleanId = heartbeatId != null ? heartbeatId : "";
+        return sendOrderHeartbeatAttemptAsync(cleanId, true);
+    }
+
+    private CompletableFuture<HeartbeatResult> sendOrderHeartbeatAttemptAsync(String heartbeatId, boolean retryOnMismatch) {
+        PolymarketCredentials creds;
+        try {
+            creds = requireL2Credentials();
+        } catch (Exception e) {
+            return CompletableFuture.completedFuture(new HeartbeatResult(-1, "", 0.0, 0.0, e.getMessage()));
+        }
+        long t0Ns = System.nanoTime();
+        HttpRequest request;
+        try {
+            byte[] bodyBytes = objectMapper.writeValueAsBytes(Map.of("heartbeat_id", heartbeatId));
+            request = signedRequestBuilder(
+                    heartbeatsUri, creds, METHOD_POST_BYTES, PATH_HEARTBEATS_BYTES, bodyBytes)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes))
+                    .build();
+        } catch (Exception e) {
+            double prepMs = (System.nanoTime() - t0Ns) * 1e-6;
+            Log.warnf("CLOB POST /v1/heartbeats request build failed: %s", e.getMessage());
+            return CompletableFuture.completedFuture(new HeartbeatResult(-1, "", prepMs, 0.0, e.getMessage()));
+        }
+        long t1Ns = System.nanoTime();
+        double appSignMs = Math.max(0.0, (t1Ns - t0Ns) * 1e-6);
+
+        return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                .handle((response, ex) -> {
+                    long t2Ns = System.nanoTime();
+                    double httpTransitMs = Math.max(0.0, (t2Ns - t1Ns) * 1e-6);
+                    if (ex != null) {
+                        Throwable root = unwrap(ex);
+                        Log.warnf("CLOB POST /v1/heartbeats failed: %s", root.getMessage());
+                        return CompletableFuture.completedFuture(
+                                new HeartbeatResult(-1, "", appSignMs, httpTransitMs, root.getMessage()));
+                    }
+                    int status = response.statusCode();
+                    String body = response.body() != null ? response.body() : "";
+                    if (status == 200 && !body.isBlank()) {
+                        try {
+                            JsonNode root = objectMapper.readTree(body);
+                            String nextId = root.path("heartbeat_id").asText("");
+                            return CompletableFuture.completedFuture(
+                                    new HeartbeatResult(status, nextId, appSignMs, httpTransitMs, null));
+                        } catch (Exception parseEx) {
+                            Log.warnf("CLOB POST /v1/heartbeats parse failed: %s", parseEx.getMessage());
+                            return CompletableFuture.completedFuture(
+                                    new HeartbeatResult(status, "", appSignMs, httpTransitMs, parseEx.getMessage()));
+                        }
+                    }
+                    if (status == 400 && retryOnMismatch && body.contains("Invalid Heartbeat ID")) {
+                        try {
+                            JsonNode errNode = objectMapper.readTree(body);
+                            String expectedId = errNode.path("heartbeat_id").asText("");
+                            Log.debugf("CLOB POST /v1/heartbeats mismatch, resynchronizing with server heartbeat_id=%s", expectedId);
+                            return sendOrderHeartbeatAttemptAsync(expectedId, false);
+                        } catch (Exception parseEx) {
+                            Log.warnf("CLOB POST /v1/heartbeats mismatch parse failed: %s", parseEx.getMessage());
+                        }
+                    }
+                    Log.warnf("CLOB POST /v1/heartbeats returned HTTP %d: %s", status, body);
+                    return CompletableFuture.completedFuture(
+                            new HeartbeatResult(status, "", appSignMs, httpTransitMs, "HTTP " + status));
+                })
+                .thenCompose(f -> f);
+    }
+
+    /**
+     * Sends a lightweight unauthenticated {@code GET /time} keepalive heartbeat asynchronously
+     * over the shared HTTP/2 connection pool.
+     *
+     * @return future completing with HTTP status code (e.g. {@code 200}), or {@code -1} on transport failure
+     */
+    public CompletableFuture<Integer> pingKeepaliveAsync() {
         try {
             if (Log.isTraceEnabled()) {
                 Log.trace("Sending CLOB GET /time keepalive request");
@@ -682,19 +740,34 @@ public class PolymarketClobRestClient {
                     .header("Accept", "application/json")
                     .GET()
                     .build();
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-            if (Log.isTraceEnabled()) {
-                Log.tracef("CLOB GET /time keepalive response (HTTP %d): %s", response.statusCode(), response.body());
-            }
-            if (response.statusCode() != 200) {
-                Log.errorf("CLOB GET /time keepalive returned HTTP %d", response.statusCode());
-                return false;
-            }
-            return true;
+            return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                    .handle((response, ex) -> {
+                        if (ex != null) {
+                            Throwable root = unwrap(ex);
+                            Log.errorf("CLOB GET /time keepalive failed: %s", root.getMessage());
+                            return -1;
+                        }
+                        if (Log.isTraceEnabled()) {
+                            Log.tracef("CLOB GET /time keepalive response (HTTP %d): %s", response.statusCode(), response.body());
+                        }
+                        if (response.statusCode() != 200) {
+                            Log.errorf("CLOB GET /time keepalive returned HTTP %d", response.statusCode());
+                        }
+                        return response.statusCode();
+                    });
         } catch (Exception e) {
             Log.errorf("CLOB GET /time keepalive failed: %s", e.getMessage());
-            return false;
+            return CompletableFuture.completedFuture(-1);
         }
+    }
+
+    /**
+     * Sends a lightweight unauthenticated {@code GET /time} keepalive heartbeat to keep the HTTP connection warm.
+     *
+     * @return true if the CLOB server responded with HTTP 200
+     */
+    public boolean pingKeepalive() {
+        return pingKeepaliveAsync().join() == 200;
     }
 
     /**

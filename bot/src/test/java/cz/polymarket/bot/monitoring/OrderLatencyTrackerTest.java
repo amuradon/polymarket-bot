@@ -1,0 +1,199 @@
+package cz.polymarket.bot.monitoring;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import cz.polymarket.bot.collector.storage.DailyOrderLatencyStorageManager;
+import cz.polymarket.bot.web.OrderLatencyQueryDto;
+import cz.polymarket.bot.web.OrderLatencyQueryDto.CategoryStatsDto;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
+
+/**
+ * Deterministic unit tests for {@link OrderLatencyTracker} covering WS-before-HTTP correlation,
+ * WS-after-HTTP correlation, 2-second grace timeout, same-order-ID place/cancel isolation,
+ * percentile summaries, time bucketing, and UTC midnight rollover.
+ */
+class OrderLatencyTrackerTest {
+
+    @TempDir
+    Path tempDir;
+
+    private static final class MutableClock extends Clock {
+        private final AtomicLong millis;
+
+        MutableClock(long initialMs) {
+            this.millis = new AtomicLong(initialMs);
+        }
+
+        void advanceMs(long deltaMs) {
+            millis.addAndGet(deltaMs);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return Instant.ofEpochMilli(millis.get());
+        }
+
+        @Override
+        public long millis() {
+            return millis.get();
+        }
+    }
+
+    @Test
+    void shouldCorrelatePlaceAndCancelWithSameOrderIdAcrossWsBeforeAndAfterHttp() {
+        long baseMs = LocalDate.of(2026, 12, 5).atTime(12, 0, 0).toInstant(ZoneOffset.UTC).toEpochMilli();
+        MutableClock clock = new MutableClock(baseMs);
+        DailyOrderLatencyStorageManager storage = new DailyOrderLatencyStorageManager(tempDir.toString(), new ObjectMapper());
+        OrderLatencyTracker tracker = new OrderLatencyTracker(storage, clock);
+
+        String orderId = "0xAbCdEf123456";
+        long t0 = 1_000_000_000L;
+        long t1 = t0 + 2_000_000L;     // 2.00 ms app signing
+        long wsPlace = t1 + 145_000_000L; // 145.00 ms WS PLACEMENT (arrives before HTTP)
+        long t2Place = t1 + 250_000_000L; // 250.00 ms HTTP POST /order
+
+        tracker.registerInFlight(orderId, OrderLatencyCategory.MAKER_PLACE, OrderLatencySource.PROBE,
+                "", "5m", 55_000L, 18L, t0, t1, true);
+        assertThat(tracker.isProbeOrderId(orderId.toLowerCase())).isTrue();
+
+        // WS arrives BEFORE HTTP completes
+        tracker.onUserWsEvent(orderId, "PLACEMENT", wsPlace);
+        tracker.onHttpCompleted(orderId, OrderLatencyCategory.MAKER_PLACE, t2Place, true, "OK");
+
+        // Immediate cancel on the EXACT SAME clobOrderId, where WS arrives AFTER HTTP
+        long ct0 = 2_000_000_000L;
+        long ct2 = ct0 + 180_000_000L; // 180.00 ms HTTP DELETE /order
+        long wsCancel = ct0 + 210_000_000L; // 210.00 ms WS CANCELLATION
+        tracker.registerInFlight(orderId, OrderLatencyCategory.MAKER_CANCEL, OrderLatencySource.PROBE,
+                "", "5m", 54_800L, 18L, ct0, ct0, true);
+        tracker.onHttpCompleted(orderId, OrderLatencyCategory.MAKER_CANCEL, ct2, true, "OK");
+        tracker.onUserWsEvent(orderId, "CANCELLATION", wsCancel);
+
+        OrderLatencyQueryDto dto = tracker.query(baseMs - 1_000L, baseMs + 10_000L, "ALL", "RAW", 0, true, 10);
+        assertThat(dto.points()).hasSize(2);
+
+        CategoryStatsDto placeStats = dto.summary().get("MAKER_PLACE");
+        assertThat(placeStats.count()).isEqualTo(1);
+        assertThat(placeStats.avgAppSignMs()).isCloseTo(2.0, within(0.05));
+        assertThat(placeStats.lastMs()).isCloseTo(252.0, within(0.05));
+        assertThat(placeStats.avgWsAckMs()).isCloseTo(145.0, within(0.05));
+
+        CategoryStatsDto cancelStats = dto.summary().get("MAKER_CANCEL");
+        assertThat(cancelStats.count()).isEqualTo(1);
+        assertThat(cancelStats.lastMs()).isCloseTo(180.0, within(0.05));
+        assertThat(cancelStats.avgWsAckMs()).isCloseTo(210.0, within(0.05));
+        storage.close();
+    }
+
+    @Test
+    void shouldFinalizePendingEntryWithNullWsAckAfterGraceTimeoutAndFilterBySource() {
+        long baseMs = LocalDate.of(2026, 12, 5).atTime(15, 0, 0).toInstant(ZoneOffset.UTC).toEpochMilli();
+        MutableClock clock = new MutableClock(baseMs);
+        DailyOrderLatencyStorageManager storage = new DailyOrderLatencyStorageManager(tempDir.toString(), new ObjectMapper());
+        OrderLatencyTracker tracker = new OrderLatencyTracker(storage, clock);
+
+        long t0 = 5_000_000_000L;
+        long t1 = t0 + 1_500_000L;
+        long t2 = t1 + 300_000_000L;
+        tracker.registerInFlight("0x1111", OrderLatencyCategory.MAKER_PLACE, OrderLatencySource.LIVE_ORDER,
+                "almach-5m", "5m", 32_000L, 15L, t0, t1, true);
+        tracker.onHttpCompleted("0x1111", OrderLatencyCategory.MAKER_PLACE, t2, true, "OK");
+
+        // Before 2s grace expires, sample is not yet finalized
+        assertThat(tracker.query(null, null, "ALL", "RAW", 0, true, 10).points()).isEmpty();
+
+        clock.advanceMs(2_050L);
+        tracker.sweepExpiredInFlight();
+
+        // Add probe samples for percentile & bucket verification
+        tracker.recordImmediate(new OrderLatencySample(
+                baseMs + 5_000L, OrderLatencyCategory.MAKER_PLACE, OrderLatencySource.PROBE,
+                "", "5m", 30_000L, 1.0, 100.0, 101.0, 110.0, 15L, true, "OK"));
+        tracker.recordImmediate(new OrderLatencySample(
+                baseMs + 6_000L, OrderLatencyCategory.MAKER_PLACE, OrderLatencySource.PROBE,
+                "", "5m", 29_000L, 1.0, 200.0, 201.0, 220.0, 15L, true, "OK"));
+        clock.advanceMs(5_000L);
+
+        OrderLatencyQueryDto all = tracker.query(baseMs, clock.millis(), "ALL", "P95", 10, true, 10);
+        CategoryStatsDto allPlace = all.summary().get("MAKER_PLACE");
+        assertThat(allPlace.count()).isEqualTo(3);
+        assertThat(allPlace.probeCount()).isEqualTo(2);
+        assertThat(allPlace.liveCount()).isEqualTo(1);
+        assertThat(allPlace.maxMs()).isCloseTo(301.5, within(0.1));
+        assertThat(all.points()).hasSize(1);
+        assertThat(all.points().getFirst().src()).isEqualTo("COMBINED");
+        assertThat(all.points().getFirst().cnt()).isEqualTo(3);
+
+        OrderLatencyQueryDto liveOnly = tracker.query(baseMs, clock.millis(), "LIVE_ORDER", "RAW", 0, true, 10);
+        assertThat(liveOnly.points()).hasSize(1);
+        assertThat(liveOnly.points().getFirst().inst()).isEqualTo("almach-5m");
+        assertThat(liveOnly.points().getFirst().wsMs()).isNull();
+
+        // Advance past UTC midnight and verify pruning of previous UTC day
+        long nextDayMs = LocalDate.of(2026, 12, 6).atTime(0, 0, 10).toInstant(ZoneOffset.UTC).toEpochMilli();
+        clock.advanceMs(nextDayMs - clock.millis());
+        OrderLatencyQueryDto afterMidnight = tracker.query(null, null, "ALL", "RAW", 0, true, 10);
+        assertThat(afterMidnight.totalSamplesToday()).isZero();
+        storage.close();
+    }
+
+    @Test
+    void shouldNotCorrelateTradeWithCancelAndShouldSortOutOfOrderSamples() {
+        long baseMs = LocalDate.of(2026, 12, 5).atTime(16, 0, 0).toInstant(ZoneOffset.UTC).toEpochMilli();
+        MutableClock clock = new MutableClock(baseMs);
+        DailyOrderLatencyStorageManager storage = new DailyOrderLatencyStorageManager(tempDir.toString(), new ObjectMapper());
+        OrderLatencyTracker tracker = new OrderLatencyTracker(storage, clock);
+
+        // Register MAKER_CANCEL in flight, then send a TRADE event on same orderId -> must NOT match MAKER_CANCEL
+        long ct0 = 10_000_000_000L;
+        tracker.registerInFlight("0xcancel-only", OrderLatencyCategory.MAKER_CANCEL, OrderLatencySource.LIVE_ORDER,
+                "almach-5m", "5m", 40_000L, 10L, ct0, ct0, true);
+        tracker.onHttpCompleted("0xcancel-only", OrderLatencyCategory.MAKER_CANCEL, ct0 + 120_000_000L, true, "OK");
+        tracker.onUserWsEvent("0xcancel-only", "TRADE", ct0 + 130_000_000L);
+        // Should still be waiting for CANCELLATION (not finalized by TRADE)
+        assertThat(tracker.query(baseMs - 1000, baseMs + 10_000, "ALL", "RAW", 0, true, 10).points()).isEmpty();
+
+        tracker.onUserWsEvent("0xcancel-only", "CANCELLATION", ct0 + 155_000_000L);
+        assertThat(tracker.query(baseMs - 1000, baseMs + 10_000, "ALL", "RAW", 0, true, 10).points())
+                .singleElement()
+                .satisfies(p -> assertThat(p.wsMs()).isCloseTo(155.0, within(0.05)));
+
+        // Record out-of-order timestamps (newer first, older second) and verify sorted output & lastMs
+        tracker.recordImmediate(new OrderLatencySample(
+                baseMs + 5_000L, OrderLatencyCategory.BASELINE_TIME, OrderLatencySource.PROBE,
+                "", "", -1L, 0.0, 30.0, 30.0, null, -1L, true, "OK"));
+        tracker.recordImmediate(new OrderLatencySample(
+                baseMs + 1_000L, OrderLatencyCategory.BASELINE_TIME, OrderLatencySource.PROBE,
+                "", "", -1L, 0.0, 10.0, 10.0, null, -1L, true, "OK"));
+        clock.advanceMs(6_000L);
+
+        OrderLatencyQueryDto sortedDto = tracker.query(baseMs, clock.millis(), "ALL", "RAW", 0, true, 10);
+        assertThat(sortedDto.summary().get("BASELINE_TIME").lastMs()).isCloseTo(30.0, within(0.05));
+        assertThat(sortedDto.points())
+                .filteredOn(p -> "BASELINE_TIME".equals(p.cat()))
+                .extracting(OrderLatencyQueryDto.LatencyPointDto::ts)
+                .isSorted();
+        storage.close();
+    }
+}

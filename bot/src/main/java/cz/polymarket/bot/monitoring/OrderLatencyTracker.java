@@ -1,0 +1,809 @@
+package cz.polymarket.bot.monitoring;
+
+import cz.polymarket.bot.collector.storage.DailyOrderLatencyStorageManager;
+import cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse;
+import cz.polymarket.bot.web.OrderLatencyQueryDto;
+import cz.polymarket.bot.web.OrderLatencyQueryDto.CategoryStatsDto;
+import cz.polymarket.bot.web.OrderLatencyQueryDto.LatencyPointDto;
+import io.quarkus.scheduler.Scheduled;
+import jakarta.annotation.PostConstruct;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.Deque;
+import java.util.EnumMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Central off-hot-path coordinator correlating Polymarket CLOB order signing, external HTTP/2 transit,
+ * and {@code /ws/user} confirmation latencies across both 10-second canary probes and real {@code LIVE} orders.
+ * <p>
+ * Retains the current UTC day's samples in memory (reloaded from {@link DailyOrderLatencyStorageManager} on startup)
+ * and serves CloudWatch-style windowed queries and percentile aggregations for the live dashboard.
+ */
+@ApplicationScoped
+public class OrderLatencyTracker {
+
+    /** Maximum number of samples retained in memory for the current UTC day. */
+    public static final int MAX_IN_MEMORY_SAMPLES = 200_000;
+
+    /** Maximum number of raw points returned before automatic downsampling engages. */
+    private static final int MAX_RAW_RETURN_POINTS = 2_500;
+
+    /** Grace period in ms after HTTP completion waiting for {@code /ws/user} confirmation. */
+    private static final long WS_ACK_GRACE_MS = 2_000L;
+
+    /** Retention window in ms for probe order IDs so trailing WS events are never routed to strategies. */
+    private static final long PROBE_ORDER_ID_TTL_MS = 120_000L;
+
+    private static final class PendingTiming {
+        final String mapKey;
+        final OrderLatencyCategory category;
+        final OrderLatencySource source;
+        final String instanceId;
+        final String timeframe;
+        final long tauMs;
+        final long wsMarketLagMs;
+        final long timestampMs;
+        final long t0Ns;
+        final long t1Ns;
+        final boolean expectWsAck;
+
+        boolean httpDone;
+        long t2Ns;
+        long httpCompletedAtMs;
+        boolean success;
+        String outcome;
+        long wsAckNs = -1L;
+        boolean finalized;
+
+        PendingTiming(
+                String mapKey,
+                OrderLatencyCategory category,
+                OrderLatencySource source,
+                String instanceId,
+                String timeframe,
+                long tauMs,
+                long wsMarketLagMs,
+                long timestampMs,
+                long t0Ns,
+                long t1Ns,
+                boolean expectWsAck) {
+            this.mapKey = mapKey;
+            this.category = category;
+            this.source = source;
+            this.instanceId = instanceId != null ? instanceId : "";
+            this.timeframe = timeframe != null ? timeframe : "";
+            this.tauMs = tauMs;
+            this.wsMarketLagMs = wsMarketLagMs;
+            this.timestampMs = timestampMs;
+            this.t0Ns = t0Ns;
+            this.t1Ns = t1Ns;
+            this.expectWsAck = expectWsAck;
+        }
+    }
+
+    private final DailyOrderLatencyStorageManager storageManager;
+    private final Clock clock;
+    private final ConcurrentHashMap<String, PendingTiming> inFlight = new ConcurrentHashMap<>(64);
+    private final ConcurrentHashMap<String, Long> probeOrderIds = new ConcurrentHashMap<>(64);
+    private final Object samplesLock = new Object();
+    private final Deque<OrderLatencySample> todaySamples = new ArrayDeque<>(4_096);
+    private LocalDate currentUtcDate;
+
+    /**
+     * Constructs the tracker with daily Zstd persistence.
+     *
+     * @param storageManager daily Zstd storage manager
+     */
+    @Inject
+    public OrderLatencyTracker(DailyOrderLatencyStorageManager storageManager) {
+        this(storageManager, Clock.systemUTC());
+    }
+
+    OrderLatencyTracker(DailyOrderLatencyStorageManager storageManager, Clock clock) {
+        if (storageManager == null || clock == null) {
+            throw new IllegalArgumentException("storageManager and clock cannot be null");
+        }
+        this.storageManager = storageManager;
+        this.clock = clock;
+        this.currentUtcDate = LocalDate.now(clock.withZone(ZoneOffset.UTC));
+    }
+
+    /**
+     * Reloads today's UTC latency samples from the compressed daily archive on startup.
+     */
+    @PostConstruct
+    public void initFromStorage() {
+        LocalDate todayUtc = LocalDate.now(clock.withZone(ZoneOffset.UTC));
+        List<OrderLatencySample> loaded = storageManager.loadDaySamples(todayUtc);
+        synchronized (samplesLock) {
+            currentUtcDate = todayUtc;
+            todaySamples.clear();
+            int startIdx = Math.max(0, loaded.size() - MAX_IN_MEMORY_SAMPLES);
+            for (int i = startIdx; i < loaded.size(); i++) {
+                OrderLatencySample s = loaded.get(i);
+                if (s != null && s.category() != null && s.source() != null) {
+                    todaySamples.addLast(s);
+                }
+            }
+        }
+    }
+
+    /**
+     * Registers an in-flight CLOB order or cancel request right before HTTP dispatch.
+     * Must be invoked before the request leaves the JVM so fast {@code /ws/user} frames can be correlated.
+     *
+     * @param clobOrderId   precomputed or assigned CLOB order ID
+     * @param category      operation category
+     * @param source        {@link OrderLatencySource#PROBE} or {@link OrderLatencySource#LIVE_ORDER}
+     * @param instanceId    owning strategy instance ID (empty for probes)
+     * @param timeframe     active timeframe code (e.g. {@code "5m"}, {@code "15m"})
+     * @param tauMs         remaining candle time in ms ({@code -1} if N/A)
+     * @param wsMarketLagMs observed CLOB market WS one-way lag in ms ({@code -1} if unknown)
+     * @param t0Ns          {@link System#nanoTime()} captured before app preparation/signing
+     * @param t1Ns          {@link System#nanoTime()} captured right before HTTP dispatch
+     * @param expectWsAck   whether to wait up to 2s for a matching {@code /ws/user} confirmation
+     */
+    public void registerInFlight(
+            String clobOrderId,
+            OrderLatencyCategory category,
+            OrderLatencySource source,
+            String instanceId,
+            String timeframe,
+            long tauMs,
+            long wsMarketLagMs,
+            long t0Ns,
+            long t1Ns,
+            boolean expectWsAck) {
+        if (category == null || source == null) {
+            return;
+        }
+        String normId = normalizeClobId(clobOrderId);
+        if (normId.isEmpty()) {
+            return;
+        }
+        long nowMs = clock.millis();
+        if (source == OrderLatencySource.PROBE) {
+            probeOrderIds.put(normId, nowMs + PROBE_ORDER_ID_TTL_MS);
+        }
+        String key = inFlightKey(category, normId);
+        PendingTiming pending = new PendingTiming(
+                key,
+                category,
+                source,
+                instanceId,
+                timeframe,
+                tauMs,
+                wsMarketLagMs,
+                nowMs,
+                t0Ns,
+                Math.max(t0Ns, t1Ns),
+                expectWsAck
+        );
+        inFlight.put(key, pending);
+    }
+
+    /**
+     * Checks whether a normalized or raw CLOB order ID belongs to a synthetic canary probe.
+     *
+     * @param clobOrderId CLOB order ID from {@code /ws/user}
+     * @return {@code true} if the order ID originated from {@link ClobLatencyProbeService}
+     */
+    public boolean isProbeOrderId(String clobOrderId) {
+        String normId = normalizeClobId(clobOrderId);
+        if (normId.isEmpty()) {
+            return false;
+        }
+        Long expiresAt = probeOrderIds.get(normId);
+        return expiresAt != null && expiresAt >= clock.millis();
+    }
+
+    /**
+     * Completes the HTTP leg of an in-flight CLOB request.
+     *
+     * @param clobOrderId CLOB order ID used at registration
+     * @param category    operation category used at registration
+     * @param t2Ns        {@link System#nanoTime()} captured on HTTP response/error callback
+     * @param success     {@code true} if the request succeeded or reached its expected terminal state
+     * @param outcome     concise outcome tag (e.g. {@code "OK"}, {@code "FOK_MISS"}, {@code "ERROR"})
+     */
+    public void onHttpCompleted(
+            String clobOrderId,
+            OrderLatencyCategory category,
+            long t2Ns,
+            boolean success,
+            String outcome) {
+        String normId = normalizeClobId(clobOrderId);
+        if (normId.isEmpty() || category == null) {
+            return;
+        }
+        String key = inFlightKey(category, normId);
+        PendingTiming pending = inFlight.get(key);
+        if (pending == null) {
+            return;
+        }
+        OrderLatencySample finalized = null;
+        synchronized (pending) {
+            if (pending.finalized) {
+                return;
+            }
+            pending.httpDone = true;
+            pending.t2Ns = Math.max(pending.t1Ns, t2Ns);
+            pending.httpCompletedAtMs = clock.millis();
+            pending.success = success;
+            pending.outcome = outcome != null ? outcome : "";
+            if (!pending.expectWsAck || !success || pending.wsAckNs >= 0L) {
+                finalized = finalizeLocked(pending);
+            }
+        }
+        if (finalized != null) {
+            inFlight.remove(key, pending);
+            appendAndPersist(finalized);
+        }
+    }
+
+    /**
+     * Correlates an incoming {@code /ws/user} event with an in-flight CLOB order or cancel request.
+     *
+     * @param clobOrderId  CLOB order ID
+     * @param eventSubType canonical event subtype ({@code "PLACEMENT"}, {@code "CANCELLATION"}, {@code "UPDATE"}, {@code "TRADE"})
+     * @param recvNs       {@link System#nanoTime()} captured at WebSocket frame receipt
+     */
+    public void onUserWsEvent(String clobOrderId, String eventSubType, long recvNs) {
+        String normId = normalizeClobId(clobOrderId);
+        if (normId.isEmpty()) {
+            return;
+        }
+        String typeUpper = eventSubType != null ? eventSubType.trim().toUpperCase(Locale.ROOT) : "";
+        PendingTiming pending = resolvePendingForWs(normId, typeUpper);
+        if (pending == null) {
+            return;
+        }
+        OrderLatencySample finalized = null;
+        synchronized (pending) {
+            if (pending.finalized) {
+                return;
+            }
+            if (pending.wsAckNs < 0L) {
+                pending.wsAckNs = Math.max(pending.t1Ns, recvNs);
+            }
+            if (pending.httpDone) {
+                finalized = finalizeLocked(pending);
+            }
+        }
+        if (finalized != null) {
+            inFlight.remove(pending.mapKey, pending);
+            appendAndPersist(finalized);
+        }
+    }
+
+    /**
+     * Records a completed latency sample that does not wait on {@code /ws/user} correlation
+     * (such as {@link OrderLatencyCategory#BASELINE_TIME} or {@link OrderLatencyCategory#BASELINE_HEARTBEAT}).
+     *
+     * @param sample finalized latency sample
+     */
+    public void recordImmediate(OrderLatencySample sample) {
+        if (sample != null) {
+            appendAndPersist(sample);
+        }
+    }
+
+    /**
+     * Periodically finalizes pending requests whose 2-second {@code /ws/user} grace window has expired
+     * and evicts expired probe order ID markers.
+     */
+    @Scheduled(every = "1s", concurrentExecution = Scheduled.ConcurrentExecution.SKIP)
+    public void sweepExpiredInFlight() {
+        long nowMs = clock.millis();
+        long nowNs = System.nanoTime();
+        for (Map.Entry<String, Long> entry : probeOrderIds.entrySet()) {
+            if (entry.getValue() < nowMs) {
+                probeOrderIds.remove(entry.getKey(), entry.getValue());
+            }
+        }
+        for (Map.Entry<String, PendingTiming> entry : inFlight.entrySet()) {
+            PendingTiming pending = entry.getValue();
+            OrderLatencySample finalized = null;
+            synchronized (pending) {
+                if (pending.finalized) {
+                    inFlight.remove(entry.getKey(), pending);
+                    continue;
+                }
+                if (pending.httpDone && (nowMs - pending.httpCompletedAtMs) >= WS_ACK_GRACE_MS) {
+                    finalized = finalizeLocked(pending);
+                } else if (!pending.httpDone && (nowMs - pending.timestampMs) >= 15_000L) {
+                    pending.t2Ns = Math.max(pending.t1Ns, nowNs);
+                    pending.success = false;
+                    pending.outcome = "TIMEOUT";
+                    finalized = finalizeLocked(pending);
+                }
+            }
+            if (finalized != null) {
+                inFlight.remove(entry.getKey(), pending);
+                appendAndPersist(finalized);
+            }
+        }
+    }
+
+    /**
+     * Queries current-day latency samples with CloudWatch-style time-window filtering,
+     * statistical aggregation, and per-category summary KPIs.
+     *
+     * @param requestedFromMs  optional inclusive window start in UTC epoch ms (defaults to UTC midnight today)
+     * @param requestedToMs    optional inclusive window end in UTC epoch ms (defaults to current time)
+     * @param sourceFilter     source filter ({@code "ALL"}, {@code "PROBE"}, or {@code "LIVE_ORDER"})
+     * @param statParam        aggregation statistic ({@code "RAW"}, {@code "AVG"}, {@code "P50"}, {@code "P95"}, {@code "P99"}, or {@code "MAX"})
+     * @param requestedBucketS bucket interval in seconds ({@code 0} for raw points or {@code > 0} for time buckets)
+     * @param probeEnabled     current runtime state of the canary probe toggle
+     * @param probeIntervalSec configured probe interval in seconds
+     * @return populated {@link OrderLatencyQueryDto}
+     */
+    public OrderLatencyQueryDto query(
+            Long requestedFromMs,
+            Long requestedToMs,
+            String sourceFilter,
+            String statParam,
+            int requestedBucketS,
+            boolean probeEnabled,
+            int probeIntervalSec) {
+        long nowMs = clock.millis();
+        LocalDate todayUtc = Instant.ofEpochMilli(nowMs).atZone(ZoneOffset.UTC).toLocalDate();
+        long todayStartMs = todayUtc.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
+
+        long fromMs = requestedFromMs != null ? Math.max(todayStartMs, requestedFromMs) : todayStartMs;
+        long toMs = requestedToMs != null ? Math.min(nowMs, requestedToMs) : nowMs;
+        if (toMs < fromMs) {
+            toMs = fromMs;
+        }
+
+        OrderLatencySource filterSource = parseSourceFilter(sourceFilter);
+        String stat = normalizeStat(statParam);
+
+        List<OrderLatencySample> filtered = new ArrayList<>();
+        int totalToday;
+        synchronized (samplesLock) {
+            prunePreviousDaysLocked(todayUtc);
+            totalToday = todaySamples.size();
+            for (OrderLatencySample s : todaySamples) {
+                if (s.timestampMs() < fromMs || s.timestampMs() > toMs) {
+                    continue;
+                }
+                if (filterSource != null && s.source() != filterSource) {
+                    continue;
+                }
+                filtered.add(s);
+            }
+        }
+        filtered.sort(Comparator.comparingLong(OrderLatencySample::timestampMs));
+
+        Map<String, CategoryStatsDto> summary = buildSummary(filtered);
+
+        int effectiveBucketSec = Math.max(0, requestedBucketS);
+        String effectiveStat = stat;
+        if ("RAW".equals(stat) && effectiveBucketSec == 0 && filtered.size() > MAX_RAW_RETURN_POINTS) {
+            long spanSec = Math.max(60L, (toMs - fromMs) / 1_000L);
+            effectiveBucketSec = (int) Math.max(10L, ((spanSec / 300L + 9L) / 10L) * 10L);
+            effectiveStat = "P95";
+        } else if (!"RAW".equals(stat) && effectiveBucketSec <= 0) {
+            effectiveBucketSec = defaultBucketForRange(toMs - fromMs);
+        }
+
+        List<LatencyPointDto> points = (effectiveBucketSec > 0 && !"RAW".equals(effectiveStat))
+                ? aggregateIntoBuckets(filtered, effectiveBucketSec, effectiveStat)
+                : toRawPoints(filtered);
+
+        return new OrderLatencyQueryDto(
+                fromMs,
+                toMs,
+                nowMs,
+                probeEnabled,
+                probeIntervalSec,
+                totalToday,
+                effectiveBucketSec,
+                effectiveStat,
+                summary,
+                points
+        );
+    }
+
+    /**
+     * Classifies whether a CLOB {@code FOK} probe response represents an expected zero-fill miss.
+     *
+     * @param resp response from {@code POST /order}
+     * @param ex   optional transport exception
+     * @return {@code true} when the FOK order missed without filling or failing transport
+     */
+    public static boolean isExpectedFokMiss(ClobOrderResponse resp, Throwable ex) {
+        if (ex != null || resp == null) {
+            return false;
+        }
+        if (resp.filledMicroShares("BUY") > 0L) {
+            return false;
+        }
+        if (resp.success()) {
+            return true;
+        }
+        String err = resp.errorMsg() != null ? resp.errorMsg().toLowerCase(Locale.ROOT) : "";
+        return err.contains("no orders found")
+                || err.contains("fok")
+                || err.contains("fully filled")
+                || err.contains("unmatched")
+                || err.contains("killed");
+    }
+
+    /**
+     * Normalizes a CLOB order response or exception into a concise outcome tag shared across live orders and probes.
+     *
+     * @param resp        CLOB order response (nullable)
+     * @param ex          optional transport exception (nullable)
+     * @param isTaker     {@code true} for taker orders ({@code FAK} / {@code FOK})
+     * @param probeFokTag {@code true} for canary {@code FOK} probes where zero-fill miss is expected
+     * @return normalized outcome label
+     */
+    public static String classifyOrderOutcome(
+            ClobOrderResponse resp,
+            Throwable ex,
+            boolean isTaker,
+            boolean probeFokTag) {
+        if (ex != null) {
+            return "ERROR";
+        }
+        if (resp == null) {
+            return "NULL";
+        }
+        if (probeFokTag && isExpectedFokMiss(resp, null)) {
+            return "FOK_MISS";
+        }
+        if (resp.success()) {
+            return (probeFokTag && isTaker && resp.filledMicroShares("BUY") > 0L) ? "UNEXPECTED_FILL" : "OK";
+        }
+        String err = resp.errorMsg() != null ? resp.errorMsg().toLowerCase(Locale.ROOT) : "";
+        if (err.contains("post-only") || err.contains("post only")) {
+            return "POST_ONLY_REJECT";
+        }
+        if (err.contains("no orders found") || err.contains("fok") || err.contains("fak")) {
+            return "NO_LIQUIDITY";
+        }
+        if (err.contains("429") || err.contains("rate")) {
+            return "HTTP_429";
+        }
+        if (err.contains("http 400")) {
+            return "HTTP_400";
+        }
+        return "REJECTED";
+    }
+
+    private PendingTiming resolvePendingForWs(String normId, String typeUpper) {
+        if ("PLACEMENT".equals(typeUpper)) {
+            return inFlight.get(inFlightKey(OrderLatencyCategory.MAKER_PLACE, normId));
+        }
+        if ("CANCELLATION".equals(typeUpper)) {
+            return inFlight.get(inFlightKey(OrderLatencyCategory.MAKER_CANCEL, normId));
+        }
+        if ("TRADE".equals(typeUpper) || "MATCHED".equals(typeUpper)) {
+            PendingTiming taker = inFlight.get(inFlightKey(OrderLatencyCategory.TAKER_ORDER, normId));
+            if (taker != null) {
+                return taker;
+            }
+            return inFlight.get(inFlightKey(OrderLatencyCategory.MAKER_PLACE, normId));
+        }
+        PendingTiming maker = inFlight.get(inFlightKey(OrderLatencyCategory.MAKER_PLACE, normId));
+        if (maker != null) {
+            return maker;
+        }
+        return inFlight.get(inFlightKey(OrderLatencyCategory.MAKER_CANCEL, normId));
+    }
+
+    private OrderLatencySample finalizeLocked(PendingTiming p) {
+        p.finalized = true;
+        double appMs = round2(Math.max(0.0, (p.t1Ns - p.t0Ns) * 1e-6));
+        double httpMs = round2(Math.max(0.0, (p.t2Ns - p.t1Ns) * 1e-6));
+        double totalMs = round2(appMs + httpMs);
+        Double wsMs = p.wsAckNs >= 0L ? round2(Math.max(0.0, (p.wsAckNs - p.t1Ns) * 1e-6)) : null;
+        return new OrderLatencySample(
+                p.timestampMs,
+                p.category,
+                p.source,
+                p.instanceId,
+                p.timeframe,
+                p.tauMs,
+                appMs,
+                httpMs,
+                totalMs,
+                wsMs,
+                p.wsMarketLagMs,
+                p.success,
+                p.outcome
+        );
+    }
+
+    private void appendAndPersist(OrderLatencySample sample) {
+        LocalDate sampleDate = Instant.ofEpochMilli(sample.timestampMs()).atZone(ZoneOffset.UTC).toLocalDate();
+        synchronized (samplesLock) {
+            LocalDate todayUtc = LocalDate.now(clock.withZone(ZoneOffset.UTC));
+            prunePreviousDaysLocked(todayUtc);
+            if (!sampleDate.isBefore(currentUtcDate)) {
+                if (todaySamples.size() >= MAX_IN_MEMORY_SAMPLES) {
+                    todaySamples.pollFirst();
+                }
+                todaySamples.addLast(sample);
+            }
+        }
+        storageManager.recordSample(sample);
+    }
+
+    private void prunePreviousDaysLocked(LocalDate todayUtc) {
+        if (!todayUtc.equals(currentUtcDate)) {
+            long todayStartMs = todayUtc.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
+            todaySamples.removeIf(s -> s.timestampMs() < todayStartMs);
+            currentUtcDate = todayUtc;
+        }
+    }
+
+    private static Map<String, CategoryStatsDto> buildSummary(List<OrderLatencySample> samples) {
+        Map<OrderLatencyCategory, List<OrderLatencySample>> byCategory = new EnumMap<>(OrderLatencyCategory.class);
+        for (OrderLatencyCategory cat : OrderLatencyCategory.values()) {
+            byCategory.put(cat, new ArrayList<>());
+        }
+        for (OrderLatencySample s : samples) {
+            byCategory.get(s.category()).add(s);
+        }
+        Map<String, CategoryStatsDto> result = new LinkedHashMap<>();
+        for (OrderLatencyCategory cat : OrderLatencyCategory.values()) {
+            result.put(cat.name(), computeCategoryStats(byCategory.get(cat)));
+        }
+        return result;
+    }
+
+    private static CategoryStatsDto computeCategoryStats(List<OrderLatencySample> list) {
+        int n = list.size();
+        if (n == 0) {
+            return new CategoryStatsDto(0, 0, 0, null, null, null, null, null, null, null, null, null, null);
+        }
+        double[] totals = new double[n];
+        double[] apps = new double[n];
+        double[] wsBuf = new double[n];
+        int wsCount = 0;
+        int probeCount = 0;
+        int liveCount = 0;
+        double sumTotal = 0.0;
+        double sumApp = 0.0;
+        double sumWs = 0.0;
+        double maxTotal = 0.0;
+        long latestTs = Long.MIN_VALUE;
+        double lastTotal = 0.0;
+
+        for (int i = 0; i < n; i++) {
+            OrderLatencySample s = list.get(i);
+            double tot = s.totalRttMs();
+            double app = s.appSignMs();
+            totals[i] = tot;
+            apps[i] = app;
+            sumTotal += tot;
+            sumApp += app;
+            if (tot > maxTotal) {
+                maxTotal = tot;
+            }
+            if (s.timestampMs() >= latestTs) {
+                latestTs = s.timestampMs();
+                lastTotal = tot;
+            }
+            if (s.source() == OrderLatencySource.PROBE) {
+                probeCount++;
+            } else {
+                liveCount++;
+            }
+            if (s.wsAckMs() != null) {
+                double ws = s.wsAckMs();
+                wsBuf[wsCount++] = ws;
+                sumWs += ws;
+            }
+        }
+        Arrays.sort(totals);
+        Arrays.sort(apps);
+        Double avgWs = null;
+        Double p95Ws = null;
+        if (wsCount > 0) {
+            Arrays.sort(wsBuf, 0, wsCount);
+            avgWs = round2(sumWs / wsCount);
+            p95Ws = round2(percentileSorted(wsBuf, wsCount, 0.95));
+        }
+        return new CategoryStatsDto(
+                n,
+                probeCount,
+                liveCount,
+                round2(lastTotal),
+                round2(sumTotal / n),
+                round2(percentileSorted(totals, n, 0.50)),
+                round2(percentileSorted(totals, n, 0.95)),
+                round2(percentileSorted(totals, n, 0.99)),
+                round2(maxTotal),
+                round2(sumApp / n),
+                round2(percentileSorted(apps, n, 0.95)),
+                avgWs,
+                p95Ws
+        );
+    }
+
+    private static List<LatencyPointDto> toRawPoints(List<OrderLatencySample> samples) {
+        List<LatencyPointDto> out = new ArrayList<>(samples.size());
+        for (OrderLatencySample s : samples) {
+            out.add(new LatencyPointDto(
+                    s.timestampMs(),
+                    s.category().name(),
+                    s.source().name(),
+                    s.appSignMs(),
+                    s.httpTransitMs(),
+                    s.totalRttMs(),
+                    s.wsAckMs(),
+                    s.success(),
+                    s.tauMs(),
+                    s.instanceId(),
+                    s.timeframe(),
+                    s.outcome(),
+                    1
+            ));
+        }
+        return out;
+    }
+
+    private static List<LatencyPointDto> aggregateIntoBuckets(
+            List<OrderLatencySample> samples,
+            int bucketSec,
+            String stat) {
+        long bucketMs = bucketSec * 1_000L;
+        Map<String, List<OrderLatencySample>> grouped = new LinkedHashMap<>();
+        for (OrderLatencySample s : samples) {
+            long bucketTs = (s.timestampMs() / bucketMs) * bucketMs;
+            String key = bucketTs + "|" + s.category().name();
+            grouped.computeIfAbsent(key, ignored -> new ArrayList<>()).add(s);
+        }
+        List<LatencyPointDto> out = new ArrayList<>(grouped.size());
+        for (List<OrderLatencySample> group : grouped.values()) {
+            int n = group.size();
+            long bucketTs = (group.getFirst().timestampMs() / bucketMs) * bucketMs;
+            String catName = group.getFirst().category().name();
+            boolean hasProbe = false;
+            boolean hasLive = false;
+            boolean allOk = true;
+            double[] apps = new double[n];
+            double[] https = new double[n];
+            double[] tots = new double[n];
+            double[] wsVals = new double[n];
+            int wsCount = 0;
+            for (int i = 0; i < n; i++) {
+                OrderLatencySample s = group.get(i);
+                apps[i] = s.appSignMs();
+                https[i] = s.httpTransitMs();
+                tots[i] = s.totalRttMs();
+                if (s.wsAckMs() != null) {
+                    wsVals[wsCount++] = s.wsAckMs();
+                }
+                if (s.source() == OrderLatencySource.PROBE) {
+                    hasProbe = true;
+                } else {
+                    hasLive = true;
+                }
+                if (!s.success()) {
+                    allOk = false;
+                }
+            }
+            String src = (hasProbe && hasLive) ? "COMBINED" : (hasLive ? OrderLatencySource.LIVE_ORDER.name() : OrderLatencySource.PROBE.name());
+            double appVal = round2(aggregateArray(apps, n, stat));
+            double httpVal = round2(aggregateArray(https, n, stat));
+            double totVal = round2(aggregateArray(tots, n, stat));
+            Double wsVal = wsCount > 0 ? round2(aggregateArray(wsVals, wsCount, stat)) : null;
+            out.add(new LatencyPointDto(
+                    bucketTs,
+                    catName,
+                    src,
+                    appVal,
+                    httpVal,
+                    totVal,
+                    wsVal,
+                    allOk,
+                    -1L,
+                    "",
+                    "",
+                    stat,
+                    n
+            ));
+        }
+        return out;
+    }
+
+    private static double aggregateArray(double[] values, int len, String stat) {
+        if (len <= 0) {
+            return 0.0;
+        }
+        if ("AVG".equals(stat)) {
+            double sum = 0.0;
+            for (int i = 0; i < len; i++) {
+                sum += values[i];
+            }
+            return sum / len;
+        }
+        Arrays.sort(values, 0, len);
+        return switch (stat) {
+            case "P50" -> percentileSorted(values, len, 0.50);
+            case "P95" -> percentileSorted(values, len, 0.95);
+            case "P99" -> percentileSorted(values, len, 0.99);
+            case "MAX" -> values[len - 1];
+            default -> percentileSorted(values, len, 0.50);
+        };
+    }
+
+    private static double percentileSorted(double[] sorted, int len, double quantile) {
+        if (len <= 0) {
+            return 0.0;
+        }
+        if (len == 1) {
+            return sorted[0];
+        }
+        double idx = quantile * (len - 1);
+        int lo = (int) Math.floor(idx);
+        int hi = Math.min(len - 1, (int) Math.ceil(idx));
+        double frac = idx - lo;
+        return sorted[lo] + frac * (sorted[hi] - sorted[lo]);
+    }
+
+    private static int defaultBucketForRange(long rangeMs) {
+        if (rangeMs <= 15 * 60_000L) {
+            return 10;
+        }
+        if (rangeMs <= 3 * 3_600_000L) {
+            return 60;
+        }
+        return 300;
+    }
+
+    private static OrderLatencySource parseSourceFilter(String sourceFilter) {
+        if (sourceFilter == null || sourceFilter.isBlank() || "ALL".equalsIgnoreCase(sourceFilter.trim())) {
+            return null;
+        }
+        if ("PROBE".equalsIgnoreCase(sourceFilter.trim())) {
+            return OrderLatencySource.PROBE;
+        }
+        if ("LIVE_ORDER".equalsIgnoreCase(sourceFilter.trim()) || "LIVE".equalsIgnoreCase(sourceFilter.trim())) {
+            return OrderLatencySource.LIVE_ORDER;
+        }
+        return null;
+    }
+
+    private static String normalizeStat(String statParam) {
+        if (statParam == null || statParam.isBlank()) {
+            return "RAW";
+        }
+        String up = statParam.trim().toUpperCase(Locale.ROOT);
+        return switch (up) {
+            case "AVG", "P50", "P95", "P99", "MAX" -> up;
+            default -> "RAW";
+        };
+    }
+
+    private static String inFlightKey(OrderLatencyCategory category, String normClobOrderId) {
+        return category.name() + ":" + normClobOrderId;
+    }
+
+    private static String normalizeClobId(String id) {
+        return id == null ? "" : id.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static double round2(double value) {
+        return Math.round(value * 100.0) / 100.0;
+    }
+}
