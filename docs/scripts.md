@@ -168,6 +168,13 @@ python download_binance_spot_aggtrades.py -Symbol BTCUSDT -From 2026-11-15 -To 2
 python download_binance_futures_aggtrades.py -Symbol BTCUSDT -From 2026-11-15 -To 2026-11-16
 ```
 
+## 7. Stažení metadat Polymarket trhů
+```
+python download_polymarket_metadata.py -tf 15m -f 2026-12-04 -t 2026-12-05
+```
+
+## 8. Spuštění backtest aplikace
+
 ```
 ./mvnw package -pl backtest -am -DskipTests
 java -Xms2g -Xmx4g -XX:+UseZGC -jar backtest/target/quarkus-app/quarkus-run.jar
