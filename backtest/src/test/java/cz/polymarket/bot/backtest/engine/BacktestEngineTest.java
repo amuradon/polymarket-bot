@@ -3,6 +3,7 @@ package cz.polymarket.bot.backtest.engine;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cz.polymarket.bot.backtest.TypedClobParquetTestHelper;
 import cz.polymarket.bot.backtest.TypedClobParquetTestHelper.ClobRow;
+import cz.polymarket.bot.backtest.TypedClobParquetTestHelper.GammaMetadataRow;
 import cz.polymarket.bot.backtest.data.BacktestProgressListener;
 import cz.polymarket.bot.backtest.data.BacktestRunRequest;
 import cz.polymarket.bot.backtest.data.MarketEquityPoint;
@@ -137,6 +138,21 @@ class BacktestEngineTest {
                     ClobRow.bookLevel((c3Start + 60L) * 1000L + 10L, (c3Start + 60L) * 1000L, 4, true, true, 5000, 300.0),
                     ClobRow.bookLevel((c3Start + 60L) * 1000L + 10L, (c3Start + 60L) * 1000L, 4, true, false, 5200, 300.0)
             ));
+
+            TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                    stmt,
+                    datasetService,
+                    "BTCUSDT",
+                    Timeframe.FIFTEEN_MINUTES,
+                    "2026-08-01",
+                    (c1Start - 7_200L) * 1_000L,
+                    60_000.0,
+                    List.of(
+                            GammaMetadataRow.of("BTCUSDT", c1Start, 900L, "101", "102", 60_000.0, 60_000.0),
+                            GammaMetadataRow.of("BTCUSDT", c2Start, 900L, "201", "202", 60_000.0, 60_150.0),
+                            GammaMetadataRow.of("BTCUSDT", c3Start, 900L, "301", "302", 60_150.0, 59_850.0)
+                    )
+            );
         }
 
         PerformanceMetricsCalculator metricsCalculator = new PerformanceMetricsCalculator();
@@ -281,7 +297,8 @@ class BacktestEngineTest {
         assertThat(result.totalMarkets()).isEqualTo(3);
         assertThat(result.trades()).hasSize(6);
         assertThat(polymarketCryptoPriceCount.get()).isEqualTo(3);
-        assertThat(polymarketTwap60sCount.get()).isEqualTo(3);
+        // 3 authoritative Gamma-API boundary locks (one per CANDLE_START) + 3 PolyBolt TWAP stream updates
+        assertThat(polymarketTwap60sCount.get()).isEqualTo(6);
     }
 
     @Test
@@ -344,6 +361,17 @@ class BacktestEngineTest {
                         ClobRow.bookLevel(m2BookTs, m2BookTs - 10L, 4, true, true, 5300, 300.0),
                         ClobRow.bookLevel(m2BookTs, m2BookTs - 10L, 4, true, false, 5500, 300.0)
                 ));
+
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        localDataset,
+                        "BTCUSDT",
+                        Timeframe.FIFTEEN_MINUTES,
+                        "2026-08-01",
+                        (c1Start - 7_200L) * 1_000L,
+                        60_000.0,
+                        List.of(GammaMetadataRow.of("BTCUSDT", c1Start, 900L, "101", "102", 60_000.0, 60_050.0))
+                );
             }
 
             UtterParameciumStrategy utterStrategy = new UtterParameciumStrategy(UtterParameciumStrategyConfig.defaultModelV1());
@@ -458,6 +486,17 @@ class BacktestEngineTest {
                     }
                 }
                 TypedClobParquetTestHelper.writeParquet(stmt, pmFile1, clobRows, 25);
+
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        localDataset,
+                        "BTCUSDT",
+                        Timeframe.FIFTEEN_MINUTES,
+                        "2026-08-01",
+                        (c1Start - 7_200L) * 1_000L,
+                        60_000.0,
+                        List.of(GammaMetadataRow.of("BTCUSDT", c1Start, 900L, "101", "102", 60_000.0, 60_050.0))
+                );
             }
 
             UtterParameciumStrategyConfig cfg = UtterParameciumStrategyConfig.defaultModelV1();
@@ -601,6 +640,20 @@ class BacktestEngineTest {
                         ClobRow.bookLevel(c2Start * 1000L + 2000L, c2Start * 1000L + 1990L, 4, true, true, 4900, 300.0),
                         ClobRow.bookLevel(c2Start * 1000L + 2000L, c2Start * 1000L + 1990L, 4, true, false, 5100, 300.0)
                 ));
+
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        localDataset,
+                        "BTCUSDT",
+                        Timeframe.FIFTEEN_MINUTES,
+                        curDate,
+                        (c1Start - 7_200L) * 1_000L,
+                        60_000.0,
+                        List.of(
+                                GammaMetadataRow.of("BTCUSDT", c1Start, 900L, "101", "102", 60_000.0, 60_100.0),
+                                GammaMetadataRow.of("BTCUSDT", c2Start, 900L, "201", "202", 60_100.0, 60_200.0)
+                        )
+                );
             }
 
             AtomicInteger resetCount = new AtomicInteger(0);
@@ -719,6 +772,17 @@ class BacktestEngineTest {
                         ClobRow.priceChange(baseMs + 1080L, baseMs + 1070L, 8, true, false, 5000, 0.0),
                         ClobRow.priceChange(baseMs + 1080L, baseMs + 1070L, 8, true, false, 5600, 100.0)
                 ));
+
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        localDataset,
+                        "BTCUSDT",
+                        Timeframe.FIFTEEN_MINUTES,
+                        curDate,
+                        (c1Start - 7_200L) * 1_000L,
+                        60_000.0,
+                        List.of(GammaMetadataRow.of("BTCUSDT", c1Start, 900L, "101", "102", 60_000.0, 60_100.0))
+                );
             }
 
             List<ExecutionReport> reports = new ArrayList<>();
@@ -982,6 +1046,20 @@ class BacktestEngineTest {
 
                 TypedClobParquetTestHelper.writeParquet(stmt, pmFile1, c1ClobRows);
                 TypedClobParquetTestHelper.writeParquet(stmt, pmFile2, c2ClobRows);
+
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        localDataset,
+                        "BTCUSDT",
+                        Timeframe.FIFTEEN_MINUTES,
+                        curDate,
+                        (c1Start - 7_200L) * 1_000L,
+                        60_000.0,
+                        List.of(
+                                GammaMetadataRow.of("BTCUSDT", c1Start, 900L, "101", "102", 60_000.0, 60_180.0),
+                                GammaMetadataRow.of("BTCUSDT", c2Start, 900L, "201", "202", 60_180.0, 60_040.0)
+                        )
+                );
             }
 
             OraclePulseLockStrategy btStrategy = new OraclePulseLockStrategy(cfg);
@@ -1032,13 +1110,13 @@ class BacktestEngineTest {
     }
 
     @Test
-    @DisplayName("Should throw IllegalArgumentException when no market rows available")
+    @DisplayName("Should throw IllegalArgumentException when required backtest data is missing for symbol")
     void shouldThrowWhenNoMarketRowsAvailable() {
         BacktestRunRequest req = new BacktestRunRequest(
                 null, "UtterParameciumStrategy", "UNKNOWN_SYMBOL", null, null, null, false, 10000.0, null, null, null, null, null, null, null, null, false, false);
         assertThatThrownBy(() -> backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("No market rows available");
+                .hasMessageContaining("Missing required backtest data");
     }
 
     @Test
@@ -1226,6 +1304,17 @@ class BacktestEngineTest {
                     ClobRow.bookLevel((day2Start + 60L) * 1000L + 10L, (day2Start + 60L) * 1000L, 4, true, true, 4900, 300.0),
                     ClobRow.bookLevel((day2Start + 60L) * 1000L + 10L, (day2Start + 60L) * 1000L, 4, true, false, 5000, 300.0)
             ));
+
+            TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                    stmt,
+                    datasetService,
+                    "BTCUSDT",
+                    Timeframe.FIFTEEN_MINUTES,
+                    "2026-08-02",
+                    (day2Start - 7_200L) * 1_000L,
+                    60_000.0,
+                    List.of(GammaMetadataRow.of("BTCUSDT", day2Start, 900L, "401", "402", 60_000.0, 60_120.0))
+            );
         }
 
         BacktestResult merged = backtestEngine.runBacktest(null, new BacktestRunRequest(
@@ -1313,6 +1402,17 @@ class BacktestEngineTest {
                         "(" + c1Ms + "::UBIGINT, 1::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60000.0::DOUBLE, '60000.0'::VARCHAR, 60::INT, " + c1Ms + "::UBIGINT), " +
                         "(" + c2Ms + "::UBIGINT, 2::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60100.0::DOUBLE, '60100.0'::VARCHAR, 60::INT, " + c2Ms + "::UBIGINT)" +
                         ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
+
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        localDataset,
+                        "BTCUSDT",
+                        Timeframe.FIFTEEN_MINUTES,
+                        curDate,
+                        (c1Start - 7_200L) * 1_000L,
+                        60_000.0,
+                        List.of(GammaMetadataRow.of("BTCUSDT", c1Start, 900L, "101", "102", 60_000.0, 60_100.0))
+                );
             }
 
             List<ExecutionReport> reports = new ArrayList<>();
@@ -1445,6 +1545,17 @@ class BacktestEngineTest {
                 stmt.execute("COPY (SELECT * FROM (VALUES "
                         + "(1::BIGINT, 'XBT/USD'::VARCHAR, 60030.0::DOUBLE, 1.0::DOUBLE, 'buy'::VARCHAR, " + (c1Ms + 1_200L) + "::UBIGINT)"
                         + ") AS t(trade_id, symbol, price, qty, side, trade_timestamp)) TO '" + normKraken + "' (FORMAT PARQUET)");
+
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        localDataset,
+                        "BTCUSDT",
+                        Timeframe.FIFTEEN_MINUTES,
+                        curDate,
+                        (c1Start - 7_200L) * 1_000L,
+                        60_000.0,
+                        List.of(GammaMetadataRow.of("BTCUSDT", c1Start, 900L, "101", "102", 60_000.0, 60_100.0))
+                );
             }
 
             class IndicatorProbeStrategy implements
@@ -1660,6 +1771,17 @@ class BacktestEngineTest {
                             + "(" + cMs + "::UBIGINT, 1::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60000.0::DOUBLE, '60000.0'::VARCHAR, 60::INT, " + cMs + "::UBIGINT), "
                             + "(" + cEndMs + "::UBIGINT, 2::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60100.0::DOUBLE, '60100.0'::VARCHAR, 60::INT, " + cEndMs + "::UBIGINT)"
                             + ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
+
+                    TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                            stmt,
+                            localDataset,
+                            "BTCUSDT",
+                            Timeframe.FIFTEEN_MINUTES,
+                            dates[i],
+                            (cStart - 7_200L) * 1_000L,
+                            60_000.0,
+                            List.of(GammaMetadataRow.of("BTCUSDT", cStart, 900L, "up-" + i, "dn-" + i, 60_000.0, 60_100.0))
+                    );
                 }
             }
 
@@ -1809,6 +1931,20 @@ class BacktestEngineTest {
                         + "(" + (c2Start * 1_000L) + "::UBIGINT, 2::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60080.0::DOUBLE, '60080.0'::VARCHAR, 60::INT, " + (c2Start * 1_000L) + "::UBIGINT), "
                         + "(" + (c2End * 1_000L) + "::UBIGINT, 3::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 59990.0::DOUBLE, '59990.0'::VARCHAR, 60::INT, " + (c2End * 1_000L) + "::UBIGINT)"
                         + ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
+
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        localDataset,
+                        "BTCUSDT",
+                        Timeframe.FIVE_MINUTES,
+                        curDate,
+                        (c1Start - 7_200L) * 1_000L,
+                        60_000.0,
+                        List.of(
+                                GammaMetadataRow.of("BTCUSDT", c1Start, 300L, "up-5m-1", "dn-5m-1", 60_000.0, 60_080.0),
+                                GammaMetadataRow.of("BTCUSDT", c2Start, 300L, "up-5m-2", "dn-5m-2", 60_080.0, 59_990.0)
+                        )
+                );
             }
 
             TradingStrategy fiveMinStrategy = new TradingStrategy() {
@@ -1937,5 +2073,20 @@ class BacktestEngineTest {
                 assertThat(adaptedRes.config().strategyParams()).containsEntry("maxTauMs", 285_000L);
             }
         }
+    }
+
+    @Test
+    @DisplayName("Should fail fast before simulation when Gamma metadata or CEX spot files are missing")
+    void shouldFailFastWhenRequiredDatasetFilesAreMissing() throws Exception {
+        Path gammaFile = datasetService.getPolymarketMetadataFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, "2026-08-01");
+        Files.deleteIfExists(gammaFile);
+
+        BacktestRunRequest req = new BacktestRunRequest(
+                null, "PolymarketOnlyStrategy", "BTCUSDT", null,
+                "2026-08-01", "2026-08-01", false, 10000.0, null, null, null, null, null, null, null, null, false, false);
+        assertThatThrownBy(() -> backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Missing required backtest data")
+                .hasMessageContaining("Polymarket Gamma metadata");
     }
 }

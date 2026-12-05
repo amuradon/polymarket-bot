@@ -363,6 +363,15 @@ public class BacktestResource {
                     .build();
         }
 
+        CollectorParquetDatasetService.DatasetValidationResult validation =
+                datasetService.validateDatasetCompleteness(resolvedSymbol, timeframe, resolvedStartDate, resolvedEndDate);
+        if (!validation.valid()) {
+            Log.errorf("Cannot start backtest run: %s", validation.errorMessage());
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(Map.of("error", validation.errorMessage(), "missing", validation.missingItems()))
+                    .build();
+        }
+
         String explicitLabel = (request.label() != null && !request.label().isBlank())
                 ? request.label().trim()
                 : null;

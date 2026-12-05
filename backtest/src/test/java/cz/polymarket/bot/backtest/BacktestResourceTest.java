@@ -1,6 +1,7 @@
 package cz.polymarket.bot.backtest;
 
 import cz.polymarket.bot.backtest.TypedClobParquetTestHelper.ClobRow;
+import cz.polymarket.bot.backtest.TypedClobParquetTestHelper.GammaMetadataRow;
 import cz.polymarket.bot.backtest.data.BacktestJob;
 import cz.polymarket.bot.backtest.data.BacktestRunRequest;
 import cz.polymarket.bot.backtest.service.BacktestJobManager;
@@ -201,6 +202,19 @@ class BacktestResourceTest {
                         ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
             }
         }
+        try (Connection conn = datasetService.getDuckDbSessionManager().openSession();
+             Statement stmt = conn.createStatement()) {
+            TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                    stmt,
+                    datasetService,
+                    "BTCUSDT",
+                    Timeframe.FIFTEEN_MINUTES,
+                    "2026-08-01",
+                    (tStart - 7_200L) * 1_000L,
+                    60_000.0,
+                    List.of(GammaMetadataRow.of("BTCUSDT", tStart, 900L, "101", "102", 60_000.0, 60_050.0))
+            );
+        }
 
         var submitResp = given()
                 .contentType(ContentType.JSON)
@@ -392,6 +406,16 @@ class BacktestResourceTest {
                         "(" + ((tStart5m + 300L) * 1000L) + "::UBIGINT, 2::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60050.0::DOUBLE, '60050.0'::VARCHAR, 60::INT, " + ((tStart5m + 300L) * 1000L) + "::UBIGINT)" +
                         ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
             }
+            TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                    stmt,
+                    datasetService,
+                    "BTCUSDT",
+                    Timeframe.FIVE_MINUTES,
+                    "2026-08-01",
+                    (tStart5m - 7_200L) * 1_000L,
+                    60_000.0,
+                    List.of(GammaMetadataRow.of("BTCUSDT", tStart5m, 300L, "501", "502", 60_000.0, 60_050.0))
+            );
         }
 
         var submitResp = given()
@@ -445,6 +469,29 @@ class BacktestResourceTest {
                 .when().delete("/api/backtest/runs/" + runId)
                 .then()
                 .statusCode(204);
+    }
+
+    @Test
+    @DisplayName("POST /api/backtest/run should reject incomplete dataset ranges with HTTP 400 and missing category details")
+    void shouldRejectIncompleteDatasetWithHttp400() {
+        given()
+                .contentType(ContentType.JSON)
+                .body(Map.of(
+                        "strategyName", "UtterParameciumStrategy",
+                        "symbol", "BTCUSDT",
+                        "timeframe", "15m",
+                        "startDate", "2026-09-20",
+                        "endDate", "2026-09-20",
+                        "initialCapital", 1000.0
+                ))
+                .when().post("/api/backtest/run")
+                .then()
+                .statusCode(400)
+                .contentType(ContentType.JSON)
+                .body("error", containsString("Missing required backtest data"))
+                .body("error", containsString("Polymarket Gamma metadata"))
+                .body("error", containsString("Binance spot"))
+                .body("missing.size()", greaterThanOrEqualTo(5));
     }
 
     @Test

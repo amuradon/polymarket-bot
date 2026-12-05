@@ -2,7 +2,6 @@ package cz.polymarket.bot.backtest.service;
 
 import cz.polymarket.bot.backtest.data.CollectorMarketMetadata;
 import cz.polymarket.bot.backtest.data.DatasetSymbolSummary;
-import cz.polymarket.bot.backtest.stream.BacktestEvent;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.strategy.TradeDirection;
 import io.quarkus.logging.Log;
@@ -23,10 +22,13 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -37,14 +39,14 @@ import java.util.stream.Stream;
  * <p>
  * Mirrors the exact subdirectory hierarchy produced by the {@code data} collector module and
  * {@code scripts/convert-to-parquet.sh}, reading the typed 10-column CLOB Parquet metadata header
- * ({@code event_code = 0}) across configured {@link Timeframe} intervals ({@code 15m}, {@code 5m}) and
- * evaluating binary market resolution strictly via opening and closing 60-second Chainlink TWAP prices
- * ({@code twapClose >= twapOpen}).
+ * ({@code event_code = 0}) across configured {@link Timeframe} intervals ({@code 15m}, {@code 5m}),
+ * resolving authoritative opening {@code priceToBeat} and closing {@code finalPrice} strictly from
+ * Polymarket Gamma daily metadata Parquet files, and validating pre-run dataset completeness across
+ * all required feeds.
  */
 @ApplicationScoped
 public class CollectorParquetDatasetService {
 
-    private static final long MAX_TWAP_SAMPLE_DRIFT_MS = 10_000L;
     private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ISO_LOCAL_DATE.withZone(ZoneOffset.UTC);
 
     private final Path collectorRootDir;
@@ -139,6 +141,40 @@ public class CollectorParquetDatasetService {
      */
     public Path getPolymarketMarketDayDir(String symbol, Timeframe timeframe, String dateStr) {
         return getPolymarketMarketDir(symbol, timeframe).resolve(dateStr);
+    }
+
+    /**
+     * Resolves the Polymarket Gamma metadata directory for the given symbol and candle timeframe
+     * (e.g. {@code <collectorDir>/polymarket/btc-updown-15m_metadata}).
+     *
+     * @param symbol    trading symbol
+     * @param timeframe target candle timeframe
+     * @return metadata directory path
+     */
+    public Path getPolymarketMetadataDir(String symbol, Timeframe timeframe) {
+        if (timeframe == null) {
+            throw new IllegalArgumentException("timeframe cannot be null");
+        }
+        String assetLower = extractBaseAsset(symbol).toLowerCase(Locale.ROOT);
+        return collectorRootDir.resolve("polymarket").resolve(assetLower + "-updown-" + timeframe.getCode() + "_metadata");
+    }
+
+    /**
+     * Resolves the daily Polymarket Gamma metadata Parquet file for the given symbol, timeframe, and UTC date
+     * (e.g. {@code <collectorDir>/polymarket/btc-updown-15m_metadata/btc-updown-15m-metadata-2026-12-04.parquet}).
+     *
+     * @param symbol    trading symbol
+     * @param timeframe target candle timeframe
+     * @param dateStr   UTC date string ({@code yyyy-MM-dd})
+     * @return daily metadata Parquet file path
+     */
+    public Path getPolymarketMetadataFile(String symbol, Timeframe timeframe, String dateStr) {
+        if (timeframe == null) {
+            throw new IllegalArgumentException("timeframe cannot be null");
+        }
+        String assetLower = extractBaseAsset(symbol).toLowerCase(Locale.ROOT);
+        return getPolymarketMetadataDir(symbol, timeframe)
+                .resolve(assetLower + "-updown-" + timeframe.getCode() + "-metadata-" + dateStr + ".parquet");
     }
 
     /**
@@ -267,7 +303,7 @@ public class CollectorParquetDatasetService {
      * <p>
      * Discovery relies strictly on {@code <yyyy-MM-dd>/<asset>-updown-<timeframe>-<timestamp>.parquet} paths
      * without reading any Parquet metadata. Market metadata is read lazily via
-     * {@link #loadMarketMetadata(CollectorMarketMetadata, BacktestEvent[])} when each market is processed.
+     * {@link #loadMarketMetadata(CollectorMarketMetadata, Map)} when each market is processed.
      *
      * @param symbol trading symbol (e.g. {@code "BTCUSDT"})
      * @param timeframe target candle timeframe (e.g. {@link Timeframe#FIFTEEN_MINUTES} or {@link Timeframe#FIVE_MINUTES})
@@ -554,21 +590,202 @@ public class CollectorParquetDatasetService {
     }
 
     /**
+     * Authoritative opening and closing 60s Chainlink TWAP prices downloaded from Polymarket Gamma API.
+     *
+     * @param tStart      candle start timestamp in epoch seconds UTC
+     * @param priceToBeat authoritative opening 60s TWAP target price ({@code eventMetadata.priceToBeat})
+     * @param finalPrice  authoritative closing 60s TWAP settlement price ({@code eventMetadata.finalPrice})
+     */
+    public record GammaMarketPrices(long tStart, double priceToBeat, double finalPrice) {
+    }
+
+    /**
+     * Result of pre-run backtest dataset completeness validation across all required UTC days and feeds.
+     *
+     * @param valid        {@code true} if all required files exist for every UTC day in range
+     * @param missingItems per-category list of missing data items with UTC dates
+     * @param errorMessage formatted summary error message suitable for API and log reporting
+     */
+    public record DatasetValidationResult(boolean valid, List<String> missingItems, String errorMessage) {
+    }
+
+    /**
+     * Validates that all required backtest datasets exist and are non-empty for every UTC day in
+     * {@code [startDate, endDate]} inclusive:
+     * Polymarket CLOB markets, Polymarket Gamma metadata, PolyBolt spot, PolyBolt 60s TWAP,
+     * and CEX spot prices (Binance, Coinbase, Kraken asset/USD, and Kraken USDT/USD).
+     *
+     * @param symbol    trading symbol (e.g. {@code "BTCUSDT"})
+     * @param timeframe target candle timeframe
+     * @param startDate inclusive start UTC date ({@code yyyy-MM-dd})
+     * @param endDate   inclusive end UTC date ({@code yyyy-MM-dd})
+     * @return {@link DatasetValidationResult} detailing any missing categories and dates
+     */
+    public DatasetValidationResult validateDatasetCompleteness(
+            String symbol,
+            Timeframe timeframe,
+            String startDate,
+            String endDate) {
+        if (timeframe == null) {
+            throw new IllegalArgumentException("timeframe cannot be null");
+        }
+        if (startDate == null || startDate.isBlank() || endDate == null || endDate.isBlank()) {
+            throw new IllegalArgumentException("startDate and endDate must not be blank");
+        }
+
+        LocalDate start = LocalDate.parse(startDate.trim());
+        LocalDate end = LocalDate.parse(endDate.trim());
+        if (start.isAfter(end)) {
+            throw new IllegalArgumentException("startDate must not be after endDate");
+        }
+
+        String baseAsset = extractBaseAsset(symbol);
+        String assetLower = baseAsset.toLowerCase(Locale.ROOT);
+        String cryptoSym = assetLower + "usd";
+        String binancePair = baseAsset + "USDT";
+        String usdPair = baseAsset + "USD";
+        String seriesPrefix = assetLower + "-updown-" + timeframe.getCode();
+        String marketFilePrefix = seriesPrefix + "-";
+
+        Map<String, List<String>> missingByCategory = new LinkedHashMap<>();
+        String catMarkets = "Polymarket CLOB markets (" + seriesPrefix + ")";
+        String catMetadata = "Polymarket Gamma metadata (" + seriesPrefix + "_metadata)";
+        String catPbSpot = "PolyBolt spot (" + cryptoSym + "-price_crypto)";
+        String catPbTwap = "PolyBolt 60s TWAP (" + cryptoSym + "-price_crypto_twap_60s)";
+        String catBinance = "Binance spot (" + binancePair + "-aggTrades)";
+        String catCoinbase = "Coinbase spot (" + usdPair + "-trades)";
+        String catKrakenAsset = "Kraken spot (" + usdPair + "-trades)";
+        String catKrakenUsdt = "Kraken USDT/USD spot (USDTUSD-trades)";
+
+        for (LocalDate d = start; !d.isAfter(end); d = d.plusDays(1)) {
+            String dateStr = d.toString();
+            if (!hasMarketParquetFiles(getPolymarketMarketDayDir(symbol, timeframe, dateStr), marketFilePrefix)) {
+                missingByCategory.computeIfAbsent(catMarkets, k -> new ArrayList<>()).add(dateStr);
+            }
+            if (!isNonEmptyRegularFile(getPolymarketMetadataFile(symbol, timeframe, dateStr))) {
+                missingByCategory.computeIfAbsent(catMetadata, k -> new ArrayList<>()).add(dateStr);
+            }
+            if (!isNonEmptyRegularFile(getPolymarketCryptoPriceFile(symbol, dateStr))) {
+                missingByCategory.computeIfAbsent(catPbSpot, k -> new ArrayList<>()).add(dateStr);
+            }
+            if (!isNonEmptyRegularFile(getPolymarketCryptoTwap60sFile(symbol, dateStr))) {
+                missingByCategory.computeIfAbsent(catPbTwap, k -> new ArrayList<>()).add(dateStr);
+            }
+            if (!isNonEmptyRegularFile(getBinanceSpotAggTradesFile(symbol, dateStr))) {
+                missingByCategory.computeIfAbsent(catBinance, k -> new ArrayList<>()).add(dateStr);
+            }
+            if (!isNonEmptyRegularFile(getCoinbaseSpotTradesFile(symbol, dateStr))) {
+                missingByCategory.computeIfAbsent(catCoinbase, k -> new ArrayList<>()).add(dateStr);
+            }
+            if (!isNonEmptyRegularFile(getKrakenSpotTradesFile(symbol, dateStr))) {
+                missingByCategory.computeIfAbsent(catKrakenAsset, k -> new ArrayList<>()).add(dateStr);
+            }
+            if (!isNonEmptyRegularFile(getKrakenSpotUsdtUsdTradesFile(dateStr))) {
+                missingByCategory.computeIfAbsent(catKrakenUsdt, k -> new ArrayList<>()).add(dateStr);
+            }
+        }
+
+        if (missingByCategory.isEmpty()) {
+            return new DatasetValidationResult(true, List.of(), "");
+        }
+
+        List<String> missingItems = new ArrayList<>(missingByCategory.size());
+        for (Map.Entry<String, List<String>> entry : missingByCategory.entrySet()) {
+            missingItems.add(entry.getKey() + ": " + entry.getValue());
+        }
+        String errorMessage = "Missing required backtest data for " + binancePair
+                + " [" + timeframe.getCode() + "] (" + start + " .. " + end + "): "
+                + String.join("; ", missingItems);
+        return new DatasetValidationResult(false, List.copyOf(missingItems), errorMessage);
+    }
+
+    private static boolean isNonEmptyRegularFile(Path file) {
+        if (file == null || !Files.isRegularFile(file)) {
+            return false;
+        }
+        try {
+            return Files.size(file) > 0L;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static boolean hasMarketParquetFiles(Path dayDir, String filePrefix) {
+        if (dayDir == null || !Files.isDirectory(dayDir)) {
+            return false;
+        }
+        try (Stream<Path> files = Files.list(dayDir)) {
+            return files.anyMatch(path -> {
+                if (!isNonEmptyRegularFile(path)) {
+                    return false;
+                }
+                String name = path.getFileName().toString();
+                return name.startsWith(filePrefix) && name.endsWith(".parquet");
+            });
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Loads authoritative Gamma API opening ({@code price_to_beat}) and closing ({@code final_price})
+     * prices for all markets on a single UTC day from the daily Gamma metadata Parquet file.
+     *
+     * @param symbol    trading symbol
+     * @param timeframe target candle timeframe
+     * @param dateStr   UTC date string ({@code yyyy-MM-dd})
+     * @return map keyed by {@code tStart} epoch seconds UTC (empty map if file missing or unreadable)
+     */
+    public Map<Long, GammaMarketPrices> loadDailyGammaMetadata(
+            String symbol,
+            Timeframe timeframe,
+            String dateStr) {
+        Path metadataFile = getPolymarketMetadataFile(symbol, timeframe, dateStr);
+        if (!isNonEmptyRegularFile(metadataFile)) {
+            Log.warnf("Gamma metadata Parquet file missing or empty: %s", metadataFile);
+            return Map.of();
+        }
+        String normPath = metadataFile.toAbsolutePath().toString().replace('\\', '/').replace("'", "''");
+        String sql = "SELECT t_start, price_to_beat, final_price FROM read_parquet('" + normPath + "')";
+        Map<Long, GammaMarketPrices> result = new HashMap<>(256);
+        try (Connection conn = duckDbSessionManager.openSession();
+             Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(sql)) {
+            while (rs.next()) {
+                long tStart = rs.getLong(1);
+                double priceToBeat = rs.getDouble(2);
+                boolean openNull = rs.wasNull();
+                double finalPrice = rs.getDouble(3);
+                boolean closeNull = rs.wasNull();
+                if (tStart > 0L
+                        && !openNull && Double.isFinite(priceToBeat) && priceToBeat > 0.0
+                        && !closeNull && Double.isFinite(finalPrice) && finalPrice > 0.0) {
+                    result.put(tStart, new GammaMarketPrices(tStart, priceToBeat, finalPrice));
+                }
+            }
+        } catch (SQLException e) {
+            Log.warnf("Could not read Gamma metadata from %s: %s", metadataFile, e.getMessage());
+            return Map.of();
+        }
+        return result;
+    }
+
+    /**
      * Lazily loads and validates the metadata for a single discovered market when the market is processed.
      * <p>
-     * Extracts {@code twapOpen} and {@code twapClose} from the pre-loaded daily 60s TWAP stream events,
-     * queries the typed CLOB Parquet header row ({@code event_code = 0}) via DuckDB for {@code up_token_id}
-     * and {@code down_token_id}, and evaluates market resolution strictly as {@code twapClose >= twapOpen ? UP : DOWN}.
-     * If {@code twapOpen}, {@code twapClose}, or the token IDs are missing, logs a warning and returns
-     * {@link Optional#empty()}.
+     * Extracts authoritative {@code twapOpen} ({@code priceToBeat}) and {@code twapClose} ({@code finalPrice})
+     * strictly from the pre-loaded daily Gamma API metadata map, queries the typed CLOB Parquet header row
+     * ({@code event_code = 0}) via DuckDB for {@code up_token_id} and {@code down_token_id}, and evaluates
+     * market resolution strictly as {@code twapClose >= twapOpen ? UP : DOWN}.
+     * If Gamma metadata or the token IDs are missing, logs a warning and returns {@link Optional#empty()}.
      *
-     * @param discoveredMarket initial market descriptor returned by {@link #discoverMarkets}
-     * @param sharedDailyEvents pre-loaded sorted daily stream events for the market's UTC day
+     * @param discoveredMarket  initial market descriptor returned by {@link #discoverMarkets}
+     * @param dailyGammaMetadata pre-loaded daily Gamma API metadata keyed by {@code tStart} epoch seconds
      * @return resolved {@link CollectorMarketMetadata}, or {@link Optional#empty()} if metadata is incomplete
      */
     public Optional<CollectorMarketMetadata> loadMarketMetadata(
             CollectorMarketMetadata discoveredMarket,
-            BacktestEvent[] sharedDailyEvents) {
+            Map<Long, GammaMarketPrices> dailyGammaMetadata) {
 
         if (discoveredMarket == null || discoveredMarket.marketParquetFile() == null) {
             Log.warn("Skipping market: discovered market descriptor or file path is null");
@@ -587,19 +804,17 @@ public class CollectorParquetDatasetService {
             return Optional.empty();
         }
 
-        double twapOpen = findNearestTwap60sPrice(sharedDailyEvents, tStart * 1000L);
-        if (Double.isNaN(twapOpen) || twapOpen <= 0.0) {
-            Log.warnf("Skipping market at %d (%s): opening 60s TWAP target price is missing for %s",
+        GammaMarketPrices gammaPrices = dailyGammaMetadata != null ? dailyGammaMetadata.get(tStart) : null;
+        if (gammaPrices == null
+                || !Double.isFinite(gammaPrices.priceToBeat()) || gammaPrices.priceToBeat() <= 0.0
+                || !Double.isFinite(gammaPrices.finalPrice()) || gammaPrices.finalPrice() <= 0.0) {
+            Log.warnf("Skipping market at %d (%s): authoritative Gamma metadata (priceToBeat/finalPrice) is missing for %s",
                     tStart, datetimeUtc, parquetFile);
             return Optional.empty();
         }
 
-        double twapClose = findNearestTwap60sPrice(sharedDailyEvents, tEnd * 1000L);
-        if (Double.isNaN(twapClose) || twapClose <= 0.0) {
-            Log.warnf("Skipping market at %d (%s): closing 60s TWAP settlement price is missing for %s",
-                    tStart, datetimeUtc, parquetFile);
-            return Optional.empty();
-        }
+        double twapOpen = gammaPrices.priceToBeat();
+        double twapClose = gammaPrices.finalPrice();
 
         ParsedMarketHeader header = readMarketHeader(parquetFile);
         if (header == null
@@ -644,72 +859,5 @@ public class CollectorParquetDatasetService {
         }
 
         return null;
-    }
-
-    private static double findNearestTwap60sPrice(BacktestEvent[] sharedDailyEvents, long targetTsMs) {
-        if (sharedDailyEvents == null || sharedDailyEvents.length == 0) {
-            return Double.NaN;
-        }
-
-        int insertPoint = findFirstIndexAtOrAfter(sharedDailyEvents, targetTsMs);
-
-        long beforeTs = Long.MIN_VALUE;
-        double beforePrice = Double.NaN;
-        for (int i = insertPoint - 1; i >= 0; i--) {
-            BacktestEvent ev = sharedDailyEvents[i];
-            if (targetTsMs - ev.timestampMs() > MAX_TWAP_SAMPLE_DRIFT_MS) {
-                break;
-            }
-            if (ev instanceof BacktestEvent.PolymarketCryptoTwap60sEvent twapEv) {
-                beforeTs = twapEv.timestampMs();
-                beforePrice = twapEv.twapPrice();
-                break;
-            }
-        }
-
-        long afterTs = Long.MAX_VALUE;
-        double afterPrice = Double.NaN;
-        for (int i = insertPoint; i < sharedDailyEvents.length; i++) {
-            BacktestEvent ev = sharedDailyEvents[i];
-            if (ev.timestampMs() - targetTsMs > MAX_TWAP_SAMPLE_DRIFT_MS) {
-                break;
-            }
-            if (ev instanceof BacktestEvent.PolymarketCryptoTwap60sEvent twapEv) {
-                afterTs = twapEv.timestampMs();
-                afterPrice = twapEv.twapPrice();
-                break;
-            }
-        }
-
-        boolean hasBefore = !Double.isNaN(beforePrice);
-        boolean hasAfter = !Double.isNaN(afterPrice);
-        if (!hasBefore && !hasAfter) {
-            return Double.NaN;
-        }
-        if (hasBefore && !hasAfter) {
-            return beforePrice;
-        }
-        if (!hasBefore) {
-            return afterPrice;
-        }
-        long diffBefore = targetTsMs - beforeTs;
-        long diffAfter = afterTs - targetTsMs;
-        return (diffBefore <= diffAfter) ? beforePrice : afterPrice;
-    }
-
-    private static int findFirstIndexAtOrAfter(BacktestEvent[] events, long targetTsMs) {
-        int low = 0;
-        int high = events.length - 1;
-        int result = events.length;
-        while (low <= high) {
-            int mid = (low + high) >>> 1;
-            if (events[mid].timestampMs() >= targetTsMs) {
-                result = mid;
-                high = mid - 1;
-            } else {
-                low = mid + 1;
-            }
-        }
-        return result;
     }
 }

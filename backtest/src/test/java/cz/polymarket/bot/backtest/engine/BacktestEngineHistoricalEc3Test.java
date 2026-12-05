@@ -3,6 +3,7 @@ package cz.polymarket.bot.backtest.engine;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cz.polymarket.bot.backtest.TypedClobParquetTestHelper;
 import cz.polymarket.bot.backtest.TypedClobParquetTestHelper.ClobRow;
+import cz.polymarket.bot.backtest.TypedClobParquetTestHelper.GammaMetadataRow;
 import cz.polymarket.bot.backtest.data.BacktestProgressListener;
 import cz.polymarket.bot.backtest.data.BacktestRunRequest;
 import cz.polymarket.bot.backtest.service.BacktestHistoryRepository;
@@ -94,6 +95,17 @@ class BacktestEngineHistoricalEc3Test {
                         "(" + cStartMs + "::UBIGINT, 1::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 70000.0::DOUBLE, '70000.0'::VARCHAR, 60::INT, " + cStartMs + "::UBIGINT), " +
                         "(" + cEndMs + "::UBIGINT, 2::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 70120.0::DOUBLE, '70120.0'::VARCHAR, 60::INT, " + cEndMs + "::UBIGINT)" +
                         ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
+
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        datasetService,
+                        "BTCUSDT",
+                        Timeframe.FIFTEEN_MINUTES,
+                        TEST_DATE,
+                        (ALIGNED_START_SEC - 7_200L) * 1_000L,
+                        70_000.0,
+                        List.of(GammaMetadataRow.of("BTCUSDT", ALIGNED_START_SEC, 900L, "UP-HIST", "DOWN-HIST", 70_000.0, 70_120.0))
+                );
             }
 
             List<ExecutionReport> fifoFillReports = new ArrayList<>();

@@ -2,6 +2,7 @@ package cz.polymarket.bot.backtest;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cz.polymarket.bot.backtest.TypedClobParquetTestHelper.ClobRow;
+import cz.polymarket.bot.backtest.TypedClobParquetTestHelper.GammaMetadataRow;
 import cz.polymarket.bot.backtest.data.BacktestJob;
 import cz.polymarket.bot.backtest.data.BacktestJobStatus;
 import cz.polymarket.bot.backtest.data.BacktestProgressListener;
@@ -251,7 +252,7 @@ class BacktestLoggingTest {
 
         assertThat(logHandler.records()).anySatisfy(r -> {
             assertThat(r.getLevel()).isEqualTo(Level.ERROR);
-            assertThat(formatRecord(r)).contains("No market rows available");
+            assertThat(formatRecord(r)).contains("Missing required backtest data");
         });
     }
 
@@ -329,6 +330,17 @@ class BacktestLoggingTest {
             TypedClobParquetTestHelper.writeParquet(stmt, pmFile2, List.of(
                     ClobRow.discovered(c2MissingOpenStart * 1000L - 5000L, "201", "202")
             ));
+
+            TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                    stmt,
+                    datasetService,
+                    "BTCUSDT",
+                    Timeframe.FIFTEEN_MINUTES,
+                    "2026-08-01",
+                    (c1Start - 7_200L) * 1_000L,
+                    60_000.0,
+                    List.of(GammaMetadataRow.of("BTCUSDT", c1Start, 900L, "101", "102", 60_000.0, 60_100.0))
+            );
         }
 
         TradingStrategy testStrategy = new TradingStrategy() {

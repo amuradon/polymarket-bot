@@ -17,7 +17,6 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Locale;
 import java.util.PriorityQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
@@ -46,7 +45,6 @@ public class ChronologicalEventStreamer implements AutoCloseable {
     private static final boolean[] EMPTY_BOOLEANS = new boolean[0];
     private static final int[] EMPTY_INTS = new int[0];
     private static final double[] EMPTY_DOUBLES = new double[0];
-    private static final long BOUNDARY_TWAP_OFFSET_MS = 10_000L;
     private static final long FAST_SNAPSHOT_LOOKBACK_MS = 30_000L;
     private static final int CLOB_RING_SLOTS = 4;
     private static final int CLOB_RING_MASK = CLOB_RING_SLOTS - 1;
@@ -548,7 +546,7 @@ public class ChronologicalEventStreamer implements AutoCloseable {
         TradeDirection actualOutcome = metadata.actualOutcome() != null ? metadata.actualOutcome() : TradeDirection.UP;
 
         scheduleMandatoryLifecycleEvents(tStart, tEnd, tStartMs, tEndMs, actualOutcome);
-        prepareDailySlice(polyBoltWindowEvents, tStartMs, tEndMs, metadata);
+        prepareDailySlice(polyBoltWindowEvents, tStartMs, tEndMs);
         prepareSpotSlice(tStartMs, tEndMs);
         openPolymarketClobStream(metadata.marketParquetFile(), tStartMs, tEndMs, clobLookbackMs);
     }
@@ -585,15 +583,11 @@ public class ChronologicalEventStreamer implements AutoCloseable {
     private void prepareDailySlice(
             BacktestEvent[] events,
             long tStartMs,
-            long tEndMs,
-            CollectorMarketMetadata metadata) {
+            long tEndMs) {
         if (events == null || events.length == 0) {
             this.activeDailyEvents = EMPTY_EVENTS;
             this.dailyCursorIdx = 0;
             this.dailyEndIdx = 0;
-            if (!Double.isNaN(metadata.twapOpen()) && metadata.twapOpen() > 0.0) {
-                scheduleBoundaryTwapEvent(tStartMs, metadata.twapOpen(), resolveCryptoSymbol(metadata));
-            }
             return;
         }
 
@@ -603,59 +597,6 @@ public class ChronologicalEventStreamer implements AutoCloseable {
         this.activeDailyEvents = events;
         this.dailyCursorIdx = startIdx;
         this.dailyEndIdx = endIdx;
-
-        boolean hasOpeningTwapSample = false;
-        String observedCryptoSymbol = null;
-
-        for (int i = startIdx; i < endIdx; i++) {
-            BacktestEvent ev = events[i];
-            long ts = ev.timestampMs();
-
-            if (ev instanceof BacktestEvent.PolymarketCryptoTwap60sEvent twapEv) {
-                if (observedCryptoSymbol == null && twapEv.symbol() != null && !twapEv.symbol().isBlank()) {
-                    observedCryptoSymbol = twapEv.symbol();
-                }
-                long effTs = twapEv.twapTimestampMs() > 0L ? twapEv.twapTimestampMs() : ts;
-                if (effTs >= tStartMs && effTs <= tStartMs + BOUNDARY_TWAP_OFFSET_MS) {
-                    hasOpeningTwapSample = true;
-                }
-            } else if (ev instanceof BacktestEvent.PolymarketCryptoPriceEvent priceEv) {
-                if (observedCryptoSymbol == null && priceEv.symbol() != null && !priceEv.symbol().isBlank()) {
-                    observedCryptoSymbol = priceEv.symbol();
-                }
-            }
-        }
-
-        if (!hasOpeningTwapSample && !Double.isNaN(metadata.twapOpen()) && metadata.twapOpen() > 0.0) {
-            String sym = observedCryptoSymbol != null ? observedCryptoSymbol : resolveCryptoSymbol(metadata);
-            scheduleBoundaryTwapEvent(tStartMs, metadata.twapOpen(), sym);
-        }
-    }
-
-    private void scheduleBoundaryTwapEvent(long tStartMs, double twapOpen, String cryptoSymbol) {
-        scheduleEvent(new BacktestEvent.PolymarketCryptoTwap60sEvent(
-                tStartMs,
-                0L,
-                cryptoSymbol,
-                "chainlink",
-                twapOpen,
-                60,
-                tStartMs
-        ));
-    }
-
-    private static String resolveCryptoSymbol(CollectorMarketMetadata metadata) {
-        if (metadata != null && metadata.marketParquetFile() != null) {
-            Path fileName = metadata.marketParquetFile().getFileName();
-            if (fileName != null) {
-                String name = fileName.toString();
-                int dashIdx = name.indexOf('-');
-                if (dashIdx > 0) {
-                    return name.substring(0, dashIdx).toLowerCase(Locale.ROOT) + "usd";
-                }
-            }
-        }
-        return "btcusd";
     }
 
     private void openPolymarketClobStream(Path marketFile, long tStartMs, long tEndMs, long clobLookbackMs) {

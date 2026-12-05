@@ -291,8 +291,8 @@ class ChronologicalEventStreamerTest {
             assertThat(book.getBestBidUp()).isCloseTo(0.50, within(0.0001));
             assertThat(book.getBestAskDown()).isCloseTo(0.50, within(0.0001));
 
-            // Boundary 60080.0 at exact endMs belongs strictly to candle 2 [endMs, endMs + 900s), never duplicated in candle 1!
-            assertThat(candle1TwapPrices).containsExactly(60000.0);
+            // Boundary 60080.0 at exact endMs belongs strictly to candle 2 [endMs, endMs + 900s), and 60000.0 at baseMs - 400ms is strictly before candle 1
+            assertThat(candle1TwapPrices).isEmpty();
             assertThat(cryptoPriceCount).isEqualTo(1);
 
             streamer.loadCandleEvents(metadata2, daily, 76_000L);

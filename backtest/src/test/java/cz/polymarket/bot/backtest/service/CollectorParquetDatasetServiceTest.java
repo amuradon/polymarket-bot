@@ -2,11 +2,12 @@ package cz.polymarket.bot.backtest.service;
 
 import cz.polymarket.bot.backtest.TypedClobParquetTestHelper;
 import cz.polymarket.bot.backtest.TypedClobParquetTestHelper.ClobRow;
+import cz.polymarket.bot.backtest.TypedClobParquetTestHelper.GammaMetadataRow;
 import cz.polymarket.bot.backtest.data.CollectorMarketMetadata;
 import cz.polymarket.bot.backtest.data.DatasetSymbolSummary;
+import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.DatasetValidationResult;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.DateBounds;
-import cz.polymarket.bot.backtest.stream.BacktestEvent;
-import cz.polymarket.bot.backtest.stream.ChronologicalEventStreamer;
+import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.GammaMarketPrices;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.strategy.TradeDirection;
 import org.junit.jupiter.api.DisplayName;
@@ -18,6 +19,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -151,25 +153,32 @@ class CollectorParquetDatasetServiceTest {
                         ClobRow.discovered(c6Start * 1000L - 5000L, "60001", "60002")
                 ));
 
+                // Deliberately put different TWAP values in twap_60s to prove loadMarketMetadata relies strictly on Gamma metadata
                 String normTwap = twapFile.toAbsolutePath().toString().replace('\\', '/');
                 stmt.execute("COPY (SELECT * FROM (VALUES " +
-                        "(" + (c1Start * 1000L) + "::UBIGINT, 1::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60000.0::DOUBLE, '60000.0'::VARCHAR, 60::INT, " + (c1Start * 1000L) + "::UBIGINT), " +
-                        "(" + (c2Start * 1000L) + "::UBIGINT, 2::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60120.0::DOUBLE, '60120.0'::VARCHAR, 60::INT, " + (c2Start * 1000L) + "::UBIGINT), " +
-                        "(" + (c3Start * 1000L) + "::UBIGINT, 3::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 59950.0::DOUBLE, '59950.0'::VARCHAR, 60::INT, " + (c3Start * 1000L) + "::UBIGINT), " +
-                        "(" + (c4Start * 1000L) + "::UBIGINT, 4::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 59950.0::DOUBLE, '59950.0'::VARCHAR, 60::INT, " + (c4Start * 1000L) + "::UBIGINT), " +
-                        "(" + (c5Start * 1000L) + "::UBIGINT, 5::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60010.0::DOUBLE, '60010.0'::VARCHAR, 60::INT, " + (c5Start * 1000L) + "::UBIGINT)" +
+                        "(" + (c1Start * 1000L) + "::UBIGINT, 1::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 99999.0::DOUBLE, '99999.0'::VARCHAR, 60::INT, " + (c1Start * 1000L) + "::UBIGINT)" +
                         ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) " +
                         "TO '" + normTwap + "' (FORMAT PARQUET)");
+
+                Path metadataFile = service.getPolymarketMetadataFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, "2026-08-01");
+                TypedClobParquetTestHelper.writeGammaMetadataParquet(stmt, metadataFile, List.of(
+                        GammaMetadataRow.of("BTCUSDT", c1Start, 900L, "10001", "10002", 60000.0, 60120.0),
+                        GammaMetadataRow.of("BTCUSDT", c2Start, 900L, "20001", "20002", 60120.0, 59950.0),
+                        GammaMetadataRow.of("BTCUSDT", c3Start, 900L, "30001", "30002", 59950.0, 59950.0),
+                        GammaMetadataRow.of("BTCUSDT", c4Start, 900L, "40001", "40002", 59950.0, 60010.0),
+                        new GammaMetadataRow(c5Start, c5Start + 900L, "btc-updown-15m-" + c5Start, "cond-" + c5Start, "50001", "50002", 60010.0, Double.NaN, "UP", false),
+                        new GammaMetadataRow(c6Start, c6Start + 900L, "btc-updown-15m-" + c6Start, "cond-" + c6Start, "60001", "60002", Double.NaN, 60080.0, "UP", true)
+                ));
             }
 
             List<CollectorMarketMetadata> discovered = service.discoverMarkets(
                     "BTCUSDT", Timeframe.FIFTEEN_MINUTES, "2026-08-01", "2026-08-01");
             assertThat(discovered).hasSize(6);
 
-            BacktestEvent[] sharedDailyEvents = ChronologicalEventStreamer.loadSharedDailyStreams(
-                    service, "BTCUSDT", "2026-08-01");
+            Map<Long, GammaMarketPrices> gammaMetadata = service.loadDailyGammaMetadata(
+                    "BTCUSDT", Timeframe.FIFTEEN_MINUTES, "2026-08-01");
 
-            Optional<CollectorMarketMetadata> loaded1 = service.loadMarketMetadata(discovered.get(0), sharedDailyEvents);
+            Optional<CollectorMarketMetadata> loaded1 = service.loadMarketMetadata(discovered.get(0), gammaMetadata);
             assertThat(loaded1).isPresent();
             CollectorMarketMetadata m1 = loaded1.get();
             assertThat(m1.upTokenId()).isEqualTo("10001");
@@ -178,7 +187,7 @@ class CollectorParquetDatasetServiceTest {
             assertThat(m1.twapClose()).isCloseTo(60120.0, within(0.01));
             assertThat(m1.actualOutcome()).isEqualTo(TradeDirection.UP);
 
-            Optional<CollectorMarketMetadata> loaded2 = service.loadMarketMetadata(discovered.get(1), sharedDailyEvents);
+            Optional<CollectorMarketMetadata> loaded2 = service.loadMarketMetadata(discovered.get(1), gammaMetadata);
             assertThat(loaded2).isPresent();
             CollectorMarketMetadata m2 = loaded2.get();
             assertThat(m2.upTokenId()).isEqualTo("20001");
@@ -187,16 +196,16 @@ class CollectorParquetDatasetServiceTest {
             assertThat(m2.twapClose()).isCloseTo(59950.0, within(0.01));
             assertThat(m2.actualOutcome()).isEqualTo(TradeDirection.DOWN);
 
-            Optional<CollectorMarketMetadata> loaded3 = service.loadMarketMetadata(discovered.get(2), sharedDailyEvents);
+            Optional<CollectorMarketMetadata> loaded3 = service.loadMarketMetadata(discovered.get(2), gammaMetadata);
             assertThat(loaded3).isPresent();
             assertThat(loaded3.get().actualOutcome()).isEqualTo(TradeDirection.UP);
 
             // Missing token IDs -> skipped
-            assertThat(service.loadMarketMetadata(discovered.get(3), sharedDailyEvents)).isEmpty();
-            // Missing twapClose -> skipped
-            assertThat(service.loadMarketMetadata(discovered.get(4), sharedDailyEvents)).isEmpty();
-            // Missing twapOpen -> skipped
-            assertThat(service.loadMarketMetadata(discovered.get(5), sharedDailyEvents)).isEmpty();
+            assertThat(service.loadMarketMetadata(discovered.get(3), gammaMetadata)).isEmpty();
+            // Missing finalPrice -> skipped
+            assertThat(service.loadMarketMetadata(discovered.get(4), gammaMetadata)).isEmpty();
+            // Missing priceToBeat -> skipped
+            assertThat(service.loadMarketMetadata(discovered.get(5), gammaMetadata)).isEmpty();
         }
     }
 
@@ -257,6 +266,70 @@ class CollectorParquetDatasetServiceTest {
 
             assertThat(service.resolveDateBounds("SOLUSDT", Timeframe.FIFTEEN_MINUTES)).isEmpty();
             assertThat(service.resolveDateBounds("SOLUSDT", Timeframe.FIVE_MINUTES)).isPresent();
+        }
+    }
+
+    @Test
+    @DisplayName("Should validate dataset completeness across all 5 categories and report exact missing categories")
+    void shouldValidateDatasetCompletenessAndReportExactMissingCategories(@TempDir Path tempDir) throws Exception {
+        try (DuckDbSessionManager duckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
+            CollectorParquetDatasetService service = new CollectorParquetDatasetService(tempDir.toString(), duckDb);
+            String date = "2026-08-01";
+            long tStart = 1785542400L;
+            long offWindowTs = (tStart - 7_200L) * 1_000L;
+
+            Path pmFile = service.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, tStart);
+            Files.createDirectories(pmFile.getParent());
+            try (Connection conn = duckDb.openSession();
+                 Statement stmt = conn.createStatement()) {
+                TypedClobParquetTestHelper.writeParquet(stmt, pmFile, List.of(
+                        ClobRow.discovered(tStart * 1000L - 5000L, "10001", "10002")
+                ));
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        service,
+                        "BTCUSDT",
+                        Timeframe.FIFTEEN_MINUTES,
+                        date,
+                        offWindowTs,
+                        60_000.0,
+                        List.of(GammaMetadataRow.of("BTCUSDT", tStart, 900L, "10001", "10002", 60_000.0, 60_100.0))
+                );
+            }
+
+            DatasetValidationResult complete = service.validateDatasetCompleteness(
+                    "BTCUSDT", Timeframe.FIFTEEN_MINUTES, date, date);
+            assertThat(complete.valid()).isTrue();
+            assertThat(complete.missingItems()).isEmpty();
+            assertThat(complete.errorMessage()).isEmpty();
+
+            List<Map.Entry<Path, String>> requiredFiles = List.of(
+                    Map.entry(pmFile, "Polymarket CLOB markets"),
+                    Map.entry(service.getPolymarketMetadataFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, date), "Polymarket Gamma metadata"),
+                    Map.entry(service.getPolymarketCryptoPriceFile("BTCUSDT", date), "PolyBolt spot"),
+                    Map.entry(service.getPolymarketCryptoTwap60sFile("BTCUSDT", date), "PolyBolt 60s TWAP"),
+                    Map.entry(service.getBinanceSpotAggTradesFile("BTCUSDT", date), "Binance spot"),
+                    Map.entry(service.getCoinbaseSpotTradesFile("BTCUSDT", date), "Coinbase spot"),
+                    Map.entry(service.getKrakenSpotTradesFile("BTCUSDT", date), "Kraken spot"),
+                    Map.entry(service.getKrakenSpotUsdtUsdTradesFile(date), "Kraken USDT/USD spot")
+            );
+
+            for (Map.Entry<Path, String> req : requiredFiles) {
+                byte[] backup = Files.readAllBytes(req.getKey());
+                Files.delete(req.getKey());
+                try {
+                    DatasetValidationResult invalid = service.validateDatasetCompleteness(
+                            "BTCUSDT", Timeframe.FIFTEEN_MINUTES, date, date);
+                    assertThat(invalid.valid()).isFalse();
+                    assertThat(invalid.errorMessage())
+                            .contains("Missing required backtest data")
+                            .contains(req.getValue())
+                            .contains(date);
+                    assertThat(invalid.missingItems()).anyMatch(item -> item.contains(req.getValue()) && item.contains(date));
+                } finally {
+                    Files.write(req.getKey(), backup);
+                }
+            }
         }
     }
 }

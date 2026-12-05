@@ -1,13 +1,22 @@
 package cz.polymarket.bot.backtest;
 
+import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService;
+import cz.polymarket.bot.domain.Timeframe;
+
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Deterministic test fixture builder for the 10-column typed Polymarket CLOB Parquet schema
@@ -169,6 +178,196 @@ public final class TypedClobParquetTestHelper {
         try (Connection conn = DriverManager.getConnection("jdbc:duckdb:");
              Statement stmt = conn.createStatement()) {
             writeParquet(stmt, destFile, rows, 100_000);
+        }
+    }
+
+    /**
+     * Synthetic row matching the Polymarket Gamma daily metadata Parquet schema produced by
+     * {@code scripts/download_polymarket_metadata.py}.
+     */
+    public record GammaMetadataRow(
+            long tStart,
+            long tEnd,
+            String slug,
+            String conditionId,
+            String upTokenId,
+            String downTokenId,
+            double priceToBeat,
+            double finalPrice,
+            String outcome,
+            boolean closed
+    ) {
+        /**
+         * Creates a resolved Gamma metadata row for a synthetic candle.
+         */
+        public static GammaMetadataRow of(long tStart, long durationSec, double priceToBeat, double finalPrice) {
+            return of("BTCUSDT", tStart, durationSec, "up-" + tStart, "down-" + tStart, priceToBeat, finalPrice);
+        }
+
+        /**
+         * Creates a resolved Gamma metadata row for a synthetic candle with explicit symbol and tokens.
+         */
+        public static GammaMetadataRow of(
+                String symbol,
+                long tStart,
+                long durationSec,
+                String upTokenId,
+                String downTokenId,
+                double priceToBeat,
+                double finalPrice) {
+            String assetLower = CollectorParquetDatasetService.extractBaseAsset(symbol).toLowerCase(Locale.ROOT);
+            String tfCode = durationSec <= 300L ? "5m" : "15m";
+            String slug = assetLower + "-updown-" + tfCode + "-" + tStart;
+            String outcome = finalPrice >= priceToBeat ? "UP" : "DOWN";
+            return new GammaMetadataRow(
+                    tStart,
+                    tStart + durationSec,
+                    slug,
+                    "0xcond-" + tStart,
+                    upTokenId,
+                    downTokenId,
+                    priceToBeat,
+                    finalPrice,
+                    outcome,
+                    true
+            );
+        }
+    }
+
+    /**
+     * Writes sorted Gamma metadata rows to a ZSTD Parquet file matching {@code download_polymarket_metadata.py}.
+     */
+    public static void writeGammaMetadataParquet(
+            Statement stmt,
+            Path destFile,
+            List<GammaMetadataRow> rows) throws SQLException, IOException {
+        Files.createDirectories(destFile.getParent());
+        List<GammaMetadataRow> sorted = new ArrayList<>(rows);
+        sorted.sort(Comparator.comparingLong(GammaMetadataRow::tStart));
+        String normPath = destFile.toAbsolutePath().toString().replace('\\', '/').replace("'", "''");
+        if (sorted.isEmpty()) {
+            stmt.execute("COPY (SELECT 0::UBIGINT AS t_start, 0::UBIGINT AS t_end, ''::VARCHAR AS slug, "
+                    + "''::VARCHAR AS condition_id, ''::VARCHAR AS up_token_id, ''::VARCHAR AS down_token_id, "
+                    + "0.0::DOUBLE AS price_to_beat, 0.0::DOUBLE AS final_price, 'UP'::VARCHAR AS outcome, "
+                    + "true::BOOLEAN AS closed WHERE false) TO '" + normPath + "' (FORMAT PARQUET, COMPRESSION ZSTD)");
+            return;
+        }
+
+        StringBuilder sb = new StringBuilder(sorted.size() * 128);
+        sb.append("COPY (SELECT * FROM (VALUES ");
+        for (int i = 0; i < sorted.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            GammaMetadataRow r = sorted.get(i);
+            sb.append('(')
+                    .append(r.tStart()).append("::UBIGINT, ")
+                    .append(r.tEnd()).append("::UBIGINT, ")
+                    .append('\'').append(r.slug()).append("'::VARCHAR, ")
+                    .append('\'').append(r.conditionId()).append("'::VARCHAR, ")
+                    .append('\'').append(r.upTokenId()).append("'::VARCHAR, ")
+                    .append('\'').append(r.downTokenId()).append("'::VARCHAR, ")
+                    .append(Double.isFinite(r.priceToBeat()) ? r.priceToBeat() + "::DOUBLE, " : "NULL::DOUBLE, ")
+                    .append(Double.isFinite(r.finalPrice()) ? r.finalPrice() + "::DOUBLE, " : "NULL::DOUBLE, ")
+                    .append('\'').append(r.outcome()).append("'::VARCHAR, ")
+                    .append(r.closed()).append("::BOOLEAN")
+                    .append(')');
+        }
+        sb.append(") AS t(t_start, t_end, slug, condition_id, up_token_id, down_token_id, price_to_beat, final_price, outcome, closed)) ")
+                .append("TO '").append(normPath).append("' (FORMAT PARQUET, COMPRESSION ZSTD)");
+        stmt.execute(sb.toString());
+    }
+
+    /**
+     * Ensures all non-market required daily Parquet files exist for {@code dateStr} so strict pre-run dataset
+     * completeness validation succeeds in synthetic tests without overwriting custom files already created by the test.
+     */
+    public static void ensureMinimalRequiredDayStreams(
+            Statement stmt,
+            CollectorParquetDatasetService service,
+            String symbol,
+            Timeframe timeframe,
+            String dateStr,
+            long sampleTsMs,
+            double spotPrice,
+            List<GammaMetadataRow> metadataRows) throws SQLException, IOException {
+        String baseAsset = CollectorParquetDatasetService.extractBaseAsset(symbol);
+        String cryptoSym = baseAsset.toLowerCase(Locale.ROOT) + "usd";
+        String binancePair = baseAsset + "USDT";
+        String coinbasePair = baseAsset + "-USD";
+        String krakenPair = baseAsset + "/USD";
+        String isoTs = DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(sampleTsMs).atOffset(ZoneOffset.UTC));
+
+        Path metadataFile = service.getPolymarketMetadataFile(symbol, timeframe, dateStr);
+        if (metadataRows != null && !metadataRows.isEmpty() && !Files.exists(metadataFile)) {
+            writeGammaMetadataParquet(stmt, metadataFile, metadataRows);
+        }
+
+        Path pbSpotFile = service.getPolymarketCryptoPriceFile(symbol, dateStr);
+        if (!Files.exists(pbSpotFile)) {
+            Files.createDirectories(pbSpotFile.getParent());
+            String norm = pbSpotFile.toAbsolutePath().toString().replace('\\', '/');
+            stmt.execute("COPY (SELECT * FROM (VALUES ("
+                    + sampleTsMs + "::UBIGINT, 1::UBIGINT, '" + cryptoSym + "'::VARCHAR, 'chainlink'::VARCHAR, "
+                    + spotPrice + "::DOUBLE, '" + spotPrice + "'::VARCHAR, " + sampleTsMs + "::UBIGINT"
+                    + ")) AS t(ts, seq, symbol, source, price, full_accuracy_price, price_timestamp)) TO '"
+                    + norm + "' (FORMAT PARQUET)");
+        }
+
+        Path pbTwapFile = service.getPolymarketCryptoTwap60sFile(symbol, dateStr);
+        if (!Files.exists(pbTwapFile)) {
+            Files.createDirectories(pbTwapFile.getParent());
+            String norm = pbTwapFile.toAbsolutePath().toString().replace('\\', '/');
+            stmt.execute("COPY (SELECT * FROM (VALUES ("
+                    + sampleTsMs + "::UBIGINT, 1::UBIGINT, '" + cryptoSym + "'::VARCHAR, 'chainlink'::VARCHAR, "
+                    + spotPrice + "::DOUBLE, '" + spotPrice + "'::VARCHAR, 60::INT, " + sampleTsMs + "::UBIGINT"
+                    + ")) AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '"
+                    + norm + "' (FORMAT PARQUET)");
+        }
+
+        Path binanceFile = service.getBinanceSpotAggTradesFile(symbol, dateStr);
+        if (!Files.exists(binanceFile)) {
+            Files.createDirectories(binanceFile.getParent());
+            String norm = binanceFile.toAbsolutePath().toString().replace('\\', '/');
+            stmt.execute("COPY (SELECT * FROM (VALUES ("
+                    + sampleTsMs + "::UBIGINT, 1::BIGINT, '" + binancePair + "'::VARCHAR, "
+                    + spotPrice + "::DOUBLE, 1.0::DOUBLE, 1::BIGINT, 1::BIGINT, " + sampleTsMs
+                    + "::UBIGINT, false::BOOLEAN, true::BOOLEAN"
+                    + ")) AS t(event_time, aggregate_trade_id, symbol, price, quantity, first_trade_id, last_trade_id, trade_time, is_buyer_maker, is_best_match)) TO '"
+                    + norm + "' (FORMAT PARQUET)");
+        }
+
+        Path coinbaseFile = service.getCoinbaseSpotTradesFile(symbol, dateStr);
+        if (!Files.exists(coinbaseFile)) {
+            Files.createDirectories(coinbaseFile.getParent());
+            String norm = coinbaseFile.toAbsolutePath().toString().replace('\\', '/');
+            stmt.execute("COPY (SELECT * FROM (VALUES ("
+                    + sampleTsMs + "::UBIGINT, '" + coinbasePair + "'::VARCHAR, 1::BIGINT, 'buy'::VARCHAR, "
+                    + spotPrice + "::DOUBLE, 1.0::DOUBLE, '" + isoTs + "'::VARCHAR"
+                    + ")) AS t(trade_timestamp, symbol, trade_id, side, price, qty, timestamp)) TO '"
+                    + norm + "' (FORMAT PARQUET)");
+        }
+
+        Path krakenAssetFile = service.getKrakenSpotTradesFile(symbol, dateStr);
+        if (!Files.exists(krakenAssetFile)) {
+            Files.createDirectories(krakenAssetFile.getParent());
+            String norm = krakenAssetFile.toAbsolutePath().toString().replace('\\', '/');
+            stmt.execute("COPY (SELECT * FROM (VALUES ("
+                    + sampleTsMs + "::UBIGINT, '" + krakenPair + "'::VARCHAR, 1::BIGINT, 'buy'::VARCHAR, 'limit'::VARCHAR, "
+                    + spotPrice + "::DOUBLE, 1.0::DOUBLE, '" + isoTs + "'::VARCHAR"
+                    + ")) AS t(trade_timestamp, symbol, trade_id, side, order_type, price, qty, timestamp)) TO '"
+                    + norm + "' (FORMAT PARQUET)");
+        }
+
+        Path krakenUsdtFile = service.getKrakenSpotUsdtUsdTradesFile(dateStr);
+        if (!Files.exists(krakenUsdtFile)) {
+            Files.createDirectories(krakenUsdtFile.getParent());
+            String norm = krakenUsdtFile.toAbsolutePath().toString().replace('\\', '/');
+            stmt.execute("COPY (SELECT * FROM (VALUES ("
+                    + sampleTsMs + "::UBIGINT, 'USDT/USD'::VARCHAR, 1::BIGINT, 'buy'::VARCHAR, 'limit'::VARCHAR, "
+                    + "1.0::DOUBLE, 1000.0::DOUBLE, '" + isoTs + "'::VARCHAR"
+                    + ")) AS t(trade_timestamp, symbol, trade_id, side, order_type, price, qty, timestamp)) TO '"
+                    + norm + "' (FORMAT PARQUET)");
         }
     }
 }

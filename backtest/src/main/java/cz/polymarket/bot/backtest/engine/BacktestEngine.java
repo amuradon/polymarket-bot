@@ -9,13 +9,14 @@ import cz.polymarket.bot.backtest.data.MarketEquityPoint;
 import cz.polymarket.bot.backtest.service.BacktestHistoryRepository;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.DateBounds;
+import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.DatasetValidationResult;
+import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.GammaMarketPrices;
 import cz.polymarket.bot.strategy.StrategyParameterService;
 import cz.polymarket.bot.strategy.StrategyParameterService.ConfiguredStrategy;
 import cz.polymarket.bot.backtest.stream.BacktestEvent;
 import cz.polymarket.bot.backtest.stream.ChronologicalEventStreamer;
 import cz.polymarket.bot.calculator.PerformanceMetrics;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
-import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.engine.CoreTradingEngine;
@@ -421,6 +422,8 @@ public class BacktestEngine {
             }
         }
 
+        validateDatasetCompletenessOrThrow(sym, timeframe, resolvedStartDate, resolvedEndDate);
+
         String explicitLabel = (request.label() != null && !request.label().isBlank())
                 ? request.label().trim()
                 : null;
@@ -524,6 +527,7 @@ public class BacktestEngine {
                         resolvedEndDate = maxUnion;
                         parsedStart = LocalDate.parse(minUnion);
                         parsedEnd = LocalDate.parse(maxUnion);
+                        validateDatasetCompletenessOrThrow(sym, timeframe, resolvedStartDate, resolvedEndDate);
                         markets = datasetService.discoverMarkets(sym, timeframe, resolvedStartDate, resolvedEndDate);
                         marketsByDay = groupMarketsByDay(markets);
                         overwrittenDates.addAll(storedDates);
@@ -538,6 +542,7 @@ public class BacktestEngine {
                 resolvedEndDate = maxUnion;
                 parsedStart = LocalDate.parse(minUnion);
                 parsedEnd = LocalDate.parse(maxUnion);
+                validateDatasetCompletenessOrThrow(sym, timeframe, resolvedStartDate, resolvedEndDate);
                 markets = datasetService.discoverMarkets(sym, timeframe, resolvedStartDate, resolvedEndDate);
                 marketsByDay = groupMarketsByDay(markets);
                 overwrittenDates.addAll(storedDates);
@@ -656,6 +661,8 @@ public class BacktestEngine {
 
                 BacktestEvent[] polyBoltWindowEvents = loadPolyBoltWindowWithCache(
                         polyBoltDayCache, sym, dateStr, dayStreamStartMs - BOUNDARY_MARGIN_MS, lastDayMarketEndMs + BOUNDARY_MARGIN_MS);
+                Map<Long, GammaMarketPrices> dailyGammaMetadata =
+                        datasetService.loadDailyGammaMetadata(sym, timeframe, dateStr);
 
                 if (needsSpot && !dateStr.isBlank()) {
                     streamer.openDailySpotStream(
@@ -679,7 +686,7 @@ public class BacktestEngine {
                     }
 
                     CollectorMarketMetadata discoveredMarket = dayMarkets.get(i);
-                    CollectorMarketMetadata market = datasetService.loadMarketMetadata(discoveredMarket, polyBoltWindowEvents)
+                    CollectorMarketMetadata market = datasetService.loadMarketMetadata(discoveredMarket, dailyGammaMetadata)
                             .orElse(null);
                     if (market == null) {
                         continue;
@@ -749,6 +756,7 @@ public class BacktestEngine {
                                             market.downTokenId(),
                                             true
                                     );
+                                    coreEngine.applyAuthoritativeTargetPrice(tStart, market.twapOpen(), evTs);
                                 } else if (e.type() == BacktestEvent.CandleLifecycleType.CANDLE_CLOSE) {
                                     double pModelUp = coreEngine.estimateCurrentModelProbUp();
                                     coreEngine.resolveCandle(actualOutcome, market.twapClose(), evTs);
@@ -1236,6 +1244,19 @@ public class BacktestEngine {
             marketsByDay.computeIfAbsent(dayKey, k -> new ArrayList<>()).add(market);
         }
         return marketsByDay;
+    }
+
+    private void validateDatasetCompletenessOrThrow(
+            String sym,
+            Timeframe timeframe,
+            String startDate,
+            String endDate) {
+        DatasetValidationResult validation =
+                datasetService.validateDatasetCompleteness(sym, timeframe, startDate, endDate);
+        if (!validation.valid()) {
+            Log.error(validation.errorMessage());
+            throw new IllegalArgumentException(validation.errorMessage());
+        }
     }
 
     private static String minDate(String a, String b) {
