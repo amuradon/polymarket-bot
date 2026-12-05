@@ -107,6 +107,18 @@ class StrategyParameterServiceTest {
     }
 
     @Test
+    @DisplayName("Should adapt maxTauMs consistently for 5m and 15m timeframes")
+    void shouldAdaptMaxTauMsForTargetTimeframe() {
+        assertThat(StrategyParameterService.adaptMaxTauMs(865_000L, Timeframe.FIVE_MINUTES)).isEqualTo(285_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(420_000L, Timeframe.FIVE_MINUTES)).isEqualTo(285_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(300_000L, Timeframe.FIVE_MINUTES)).isEqualTo(285_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(175_000L, Timeframe.FIVE_MINUTES)).isEqualTo(175_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(64_000L, Timeframe.FIVE_MINUTES)).isEqualTo(64_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(865_000L, Timeframe.FIFTEEN_MINUTES)).isEqualTo(865_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(865_000L, null)).isEqualTo(865_000L);
+    }
+
+    @Test
     @DisplayName("Should fail fast on unknown strategy parameter or violated config invariant")
     void shouldFailFastOnInvalidParameterOrInvariant() {
         assertThatThrownBy(() -> service.instantiateStrategy("OraclePulseLockStrategy", Map.of("nonExistentParam", 42)))

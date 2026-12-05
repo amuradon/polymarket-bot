@@ -21,6 +21,7 @@ import java.util.TreeMap;
  *
  * @param strategyName        evaluated trading strategy name
  * @param symbol              evaluated cryptocurrency symbol
+ * @param timeframe           evaluated candle timeframe code ({@code "5m"} or {@code "15m"})
  * @param startDate           inclusive UTC start date ({@code yyyy-MM-dd})
  * @param endDate             inclusive UTC end date ({@code yyyy-MM-dd})
  * @param initialCapital      initial account capital in USD
@@ -36,6 +37,7 @@ import java.util.TreeMap;
 public record BacktestRunConfig(
         String strategyName,
         String symbol,
+        String timeframe,
         String startDate,
         String endDate,
         double initialCapital,

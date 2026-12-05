@@ -308,9 +308,14 @@ public class BacktestEngine {
                 ? request.strategyName().trim()
                 : defaultStrategy;
 
+        Timeframe requestedTimeframe = (request.timeframe() != null && !request.timeframe().isBlank())
+                ? Timeframe.fromCode(request.timeframe().trim())
+                : null;
+
         ConfiguredStrategy configuredStrategy;
         try {
-            configuredStrategy = strategyParameterService.instantiateStrategy(resolvedStrategyName, request.strategyParams());
+            configuredStrategy = strategyParameterService.instantiateStrategy(
+                    resolvedStrategyName, requestedTimeframe, request.strategyParams());
         } catch (IllegalArgumentException e) {
             Log.errorf("Cannot start backtest: %s", e.getMessage());
             throw e;
@@ -469,7 +474,10 @@ public class BacktestEngine {
         String targetRunId = merging ? existingMatch.get().runId() : resolvedRunId;
         String resolvedLabel = explicitLabel != null
                 ? explicitLabel
-                : (merging ? existingMatch.get().label() : activeStrategy.getName() + " (" + resolvedStartDate + " .. " + resolvedEndDate + ")");
+                : (merging
+                        ? existingMatch.get().label()
+                        : activeStrategy.getName() + " [" + timeframe.getCode() + "] ("
+                                + resolvedStartDate + " .. " + resolvedEndDate + ")");
 
         if (Log.isInfoEnabled()) {
             Log.infof("Starting continuous backtest: runId=%s, merging=%s, overwriteExisting=%s, label=%s, strategy=%s, timeframe=%s, symbol=%s, startDate=%s, endDate=%s, initialCapital=%.2f, orderGatewayDelayMs=%d, delaysMs=[binance=%d, kraken=%d, coinbase=%d]",
@@ -861,6 +869,7 @@ public class BacktestEngine {
         BacktestRunConfig runConfig = new BacktestRunConfig(
                 activeStrategy.getName(),
                 sym,
+                timeframe.getCode(),
                 resolvedStartDate,
                 resolvedEndDate,
                 capital,

@@ -56,6 +56,7 @@ class BacktestJobManagerTest {
                 "Utter Test",
                 "UtterParameciumStrategy",
                 "BTCUSDT",
+                "15m",
                 "2026-08-01",
                 "2026-08-05",
                 false,
@@ -87,7 +88,7 @@ class BacktestJobManagerTest {
                     Instant.now(),
                     42L,
                     10,
-                    new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "2026-08-01", "2026-08-05",
+                    new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-05",
                             10000.0, 220L, 40L, 0.0, 100L, 50L, 50L, Map.of(), Map.of()),
                     PerformanceMetrics.empty(10000.0),
                     List.of(),
@@ -124,7 +125,7 @@ class BacktestJobManagerTest {
     @DisplayName("Should mark job as FAILED when BacktestEngine throws exception")
     void shouldHandleJobFailure() {
         BacktestRunRequest request = new BacktestRunRequest(
-                null, "UtterParameciumStrategy", "BTCUSDT", "2026-08-01", "2026-08-05",
+                null, "UtterParameciumStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-05",
                 false, 10000.0, null, null, null, null, null, null, null, null, false, false
         );
 
@@ -150,10 +151,10 @@ class BacktestJobManagerTest {
         CountDownLatch releaseFirst = new CountDownLatch(1);
 
         BacktestRunRequest req1 = new BacktestRunRequest(
-                "First", "UtterParameciumStrategy", "BTCUSDT", "2026-08-01", "2026-08-01",
+                "First", "UtterParameciumStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-01",
                 false, 10000.0, null, null, null, null, null, null, null, null, false, false);
         BacktestRunRequest req2 = new BacktestRunRequest(
-                "Queued Second", "UtterParameciumStrategy", "BTCUSDT", "2026-08-01", "2026-08-01",
+                "Queued Second", "UtterParameciumStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-01",
                 false, 10000.0, null, null, null, null, null, null, null, null, false, false);
 
         when(backtestEngine.runBacktest(any(), eq(req1), any())).thenAnswer(inv -> {

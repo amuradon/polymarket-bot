@@ -201,7 +201,7 @@ class CollectorParquetDatasetServiceTest {
     }
 
     @Test
-    @DisplayName("Should discover available symbol datasets without duplicating multi-timeframe symbols and resolve bounds per timeframe")
+    @DisplayName("Should discover available symbol+timeframe datasets separately and resolve bounds per timeframe")
     void shouldDiscoverAvailableDatasetsAndDateBounds(@TempDir Path tempDir) throws Exception {
         try (DuckDbSessionManager duckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
             CollectorParquetDatasetService service = new CollectorParquetDatasetService(tempDir.toString(), duckDb);
@@ -225,14 +225,25 @@ class CollectorParquetDatasetServiceTest {
             Files.writeString(sol5mOnlyFile, "dummy");
 
             List<DatasetSymbolSummary> datasets = service.discoverAvailableDatasets();
-            assertThat(datasets).hasSize(3);
+            assertThat(datasets).hasSize(4);
             assertThat(datasets.get(0).symbol()).isEqualTo("BTCUSDT");
+            assertThat(datasets.get(0).timeframe()).isEqualTo("15m");
             assertThat(datasets.get(0).minDate()).isEqualTo("2026-08-01");
             assertThat(datasets.get(0).maxDate()).isEqualTo("2026-08-02");
             assertThat(datasets.get(0).dayCount()).isEqualTo(2);
             assertThat(datasets.get(0).marketCount()).isEqualTo(2);
-            assertThat(datasets.get(1).symbol()).isEqualTo("ETHUSDT");
-            assertThat(datasets.get(2).symbol()).isEqualTo("SOLUSDT");
+
+            assertThat(datasets.get(1).symbol()).isEqualTo("BTCUSDT");
+            assertThat(datasets.get(1).timeframe()).isEqualTo("5m");
+            assertThat(datasets.get(1).minDate()).isEqualTo("2026-08-02");
+            assertThat(datasets.get(1).maxDate()).isEqualTo("2026-08-02");
+            assertThat(datasets.get(1).dayCount()).isEqualTo(1);
+            assertThat(datasets.get(1).marketCount()).isEqualTo(1);
+
+            assertThat(datasets.get(2).symbol()).isEqualTo("ETHUSDT");
+            assertThat(datasets.get(2).timeframe()).isEqualTo("15m");
+            assertThat(datasets.get(3).symbol()).isEqualTo("SOLUSDT");
+            assertThat(datasets.get(3).timeframe()).isEqualTo("5m");
 
             Optional<DateBounds> btcBounds = service.resolveDateBounds("BTCUSDT", Timeframe.FIFTEEN_MINUTES);
             assertThat(btcBounds).isPresent();

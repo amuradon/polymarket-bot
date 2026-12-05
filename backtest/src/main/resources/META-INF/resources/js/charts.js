@@ -101,6 +101,9 @@ export class BacktestChartsController {
 
         const isPct = unit === "PCT";
         const isDay = comparison && comparison.granularity === "DAY";
+        const timeframeBySeriesName = new Map(
+            seriesList.map((s) => [s.run.label, s.run.timeframe || "15m"])
+        );
 
         const equitySeries = seriesList.map((s, idx) => {
             const color = colorByRunId.get(s.run.runId) || SERIES_PALETTE[idx % SERIES_PALETTE.length];
@@ -144,7 +147,7 @@ export class BacktestChartsController {
                 borderWidth: 1,
                 textStyle: { color: "#0f172a", fontSize: 12 },
                 axisPointer: { type: "cross", lineStyle: { color: "#94a3b8" } },
-                formatter: (params) => formatMainTooltip(params, isPct, isDay)
+                formatter: (params) => formatMainTooltip(params, isPct, isDay, timeframeBySeriesName)
             },
             legend: {
                 type: "scroll",
@@ -277,7 +280,7 @@ export class BacktestChartsController {
     }
 }
 
-function formatMainTooltip(params, isPct, isDay) {
+function formatMainTooltip(params, isPct, isDay, timeframeBySeriesName) {
     if (!Array.isArray(params) || params.length === 0) return "";
     const firstPt = params[0].data && params[0].data[2] ? params[0].data[2] : null;
     const header = firstPt
@@ -287,12 +290,14 @@ function formatMainTooltip(params, isPct, isDay) {
     for (const item of params) {
         const pt = item.data && item.data[2];
         if (!pt) continue;
+        const tf = timeframeBySeriesName ? timeframeBySeriesName.get(item.seriesName) : null;
+        const tfLabel = tf && !String(item.seriesName).includes(`[${tf}]`) ? ` [${tf}]` : "";
         const primary = isPct
             ? `${pt.returnPct >= 0 ? "+" : ""}${pt.returnPct.toFixed(2)}% ($${pt.cumulativePnlUsd.toFixed(2)})`
             : `${pt.cumulativePnlUsd >= 0 ? "+" : ""}$${pt.cumulativePnlUsd.toFixed(2)} (${pt.returnPct >= 0 ? "+" : ""}${pt.returnPct.toFixed(2)}%)`;
         const periodSign = pt.periodPnlUsd >= 0 ? "+" : "";
         html += `<div style="display:flex;justify-content:space-between;gap:14px;margin:2px 0;">
-            <span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${item.color};margin-right:6px;"></span>${escapeHtml(item.seriesName)}</span>
+            <span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${item.color};margin-right:6px;"></span>${escapeHtml(item.seriesName)}${escapeHtml(tfLabel)}</span>
             <strong>${primary}</strong>
         </div>
         <div style="font-size:11px;color:#64748b;margin-bottom:4px;padding-left:14px;">

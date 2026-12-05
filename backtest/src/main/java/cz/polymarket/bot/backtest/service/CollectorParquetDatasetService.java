@@ -389,11 +389,12 @@ public class CollectorParquetDatasetService {
     }
 
     /**
-     * Scans {@code <collectorDir>/polymarket/*-updown-<timeframe>} directories to discover all available symbols
-     * together with their earliest/latest UTC dates, market counts, and day counts (preferring {@code 15m}
-     * bounds when present and falling back to other supported timeframes otherwise).
+     * Scans {@code <collectorDir>/polymarket/*-updown-<timeframe>} directories to discover all available
+     * {@code (symbol, timeframe)} datasets together with their earliest/latest UTC dates, market counts,
+     * and day counts.
      *
-     * @return list of discovered {@link DatasetSymbolSummary} sorted with BTCUSDT first, then alphabetically
+     * @return list of discovered {@link DatasetSymbolSummary} sorted with BTCUSDT first, then symbol alphabetically,
+     *         and longer timeframes (15m) before shorter ones (5m)
      */
     public List<DatasetSymbolSummary> discoverAvailableDatasets() {
         Path polymarketDir = collectorRootDir.resolve("polymarket");
@@ -420,29 +421,20 @@ public class CollectorParquetDatasetService {
             return List.of();
         }
 
-        List<DatasetSymbolSummary> summaries = new ArrayList<>(discoveredBaseAssets.size());
+        List<DatasetSymbolSummary> summaries = new ArrayList<>(discoveredBaseAssets.size() * timeframes.length);
         for (String baseAsset : discoveredBaseAssets) {
             String symbol = baseAsset + "USDT";
-            Optional<DateBounds> boundsOpt = resolveDateBounds(symbol, Timeframe.FIFTEEN_MINUTES);
-            if (boundsOpt.isEmpty()) {
-                for (Timeframe tf : timeframes) {
-                    if (tf == Timeframe.FIFTEEN_MINUTES) {
-                        continue;
-                    }
-                    boundsOpt = resolveDateBounds(symbol, tf);
-                    if (boundsOpt.isPresent()) {
-                        break;
-                    }
-                }
+            for (Timeframe tf : timeframes) {
+                resolveDateBounds(symbol, tf).ifPresent(bounds -> summaries.add(new DatasetSymbolSummary(
+                        symbol,
+                        baseAsset,
+                        tf.getCode(),
+                        bounds.minDate(),
+                        bounds.maxDate(),
+                        bounds.marketCount(),
+                        bounds.dayCount()
+                )));
             }
-            boundsOpt.ifPresent(bounds -> summaries.add(new DatasetSymbolSummary(
-                    symbol,
-                    baseAsset,
-                    bounds.minDate(),
-                    bounds.maxDate(),
-                    bounds.marketCount(),
-                    bounds.dayCount()
-            )));
         }
 
         summaries.sort((a, b) -> {
@@ -452,7 +444,13 @@ public class CollectorParquetDatasetService {
             if (!"BTCUSDT".equals(a.symbol()) && "BTCUSDT".equals(b.symbol())) {
                 return 1;
             }
-            return a.symbol().compareTo(b.symbol());
+            int symCmp = a.symbol().compareTo(b.symbol());
+            if (symCmp != 0) {
+                return symCmp;
+            }
+            long durA = Timeframe.fromCode(a.timeframe()).getDurationSeconds();
+            long durB = Timeframe.fromCode(b.timeframe()).getDurationSeconds();
+            return Long.compare(durB, durA);
         });
         return List.copyOf(summaries);
     }

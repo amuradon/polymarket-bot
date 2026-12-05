@@ -250,7 +250,7 @@ class BacktestEngineTest {
     @DisplayName("Should run backtest over collector Parquet archives, record per-market equity points, and persist to DuckDB")
     void shouldRunBacktestOverCollectorParquetArchives() {
         BacktestRunRequest req = new BacktestRunRequest(
-                "PM Only 330ms", "PolymarketOnlyStrategy", "BTCUSDT",
+                "PM Only 330ms", "PolymarketOnlyStrategy", "BTCUSDT", null,
                 "2026-08-01", "2026-08-01", false, 10000.0, 330L, null, null, null, null, null, null, null, false, false);
         BacktestResult result = backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP);
 
@@ -273,7 +273,7 @@ class BacktestEngineTest {
         polymarketTwap60sCount.set(0);
 
         BacktestRunRequest req = new BacktestRunRequest(
-                null, "PolymarketOnlyStrategy", "BTCUSDT",
+                null, "PolymarketOnlyStrategy", "BTCUSDT", null,
                 "2026-08-01", "2026-08-01", false, 10000.0, 220L, null, null, null, null, null, null, null, false, false);
         BacktestResult result = backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP);
 
@@ -375,7 +375,7 @@ class BacktestEngineTest {
                 BacktestResult result = utterEngine.runBacktest(
                         null,
                         new BacktestRunRequest(
-                                null, "utter_paramecium", "BTCUSDT", "2026-08-01", "2026-08-01",
+                                null, "utter_paramecium", "BTCUSDT", null, "2026-08-01", "2026-08-01",
                                 false, 10000.0, 220L, null, null, null, null, null, null, null, false, false),
                         BacktestProgressListener.NOOP
                 );
@@ -519,10 +519,10 @@ class BacktestEngineTest {
                 );
 
                 BacktestResult windowedRes = engine.runBacktest(null, new BacktestRunRequest(
-                        null, windowedStrategy.getName(), "BTCUSDT", "2026-08-01", "2026-08-01",
+                        null, windowedStrategy.getName(), "BTCUSDT", null, "2026-08-01", "2026-08-01",
                         false, 10000.0, 220L, null, null, null, null, null, null, null, false, false), BacktestProgressListener.NOOP);
                 BacktestResult fullRes = engine.runBacktest(null, new BacktestRunRequest(
-                        null, fullReplayStrategy.getName(), "BTCUSDT", "2026-08-01", "2026-08-01",
+                        null, fullReplayStrategy.getName(), "BTCUSDT", null, "2026-08-01", "2026-08-01",
                         false, 10000.0, 220L, null, null, null, null, null, null, null, false, false), BacktestProgressListener.NOOP);
 
                 assertThat(windowedRes.trades()).isNotEmpty();
@@ -671,7 +671,7 @@ class BacktestEngineTest {
                 );
 
                 localEngine.runBacktest(null, new BacktestRunRequest(
-                        null, stateful.getName(), "BTCUSDT", curDate, curDate,
+                        null, stateful.getName(), "BTCUSDT", null, curDate, curDate,
                         false, 10000.0, 220L, null, null, null, null, null, null, null, false, false), BacktestProgressListener.NOOP);
 
                 // reset() was called strictly ONCE at backtest start, NEVER between candle 1 and candle 2!
@@ -778,7 +778,7 @@ class BacktestEngineTest {
                 );
 
                 BacktestResult res = engine.runBacktest(null, new BacktestRunRequest(
-                        null, sniper.getName(), "BTCUSDT", curDate, curDate,
+                        null, sniper.getName(), "BTCUSDT", null, curDate, curDate,
                         false, 10000.0, 220L, null, null, null, null, null, null, null, false, false), BacktestProgressListener.NOOP);
 
                 assertThat(res.trades()).isEmpty();
@@ -1010,7 +1010,7 @@ class BacktestEngineTest {
                 );
 
                 BacktestResult btResult = btEngine.runBacktest(null, new BacktestRunRequest(
-                        null, btStrategy.getName(), "BTCUSDT", curDate, curDate,
+                        null, btStrategy.getName(), "BTCUSDT", null, curDate, curDate,
                         false, 10_000.0, 220L, null, 40L, 0.0, 100L, 50L, 50L, null, false, false), BacktestProgressListener.NOOP);
 
                 List<TradeRecord> paperTrades = paperEngine.getCompletedTradesHistory();
@@ -1025,7 +1025,7 @@ class BacktestEngineTest {
     @DisplayName("Should throw IllegalArgumentException when unknown strategy requested")
     void shouldThrowWhenUnknownStrategy() {
         BacktestRunRequest req = new BacktestRunRequest(
-                null, "UnknownStrategy", "BTCUSDT", null, null, false, 10000.0, null, null, null, null, null, null, null, null, false, false);
+                null, "UnknownStrategy", "BTCUSDT", null, null, null, false, 10000.0, null, null, null, null, null, null, null, null, false, false);
         assertThatThrownBy(() -> backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Unknown strategy");
@@ -1035,7 +1035,7 @@ class BacktestEngineTest {
     @DisplayName("Should throw IllegalArgumentException when no market rows available")
     void shouldThrowWhenNoMarketRowsAvailable() {
         BacktestRunRequest req = new BacktestRunRequest(
-                null, "UtterParameciumStrategy", "UNKNOWN_SYMBOL", null, null, false, 10000.0, null, null, null, null, null, null, null, null, false, false);
+                null, "UtterParameciumStrategy", "UNKNOWN_SYMBOL", null, null, null, false, 10000.0, null, null, null, null, null, null, null, null, false, false);
         assertThatThrownBy(() -> backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("No market rows available");
@@ -1045,7 +1045,7 @@ class BacktestEngineTest {
     @DisplayName("Should resolve default strategy, default startDate, current UTC endDate, default capital, and support fullRange & strategyParams")
     void shouldResolveDefaultParametersWhenOmitted() {
         BacktestRunRequest req = new BacktestRunRequest(
-                null, null, "BTCUSDT", null, null, true, null, null, null, null, null, null, null, null,
+                null, null, "BTCUSDT", null, null, null, true, null, null, null, null, null, null, null, null,
                 Map.of("minTauMs", 3000L), false, false);
         BacktestResult result = backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP);
 
@@ -1064,7 +1064,7 @@ class BacktestEngineTest {
     @DisplayName("Should throw IllegalArgumentException when startDate is after endDate")
     void shouldThrowWhenStartDateIsAfterEndDate() {
         BacktestRunRequest req = new BacktestRunRequest(
-                null, "UtterParameciumStrategy", "BTCUSDT", "2026-08-10", "2026-08-01",
+                null, "UtterParameciumStrategy", "BTCUSDT", null, "2026-08-10", "2026-08-01",
                 false, 10000.0, null, null, null, null, null, null, null, null, false, false);
         assertThatThrownBy(() -> backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -1075,7 +1075,7 @@ class BacktestEngineTest {
     @DisplayName("Should support cooperative cancellation via BacktestProgressListener")
     void shouldCancelBacktestCooperatively() {
         BacktestRunRequest req = new BacktestRunRequest(
-                null, "PolymarketOnlyStrategy", "BTCUSDT", "2026-08-01", "2026-08-01",
+                null, "PolymarketOnlyStrategy", "BTCUSDT", null, "2026-08-01", "2026-08-01",
                 false, 10000.0, null, null, null, null, null, null, null, null, false, false);
         BacktestProgressListener cancelledListener = new BacktestProgressListener() {
             @Override
@@ -1175,7 +1175,7 @@ class BacktestEngineTest {
     @DisplayName("Should auto-merge new days, skip stored days by default, overwrite on flag, and create distinct run when forceNewRun=true")
     void shouldAutoMergeNewDaysSkipExistingOverwriteAndForceNewRun() throws Exception {
         BacktestResult run1 = backtestEngine.runBacktest(null, new BacktestRunRequest(
-                "Incremental Test", "PolymarketOnlyStrategy", "BTCUSDT",
+                "Incremental Test", "PolymarketOnlyStrategy", "BTCUSDT", null,
                 "2026-08-01", "2026-08-01", false, 10000.0, 220L, null, null, null, null, null, null, null, false, false),
                 BacktestProgressListener.NOOP);
         assertThat(run1.mergedIntoExisting()).isFalse();
@@ -1184,7 +1184,7 @@ class BacktestEngineTest {
         int initialTrades = run1.trades().size();
 
         BacktestResult allSkipped = backtestEngine.runBacktest(null, new BacktestRunRequest(
-                null, "PolymarketOnlyStrategy", "BTCUSDT",
+                null, "PolymarketOnlyStrategy", "BTCUSDT", null,
                 "2026-08-01", "2026-08-01", false, 10000.0, 220L, null, null, null, null, null, null, null, false, false),
                 BacktestProgressListener.NOOP);
         assertThat(allSkipped.runId()).isEqualTo(run1.runId());
@@ -1229,7 +1229,7 @@ class BacktestEngineTest {
         }
 
         BacktestResult merged = backtestEngine.runBacktest(null, new BacktestRunRequest(
-                null, "PolymarketOnlyStrategy", "BTCUSDT",
+                null, "PolymarketOnlyStrategy", "BTCUSDT", null,
                 "2026-08-01", "2026-08-02", false, 10000.0, 220L, null, null, null, null, null, null, null, false, false),
                 BacktestProgressListener.NOOP);
         assertThat(merged.runId()).isEqualTo(run1.runId());
@@ -1242,7 +1242,7 @@ class BacktestEngineTest {
         assertThat(merged.trades().size()).isGreaterThan(initialTrades);
 
         BacktestResult overwritten = backtestEngine.runBacktest(null, new BacktestRunRequest(
-                null, "PolymarketOnlyStrategy", "BTCUSDT",
+                null, "PolymarketOnlyStrategy", "BTCUSDT", null,
                 "2026-08-02", "2026-08-02", false, 10000.0, 220L, null, null, null, null, null, null, null, false, true),
                 BacktestProgressListener.NOOP);
         assertThat(overwritten.runId()).isEqualTo(run1.runId());
@@ -1252,7 +1252,7 @@ class BacktestEngineTest {
         assertThat(overwritten.trades()).hasSameSizeAs(merged.trades());
 
         BacktestResult forced = backtestEngine.runBacktest(null, new BacktestRunRequest(
-                "Forced Run", "PolymarketOnlyStrategy", "BTCUSDT",
+                "Forced Run", "PolymarketOnlyStrategy", "BTCUSDT", null,
                 "2026-08-02", "2026-08-02", false, 10000.0, 220L, null, null, null, null, null, null, null, true, false),
                 BacktestProgressListener.NOOP);
         assertThat(forced.runId()).isNotEqualTo(run1.runId());
@@ -1263,7 +1263,7 @@ class BacktestEngineTest {
 
         // Dynamic maxOrderGatewayDelayMs > orderGatewayDelayMs must produce a distinct configHash via _maxOrderGatewayDelayMs
         BacktestResult dynamicCongestion = backtestEngine.runBacktest(null, new BacktestRunRequest(
-                "Dynamic Congestion Run", "PolymarketOnlyStrategy", "BTCUSDT",
+                "Dynamic Congestion Run", "PolymarketOnlyStrategy", "BTCUSDT", null,
                 "2026-08-02", "2026-08-02", false, 10000.0, 220L, 3000L, null, null, null, null, null, null, false, false),
                 BacktestProgressListener.NOOP);
         assertThat(dynamicCongestion.runId()).isNotEqualTo(run1.runId());
@@ -1271,7 +1271,7 @@ class BacktestEngineTest {
         assertThat(dynamicCongestion.config().strategyParams()).containsEntry("_maxOrderGatewayDelayMs", 3000L);
 
         assertThatThrownBy(() -> backtestEngine.runBacktest(null, new BacktestRunRequest(
-                null, "PolymarketOnlyStrategy", "BTCUSDT",
+                null, "PolymarketOnlyStrategy", "BTCUSDT", null,
                 "2026-08-02", "2026-08-02", false, 10000.0, 220L, -1L, null, null, null, null, null, null, false, false),
                 BacktestProgressListener.NOOP))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -1377,7 +1377,7 @@ class BacktestEngineTest {
                 );
 
                 BacktestResult result = makerEngine.runBacktest(null, new BacktestRunRequest(
-                        "Maker Rebate Test", makerStrategy.getName(), "BTCUSDT", curDate, curDate,
+                        "Maker Rebate Test", makerStrategy.getName(), "BTCUSDT", null, curDate, curDate,
                         false, 10_000.0, 220L, null, 40L, -0.02, null, null, null, null, false, false),
                         BacktestProgressListener.NOOP);
 
@@ -1584,7 +1584,7 @@ class BacktestEngineTest {
                         0L);
 
                 BacktestRunRequest probeReq = new BacktestRunRequest(
-                        null, defaultProbe.getName(), "BTCUSDT", curDate, curDate,
+                        null, defaultProbe.getName(), "BTCUSDT", null, curDate, curDate,
                         false, 10_000.0, 220L, null, 40L, 0.0, 0L, 0L, 0L, null, false, false);
                 BacktestResult defRes = defaultEngine.runBacktest(null, probeReq, BacktestProgressListener.NOOP);
                 BacktestResult custRes = customEngine.runBacktest(null, probeReq, BacktestProgressListener.NOOP);
@@ -1620,7 +1620,7 @@ class BacktestEngineTest {
 
                 // Verify non-spot strategies do not include unused indicator keys in strategyParams:
                 BacktestRunRequest nonSpotReq = new BacktestRunRequest(
-                        null, nonSpotStrategy.getName(), "BTCUSDT", curDate, curDate,
+                        null, nonSpotStrategy.getName(), "BTCUSDT", null, curDate, curDate,
                         false, 10_000.0, 220L, null, 40L, 0.0, 0L, 0L, 0L, null, false, false);
                 BacktestResult nonSpotRes = customEngine.runBacktest(null, nonSpotReq, BacktestProgressListener.NOOP);
                 assertThat(nonSpotRes.config().strategyParams().keySet())
@@ -1743,7 +1743,7 @@ class BacktestEngineTest {
 
                 // Step 1: Run Day 1 alone (400 sh @ $0.50 -> REDEEM $1.00 -> finalBalance grows above $1,000)
                 BacktestResult day1 = localEngine.runBacktest(null, new BacktestRunRequest(
-                        "Tail-Cap", prototype.getName(), "BTCUSDT", "2026-08-01", "2026-08-01",
+                        "Tail-Cap", prototype.getName(), "BTCUSDT", null, "2026-08-01", "2026-08-01",
                         false, 1_000.0, 0L, null, 0L, 0.0, 0L, 0L, 0L, null, false, false),
                         BacktestProgressListener.NOOP);
                 assertThat(day1.trades()).hasSize(1);
@@ -1751,7 +1751,7 @@ class BacktestEngineTest {
 
                 // Step 2: Tail-append Day 2 onto Day 1
                 BacktestResult appended = localEngine.runBacktest(null, new BacktestRunRequest(
-                        null, prototype.getName(), "BTCUSDT", "2026-08-01", "2026-08-02",
+                        null, prototype.getName(), "BTCUSDT", null, "2026-08-01", "2026-08-02",
                         false, 1_000.0, 0L, null, 0L, 0.0, 0L, 0L, 0L, null, false, false),
                         BacktestProgressListener.NOOP);
                 assertThat(appended.mergedIntoExisting()).isTrue();
@@ -1759,7 +1759,7 @@ class BacktestEngineTest {
 
                 // Step 3: Compare against fresh continuous 2-day run
                 BacktestResult continuous = localEngine.runBacktest(null, new BacktestRunRequest(
-                        "Continuous-Cap", prototype.getName(), "BTCUSDT", "2026-08-01", "2026-08-02",
+                        "Continuous-Cap", prototype.getName(), "BTCUSDT", null, "2026-08-01", "2026-08-02",
                         false, 1_000.0, 0L, null, 0L, 0.0, 0L, 0L, 0L, null, true, false),
                         BacktestProgressListener.NOOP);
                 assertThat(appended.trades().get(1).shares())
@@ -1889,7 +1889,7 @@ class BacktestEngineTest {
                         0L);
 
                 BacktestResult res = localEngine.runBacktest(null, new BacktestRunRequest(
-                        "FiveMin Run", fiveMinStrategy.getName(), "BTCUSDT", null, null,
+                        "FiveMin Run", fiveMinStrategy.getName(), "BTCUSDT", "5m", null, null,
                         true, 1_000.0, 0L, null, 0L, 0.0, 0L, 0L, 0L, null, false, false),
                         BacktestProgressListener.NOOP);
 
@@ -1899,7 +1899,42 @@ class BacktestEngineTest {
                 // Candle 1: 60000 -> 60080 (UP wins), Candle 2: 60080 -> 59990 (DOWN wins -> UP loses)
                 assertThat(res.trades().get(0).isWin()).isTrue();
                 assertThat(res.trades().get(1).isWin()).isFalse();
+                assertThat(res.config().timeframe()).isEqualTo("5m");
                 assertThat(res.config().strategyParams()).containsEntry("_timeframe", "5m");
+
+                // Also verify configurable 15m-default strategy auto-adapts maxTauMs to 285000 when requested with timeframe="5m"
+                StrategyParameterService realParamService = new StrategyParameterService(new StrategyRegistry(Map.of(
+                        "RoundMainstreamStrategy",
+                        new cz.polymarket.bot.strategy.RoundMainstreamStrategy(
+                                cz.polymarket.bot.strategy.RoundMainstreamStrategyConfig.defaultModelV1())
+                )));
+                BacktestEngine real5mEngine = new BacktestEngine(
+                        localDataset,
+                        realParamService,
+                        calc,
+                        localHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
+                        "RoundMainstreamStrategy",
+                        curDate,
+                        1_000.0,
+                        0L,
+                        0L,
+                        0L,
+                        0.0,
+                        0L,
+                        0L,
+                        0L);
+                BacktestResult adaptedRes = real5mEngine.runBacktest(null, new BacktestRunRequest(
+                        null, "RoundMainstreamStrategy", "BTCUSDT", "5m", null, null,
+                        true, 1_000.0, 0L, null, 0L, 0.0, 0L, 0L, 0L, null, true, false),
+                        BacktestProgressListener.NOOP);
+                assertThat(adaptedRes.label()).contains("[5m]");
+                assertThat(adaptedRes.config().timeframe()).isEqualTo("5m");
+                assertThat(adaptedRes.config().strategyParams()).containsEntry("timeframeCode", "5m");
+                assertThat(adaptedRes.config().strategyParams()).containsEntry("maxTauMs", 285_000L);
             }
         }
     }

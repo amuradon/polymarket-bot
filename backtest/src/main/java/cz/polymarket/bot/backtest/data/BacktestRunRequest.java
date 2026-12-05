@@ -7,12 +7,13 @@ import java.util.Map;
 /**
  * Request payload containing parameters for launching a backtest simulation run.
  *
- * @param label                 optional human-readable label identifying the run in history and comparison views
- * @param strategyName          optional name of the registered trading strategy to evaluate (defaults to configured strategy)
- * @param symbol                optional cryptocurrency symbol (defaults to BTCUSDT if omitted)
- * @param startDate             optional start date filter in ISO format (yyyy-MM-dd)
- * @param endDate               optional end date filter in ISO format (yyyy-MM-dd)
- * @param fullRange             when true, evaluates the full available dataset date range for the requested symbol
+ * @param label                  optional human-readable label identifying the run in history and comparison views
+ * @param strategyName           optional name of the registered trading strategy to evaluate (defaults to configured strategy)
+ * @param symbol                 optional cryptocurrency symbol (defaults to BTCUSDT if omitted)
+ * @param timeframe              optional candle timeframe code ({@code "5m"} or {@code "15m"}; defaults to strategy default)
+ * @param startDate              optional start date filter in ISO format (yyyy-MM-dd)
+ * @param endDate                optional end date filter in ISO format (yyyy-MM-dd)
+ * @param fullRange              when true, evaluates the full available dataset date range for the requested symbol
  * @param initialCapital         optional initial starting capital in USD (defaults to configured initial capital)
  * @param orderGatewayDelayMs    optional base Polymarket CLOB {@code POST /order} gateway round-trip delay in ms (default {@code 220})
  * @param maxOrderGatewayDelayMs optional upper ceiling in ms for dynamic congestion-correlated taker speed-bump simulation ({@code 0} or {@code <= orderGatewayDelayMs} keeps fixed base delay)
@@ -35,6 +36,9 @@ public record BacktestRunRequest(
 
         @Schema(description = "Optional symbol to evaluate (default BTCUSDT)", examples = "BTCUSDT")
         String symbol,
+
+        @Schema(description = "Optional candle timeframe code (15m or 5m; defaults to strategy default)", examples = "5m")
+        String timeframe,
 
         @Schema(description = "Optional start date filter (yyyy-MM-dd)", examples = "2026-10-12")
         String startDate,

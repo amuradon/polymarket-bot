@@ -151,7 +151,7 @@ public class BacktestHistoryRepository implements AutoCloseable {
             try {
                 String insertRunSql = """
                         INSERT INTO backtest_runs (
-                            run_id, label, strategy_name, symbol, start_date, end_date,
+                            run_id, label, strategy_name, symbol, timeframe, start_date, end_date,
                             initial_capital, order_gateway_delay_ms, maker_order_latency_ms, maker_fee_rate,
                             binance_delay_ms, kraken_delay_ms, coinbase_delay_ms,
                             strategy_params_json, strategy_overrides_json,
@@ -160,45 +160,49 @@ public class BacktestHistoryRepository implements AutoCloseable {
                             profit_factor, max_drawdown_usd, max_drawdown_pct, expected_value_per_trade,
                             sharpe_ratio, sortino_ratio, brier_score, final_balance,
                             execution_time_utc, duration_ms, config_hash
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """;
+                String resolvedTimeframe = resolveTimeframeCode(
+                        cfg != null ? cfg.timeframe() : null,
+                        cfg != null ? cfg.strategyParams() : null);
                 try (PreparedStatement ps = conn.prepareStatement(insertRunSql)) {
                     ps.setString(1, result.runId());
                     ps.setString(2, result.label());
                     ps.setString(3, result.strategyName());
                     ps.setString(4, result.symbol());
-                    ps.setString(5, cfg != null ? cfg.startDate() : "");
-                    ps.setString(6, cfg != null ? cfg.endDate() : "");
-                    ps.setDouble(7, m.initialCapital());
-                    ps.setLong(8, cfg != null ? cfg.orderGatewayDelayMs() : 220L);
-                    ps.setLong(9, cfg != null ? cfg.makerOrderLatencyMs() : 40L);
-                    ps.setDouble(10, cfg != null ? cfg.makerFeeRate() : 0.0);
-                    ps.setLong(11, cfg != null ? cfg.binanceDelayMs() : 100L);
-                    ps.setLong(12, cfg != null ? cfg.krakenDelayMs() : 50L);
-                    ps.setLong(13, cfg != null ? cfg.coinbaseDelayMs() : 50L);
-                    ps.setString(14, paramsJson);
-                    ps.setString(15, overridesJson);
-                    ps.setInt(16, result.totalMarkets());
-                    ps.setInt(17, m.totalTrades());
-                    ps.setInt(18, m.winningTrades());
-                    ps.setInt(19, m.losingTrades());
-                    ps.setDouble(20, m.winRatePct());
-                    ps.setDouble(21, m.totalNetPnl());
-                    ps.setDouble(22, m.totalFees());
-                    ps.setDouble(23, m.grossPnl());
-                    ps.setDouble(24, m.grossProfit());
-                    ps.setDouble(25, m.grossLoss());
-                    ps.setDouble(26, m.profitFactor());
-                    ps.setDouble(27, m.maxDrawdownUsd());
-                    ps.setDouble(28, m.maxDrawdownPct());
-                    ps.setDouble(29, m.expectedValuePerTrade());
-                    ps.setDouble(30, m.sharpeRatio());
-                    ps.setDouble(31, m.sortinoRatio());
-                    ps.setDouble(32, m.brierScore());
-                    ps.setDouble(33, m.finalBalance());
-                    ps.setString(34, result.executionTimeUtc().toString());
-                    ps.setLong(35, result.durationMs());
-                    ps.setString(36, configHash);
+                    ps.setString(5, resolvedTimeframe);
+                    ps.setString(6, cfg != null ? cfg.startDate() : "");
+                    ps.setString(7, cfg != null ? cfg.endDate() : "");
+                    ps.setDouble(8, m.initialCapital());
+                    ps.setLong(9, cfg != null ? cfg.orderGatewayDelayMs() : 220L);
+                    ps.setLong(10, cfg != null ? cfg.makerOrderLatencyMs() : 40L);
+                    ps.setDouble(11, cfg != null ? cfg.makerFeeRate() : 0.0);
+                    ps.setLong(12, cfg != null ? cfg.binanceDelayMs() : 100L);
+                    ps.setLong(13, cfg != null ? cfg.krakenDelayMs() : 50L);
+                    ps.setLong(14, cfg != null ? cfg.coinbaseDelayMs() : 50L);
+                    ps.setString(15, paramsJson);
+                    ps.setString(16, overridesJson);
+                    ps.setInt(17, result.totalMarkets());
+                    ps.setInt(18, m.totalTrades());
+                    ps.setInt(19, m.winningTrades());
+                    ps.setInt(20, m.losingTrades());
+                    ps.setDouble(21, m.winRatePct());
+                    ps.setDouble(22, m.totalNetPnl());
+                    ps.setDouble(23, m.totalFees());
+                    ps.setDouble(24, m.grossPnl());
+                    ps.setDouble(25, m.grossProfit());
+                    ps.setDouble(26, m.grossLoss());
+                    ps.setDouble(27, m.profitFactor());
+                    ps.setDouble(28, m.maxDrawdownUsd());
+                    ps.setDouble(29, m.maxDrawdownPct());
+                    ps.setDouble(30, m.expectedValuePerTrade());
+                    ps.setDouble(31, m.sharpeRatio());
+                    ps.setDouble(32, m.sortinoRatio());
+                    ps.setDouble(33, m.brierScore());
+                    ps.setDouble(34, m.finalBalance());
+                    ps.setString(35, result.executionTimeUtc().toString());
+                    ps.setLong(36, result.durationMs());
+                    ps.setString(37, configHash);
                     ps.executeUpdate();
                 }
 
@@ -232,15 +236,17 @@ public class BacktestHistoryRepository implements AutoCloseable {
     }
 
     /**
-     * Lists persisted backtest runs ordered newest first, optionally filtered by strategy and symbol.
+     * Lists persisted backtest runs ordered newest first, optionally filtered by strategy, symbol, and timeframe.
      *
      * @param strategyFilter optional strategy name filter
      * @param symbolFilter optional symbol filter
+     * @param timeframeFilter optional timeframe filter ({@code "5m"} or {@code "15m"})
      * @return list of {@link RunSummaryDto}
      */
-    public List<RunSummaryDto> listRuns(String strategyFilter, String symbolFilter) {
+    public List<RunSummaryDto> listRuns(String strategyFilter, String symbolFilter, String timeframeFilter) {
         StringBuilder sql = new StringBuilder("""
-                SELECT run_id, label, strategy_name, symbol, start_date, end_date,
+                SELECT run_id, label, strategy_name, symbol, COALESCE(timeframe, '15m') AS timeframe,
+                       start_date, end_date,
                        initial_capital, COALESCE(order_gateway_delay_ms, 220) AS order_gateway_delay_ms,
                        COALESCE(maker_order_latency_ms, 40) AS maker_order_latency_ms,
                        COALESCE(maker_fee_rate, 0.0) AS maker_fee_rate,
@@ -252,7 +258,7 @@ public class BacktestHistoryRepository implements AutoCloseable {
                 FROM backtest_runs
                 WHERE 1=1
                 """);
-        List<Object> params = new ArrayList<>(2);
+        List<Object> params = new ArrayList<>(3);
         if (strategyFilter != null && !strategyFilter.isBlank()) {
             sql.append(" AND strategy_name = ?");
             params.add(strategyFilter.trim());
@@ -260,6 +266,10 @@ public class BacktestHistoryRepository implements AutoCloseable {
         if (symbolFilter != null && !symbolFilter.isBlank()) {
             sql.append(" AND symbol = ?");
             params.add(symbolFilter.trim().toUpperCase(Locale.ROOT));
+        }
+        if (timeframeFilter != null && !timeframeFilter.isBlank()) {
+            sql.append(" AND LOWER(COALESCE(timeframe, '15m')) = LOWER(?)");
+            params.add(timeframeFilter.trim());
         }
         sql.append(" ORDER BY execution_time_utc DESC");
 
@@ -298,7 +308,8 @@ public class BacktestHistoryRepository implements AutoCloseable {
             return Optional.empty();
         }
         String sql = """
-                SELECT run_id, label, strategy_name, symbol, start_date, end_date,
+                SELECT run_id, label, strategy_name, symbol, COALESCE(timeframe, '15m') AS timeframe,
+                       start_date, end_date,
                        initial_capital, COALESCE(order_gateway_delay_ms, 220) AS order_gateway_delay_ms,
                        COALESCE(maker_order_latency_ms, 40) AS maker_order_latency_ms,
                        COALESCE(maker_fee_rate, 0.0) AS maker_fee_rate,
@@ -343,7 +354,8 @@ public class BacktestHistoryRepository implements AutoCloseable {
             return Optional.empty();
         }
         String sql = """
-                SELECT run_id, label, strategy_name, symbol, start_date, end_date,
+                SELECT run_id, label, strategy_name, symbol, COALESCE(timeframe, '15m') AS timeframe,
+                       start_date, end_date,
                        initial_capital, COALESCE(order_gateway_delay_ms, 220) AS order_gateway_delay_ms,
                        COALESCE(maker_order_latency_ms, 40) AS maker_order_latency_ms,
                        COALESCE(maker_fee_rate, 0.0) AS maker_fee_rate,
@@ -637,23 +649,27 @@ public class BacktestHistoryRepository implements AutoCloseable {
             PerformanceMetrics mergedMetrics = metricsCalculator.calculate(
                     finalizedTrades, initialCapital, avgBrier, durationDays);
 
+            String tf = resolveTimeframeCode(latestConfig.timeframe(), latestConfig.strategyParams());
             String existingLabel = existingDetail.summary().label();
-            String autoPrefix = latestConfig.strategyName() + " (";
+            String autoPrefixLegacy = latestConfig.strategyName() + " (";
+            String autoPrefixTf = latestConfig.strategyName() + " [" + tf + "] (";
             String resolvedLabel;
             if (explicitLabel != null && !explicitLabel.isBlank()) {
                 resolvedLabel = explicitLabel.trim();
-            } else if (existingLabel != null && existingLabel.startsWith(autoPrefix) && existingLabel.endsWith(")")) {
-                resolvedLabel = latestConfig.strategyName() + " (" + mergedStartDate + " .. " + mergedEndDate + ")";
+            } else if (existingLabel != null && existingLabel.endsWith(")")
+                    && (existingLabel.startsWith(autoPrefixTf) || existingLabel.startsWith(autoPrefixLegacy))) {
+                resolvedLabel = latestConfig.strategyName() + " [" + tf + "] (" + mergedStartDate + " .. " + mergedEndDate + ")";
             } else {
                 resolvedLabel = (existingLabel != null && !existingLabel.isBlank())
                         ? existingLabel
-                        : latestConfig.strategyName() + " (" + mergedStartDate + " .. " + mergedEndDate + ")";
+                        : latestConfig.strategyName() + " [" + tf + "] (" + mergedStartDate + " .. " + mergedEndDate + ")";
             }
 
             Instant completedAt = Instant.now();
             BacktestRunConfig mergedConfig = new BacktestRunConfig(
                     latestConfig.strategyName(),
                     latestConfig.symbol(),
+                    tf,
                     mergedStartDate,
                     mergedEndDate,
                     latestConfig.initialCapital(),
@@ -680,7 +696,7 @@ public class BacktestHistoryRepository implements AutoCloseable {
                 }
                 String updateRunSql = """
                         UPDATE backtest_runs SET
-                            label = ?, start_date = ?, end_date = ?,
+                            label = ?, timeframe = ?, start_date = ?, end_date = ?,
                             total_markets = ?, total_trades = ?, winning_trades = ?, losing_trades = ?,
                             win_rate_pct = ?, total_net_pnl = ?, total_fees = ?, gross_pnl = ?, gross_profit = ?, gross_loss = ?,
                             profit_factor = ?, max_drawdown_usd = ?, max_drawdown_pct = ?, expected_value_per_trade = ?,
@@ -690,30 +706,31 @@ public class BacktestHistoryRepository implements AutoCloseable {
                         """;
                 try (PreparedStatement ps = conn.prepareStatement(updateRunSql)) {
                     ps.setString(1, resolvedLabel);
-                    ps.setString(2, mergedStartDate);
-                    ps.setString(3, mergedEndDate);
-                    ps.setInt(4, finalizedPoints.size());
-                    ps.setInt(5, mergedMetrics.totalTrades());
-                    ps.setInt(6, mergedMetrics.winningTrades());
-                    ps.setInt(7, mergedMetrics.losingTrades());
-                    ps.setDouble(8, mergedMetrics.winRatePct());
-                    ps.setDouble(9, mergedMetrics.totalNetPnl());
-                    ps.setDouble(10, mergedMetrics.totalFees());
-                    ps.setDouble(11, mergedMetrics.grossPnl());
-                    ps.setDouble(12, mergedMetrics.grossProfit());
-                    ps.setDouble(13, mergedMetrics.grossLoss());
-                    ps.setDouble(14, mergedMetrics.profitFactor());
-                    ps.setDouble(15, mergedMetrics.maxDrawdownUsd());
-                    ps.setDouble(16, mergedMetrics.maxDrawdownPct());
-                    ps.setDouble(17, mergedMetrics.expectedValuePerTrade());
-                    ps.setDouble(18, mergedMetrics.sharpeRatio());
-                    ps.setDouble(19, mergedMetrics.sortinoRatio());
-                    ps.setDouble(20, mergedMetrics.brierScore());
-                    ps.setDouble(21, mergedMetrics.finalBalance());
-                    ps.setString(22, completedAt.toString());
-                    ps.setLong(23, durationMs);
-                    ps.setString(24, mergedConfig.configHash());
-                    ps.setString(25, runId);
+                    ps.setString(2, tf);
+                    ps.setString(3, mergedStartDate);
+                    ps.setString(4, mergedEndDate);
+                    ps.setInt(5, finalizedPoints.size());
+                    ps.setInt(6, mergedMetrics.totalTrades());
+                    ps.setInt(7, mergedMetrics.winningTrades());
+                    ps.setInt(8, mergedMetrics.losingTrades());
+                    ps.setDouble(9, mergedMetrics.winRatePct());
+                    ps.setDouble(10, mergedMetrics.totalNetPnl());
+                    ps.setDouble(11, mergedMetrics.totalFees());
+                    ps.setDouble(12, mergedMetrics.grossPnl());
+                    ps.setDouble(13, mergedMetrics.grossProfit());
+                    ps.setDouble(14, mergedMetrics.grossLoss());
+                    ps.setDouble(15, mergedMetrics.profitFactor());
+                    ps.setDouble(16, mergedMetrics.maxDrawdownUsd());
+                    ps.setDouble(17, mergedMetrics.maxDrawdownPct());
+                    ps.setDouble(18, mergedMetrics.expectedValuePerTrade());
+                    ps.setDouble(19, mergedMetrics.sharpeRatio());
+                    ps.setDouble(20, mergedMetrics.sortinoRatio());
+                    ps.setDouble(21, mergedMetrics.brierScore());
+                    ps.setDouble(22, mergedMetrics.finalBalance());
+                    ps.setString(23, completedAt.toString());
+                    ps.setLong(24, durationMs);
+                    ps.setString(25, mergedConfig.configHash());
+                    ps.setString(26, runId);
                     ps.executeUpdate();
                 }
 
@@ -1181,6 +1198,7 @@ public class BacktestHistoryRepository implements AutoCloseable {
     private void initializeSchema(Connection conn) throws SQLException {
         boolean migratedLegacyLatencyFactor = false;
         boolean migratedMakerColumns = false;
+        boolean migratedTimeframeColumn = false;
         try (Statement stmt = conn.createStatement()) {
             stmt.execute("""
                     CREATE TABLE IF NOT EXISTS backtest_runs (
@@ -1188,6 +1206,7 @@ public class BacktestHistoryRepository implements AutoCloseable {
                         label VARCHAR NOT NULL,
                         strategy_name VARCHAR NOT NULL,
                         symbol VARCHAR NOT NULL,
+                        timeframe VARCHAR NOT NULL DEFAULT '15m',
                         start_date VARCHAR NOT NULL,
                         end_date VARCHAR NOT NULL,
                         initial_capital DOUBLE NOT NULL,
@@ -1235,6 +1254,13 @@ public class BacktestHistoryRepository implements AutoCloseable {
             stmt.execute("UPDATE backtest_runs SET maker_order_latency_ms = 40 WHERE maker_order_latency_ms IS NULL");
             stmt.execute("ALTER TABLE backtest_runs ADD COLUMN IF NOT EXISTS maker_fee_rate DOUBLE DEFAULT 0.0");
             stmt.execute("UPDATE backtest_runs SET maker_fee_rate = 0.0 WHERE maker_fee_rate IS NULL");
+            try (ResultSet rs = stmt.executeQuery(
+                    "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'backtest_runs' AND column_name = 'timeframe'")) {
+                if (rs.next() && rs.getInt(1) == 0) {
+                    migratedTimeframeColumn = true;
+                }
+            }
+            stmt.execute("ALTER TABLE backtest_runs ADD COLUMN IF NOT EXISTS timeframe VARCHAR DEFAULT '15m'");
             try (ResultSet rs = stmt.executeQuery(
                     "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'backtest_runs' AND column_name = 'latency_factor'")) {
                 if (rs.next() && rs.getInt(1) > 0) {
@@ -1288,6 +1314,31 @@ public class BacktestHistoryRepository implements AutoCloseable {
             stmt.execute("DROP INDEX IF EXISTS idx_bt_runs_config_hash");
         }
         backfillMissingConfigHashes(conn, migratedLegacyLatencyFactor || migratedMakerColumns);
+        backfillMissingTimeframes(conn, migratedTimeframeColumn);
+    }
+
+    private void backfillMissingTimeframes(Connection conn, boolean backfillAll) throws SQLException {
+        List<Map.Entry<String, String>> updates = new ArrayList<>();
+        String whereClause = backfillAll ? "" : " WHERE timeframe IS NULL OR timeframe = ''";
+        String selectSql = "SELECT run_id, strategy_params_json FROM backtest_runs" + whereClause;
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(selectSql)) {
+            while (rs.next()) {
+                String runId = rs.getString(1);
+                Map<String, Object> params = deserializeMap(rs.getString(2));
+                updates.add(Map.entry(runId, resolveTimeframeCode(null, params)));
+            }
+        }
+        if (!updates.isEmpty()) {
+            try (PreparedStatement ps = conn.prepareStatement("UPDATE backtest_runs SET timeframe = ? WHERE run_id = ?")) {
+                for (Map.Entry<String, String> entry : updates) {
+                    ps.setString(1, entry.getValue());
+                    ps.setString(2, entry.getKey());
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+            }
+        }
     }
 
     private void backfillMissingConfigHashes(Connection conn, boolean recomputeAll) throws SQLException {
@@ -1629,6 +1680,7 @@ public class BacktestHistoryRepository implements AutoCloseable {
         // Engine parameters
         addDiffRow(rows, "ENGINE", "strategyName", details, d -> d.config().strategyName());
         addDiffRow(rows, "ENGINE", "symbol", details, d -> d.config().symbol());
+        addDiffRow(rows, "ENGINE", "timeframe", details, d -> d.config().timeframe());
         addDiffRow(rows, "ENGINE", "startDate", details, d -> d.config().startDate());
         addDiffRow(rows, "ENGINE", "endDate", details, d -> d.config().endDate());
         addDiffRow(rows, "ENGINE", "initialCapital", details, d -> d.config().initialCapital());
@@ -1687,7 +1739,8 @@ public class BacktestHistoryRepository implements AutoCloseable {
 
     private Optional<RunDetailDto> loadRunDetailInternal(Connection conn, String runId) throws SQLException {
         String sql = """
-                SELECT run_id, label, strategy_name, symbol, start_date, end_date,
+                SELECT run_id, label, strategy_name, symbol, COALESCE(timeframe, '15m') AS timeframe,
+                       start_date, end_date,
                        initial_capital, COALESCE(order_gateway_delay_ms, 220) AS order_gateway_delay_ms,
                        COALESCE(maker_order_latency_ms, 40) AS maker_order_latency_ms,
                        COALESCE(maker_fee_rate, 0.0) AS maker_fee_rate,
@@ -1747,6 +1800,7 @@ public class BacktestHistoryRepository implements AutoCloseable {
                 rs.getString("label"),
                 rs.getString("strategy_name"),
                 rs.getString("symbol"),
+                resolveTimeframeCode(rs.getString("timeframe"), null),
                 rs.getString("start_date"),
                 rs.getString("end_date"),
                 rs.getDouble("initial_capital"),
@@ -1767,9 +1821,11 @@ public class BacktestHistoryRepository implements AutoCloseable {
     private RunDetailDto mapDetailRow(ResultSet rs) throws SQLException {
         RunSummaryDto summary = mapSummaryRow(rs);
         Map<String, Object> params = deserializeMap(rs.getString("strategy_params_json"));
+        String resolvedTf = resolveTimeframeCode(summary.timeframe(), params);
         BacktestRunConfig config = new BacktestRunConfig(
                 summary.strategyName(),
                 summary.symbol(),
+                resolvedTf,
                 summary.startDate(),
                 summary.endDate(),
                 summary.initialCapital(),
@@ -1843,6 +1899,24 @@ public class BacktestHistoryRepository implements AutoCloseable {
         }
     }
 
+    private static String resolveTimeframeCode(String explicitTimeframe, Map<String, Object> strategyParams) {
+        if (explicitTimeframe != null && !explicitTimeframe.isBlank()) {
+            return explicitTimeframe.trim();
+        }
+        if (strategyParams != null) {
+            for (String key : List.of("timeframe", "timeframeCode", "timeframeLabel", "_timeframe")) {
+                Object val = strategyParams.get(key);
+                if (val != null) {
+                    String s = String.valueOf(val).trim();
+                    if (!s.isBlank()) {
+                        return s;
+                    }
+                }
+            }
+        }
+        return "15m";
+    }
+
     private static String validateNonBlank(String value, String name) {
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException(name + " cannot be null or blank");
@@ -1866,6 +1940,7 @@ public class BacktestHistoryRepository implements AutoCloseable {
             String label,
             String strategyName,
             String symbol,
+            String timeframe,
             String startDate,
             String endDate,
             double initialCapital,

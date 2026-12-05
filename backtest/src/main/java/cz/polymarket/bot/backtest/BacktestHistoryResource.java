@@ -57,6 +57,7 @@ public class BacktestHistoryResource {
      *
      * @param strategy optional strategy name filter
      * @param symbol optional symbol filter
+     * @param timeframe optional candle timeframe filter ({@code 5m} or {@code 15m})
      * @return list of {@link RunSummaryDto}
      */
     @GET
@@ -65,8 +66,9 @@ public class BacktestHistoryResource {
     @Operation(summary = "List persisted backtest runs", description = "Returns persisted runs from DuckDB ordered newest first.")
     public List<RunSummaryDto> listRuns(
             @QueryParam("strategy") String strategy,
-            @QueryParam("symbol") String symbol) {
-        return historyRepository.listRuns(strategy, symbol);
+            @QueryParam("symbol") String symbol,
+            @QueryParam("timeframe") String timeframe) {
+        return historyRepository.listRuns(strategy, symbol, timeframe);
     }
 
     /**

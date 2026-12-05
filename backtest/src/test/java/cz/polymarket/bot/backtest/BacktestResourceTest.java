@@ -81,6 +81,7 @@ class BacktestResourceTest {
                 .body("defaultOrderGatewayDelayMs", equalTo(220))
                 .body("defaultMakerOrderLatencyMs", equalTo(40))
                 .body("defaultMakerFeeRate", equalTo(0.0f))
+                .body("timeframes", org.hamcrest.Matchers.contains("15m", "5m"))
                 .body("strategies.size()", greaterThanOrEqualTo(9));
     }
 
@@ -142,6 +143,16 @@ class BacktestResourceTest {
                 .then()
                 .statusCode(400)
                 .body("error", containsString("maxOrderGatewayDelayMs must be non-negative"));
+
+        given()
+                .contentType(ContentType.JSON)
+                .body(Map.of(
+                        "strategyName", "UtterParameciumStrategy",
+                        "timeframe", "10m"))
+                .when().post("/api/backtest/run")
+                .then()
+                .statusCode(400)
+                .body("error", containsString("Unsupported timeframe"));
 
         given()
                 .contentType(ContentType.JSON)
@@ -211,6 +222,7 @@ class BacktestResourceTest {
                 .body("label", equalTo("Integration Test Run"))
                 .body("strategyName", equalTo("UtterParameciumStrategy"))
                 .body("symbol", equalTo("BTCUSDT"))
+                .body("timeframe", equalTo("15m"))
                 .extract();
 
         String jobId = submitResp.path("jobId");
@@ -298,8 +310,24 @@ class BacktestResourceTest {
                 .statusCode(200)
                 .body("summary.runId", equalTo(runId))
                 .body("summary.label", equalTo("Integration Test Run"))
+                .body("summary.timeframe", equalTo("15m"))
+                .body("config.timeframe", equalTo("15m"))
                 .body("config.initialCapital", equalTo(5000.0f))
                 .body("config.strategyOverrides.minEdgeMc", equalTo(25));
+
+        given()
+                .queryParam("timeframe", "15m")
+                .when().get("/api/backtest/runs")
+                .then()
+                .statusCode(200)
+                .body("runId", org.hamcrest.Matchers.hasItem(runId));
+
+        given()
+                .queryParam("timeframe", "5m")
+                .when().get("/api/backtest/runs")
+                .then()
+                .statusCode(200)
+                .body("runId", org.hamcrest.Matchers.not(org.hamcrest.Matchers.hasItem(runId)));
 
         given()
                 .contentType(ContentType.JSON)
@@ -342,10 +370,88 @@ class BacktestResourceTest {
     }
 
     @Test
+    @DisplayName("POST /api/backtest/run with timeframe=5m should auto-adapt maxTauMs and persist 5m run")
+    void shouldRunFiveMinuteBacktestWithAutoAdaptedMaxTauMs() throws Exception {
+        long tStart5m = 1785542400L; // 2026-08-01 00:00:00 UTC
+        Path pm5mFile = datasetService.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, tStart5m);
+        Path twapFile = datasetService.getPolymarketCryptoTwap60sFile("BTCUSDT", "2026-08-01");
+        Files.createDirectories(pm5mFile.getParent());
+        Files.createDirectories(twapFile.getParent());
+
+        try (Connection conn = datasetService.getDuckDbSessionManager().openSession();
+             Statement stmt = conn.createStatement()) {
+            TypedClobParquetTestHelper.writeParquet(stmt, pm5mFile, List.of(
+                    ClobRow.discovered(tStart5m * 1000L - 2000L, "501", "502"),
+                    ClobRow.bookLevel(tStart5m * 1000L + 1000L, tStart5m * 1000L + 990L, 8, true, true, 4900, 300.0),
+                    ClobRow.bookLevel(tStart5m * 1000L + 1000L, tStart5m * 1000L + 990L, 8, true, false, 5100, 300.0)
+            ));
+            if (!Files.exists(twapFile)) {
+                String normTwap = twapFile.toAbsolutePath().toString().replace('\\', '/');
+                stmt.execute("COPY (SELECT * FROM (VALUES " +
+                        "(" + (tStart5m * 1000L) + "::UBIGINT, 1::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60000.0::DOUBLE, '60000.0'::VARCHAR, 60::INT, " + (tStart5m * 1000L) + "::UBIGINT), " +
+                        "(" + ((tStart5m + 300L) * 1000L) + "::UBIGINT, 2::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60050.0::DOUBLE, '60050.0'::VARCHAR, 60::INT, " + ((tStart5m + 300L) * 1000L) + "::UBIGINT)" +
+                        ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
+            }
+        }
+
+        var submitResp = given()
+                .contentType(ContentType.JSON)
+                .body(Map.of(
+                        "strategyName", "AlmachMakerStrategy",
+                        "symbol", "BTCUSDT",
+                        "timeframe", "5m",
+                        "startDate", "2026-08-01",
+                        "endDate", "2026-08-01",
+                        "initialCapital", 5000.0,
+                        "forceNewRun", true
+                ))
+                .when().post("/api/backtest/run")
+                .then()
+                .statusCode(202)
+                .body("timeframe", equalTo("5m"))
+                .body("label", containsString("[5m]"))
+                .extract();
+
+        String jobId = submitResp.path("jobId");
+        String runId = submitResp.path("runId");
+
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            String status = given()
+                    .when().get("/api/backtest/run/" + jobId)
+                    .then()
+                    .statusCode(200)
+                    .body("timeframe", equalTo("5m"))
+                    .extract().path("status");
+            assertThat(status).isEqualTo("COMPLETED");
+        });
+
+        given()
+                .when().get("/api/backtest/runs/" + runId)
+                .then()
+                .statusCode(200)
+                .body("summary.timeframe", equalTo("5m"))
+                .body("config.timeframe", equalTo("5m"))
+                .body("config.strategyParams.timeframeCode", equalTo("5m"))
+                .body("config.strategyParams.maxTauMs", equalTo(285000));
+
+        given()
+                .queryParam("timeframe", "5m")
+                .when().get("/api/backtest/runs")
+                .then()
+                .statusCode(200)
+                .body("runId", org.hamcrest.Matchers.hasItem(runId));
+
+        given()
+                .when().delete("/api/backtest/runs/" + runId)
+                .then()
+                .statusCode(204);
+    }
+
+    @Test
     @DisplayName("listJobs and getJobStatus should return null totalMarkets without NPE when job is still QUEUED")
     void shouldReturnNullTotalMarketsWithoutNpeForQueuedJob() {
         BacktestJob queuedJob = new BacktestJob(new BacktestRunRequest(
-                null, "OraclePulseLockStrategy", "BTCUSDT", "2026-10-12", "2026-11-21",
+                null, "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-10-12", "2026-11-21",
                 false, 10000.0, 220L, null, 40L, 0.0, 100L, 50L, 50L, Map.of(), false, false
         ));
 

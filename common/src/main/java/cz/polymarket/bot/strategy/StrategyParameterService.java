@@ -105,6 +105,26 @@ public class StrategyParameterService {
     }
 
     /**
+     * Adapts a strategy's default {@code maxTauMs} when targeting a shorter candle {@link Timeframe}
+     * (e.g. {@code 5m}), capping values that meet or exceed the candle duration to
+     * {@code min(285_000, max(15_000, candleDurationMs - 15_000))}.
+     *
+     * @param defaultMaxTauMs default {@code maxTauMs} defined by the strategy configuration
+     * @param targetTimeframe target candle timeframe (returns {@code defaultMaxTauMs} unchanged when {@code null})
+     * @return adapted {@code maxTauMs} in milliseconds
+     */
+    public static long adaptMaxTauMs(long defaultMaxTauMs, Timeframe targetTimeframe) {
+        if (targetTimeframe == null) {
+            return defaultMaxTauMs;
+        }
+        long candleDurationMs = targetTimeframe.getDurationSeconds() * 1_000L;
+        if (defaultMaxTauMs >= candleDurationMs) {
+            return Math.min(FIVE_MIN_ADAPTED_MAX_TAU_MS, Math.max(15_000L, candleDurationMs - 15_000L));
+        }
+        return defaultMaxTauMs;
+    }
+
+    /**
      * Resolves and instantiates a {@link TradingStrategy} configured with optional parameter overrides.
      * Validates all parameter names, value types, and strategy config invariants immediately.
      *
@@ -165,13 +185,14 @@ public class StrategyParameterService {
             if (!callerOverrides.containsKey("maxTauMs") && slotByName.containsKey("maxTauMs")) {
                 StrategyParameterSlot maxTauSlot = slotByName.get("maxTauMs");
                 Object defaultMaxTau = maxTauSlot.descriptor().defaultValue();
-                long candleDurationMs = targetTimeframe.getDurationSeconds() * 1_000L;
-                if (defaultMaxTau instanceof Number num && num.longValue() >= candleDurationMs) {
-                    long adaptedMaxTauMs = Math.min(FIVE_MIN_ADAPTED_MAX_TAU_MS, Math.max(15_000L, candleDurationMs - 15_000L));
-                    mergedOverrides.put("maxTauMs",
-                            (maxTauSlot.javaType() == int.class || maxTauSlot.javaType() == Integer.class)
-                                    ? (int) adaptedMaxTauMs
-                                    : adaptedMaxTauMs);
+                if (defaultMaxTau instanceof Number num) {
+                    long adaptedMaxTauMs = adaptMaxTauMs(num.longValue(), targetTimeframe);
+                    if (adaptedMaxTauMs != num.longValue()) {
+                        mergedOverrides.put("maxTauMs",
+                                (maxTauSlot.javaType() == int.class || maxTauSlot.javaType() == Integer.class)
+                                        ? (int) adaptedMaxTauMs
+                                        : adaptedMaxTauMs);
+                    }
                 }
             }
         }

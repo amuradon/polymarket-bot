@@ -55,7 +55,7 @@ class BacktestHistoryRepositoryTest {
                 new MarketEquityPoint(day3T1, "2026-08-03", 1, 1, 118.0, 2.0, 0.04, true, 10094.0)
         );
         BacktestRunConfig cfg1 = new BacktestRunConfig(
-                "OraclePulseLockStrategy", "BTCUSDT", "2026-08-01", "2026-08-03",
+                "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-03",
                 10000.0, 220L, 40L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000L, "maxSpread", 0.026),
                 Map.of()
@@ -75,7 +75,7 @@ class BacktestHistoryRepositoryTest {
                 new MarketEquityPoint(day3T1, "2026-08-03", 0, 0, 0.0, 0.0, 0.25, true, 10098.0)
         );
         BacktestRunConfig cfg2 = new BacktestRunConfig(
-                "OraclePulseLockStrategy", "BTCUSDT", "2026-08-01", "2026-08-03",
+                "OraclePulseLockStrategy", "BTCUSDT", "5m", "2026-08-01", "2026-08-03",
                 10000.0, 250L, 40L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 5000L, "maxSpread", 0.026),
                 Map.of("minTauMs", 5000L)
@@ -94,12 +94,18 @@ class BacktestHistoryRepositoryTest {
 
         // Reopen DB from disk to simulate restart persistence
         try (BacktestHistoryRepository reopened = new BacktestHistoryRepository(dbFile, new ObjectMapper(), CALC)) {
-            List<RunSummaryDto> runs = reopened.listRuns(null, null);
+            List<RunSummaryDto> runs = reopened.listRuns(null, null, null);
             assertThat(runs).hasSize(2);
             assertThat(runs.get(0).runId()).isEqualTo("run-2");
+            assertThat(runs.get(0).timeframe()).isEqualTo("5m");
             assertThat(runs.get(1).runId()).isEqualTo("run-1");
+            assertThat(runs.get(1).timeframe()).isEqualTo("15m");
+
+            assertThat(reopened.listRuns(null, null, "5m")).extracting(RunSummaryDto::runId).containsExactly("run-2");
+            assertThat(reopened.listRuns(null, null, "15m")).extracting(RunSummaryDto::runId).containsExactly("run-1");
 
             RunDetailDto detail = reopened.getRun("run-2").orElseThrow();
+            assertThat(detail.config().timeframe()).isEqualTo("5m");
             assertThat(detail.config().orderGatewayDelayMs()).isEqualTo(250L);
             assertThat(detail.config().strategyOverrides()).containsEntry("minTauMs", 5000);
 
@@ -111,8 +117,13 @@ class BacktestHistoryRepositoryTest {
             assertThat(fullMarket.series().get(0).points().get(1).tradesCount()).isZero();
             assertThat(fullMarket.series().get(0).points().get(1).cumulativePnlUsd()).isCloseTo(98.0, within(1e-6));
 
-            // Parameter diff highlights orderGatewayDelayMs and minTauMs, while maxSpread is identical
+            // Parameter diff highlights timeframe, orderGatewayDelayMs, and minTauMs, while maxSpread is identical
             assertThat(fullMarket.parameterDiffs())
+                    .anySatisfy(row -> {
+                        assertThat(row.scope()).isEqualTo("ENGINE");
+                        assertThat(row.parameter()).isEqualTo("timeframe");
+                        assertThat(row.differs()).isTrue();
+                    })
                     .anySatisfy(row -> {
                         assertThat(row.parameter()).isEqualTo("orderGatewayDelayMs");
                         assertThat(row.differs()).isTrue();
@@ -149,7 +160,7 @@ class BacktestHistoryRepositoryTest {
             assertThat(reopened.updateLabel("run-1", "Renamed Oracle")).isTrue();
             assertThat(reopened.getRun("run-1").orElseThrow().summary().label()).isEqualTo("Renamed Oracle");
             assertThat(reopened.deleteRun("run-2")).isTrue();
-            assertThat(reopened.listRuns(null, null)).hasSize(1);
+            assertThat(reopened.listRuns(null, null, null)).hasSize(1);
         }
     }
 
@@ -175,7 +186,7 @@ class BacktestHistoryRepositoryTest {
 
         TradeRecord day2Trade = new TradeRecord("2026-08-02T00:10:00Z", day2T1, TradeDirection.UP, 0.50, 1.00, 100.0, 200.0, 2.0, 100.0, "Resolution", 0.70, 0.50, 0.20, true, 10100.0);
         BacktestRunConfig initialCfg = new BacktestRunConfig(
-                "OraclePulseLockStrategy", "BTCUSDT", "2026-08-02", "2026-08-02",
+                "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-08-02", "2026-08-02",
                 10000.0, 220L, 40L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000, "maxSpread", 0.026), Map.of()
         );
@@ -212,7 +223,7 @@ class BacktestHistoryRepositoryTest {
 
             assertThat(merged.mergedIntoExisting()).isTrue();
             assertThat(merged.skippedDays()).isEqualTo(1);
-            assertThat(merged.label()).isEqualTo("OraclePulseLockStrategy (2026-08-01 .. 2026-08-03)");
+            assertThat(merged.label()).isEqualTo("OraclePulseLockStrategy [15m] (2026-08-01 .. 2026-08-03)");
             assertThat(merged.config().startDate()).isEqualTo("2026-08-01");
             assertThat(merged.config().endDate()).isEqualTo("2026-08-03");
             // Chronological balance replay: 10000 + 50 (day1) + 100 (day2) - 40 (day3) = 10110
@@ -249,7 +260,7 @@ class BacktestHistoryRepositoryTest {
         // Simulate a legacy DB that still carries secondary ART indexes idx_bt_points_run and idx_bt_trades_run
         // as well as the removed latency_factor column
         try (BacktestHistoryRepository bootstrap = new BacktestHistoryRepository(dbFile, new ObjectMapper(), CALC)) {
-            assertThat(bootstrap.listRuns(null, null)).isEmpty();
+            assertThat(bootstrap.listRuns(null, null, null)).isEmpty();
         }
         try (Connection rawConn = DriverManager.getConnection("jdbc:duckdb:" + dbFile);
              Statement stmt = rawConn.createStatement()) {
@@ -291,7 +302,7 @@ class BacktestHistoryRepositoryTest {
         List<TradeRecord> trades350 = trades600.subList(0, 350);
 
         BacktestRunConfig cfg = new BacktestRunConfig(
-                "OraclePulseLockStrategy", "BTCUSDT", "2026-08-01", "2026-08-03",
+                "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-03",
                 10000.0, 220L, 40L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000L), Map.of()
         );
@@ -349,7 +360,7 @@ class BacktestHistoryRepositoryTest {
 
             // Deleting the 601-trade run must succeed without DuckDB ART index error
             assertThat(repo.deleteRun(largeRun1.runId())).isTrue();
-            assertThat(repo.listRuns(null, null)).hasSize(1);
+            assertThat(repo.listRuns(null, null, null)).hasSize(1);
             assertThat(repo.queryTrades(largeRun2.runId(), null, null, "ALL", "ALL", null, 10, 0))
                     .isPresent()
                     .get()
@@ -358,7 +369,7 @@ class BacktestHistoryRepositoryTest {
 
             // Bulk deleteAllRuns clears remaining history cleanly
             assertThat(repo.deleteAllRuns()).isEqualTo(1);
-            assertThat(repo.listRuns(null, null)).isEmpty();
+            assertThat(repo.listRuns(null, null, null)).isEmpty();
         }
 
         // Verify secondary ART indexes and legacy latency_factor column remain absent on disk
@@ -374,6 +385,47 @@ class BacktestHistoryRepositoryTest {
                 assertThat(rs.next()).isTrue();
                 assertThat(rs.getInt(1)).isZero();
             }
+        }
+    }
+
+    @Test
+    @DisplayName("Should backfill timeframe from strategy_params_json when migrating legacy DuckDB without timeframe column")
+    void shouldBackfillTimeframeFromStrategyParamsJsonOnLegacySchema(@TempDir Path tempDir) throws Exception {
+        Path dbFile = tempDir.resolve("legacy-no-tf.duckdb");
+        try (BacktestHistoryRepository bootstrap = new BacktestHistoryRepository(dbFile, new ObjectMapper(), CALC)) {
+            assertThat(bootstrap.listRuns(null, null, null)).isEmpty();
+        }
+        try (Connection rawConn = DriverManager.getConnection("jdbc:duckdb:" + dbFile);
+             Statement stmt = rawConn.createStatement()) {
+            stmt.execute("ALTER TABLE backtest_runs DROP COLUMN timeframe");
+            stmt.execute("""
+                    INSERT INTO backtest_runs (
+                        run_id, label, strategy_name, symbol, start_date, end_date,
+                        initial_capital, binance_delay_ms, kraken_delay_ms, coinbase_delay_ms,
+                        strategy_params_json, strategy_overrides_json,
+                        total_markets, total_trades, winning_trades, losing_trades,
+                        win_rate_pct, total_net_pnl, total_fees, gross_pnl, gross_profit, gross_loss,
+                        profit_factor, max_drawdown_usd, max_drawdown_pct, expected_value_per_trade,
+                        sharpe_ratio, sortino_ratio, brier_score, final_balance,
+                        execution_time_utc, duration_ms, config_hash
+                    ) VALUES (
+                        'legacy-5m', 'Legacy 5m', 'AlmachMakerStrategy', 'BTCUSDT', '2026-08-01', '2026-08-01',
+                        10000.0, 100, 50, 50,
+                        '{"timeframeCode":"5m","maxTauMs":285000}', '{"timeframeCode":"5m"}',
+                        1, 0, 0, 0,
+                        0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                        0.0, 0.0, 0.0, 0.0,
+                        0.0, 0.0, 0.25, 10000.0,
+                        '2026-08-02T00:00:00Z', 10, 'abc'
+                    )
+                    """);
+        }
+
+        try (BacktestHistoryRepository migrated = new BacktestHistoryRepository(dbFile, new ObjectMapper(), CALC)) {
+            List<RunSummaryDto> fiveMinRuns = migrated.listRuns(null, null, "5m");
+            assertThat(fiveMinRuns).hasSize(1);
+            assertThat(fiveMinRuns.get(0).runId()).isEqualTo("legacy-5m");
+            assertThat(fiveMinRuns.get(0).timeframe()).isEqualTo("5m");
         }
     }
 }

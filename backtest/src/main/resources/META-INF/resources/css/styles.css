@@ -136,6 +136,29 @@ body {
     color: var(--text-secondary);
 }
 
+.badge-tf {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 9999px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+}
+
+.badge-tf-5m {
+    background: var(--orange-soft);
+    color: #b45309;
+    border: 1px solid #fde68a;
+}
+
+.badge-tf-15m {
+    background: var(--accent-soft);
+    color: #1d4ed8;
+    border: 1px solid #bfdbfe;
+}
+
 .pill {
     font-size: 12px;
     font-weight: 600;
@@ -356,8 +379,8 @@ body {
 
 .filter-row {
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 6px;
 }
 
 .quick-select-row {

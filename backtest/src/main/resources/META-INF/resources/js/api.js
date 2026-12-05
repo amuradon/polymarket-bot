@@ -47,10 +47,11 @@ export function cancelJob(jobId) {
     });
 }
 
-export function fetchRuns(strategy = "", symbol = "") {
+export function fetchRuns(strategy = "", symbol = "", timeframe = "") {
     const params = new URLSearchParams();
     if (strategy) params.set("strategy", strategy);
     if (symbol) params.set("symbol", symbol);
+    if (timeframe) params.set("timeframe", timeframe);
     const qs = params.toString();
     return requestJson(`/api/backtest/runs${qs ? "?" + qs : ""}`);
 }

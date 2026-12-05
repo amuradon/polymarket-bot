@@ -179,6 +179,7 @@ public class BacktestResource {
     public BacktestMetadataResponse getMetadata() {
         List<StrategyMetadata> strategies = strategyParameterService.listStrategies();
         List<DatasetSymbolSummary> datasets = datasetService.discoverAvailableDatasets();
+        List<String> timeframes = List.of(Timeframe.FIFTEEN_MINUTES.getCode(), Timeframe.FIVE_MINUTES.getCode());
         return new BacktestMetadataResponse(
                 defaultStrategy,
                 "BTCUSDT",
@@ -188,6 +189,7 @@ public class BacktestResource {
                 defaultMakerOrderLatencyMs,
                 defaultMakerFeeRate,
                 defaultExchangeDelays,
+                timeframes,
                 strategies,
                 datasets
         );
@@ -236,9 +238,22 @@ public class BacktestResource {
                 ? request.strategyName().trim()
                 : defaultStrategy;
 
+        Timeframe requestedTimeframe;
+        try {
+            requestedTimeframe = (request.timeframe() != null && !request.timeframe().isBlank())
+                    ? Timeframe.fromCode(request.timeframe().trim())
+                    : null;
+        } catch (IllegalArgumentException e) {
+            Log.errorf("Cannot start backtest run: %s", e.getMessage());
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(Map.of("error", e.getMessage()))
+                    .build();
+        }
+
         ConfiguredStrategy configuredStrategy;
         try {
-            configuredStrategy = strategyParameterService.instantiateStrategy(resolvedStrategyName, request.strategyParams());
+            configuredStrategy = strategyParameterService.instantiateStrategy(
+                    resolvedStrategyName, requestedTimeframe, request.strategyParams());
         } catch (IllegalArgumentException e) {
             Log.errorf("Cannot start backtest run: %s", e.getMessage());
             return Response.status(Response.Status.BAD_REQUEST)
@@ -353,12 +368,13 @@ public class BacktestResource {
                 : null;
         String displayLabel = explicitLabel != null
                 ? explicitLabel
-                : resolvedStrategyName + " (" + resolvedStartDate + " .. " + resolvedEndDate + ")";
+                : resolvedStrategyName + " [" + timeframe.getCode() + "] (" + resolvedStartDate + " .. " + resolvedEndDate + ")";
 
         BacktestRunRequest resolvedRequest = new BacktestRunRequest(
                 explicitLabel,
                 resolvedStrategyName,
                 resolvedSymbol,
+                timeframe.getCode(),
                 resolvedStartDate,
                 resolvedEndDate,
                 Boolean.TRUE.equals(request.fullRange()),
@@ -376,8 +392,8 @@ public class BacktestResource {
         );
         BacktestJob job = jobManager.submitJob(resolvedRequest);
         if (Log.isInfoEnabled()) {
-            Log.infof("Accepted backtest run request: jobId=%s, runId=%s, strategy=%s, symbol=%s",
-                    job.jobId(), job.runId(), resolvedStrategyName, resolvedSymbol);
+            Log.infof("Accepted backtest run request: jobId=%s, runId=%s, strategy=%s, symbol=%s, timeframe=%s",
+                    job.jobId(), job.runId(), resolvedStrategyName, resolvedSymbol, timeframe.getCode());
         }
 
         BacktestJobSubmitResponse response = new BacktestJobSubmitResponse(
@@ -387,6 +403,7 @@ public class BacktestResource {
                 displayLabel,
                 resolvedStrategyName,
                 resolvedSymbol,
+                timeframe.getCode(),
                 job.createdAt().toString()
         );
         return Response.status(Response.Status.ACCEPTED).entity(response).build();
@@ -501,6 +518,15 @@ public class BacktestResource {
                     job.jobId(), job.status(), totalMarkets, tradeCount);
         }
 
+        String resolvedTimeframe;
+        if (job.result() != null && job.result().config() != null && job.result().config().timeframe() != null) {
+            resolvedTimeframe = job.result().config().timeframe();
+        } else if (job.request().timeframe() != null && !job.request().timeframe().isBlank()) {
+            resolvedTimeframe = job.request().timeframe();
+        } else {
+            resolvedTimeframe = Timeframe.FIFTEEN_MINUTES.getCode();
+        }
+
         return new BacktestJobStatusResponse(
                 job.jobId(),
                 job.runId(),
@@ -508,6 +534,7 @@ public class BacktestResource {
                 job.status().name(),
                 job.request().strategyName(),
                 job.request().symbol() != null ? job.request().symbol() : "BTCUSDT",
+                resolvedTimeframe,
                 job.error(),
                 job.createdAt().toString(),
                 completedAtStr,
@@ -551,6 +578,7 @@ public class BacktestResource {
             long defaultMakerOrderLatencyMs,
             double defaultMakerFeeRate,
             ExchangeDelays defaultExchangeDelays,
+            List<String> timeframes,
             List<StrategyMetadata> strategies,
             List<DatasetSymbolSummary> datasets
     ) {}
@@ -572,6 +600,8 @@ public class BacktestResource {
             String strategyName,
             @Schema(description = "Cryptocurrency symbol evaluated", examples = "BTCUSDT")
             String symbol,
+            @Schema(description = "Candle timeframe evaluated", examples = "5m")
+            String timeframe,
             @Schema(description = "Timestamp when the job was accepted", examples = "2026-10-09T12:00:00Z")
             String createdAt
     ) {}
@@ -588,6 +618,7 @@ public class BacktestResource {
             String status,
             String strategyName,
             String symbol,
+            String timeframe,
             String error,
             String createdAt,
             String completedAt,

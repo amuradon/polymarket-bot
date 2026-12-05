@@ -36,6 +36,7 @@ public class BacktestApplication implements QuarkusApplication {
     private final boolean batchMode;
     private final String strategyName;
     private final String symbol;
+    private final Optional<String> timeframe;
     private final String startDate;
     private final Optional<String> endDate;
     private final double initialCapital;
@@ -53,6 +54,7 @@ public class BacktestApplication implements QuarkusApplication {
      * @param batchMode              {@code true} to execute backtest on startup and exit; {@code false} for REST/UI server mode
      * @param strategyName           trading strategy name (default {@code OraclePulseLockStrategy})
      * @param symbol                 trading symbol (default {@code BTCUSDT})
+     * @param timeframe              optional candle timeframe override ({@code 5m} or {@code 15m})
      * @param startDate              inclusive start date in {@code yyyy-MM-dd} format (default {@code 2026-10-12})
      * @param endDate                optional inclusive end date in {@code yyyy-MM-dd} format (defaults to current UTC date if omitted)
      * @param initialCapital         initial account balance in USD (default {@code 10000.0})
@@ -72,6 +74,8 @@ public class BacktestApplication implements QuarkusApplication {
             String strategyName,
             @ConfigProperty(name = "polymarket.backtest.symbol", defaultValue = "BTCUSDT")
             String symbol,
+            @ConfigProperty(name = "polymarket.backtest.timeframe")
+            Optional<String> timeframe,
             @ConfigProperty(name = "polymarket.backtest.from", defaultValue = "2026-10-12")
             String startDate,
             @ConfigProperty(name = "polymarket.backtest.to")
@@ -98,6 +102,7 @@ public class BacktestApplication implements QuarkusApplication {
         this.batchMode = batchMode;
         this.strategyName = strategyName;
         this.symbol = symbol;
+        this.timeframe = timeframe != null ? timeframe : Optional.empty();
         this.startDate = startDate;
         this.endDate = endDate != null ? endDate : Optional.empty();
         this.initialCapital = initialCapital;
@@ -140,9 +145,15 @@ public class BacktestApplication implements QuarkusApplication {
                 .map(String::trim)
                 .orElse(null);
 
+        String resolvedTimeframe = timeframe
+                .filter(s -> !s.isBlank())
+                .map(String::trim)
+                .orElse(null);
+
         if (Log.isInfoEnabled()) {
-            Log.infof("Executing startup batch backtest: strategy=%s, symbol=%s, from=%s, to=%s, capital=%.2f, forceNewRun=%s, label=%s",
-                    strategyName, symbol, startDate, resolvedEndDate, initialCapital, forceNewRun,
+            Log.infof("Executing startup batch backtest: strategy=%s, symbol=%s, timeframe=%s, from=%s, to=%s, capital=%.2f, forceNewRun=%s, label=%s",
+                    strategyName, symbol, resolvedTimeframe != null ? resolvedTimeframe : "<default>",
+                    startDate, resolvedEndDate, initialCapital, forceNewRun,
                     resolvedLabel != null ? resolvedLabel : "<auto>");
         }
 
@@ -151,6 +162,7 @@ public class BacktestApplication implements QuarkusApplication {
                     resolvedLabel,
                     strategyName,
                     symbol,
+                    resolvedTimeframe,
                     startDate,
                     resolvedEndDate,
                     false,

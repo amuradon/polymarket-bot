@@ -84,7 +84,7 @@ class BacktestApplicationTest {
                 Instant.now(),
                 100L,
                 42,
-                new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "2026-10-12", todayUtc,
+                new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "15m", "2026-10-12", todayUtc,
                         10000.0, 220L, 40L, 0.0, 100L, 50L, 50L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(10000.0),
                 List.of(),
@@ -100,6 +100,7 @@ class BacktestApplicationTest {
                 true,
                 "UtterParameciumStrategy",
                 "BTCUSDT",
+                Optional.empty(),
                 "2026-10-12",
                 Optional.empty(),
                 10000.0,
@@ -142,7 +143,7 @@ class BacktestApplicationTest {
                 Instant.now(),
                 80L,
                 10,
-                new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "2026-10-15", "2026-10-20",
+                new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "15m", "2026-10-15", "2026-10-20",
                         25000.0, 250L, 25L, -0.01, 100L, 50L, 50L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(25000.0),
                 List.of(),
@@ -158,6 +159,7 @@ class BacktestApplicationTest {
                 true,
                 "UtterParameciumStrategy",
                 "BTCUSDT",
+                Optional.of("5m"),
                 "2026-10-15",
                 Optional.of("2026-10-20"),
                 25000.0,
@@ -176,6 +178,7 @@ class BacktestApplicationTest {
         verify(mockEngine).runBacktest(isNull(), captor.capture(), any());
         BacktestRunRequest req = captor.getValue();
         assertThat(req.label()).isEqualTo("Iter 1 Test");
+        assertThat(req.timeframe()).isEqualTo("5m");
         assertThat(req.startDate()).isEqualTo("2026-10-15");
         assertThat(req.endDate()).isEqualTo("2026-10-20");
         assertThat(req.initialCapital()).isEqualTo(25000.0);
@@ -198,6 +201,7 @@ class BacktestApplicationTest {
                 true,
                 "InvalidStrategy",
                 "BTCUSDT",
+                Optional.empty(),
                 "2026-10-12",
                 Optional.of("2026-10-15"),
                 10000.0,

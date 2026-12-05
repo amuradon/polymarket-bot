@@ -115,6 +115,7 @@ function bindToolbarEvents() {
     document.getElementById("filter-run-search").addEventListener("input", renderRunsList);
     document.getElementById("filter-run-strategy").addEventListener("change", renderRunsList);
     document.getElementById("filter-run-symbol").addEventListener("change", renderRunsList);
+    document.getElementById("filter-run-timeframe").addEventListener("change", renderRunsList);
 
     document.getElementById("btn-compare-same-strategy").addEventListener("click", async () => {
         const anchorId = state.selectedRunIds[0] || state.runs[0]?.runId;
@@ -346,25 +347,32 @@ function renderJobs() {
         title.textContent = job.label || job.strategyName;
         title.title = job.label || job.strategyName;
 
+        const jobTf = job.timeframe || "15m";
+        const tfBadge = createTimeframeBadge(jobTf);
         const badge = document.createElement("span");
         badge.className = `badge ${statusBadgeClass(job.status)}`;
         badge.textContent = job.status;
-        top.append(title, badge);
+        const badgesWrap = document.createElement("span");
+        badgesWrap.style.display = "inline-flex";
+        badgesWrap.style.alignItems = "center";
+        badgesWrap.style.gap = "5px";
+        badgesWrap.append(tfBadge, badge);
+        top.append(title, badgesWrap);
 
         const meta = document.createElement("div");
         meta.className = "job-meta";
         const pct = (job.progressPct || 0).toFixed(0);
         if (job.status === "IN_PROGRESS") {
             const prefix = job.mergedIntoExisting ? `Doplňování (přeskočeno ${job.skippedDays || 0} dnů) · ` : "";
-            meta.textContent = `${prefix}${job.completedDays}/${job.totalDays || "?"} dnů · ${job.completedMarkets}/${job.totalMarkets || "?"} trhů (${pct}%)${job.currentDate ? " · " + job.currentDate : ""}`;
+            meta.textContent = `${prefix}${jobTf} · ${job.completedDays}/${job.totalDays || "?"} dnů · ${job.completedMarkets}/${job.totalMarkets || "?"} trhů (${pct}%)${job.currentDate ? " · " + job.currentDate : ""}`;
         } else if (job.status === "QUEUED") {
-            meta.textContent = `${job.strategyName} · ${job.symbol} · Čeká ve frontě…`;
+            meta.textContent = `${job.strategyName} · ${job.symbol} · ${jobTf} · Čeká ve frontě…`;
         } else if (job.status === "COMPLETED") {
             const pnl = job.metrics ? formatSignedUsd(job.metrics.totalNetPnl) : "";
             const mergeNote = job.mergedIntoExisting
                 ? `Doplněno (přeskočeno ${job.skippedDays || 0} dnů) · `
                 : "";
-            meta.textContent = `${mergeNote}${job.totalMarkets ?? 0} trhů · ${job.tradeCount ?? 0} obchodů ${pnl}`;
+            meta.textContent = `${mergeNote}${jobTf} · ${job.totalMarkets ?? 0} trhů · ${job.tradeCount ?? 0} obchodů ${pnl}`;
         } else if (job.status === "FAILED") {
             meta.textContent = job.error || "Běh selhal";
         } else {
@@ -444,15 +452,18 @@ function renderRunsList() {
     const query = document.getElementById("filter-run-search").value.trim().toLowerCase();
     const stratFilter = document.getElementById("filter-run-strategy").value;
     const symFilter = document.getElementById("filter-run-symbol").value;
+    const tfFilter = document.getElementById("filter-run-timeframe").value;
     const colorMap = getColorByRunId();
 
     document.getElementById("selected-count-pill").textContent = `${state.selectedRunIds.length} vybráno`;
 
     const filtered = state.runs.filter((run) => {
+        const tf = run.timeframe || "15m";
         if (stratFilter && run.strategyName !== stratFilter) return false;
         if (symFilter && run.symbol !== symFilter) return false;
+        if (tfFilter && tf !== tfFilter) return false;
         if (query) {
-            const hay = `${run.label} ${run.strategyName} ${run.symbol} ${run.startDate} ${run.endDate}`.toLowerCase();
+            const hay = `${run.label} ${run.strategyName} ${run.symbol} ${tf} ${run.startDate} ${run.endDate}`.toLowerCase();
             if (!hay.includes(query)) return false;
         }
         return true;
@@ -522,6 +533,7 @@ function renderRunsList() {
                 label: null,
                 strategyName: cfg.strategyName,
                 symbol: cfg.symbol,
+                timeframe: cfg.timeframe || "15m",
                 startDate: null,
                 endDate: null,
                 fullRange: true,
@@ -580,8 +592,11 @@ function renderRunsList() {
         const meta = document.createElement("div");
         meta.className = "run-meta";
         const overrideCount = run.strategyOverrides ? Object.keys(run.strategyOverrides).length : 0;
-        meta.textContent = `${run.strategyName} · ${run.symbol} · ${run.startDate}..${run.endDate}`
+        const tfBadge = createTimeframeBadge(run.timeframe || "15m");
+        const metaText = document.createElement("span");
+        metaText.textContent = `${run.strategyName} · ${run.symbol} · ${run.startDate}..${run.endDate}`
             + (overrideCount > 0 ? ` · ${overrideCount} úprav` : "");
+        meta.append(tfBadge, metaText);
 
         const stats = document.createElement("div");
         stats.className = "run-stats";
@@ -646,7 +661,15 @@ function renderChartsAndMetrics() {
     emptyEl.classList.add("hidden");
     containerEl.classList.remove("hidden");
 
-    const granText = state.granularity === "DAY" ? "Agregace po UTC dnech" : "Všechny vyhodnocené 15m trhy";
+    const uniqueTfs = Array.from(new Set(state.comparison.series.map((s) => s.run.timeframe || "15m")));
+    let granText;
+    if (state.granularity === "DAY") {
+        granText = "Agregace po UTC dnech";
+    } else if (uniqueTfs.length === 1) {
+        granText = `Všechny vyhodnocené ${uniqueTfs[0]} trhy`;
+    } else {
+        granText = `Všechny vyhodnocené trhy (${uniqueTfs.join(" + ")})`;
+    }
     subtitleEl.textContent = `${granText} · ${state.comparison.series.length} vybraných běhů`;
 
     if (state.sliceFrom || state.sliceTo) {
@@ -668,7 +691,7 @@ function renderMetricsTable(seriesList) {
     const tbody = document.getElementById("metrics-tbody");
     tbody.innerHTML = "";
     if (!seriesList || seriesList.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="15" class="empty-cell">Žádná data k zobrazení.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="16" class="empty-cell">Žádná data k zobrazení.</td></tr>';
         return;
     }
 
@@ -693,6 +716,9 @@ function renderMetricsTable(seriesList) {
 
         appendCell(tr, s.run.strategyName);
         appendCell(tr, s.run.symbol);
+        const tfTd = document.createElement("td");
+        tfTd.appendChild(createTimeframeBadge(s.run.timeframe || "15m"));
+        tr.appendChild(tfTd);
         appendNumCell(tr, String(s.sliceMarketsCount));
         appendNumCell(tr, `${m.totalTrades} (${m.winningTrades}W/${m.losingTrades}L)`);
         appendNumCell(tr, `${m.winRatePct.toFixed(1)}%`, seriesList.length > 1 && m.winRatePct === bestWinRate ? "best-val" : "");
@@ -794,7 +820,8 @@ function syncTradesRunSelector() {
     for (const r of runs) {
         const o = document.createElement("option");
         o.value = r.runId;
-        o.textContent = r.label;
+        const tf = r.timeframe || "15m";
+        o.textContent = r.label.includes(`[${tf}]`) ? r.label : `${r.label} [${tf}]`;
         select.appendChild(o);
     }
     if (!runs.some((r) => r.runId === state.tradesRunId)) {
@@ -894,6 +921,14 @@ function appendNumCell(tr, text, extraClass = "") {
     td.className = `num${extraClass ? " " + extraClass : ""}`;
     td.textContent = text;
     tr.appendChild(td);
+}
+
+function createTimeframeBadge(timeframe) {
+    const tf = timeframe === "5m" ? "5m" : "15m";
+    const badge = document.createElement("span");
+    badge.className = `badge-tf ${tf === "5m" ? "badge-tf-5m" : "badge-tf-15m"}`;
+    badge.textContent = tf;
+    return badge;
 }
 
 function statusBadgeClass(status) {

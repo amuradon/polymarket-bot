@@ -5,8 +5,10 @@ export class RunnerModalController {
         this.onSubmitted = onSubmitted;
         this.metadata = null;
         this.strategyByName = new Map();
-        this.datasetBySymbol = new Map();
+        this.datasetByKey = new Map();
         this.currentStrategyParams = {};
+        this.selectedTimeframe = "15m";
+        this.maxTauManuallyEdited = false;
 
         this.dialog = document.getElementById("runner-dialog");
         this.form = document.getElementById("runner-form");
@@ -15,6 +17,7 @@ export class RunnerModalController {
         this.strategySelect = document.getElementById("run-strategy");
         this.labelInput = document.getElementById("run-label");
         this.symbolSelect = document.getElementById("run-symbol");
+        this.timeframeSelect = document.getElementById("run-timeframe");
         this.datasetHint = document.getElementById("run-dataset-hint");
         this.startDateInput = document.getElementById("run-start-date");
         this.endDateInput = document.getElementById("run-end-date");
@@ -48,7 +51,12 @@ export class RunnerModalController {
         });
 
         this.symbolSelect.addEventListener("change", () => {
-            this.updateDatasetHintAndDates(false);
+            this.updateDatasetHintAndDates(this.fullRangeCheckbox.checked);
+            this.syncDateInputsEnabled();
+        });
+
+        this.timeframeSelect.addEventListener("change", () => {
+            this.applyTimeframeChange(this.timeframeSelect.value);
         });
 
         this.fullRangeCheckbox.addEventListener("change", () => {
@@ -76,21 +84,35 @@ export class RunnerModalController {
     setMetadata(metadata) {
         this.metadata = metadata;
         this.strategyByName.clear();
-        this.datasetBySymbol.clear();
+        this.datasetByKey.clear();
 
         this.strategySelect.innerHTML = "";
         for (const s of (metadata.strategies || [])) {
             this.strategyByName.set(s.name, s);
             const opt = document.createElement("option");
             opt.value = s.name;
-            opt.textContent = `${s.name} (${s.timeframe})`;
+            opt.textContent = s.name;
             this.strategySelect.appendChild(opt);
+        }
+
+        const timeframes = Array.isArray(metadata.timeframes) && metadata.timeframes.length > 0
+            ? metadata.timeframes
+            : ["15m", "5m"];
+        this.timeframeSelect.innerHTML = "";
+        for (const tf of timeframes) {
+            const opt = document.createElement("option");
+            opt.value = tf;
+            opt.textContent = tf;
+            this.timeframeSelect.appendChild(opt);
         }
 
         const symbols = [];
         for (const ds of (metadata.datasets || [])) {
-            this.datasetBySymbol.set(ds.symbol, ds);
-            symbols.push(ds.symbol);
+            const tf = ds.timeframe || "15m";
+            this.datasetByKey.set(`${ds.symbol}|${tf}`, ds);
+            if (!symbols.includes(ds.symbol)) {
+                symbols.push(ds.symbol);
+            }
         }
         if (!symbols.includes(metadata.defaultSymbol || "BTCUSDT")) {
             symbols.unshift(metadata.defaultSymbol || "BTCUSDT");
@@ -112,6 +134,13 @@ export class RunnerModalController {
 
         this.strategySelect.value = this.metadata.defaultStrategy || this.strategySelect.options[0]?.value || "";
         this.symbolSelect.value = this.metadata.defaultSymbol || this.symbolSelect.options[0]?.value || "BTCUSDT";
+        const defaultTf = this.strategyByName.get(this.strategySelect.value)?.timeframe || "15m";
+        this.timeframeSelect.value = [...this.timeframeSelect.options].some((o) => o.value === defaultTf)
+            ? defaultTf
+            : (this.timeframeSelect.options[0]?.value || "15m");
+        this.selectedTimeframe = this.timeframeSelect.value || "15m";
+        this.maxTauManuallyEdited = false;
+
         this.capitalInput.value = String(this.metadata.defaultInitialCapital ?? 10000);
         this.gatewayDelayInput.value = String(this.metadata.defaultOrderGatewayDelayMs ?? 220);
         this.makerLatencyInput.value = String(this.metadata.defaultMakerOrderLatencyMs ?? 40);
@@ -121,7 +150,7 @@ export class RunnerModalController {
         this.krakenDelayInput.value = String(delays.krakenDelayMs ?? 50);
         this.coinbaseDelayInput.value = String(delays.coinbaseDelayMs ?? 50);
 
-        this.fullRangeCheckbox.checked = this.datasetBySymbol.has(this.symbolSelect.value);
+        this.fullRangeCheckbox.checked = this.hasDataset(this.symbolSelect.value, this.selectedTimeframe);
         this.forceNewCheckbox.checked = false;
         this.overwriteDaysCheckbox.checked = false;
         this.syncMergeOptionsEnabled();
@@ -146,6 +175,20 @@ export class RunnerModalController {
         if ([...this.symbolSelect.options].some((o) => o.value === cfg.symbol)) {
             this.symbolSelect.value = cfg.symbol;
         }
+        const clonedTf = cfg.timeframe || resolveTimeframeFromParams(cfg.strategyParams) || "15m";
+        if ([...this.timeframeSelect.options].some((o) => o.value === clonedTf)) {
+            this.timeframeSelect.value = clonedTf;
+        }
+        this.selectedTimeframe = this.timeframeSelect.value || clonedTf;
+
+        const meta = this.strategyByName.get(this.strategySelect.value);
+        const maxTauDesc = meta?.parameters?.find((p) => p.name === "maxTauMs");
+        if (maxTauDesc && cfg.strategyParams && Object.prototype.hasOwnProperty.call(cfg.strategyParams, "maxTauMs")) {
+            const expectedAuto = adaptMaxTauMs(Number(maxTauDesc.defaultValue), this.selectedTimeframe);
+            this.maxTauManuallyEdited = Number(cfg.strategyParams.maxTauMs) !== expectedAuto;
+        } else {
+            this.maxTauManuallyEdited = false;
+        }
 
         this.fullRangeCheckbox.checked = false;
         this.forceNewCheckbox.checked = false;
@@ -164,20 +207,29 @@ export class RunnerModalController {
         this.krakenDelayInput.value = String(cfg.krakenDelayMs ?? 50);
         this.coinbaseDelayInput.value = String(cfg.coinbaseDelayMs ?? 50);
 
-        this.loadParamsForStrategy(cfg.strategyName, cfg.strategyParams || {});
+        const clonedParams = { ...(cfg.strategyParams || {}) };
+        const tfParam = findTimeframeParamName(meta);
+        if (tfParam) {
+            clonedParams[tfParam] = this.selectedTimeframe;
+        }
+        this.loadParamsForStrategy(cfg.strategyName, clonedParams);
         this.dialog.showModal();
     }
 
+    hasDataset(symbol, timeframe) {
+        return this.datasetByKey.has(`${symbol}|${timeframe}`);
+    }
+
     updateDatasetHintAndDates(fillDatesFromBounds) {
-        const ds = this.datasetBySymbol.get(this.symbolSelect.value);
+        const ds = this.datasetByKey.get(`${this.symbolSelect.value}|${this.selectedTimeframe}`);
         if (ds) {
-            this.datasetHint.textContent = `Dostupná data: ${ds.minDate} – ${ds.maxDate} (${ds.dayCount} dnů, ${ds.marketCount} trhů)`;
+            this.datasetHint.textContent = `Dostupná data (${this.selectedTimeframe}): ${ds.minDate} – ${ds.maxDate} (${ds.dayCount} dnů, ${ds.marketCount} trhů)`;
             if (fillDatesFromBounds || !this.startDateInput.value || !this.endDateInput.value) {
                 this.startDateInput.value = ds.minDate;
                 this.endDateInput.value = ds.maxDate;
             }
         } else {
-            this.datasetHint.textContent = "V collector-dir nejsou zjištěny lokální soubory pro tento symbol.";
+            this.datasetHint.textContent = `V collector-dir nejsou zjištěny lokální soubory pro ${this.symbolSelect.value} (${this.selectedTimeframe}).`;
             if (fillDatesFromBounds) {
                 this.startDateInput.value = this.metadata?.defaultStartDate || "";
                 this.endDateInput.value = new Date().toISOString().slice(0, 10);
@@ -190,7 +242,7 @@ export class RunnerModalController {
         this.startDateInput.disabled = full;
         this.endDateInput.disabled = full;
         if (full) {
-            const ds = this.datasetBySymbol.get(this.symbolSelect.value);
+            const ds = this.datasetByKey.get(`${this.symbolSelect.value}|${this.selectedTimeframe}`);
             if (ds) {
                 this.startDateInput.value = ds.minDate;
                 this.endDateInput.value = ds.maxDate;
@@ -206,12 +258,49 @@ export class RunnerModalController {
         this.overwriteDaysCheckbox.disabled = forceNew;
     }
 
+    applyTimeframeChange(newTimeframe) {
+        this.selectedTimeframe = newTimeframe || "15m";
+        this.updateDatasetHintAndDates(this.fullRangeCheckbox.checked);
+        this.syncDateInputsEnabled();
+
+        const meta = this.strategyByName.get(this.strategySelect.value);
+        if (!meta) return;
+
+        const tfParam = findTimeframeParamName(meta);
+        if (tfParam) {
+            this.currentStrategyParams[tfParam] = this.selectedTimeframe;
+        }
+        const maxTauDesc = Array.isArray(meta.parameters)
+            ? meta.parameters.find((p) => p.name === "maxTauMs")
+            : null;
+        if (maxTauDesc && !this.maxTauManuallyEdited) {
+            this.currentStrategyParams.maxTauMs = adaptMaxTauMs(
+                Number(maxTauDesc.defaultValue),
+                this.selectedTimeframe
+            );
+        }
+
+        this.renderKeyParams(meta, this.currentStrategyParams);
+        this.rawJsonTextarea.value = JSON.stringify(this.currentStrategyParams, null, 2);
+        this.jsonParseErrorEl.classList.add("hidden");
+        this.jsonParseErrorEl.textContent = "";
+    }
+
     resetParamsToStrategyDefaults(strategyName) {
+        this.maxTauManuallyEdited = false;
         const meta = this.strategyByName.get(strategyName);
         const defaults = {};
         if (meta && Array.isArray(meta.parameters)) {
             for (const p of meta.parameters) {
                 defaults[p.name] = p.defaultValue;
+            }
+            const tfParam = findTimeframeParamName(meta);
+            if (tfParam) {
+                defaults[tfParam] = this.selectedTimeframe;
+            }
+            const maxTauDesc = meta.parameters.find((p) => p.name === "maxTauMs");
+            if (maxTauDesc) {
+                defaults.maxTauMs = adaptMaxTauMs(Number(maxTauDesc.defaultValue), this.selectedTimeframe);
             }
         }
         this.loadParamsForStrategy(strategyName, defaults);
@@ -253,9 +342,14 @@ export class RunnerModalController {
             label.setAttribute("for", `kp-${p.name}`);
             const nameSpan = document.createElement("span");
             nameSpan.textContent = p.name;
+            const effectiveDefault = p.name === "maxTauMs"
+                ? adaptMaxTauMs(Number(p.defaultValue), this.selectedTimeframe)
+                : p.defaultValue;
             const defSpan = document.createElement("span");
             defSpan.className = "muted";
-            defSpan.textContent = `def: ${p.defaultValue}`;
+            defSpan.textContent = (p.name === "maxTauMs" && Number(effectiveDefault) !== Number(p.defaultValue))
+                ? `def: ${effectiveDefault} (auto ${this.selectedTimeframe})`
+                : `def: ${p.defaultValue}`;
             label.append(nameSpan, defSpan);
 
             const val = values[p.name];
@@ -284,15 +378,18 @@ export class RunnerModalController {
             input.id = `kp-${p.name}`;
             input.dataset.paramName = p.name;
             input.dataset.paramType = p.type;
-            this.updateModifiedClass(input, p.defaultValue, val, p.type);
+            this.updateModifiedClass(input, effectiveDefault, val, p.type);
 
             input.addEventListener("input", () => {
                 const parsed = parseInputValue(input.value, p.type);
                 if (parsed !== undefined) {
                     this.currentStrategyParams[p.name] = parsed;
+                    if (p.name === "maxTauMs") {
+                        this.maxTauManuallyEdited = Number(parsed) !== Number(effectiveDefault);
+                    }
                     this.rawJsonTextarea.value = JSON.stringify(this.currentStrategyParams, null, 2);
                     this.jsonParseErrorEl.classList.add("hidden");
-                    this.updateModifiedClass(input, p.defaultValue, parsed, p.type);
+                    this.updateModifiedClass(input, effectiveDefault, parsed, p.type);
                 }
             });
 
@@ -311,13 +408,28 @@ export class RunnerModalController {
             this.jsonParseErrorEl.classList.add("hidden");
             this.jsonParseErrorEl.textContent = "";
 
+            const jsonTf = resolveTimeframeFromParams(parsed);
+            if (jsonTf && jsonTf !== this.selectedTimeframe
+                    && [...this.timeframeSelect.options].some((o) => o.value === jsonTf)) {
+                this.timeframeSelect.value = jsonTf;
+                this.selectedTimeframe = jsonTf;
+                this.updateDatasetHintAndDates(this.fullRangeCheckbox.checked);
+                this.syncDateInputsEnabled();
+            }
+
             const meta = this.strategyByName.get(this.strategySelect.value);
             if (meta) {
                 for (const p of meta.parameters.filter((d) => d.keyParam)) {
                     const input = document.getElementById(`kp-${p.name}`);
                     if (input && Object.prototype.hasOwnProperty.call(parsed, p.name)) {
                         input.value = String(parsed[p.name]);
-                        this.updateModifiedClass(input, p.defaultValue, parsed[p.name], p.type);
+                        const effectiveDefault = p.name === "maxTauMs"
+                            ? adaptMaxTauMs(Number(p.defaultValue), this.selectedTimeframe)
+                            : p.defaultValue;
+                        if (p.name === "maxTauMs") {
+                            this.maxTauManuallyEdited = Number(parsed[p.name]) !== Number(effectiveDefault);
+                        }
+                        this.updateModifiedClass(input, effectiveDefault, parsed[p.name], p.type);
                     }
                 }
             }
@@ -373,6 +485,7 @@ export class RunnerModalController {
             label: this.labelInput.value.trim() || null,
             strategyName: this.strategySelect.value,
             symbol: this.symbolSelect.value,
+            timeframe: this.selectedTimeframe,
             startDate: fullRange ? null : (this.startDateInput.value || null),
             endDate: fullRange ? null : (this.endDateInput.value || null),
             fullRange,
@@ -428,4 +541,36 @@ function parseInputValue(raw, type) {
         return Number.isFinite(n) ? n : undefined;
     }
     return raw;
+}
+
+function adaptMaxTauMs(defaultMaxTauMs, timeframeCode) {
+    const candleDurationMs = timeframeCode === "5m" ? 300000 : 900000;
+    if (Number.isFinite(defaultMaxTauMs) && defaultMaxTauMs >= candleDurationMs) {
+        return Math.min(285000, Math.max(15000, candleDurationMs - 15000));
+    }
+    return defaultMaxTauMs;
+}
+
+function findTimeframeParamName(meta) {
+    if (!meta || !Array.isArray(meta.parameters)) return null;
+    for (const candidate of ["timeframe", "timeframeCode", "timeframeLabel"]) {
+        if (meta.parameters.some((p) => p.name === candidate)) {
+            return candidate;
+        }
+    }
+    return null;
+}
+
+function resolveTimeframeFromParams(params) {
+    if (!params || typeof params !== "object") return null;
+    for (const key of ["timeframe", "timeframeCode", "timeframeLabel"]) {
+        const val = params[key];
+        if (typeof val === "string") {
+            const norm = val.trim().toLowerCase();
+            if (norm === "5m" || norm === "15m") {
+                return norm;
+            }
+        }
+    }
+    return null;
 }

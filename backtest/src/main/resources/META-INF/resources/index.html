@@ -46,6 +46,11 @@
                         <select id="filter-run-symbol" class="select" aria-label="Filtrovat podle symbolu">
                             <option value="">Všechny symboly</option>
                         </select>
+                        <select id="filter-run-timeframe" class="select" aria-label="Filtrovat podle intervalu">
+                            <option value="">Všechny intervaly</option>
+                            <option value="15m">15m</option>
+                            <option value="5m">5m</option>
+                        </select>
                     </div>
                     <div class="quick-select-row">
                         <button type="button" id="btn-compare-same-strategy" class="btn btn-xs btn-secondary" title="Vybere všechny běhy stejné strategie jako první označený běh">Porovnat stejnou strategii</button>
@@ -136,6 +141,7 @@
                             <th>Běh</th>
                             <th>Strategie</th>
                             <th>Symbol</th>
+                            <th>Interval</th>
                             <th class="num">Trhy</th>
                             <th class="num">Obchody</th>
                             <th class="num">Win Rate</th>
@@ -151,7 +157,7 @@
                         </tr>
                         </thead>
                         <tbody id="metrics-tbody">
-                        <tr><td colspan="15" class="empty-cell">Žádná data k zobrazení.</td></tr>
+                        <tr><td colspan="16" class="empty-cell">Žádná data k zobrazení.</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -252,19 +258,25 @@
 
             <fieldset class="fieldset">
                 <legend>Trh a časové období</legend>
-                <div class="form-grid-3">
+                <div class="form-grid-2">
                     <div class="form-field">
                         <label for="run-symbol">Symbol</label>
-                        <select id="run-symbol" class="select"></select>
-                        <span id="run-dataset-hint" class="field-hint"></span>
+                        <select id="run-symbol" name="symbol" class="select"></select>
                     </div>
                     <div class="form-field">
+                        <label for="run-timeframe">Interval</label>
+                        <select id="run-timeframe" name="timeframe" class="select"></select>
+                    </div>
+                </div>
+                <span id="run-dataset-hint" class="field-hint mt-8" style="display:block;"></span>
+                <div class="form-grid-2 mt-8">
+                    <div class="form-field">
                         <label for="run-start-date">Datum od (UTC)</label>
-                        <input type="date" id="run-start-date" class="input">
+                        <input type="date" id="run-start-date" name="startDate" class="input">
                     </div>
                     <div class="form-field">
                         <label for="run-end-date">Datum do (UTC)</label>
-                        <input type="date" id="run-end-date" class="input">
+                        <input type="date" id="run-end-date" name="endDate" class="input">
                     </div>
                 </div>
                 <label class="checkbox-inline mt-8">
