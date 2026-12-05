@@ -40,7 +40,7 @@ Options:
                                 (Default: /data/polymarket/collector)
   -d, --date <YYYY-MM-DD>       Optional target UTC date filter.
   -s, --stream <pattern>        Optional substring to filter by stream type or symbol
-                                (e.g. 'bookTicker', 'price_crypto', 'btc-updown').
+                                (e.g. 'bookTicker', 'price_crypto', 'btc-updown', 'order_latency').
   -f, --filter <pattern>        Filename search pattern (Default: *.jsonl.zst).
   -n, --dry-run                 Displays all files that would be converted without modifying disk.
   -k, --keep-original           Retain original .jsonl.zst files after conversion instead of deleting.
@@ -174,6 +174,8 @@ get_stream_type() {
         echo "polymarket-price-twap"
     elif [[ "$path_lower" =~ price_crypto ]]; then
         echo "polymarket-price-crypto"
+    elif [[ "$path_lower" =~ /latency/ ]] || [[ "$path_lower" =~ order_latency ]]; then
+        echo "polymarket-order-latency"
     elif [[ "$path_lower" =~ -updown- ]]; then
         echo "polymarket-clob-market"
     else
@@ -509,6 +511,40 @@ EOF
 EOF
 )
             get_typed_clob_select_query "$raw_src"
+            ;;
+        "polymarket-order-latency")
+            cat <<EOF
+SELECT
+    timestampMs,
+    category,
+    source,
+    instanceId,
+    timeframe,
+    tauMs,
+    appSignMs,
+    httpTransitMs,
+    totalRttMs,
+    wsAckMs,
+    wsMarketLagMs,
+    success,
+    outcome
+FROM read_json('$input_path', columns={
+    'timestampMs': 'UBIGINT',
+    'category': 'VARCHAR',
+    'source': 'VARCHAR',
+    'instanceId': 'VARCHAR',
+    'timeframe': 'VARCHAR',
+    'tauMs': 'BIGINT',
+    'appSignMs': 'DOUBLE',
+    'httpTransitMs': 'DOUBLE',
+    'totalRttMs': 'DOUBLE',
+    'wsAckMs': 'DOUBLE',
+    'wsMarketLagMs': 'BIGINT',
+    'success': 'BOOLEAN',
+    'outcome': 'VARCHAR'
+}, format='newline_delimited', maximum_object_size=67108864)
+ORDER BY timestampMs ASC
+EOF
             ;;
         *)
             cat <<EOF

@@ -40,7 +40,7 @@ Usage:
 Modes:
   -d, --date <YYYY-MM-DD>       Target UTC date (e.g. 2026-10-15).
   -s, --stream <pattern>        Optional substring filter by stream, exchange, or symbol
-                                (e.g. 'bookTicker', 'price_crypto', 'btc-updown').
+                                (e.g. 'bookTicker', 'price_crypto', 'btc-updown', 'order_latency').
   -c, --clean-already-downloaded
                                 Scan local files in destination-dir, compare against EC2 files,
                                 and delete verified matching files on EC2.
@@ -392,7 +392,7 @@ for root, dirs, files in os.walk(base):
         if stream_filter and (stream_filter not in rel.lower()):
             continue
         matched = False
-        if ("-" + date_str + ".jsonl.zst") in f:
+        if ("-" + date_str + ".jsonl.zst") in f or ("_" + date_str + ".jsonl.zst") in f:
             matched = True
         else:
             parts = f.replace(".jsonl.zst", "").split("-")
