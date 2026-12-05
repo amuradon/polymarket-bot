@@ -13,6 +13,7 @@ import java.util.List;
  * @param endSec       market interval closing/resolution timestamp in epoch seconds
  * @param clobTokenIds CLOB asset token IDs to subscribe on the market WebSocket stream (index 0 = Up/YES, index 1 = Down/NO)
  * @param closed       whether the market is marked closed/resolved on Gamma API
+ * @param priceToBeat  authoritative opening Chainlink 60s TWAP target price from Gamma {@code eventMetadata.priceToBeat} ({@code 0.0} if not yet published)
  * @param rawJson      unmodified JSON object string returned by the Gamma API
  */
 public record PolymarketMarketInfo(
@@ -22,27 +23,17 @@ public record PolymarketMarketInfo(
         long endSec,
         List<String> clobTokenIds,
         boolean closed,
+        double priceToBeat,
         String rawJson
 ) {
 
     /**
-     * Convenience constructor when {@code conditionId} is omitted.
+     * Returns whether Gamma API has published a positive finite {@code priceToBeat} for this market.
      *
-     * @param slug         market URL slug
-     * @param startSec     market interval opening timestamp in epoch seconds
-     * @param endSec       market interval closing/resolution timestamp in epoch seconds
-     * @param clobTokenIds CLOB asset token IDs
-     * @param closed       whether the market is marked closed/resolved on Gamma API
-     * @param rawJson      unmodified JSON object string returned by the Gamma API
+     * @return {@code true} if {@code priceToBeat} is finite and strictly positive
      */
-    public PolymarketMarketInfo(
-            String slug,
-            long startSec,
-            long endSec,
-            List<String> clobTokenIds,
-            boolean closed,
-            String rawJson) {
-        this(slug, "", startSec, endSec, clobTokenIds, closed, rawJson);
+    public boolean hasPriceToBeat() {
+        return Double.isFinite(priceToBeat) && priceToBeat > 0.0;
     }
 
     /**

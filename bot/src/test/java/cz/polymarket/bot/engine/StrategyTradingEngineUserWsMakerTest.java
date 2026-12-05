@@ -1038,7 +1038,8 @@ class StrategyTradingEngineUserWsMakerTest {
                 1_000.0,
                 0L,
                 0L,
-                0L
+                0L,
+                15L
         );
         createdEngines.add(engine);
         return engine;

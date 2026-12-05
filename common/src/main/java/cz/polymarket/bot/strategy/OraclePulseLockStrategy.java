@@ -90,7 +90,8 @@ public class OraclePulseLockStrategy implements TradingStrategy, FastSpotMicroLi
     private long activeCandleStartMs = 0L;
     private long activeCandleEndMs = 0L;
     private double targetTwapOpenUsd = 0.0;
-    private long bestTargetOffsetAbsMs = Long.MAX_VALUE;
+    private long bestTargetOffsetMs = Long.MAX_VALUE;
+    private boolean authoritativeTargetLocked = false;
     private long nextCandleStartMs = 0L;
     private double nextCandleTargetUsd = 0.0;
 
@@ -224,7 +225,8 @@ public class OraclePulseLockStrategy implements TradingStrategy, FastSpotMicroLi
         activeCandleStartMs = 0L;
         activeCandleEndMs = 0L;
         targetTwapOpenUsd = 0.0;
-        bestTargetOffsetAbsMs = Long.MAX_VALUE;
+        bestTargetOffsetMs = Long.MAX_VALUE;
+        authoritativeTargetLocked = false;
         nextCandleStartMs = 0L;
         nextCandleTargetUsd = 0.0;
         lastFastSpotMs = 0L;
@@ -315,11 +317,12 @@ public class OraclePulseLockStrategy implements TradingStrategy, FastSpotMicroLi
             activeCandleEndMs = alignedStartMs + candleDurationMs;
             if (alignedStartMs == nextCandleStartMs && nextCandleTargetUsd > 0.0) {
                 targetTwapOpenUsd = nextCandleTargetUsd;
-                bestTargetOffsetAbsMs = 0L;
+                bestTargetOffsetMs = 0L;
             } else {
                 targetTwapOpenUsd = 0.0;
-                bestTargetOffsetAbsMs = Long.MAX_VALUE;
+                bestTargetOffsetMs = Long.MAX_VALUE;
             }
+            authoritativeTargetLocked = false;
             nextCandleStartMs = 0L;
             nextCandleTargetUsd = 0.0;
             resetMarketState();
@@ -402,24 +405,32 @@ public class OraclePulseLockStrategy implements TradingStrategy, FastSpotMicroLi
             return;
         }
         long srcMs = twapTimestampMs > 0L ? twapTimestampMs : timestampMs;
-        if (activeCandleStartMs > 0L && srcMs == activeCandleEndMs) {
+        boolean isAuthoritative = "gamma-api".equals(source);
+        boolean isSyntheticTarget = isAuthoritative || "restored-state".equals(source);
+        if (!isSyntheticTarget && activeCandleStartMs > 0L && srcMs == activeCandleEndMs) {
             nextCandleStartMs = activeCandleEndMs;
             nextCandleTargetUsd = twapPrice;
         }
 
         ensureActiveCandle(timestampMs);
-        if (timestampMs >= lastTwap60ReceiptMs) {
-            lastTwap60ReceiptMs = timestampMs;
-        }
-        if (srcMs >= lastTwap60SourceMs) {
-            lastTwap60SourceMs = srcMs;
-            lastTwap60PriceUsd = twapPrice;
+        if (!isSyntheticTarget) {
+            if (timestampMs >= lastTwap60ReceiptMs) {
+                lastTwap60ReceiptMs = timestampMs;
+            }
+            if (srcMs >= lastTwap60SourceMs) {
+                lastTwap60SourceMs = srcMs;
+                lastTwap60PriceUsd = twapPrice;
+            }
         }
 
-        long absOffset = Math.abs(srcMs - activeCandleStartMs);
-        if (absOffset <= MAX_TARGET_OFFSET_MS && absOffset <= bestTargetOffsetAbsMs) {
+        long offsetMs = srcMs - activeCandleStartMs;
+        if (offsetMs >= 0L && offsetMs <= MAX_TARGET_OFFSET_MS
+                && (isAuthoritative || (!authoritativeTargetLocked && offsetMs <= bestTargetOffsetMs))) {
             targetTwapOpenUsd = twapPrice;
-            bestTargetOffsetAbsMs = absOffset;
+            bestTargetOffsetMs = offsetMs;
+            if (isAuthoritative) {
+                authoritativeTargetLocked = true;
+            }
         }
         stepModelAndEvaluate(timestampMs);
     }

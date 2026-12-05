@@ -135,6 +135,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
     private long activeCandleStartMs = 0L;
     private long activeCandleEndMs = 0L;
     private long targetPriceCents = 0L;
+    private boolean authoritativeTargetLocked = false;
     private long nextCandleStartMs = 0L;
     private long nextCandleTargetPriceCents = 0L;
     private boolean missingTargetPriceWarned = false;
@@ -349,6 +350,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
         activeCandleStartMs = 0L;
         activeCandleEndMs = 0L;
         targetPriceCents = 0L;
+        authoritativeTargetLocked = false;
         nextCandleStartMs = 0L;
         nextCandleTargetPriceCents = 0L;
         missingTargetPriceWarned = false;
@@ -423,6 +425,7 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
             }
             nextCandleStartMs = 0L;
             nextCandleTargetPriceCents = 0L;
+            authoritativeTargetLocked = false;
             missingTargetPriceWarned = false;
             resetMarketExecutionState();
         }
@@ -513,8 +516,10 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
         }
         long effectiveTsMs = twapTimestampMs > 0L ? twapTimestampMs : timestampMs;
         long priceCents = Math.round(twapPrice * 100.0);
+        boolean isAuthoritative = "gamma-api".equals(source);
+        boolean isSyntheticTarget = isAuthoritative || "restored-state".equals(source);
 
-        if (activeCandleStartMs > 0L && effectiveTsMs == activeCandleEndMs) {
+        if (!isSyntheticTarget && activeCandleStartMs > 0L && effectiveTsMs == activeCandleEndMs) {
             nextCandleStartMs = activeCandleEndMs;
             nextCandleTargetPriceCents = priceCents;
             return;
@@ -522,16 +527,22 @@ public class UtterParameciumStrategy implements TradingStrategy, SpotTwapListene
 
         ensureActiveCandle(timestampMs);
         long offsetFromStartMs = effectiveTsMs - activeCandleStartMs;
-        if (offsetFromStartMs == 0L
-                || (targetPriceCents <= 0L && offsetFromStartMs > 0L && offsetFromStartMs <= MAX_TARGET_PRICE_OFFSET_MS)) {
+        if (offsetFromStartMs >= 0L && offsetFromStartMs <= MAX_TARGET_PRICE_OFFSET_MS
+                && (isAuthoritative || (!authoritativeTargetLocked
+                && (offsetFromStartMs == 0L || targetPriceCents <= 0L)))) {
             boolean newlyLocked = targetPriceCents <= 0L;
             targetPriceCents = priceCents;
+            if (isAuthoritative) {
+                authoritativeTargetLocked = true;
+            }
             if (newlyLocked) {
-                Log.infof("Market [%d, %d] target price locked from PolyBolt 60s TWAP: $%.2f (offsetMs=%d)",
-                        activeCandleStartMs, activeCandleEndMs, priceCents / 100.0, offsetFromStartMs);
+                Log.infof("Market [%d, %d] target price locked from %s 60s TWAP: $%.2f (offsetMs=%d)",
+                        activeCandleStartMs, activeCandleEndMs,
+                        source != null ? source : "chainlink", priceCents / 100.0, offsetFromStartMs);
             }
         }
-        if (windowSeconds == 60
+        if (!isSyntheticTarget
+                && windowSeconds == 60
                 && effectiveTsMs > activeCandleStartMs
                 && effectiveTsMs < activeCandleEndMs
                 && effectiveTsMs >= lastLiveTwapEffectiveMs) {

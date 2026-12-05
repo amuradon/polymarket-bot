@@ -2156,6 +2156,53 @@ class AlmachMakerStrategyTest {
         assertThat(halfLockSh).isCloseTo(fullLockSh, within(1e-6));
     }
 
+    @Test
+    void shouldRejectNegativeOffsetBoundaryTwapAndAcceptAuthoritativeOverride() {
+        AlmachMakerStrategy strategy = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        createFixture(new PolymarketOrderBook(), strategy, 1_000.0);
+        long candleStartMs = 1_796_473_800_000L;
+
+        // Warm spot around 42073.08
+        strategy.onFastSpotMicro(candleStartMs - 1_000L, "btcusd", 42_073.08, 0.0, 0.0);
+        strategy.onPolymarketCryptoPrice(candleStartMs - 500L, "btcusd", "chainlink", 42_073.08, candleStartMs - 1_000L);
+
+        // Late T-1s TWAP tick arrives 419ms AFTER candle boundary -> negative offset (-1000ms) must NOT lock target!
+        strategy.onPolymarketCryptoTwap60s(
+                candleStartMs + 419L, "btcusd", "chainlink", 42_073.08, 60, candleStartMs - 1_000L);
+        assertThat(strategy.getLastModelProbabilityUp()).isNaN();
+
+        // T+1s TWAP arrives with slightly wrong price 42072.00 -> locks (offset = +1000ms), spot at 42073.08 -> pUp > 0.5
+        strategy.onPolymarketCryptoTwap60s(
+                candleStartMs + 1_900L, "btcusd", "chainlink", 42_072.00, 60, candleStartMs + 1_000L);
+        double probBeforeOverride = strategy.getLastModelProbabilityUp();
+        assertThat(probBeforeOverride).isGreaterThan(0.5);
+
+        // Authoritative Gamma override (offset = 0ms) at 42080.00 (> spot 42073.08) flips pUp < 0.5
+        strategy.onPolymarketCryptoTwap60s(
+                candleStartMs + 22_000L, "btcusd", "gamma-api", 42_080.00, 60, candleStartMs);
+        assertThat(strategy.getLastModelProbabilityUp()).isLessThan(0.5);
+
+        // Sticky Gamma target: subsequent non-Gamma T=0s tick must NOT overwrite Gamma's 42080.00
+        strategy.onPolymarketCryptoTwap60s(
+                candleStartMs + 23_000L, "btcusd", "chainlink", 42_060.00, 60, candleStartMs);
+        assertThat(strategy.getLastModelProbabilityUp()).isLessThan(0.5);
+
+        // "gamma-api" target without prior PolyBolt TWAP tick must NOT poison lastTwap60PriceUsd inside lock-in window
+        strategy.reset();
+        long candleEndMs = candleStartMs + 900_000L;
+        long lockInEval = candleEndMs - 40_000L;
+        strategy.onPolymarketCryptoTwap60s(
+                candleStartMs + 20_000L, "btcusd", "gamma-api", 42_070.00, 60, candleStartMs);
+        strategy.onPolymarketCryptoPrice(lockInEval - 500L, "btcusd", "chainlink", 42_075.00, lockInEval - 1_000L);
+        strategy.onFastSpotMicro(lockInEval, "btcusd", 42_075.00, 0.0, 0.0);
+        // Without a real PolyBolt TWAP tick, lock-in Layer 1a uses Chainlink spot (pUp > 0.5 only if target was set,
+        // never using 42070.00 as lastTwap60PriceUsd; verify gamma override at 42080.00 still updates pUp < 0.5 cleanly)
+        assertThat(strategy.getLastModelProbabilityUp()).isGreaterThan(0.5);
+        strategy.onPolymarketCryptoTwap60s(
+                lockInEval + 500L, "btcusd", "gamma-api", 42_080.00, 60, candleStartMs);
+        assertThat(strategy.getLastModelProbabilityUp()).isLessThan(0.5);
+    }
+
     private static void drainScheduled(
             java.util.PriorityQueue<ScheduledAction> pq,
             CoreTradingEngine engine,

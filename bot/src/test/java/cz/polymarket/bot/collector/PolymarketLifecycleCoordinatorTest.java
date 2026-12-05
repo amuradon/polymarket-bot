@@ -72,10 +72,12 @@ class PolymarketLifecycleCoordinatorTest {
             String slug = "btc-updown-15m-" + startSec;
             PolymarketMarketInfo info = new PolymarketMarketInfo(
                     slug,
+                    "",
                     startSec,
                     startSec + durationSec,
                     List.of("token_up_" + i, "token_down_" + i),
                     false,
+                    0.0,
                     "{\"slug\":\"" + slug + "\",\"closed\":false}"
             );
             when(gammaClient.fetchMarketBySlug(eq(slug), eq(durationSec))).thenReturn(Optional.of(info));
@@ -168,10 +170,12 @@ class PolymarketLifecycleCoordinatorTest {
             String slug = "btc-updown-15m-" + startSec;
             PolymarketMarketInfo info = new PolymarketMarketInfo(
                     slug,
+                    "",
                     startSec,
                     startSec + durationSec,
                     List.of("token_up_" + i, "token_down_" + i),
                     false,
+                    0.0,
                     "{\"slug\":\"" + slug + "\",\"closed\":false}"
             );
             when(gammaClient.fetchMarketBySlug(eq(slug), eq(durationSec))).thenReturn(Optional.of(info));
@@ -224,14 +228,14 @@ class PolymarketLifecycleCoordinatorTest {
             long start15m = baseStartSec + (i * 900L);
             String slug15m = "btc-updown-15m-" + start15m;
             when(gammaClient.fetchMarketBySlug(eq(slug15m), eq(900L))).thenReturn(Optional.of(new PolymarketMarketInfo(
-                    slug15m, start15m, start15m + 900L, List.of("15m_up_" + i, "15m_dn_" + i), false,
+                    slug15m, "", start15m, start15m + 900L, List.of("15m_up_" + i, "15m_dn_" + i), false, 0.0,
                     "{\"slug\":\"" + slug15m + "\"}"
             )));
 
             long start5m = baseStartSec + (i * 300L);
             String slug5m = "btc-updown-5m-" + start5m;
             when(gammaClient.fetchMarketBySlug(eq(slug5m), eq(300L))).thenReturn(Optional.of(new PolymarketMarketInfo(
-                    slug5m, start5m, start5m + 300L, List.of("5m_up_" + i, "5m_dn_" + i), false,
+                    slug5m, "", start5m, start5m + 300L, List.of("5m_up_" + i, "5m_dn_" + i), false, 0.0,
                     "{\"slug\":\"" + slug5m + "\"}"
             )));
         }

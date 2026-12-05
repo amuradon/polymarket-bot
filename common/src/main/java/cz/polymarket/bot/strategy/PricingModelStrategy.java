@@ -97,6 +97,7 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
     private double targetTwapOpenUsd = 0.0;
     private long nextCandleStartMs = 0L;
     private double nextCandleTargetUsd = 0.0;
+    private boolean authoritativeTargetLocked = false;
     private boolean missingTargetWarned = false;
 
     // Continuous underlying, basis, volatility, candle extrema & final-minute TWAP lock-in state
@@ -239,6 +240,7 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
         targetTwapOpenUsd = 0.0;
         nextCandleStartMs = 0L;
         nextCandleTargetUsd = 0.0;
+        authoritativeTargetLocked = false;
         missingTargetWarned = false;
         lastCalcSpotUsd = Double.NaN;
         lastCalcSpotMs = 0L;
@@ -321,6 +323,7 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
                     : 0.0;
             nextCandleStartMs = 0L;
             nextCandleTargetUsd = 0.0;
+            authoritativeTargetLocked = false;
             missingTargetWarned = false;
             resetMarketState();
         }
@@ -402,7 +405,9 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
             return;
         }
         long effectiveTsMs = twapTimestampMs > 0L ? twapTimestampMs : timestampMs;
-        if (activeCandleStartMs > 0L && effectiveTsMs == activeCandleEndMs) {
+        boolean isAuthoritative = "gamma-api".equals(source);
+        boolean isSyntheticTarget = isAuthoritative || "restored-state".equals(source);
+        if (!isSyntheticTarget && activeCandleStartMs > 0L && effectiveTsMs == activeCandleEndMs) {
             nextCandleStartMs = activeCandleEndMs;
             nextCandleTargetUsd = twapPrice;
             return;
@@ -410,10 +415,16 @@ public class PricingModelStrategy implements TradingStrategy, SpotTwapListener {
 
         ensureActiveCandle(timestampMs);
         long offsetFromStartMs = effectiveTsMs - activeCandleStartMs;
-        if (offsetFromStartMs == 0L
-                || (targetTwapOpenUsd <= 0.0 && Math.abs(offsetFromStartMs) <= MAX_TARGET_OFFSET_MS)) {
+        if (offsetFromStartMs >= 0L && offsetFromStartMs <= MAX_TARGET_OFFSET_MS
+                && (isAuthoritative || (!authoritativeTargetLocked
+                && (offsetFromStartMs == 0L || targetTwapOpenUsd <= 0.0)))) {
             targetTwapOpenUsd = twapPrice;
-            updateCandleExtrema(timestampMs, twapPrice);
+            if (isAuthoritative) {
+                authoritativeTargetLocked = true;
+            }
+            if (!isSyntheticTarget) {
+                updateCandleExtrema(timestampMs, twapPrice);
+            }
             double sHat = currentAnchoredSpotUsd();
             if (!Double.isNaN(sHat) && sHat > 0.0) {
                 updateModelProbability(timestampMs, sHat);

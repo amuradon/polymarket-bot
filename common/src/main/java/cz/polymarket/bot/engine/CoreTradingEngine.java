@@ -731,9 +731,18 @@ public class CoreTradingEngine implements
      */
     public void replayActiveCandleTargetPriceIfPresent() {
         if (activeCandleStartSec > 0L && twapOpenPrice > 0.0) {
+            long durationSec = activeStrategy.getTimeframe().getDurationSeconds();
+            long candleEndSec = (activeCandleEndSec > activeCandleStartSec)
+                    ? activeCandleEndSec
+                    : (activeCandleStartSec + durationSec);
             long boundaryTsMs = activeCandleStartSec * 1_000L;
-            activeStrategy.onPolymarketCryptoTwap60s(
-                    boundaryTsMs, polyBoltSymbol, "restored-state", twapOpenPrice, 60, boundaryTsMs);
+            long candleEndMs = candleEndSec * 1_000L;
+            long deliveryTsMs = Math.max(currentClockMs, boundaryTsMs + 1L);
+            if (deliveryTsMs < candleEndMs) {
+                advanceClock(deliveryTsMs);
+                activeStrategy.onPolymarketCryptoTwap60s(
+                        deliveryTsMs, polyBoltSymbol, "restored-state", twapOpenPrice, 60, boundaryTsMs);
+            }
         }
     }
 
@@ -1296,6 +1305,43 @@ public class CoreTradingEngine implements
             this.twapOpenPrice = 0.0;
         }
         setActiveMarketTokens(upTokenId, downTokenId, clearBook);
+    }
+
+    /**
+     * Applies an authoritative target price (such as Gamma {@code eventMetadata.priceToBeat})
+     * to the active candle cycle and replays it into the active strategy with zero boundary offset.
+     * Ignored if the engine is already on a different candle cycle.
+     *
+     * @param candleStartSec     expected candle start timestamp in epoch seconds UTC
+     * @param authoritativePrice authoritative USD strike price
+     * @param nowMs              current timestamp in epoch milliseconds UTC
+     * @return {@code true} if applied to the matching candle, {@code false} if rejected as invalid or stale
+     */
+    public boolean applyAuthoritativeTargetPrice(long candleStartSec, double authoritativePrice, long nowMs) {
+        if (candleStartSec <= 0L || !Double.isFinite(authoritativePrice) || authoritativePrice <= 0.0) {
+            return false;
+        }
+        if (activeCandleStartSec > 0L && activeCandleStartSec != candleStartSec) {
+            return false;
+        }
+        long durationSec = activeStrategy.getTimeframe().getDurationSeconds();
+        long candleEndSec = (activeCandleStartSec == candleStartSec && activeCandleEndSec > candleStartSec)
+                ? activeCandleEndSec
+                : (candleStartSec + durationSec);
+        long boundaryTsMs = candleStartSec * 1_000L;
+        long candleEndMs = candleEndSec * 1_000L;
+        long deliveryTsMs = Math.max(Math.max(nowMs, currentClockMs), boundaryTsMs + 1L);
+        if (deliveryTsMs >= candleEndMs) {
+            return false;
+        }
+        if (activeCandleStartSec == 0L) {
+            updateActiveCandleWindow(candleStartSec, candleEndSec);
+        }
+        this.twapOpenPrice = authoritativePrice;
+        advanceClock(deliveryTsMs);
+        activeStrategy.onPolymarketCryptoTwap60s(
+                deliveryTsMs, polyBoltSymbol, "gamma-api", authoritativePrice, 60, boundaryTsMs);
+        return true;
     }
 
     private void updateActiveCandleWindow(long candleStartSec, long candleEndSec) {

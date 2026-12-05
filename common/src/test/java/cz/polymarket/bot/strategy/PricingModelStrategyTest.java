@@ -13,6 +13,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.within;
 
 /**
  * Deterministic synthetic unit tests for {@link PricingModelStrategy} and {@link PricingModelStrategyConfig}.
@@ -314,5 +315,39 @@ class PricingModelStrategyTest {
         strategy.onOrderBookQuote(new OrderBookQuote(0.72, 0.71, 0.29, 0.28, 300.0, 300.0, evalTs + 20L));
         assertThat(submittedOrders).hasSize(1);
         assertThat(submittedOrders.getFirst().token()).isEqualTo("BTC-UP");
+    }
+
+    @Test
+    @DisplayName("Should reject negative-offset T-1s TWAP tick arriving after candle boundary and accept T=0s override")
+    void shouldRejectNegativeOffsetBoundaryTwapAndAcceptAuthoritativeOverride() {
+        strategy.onSpotTwap(CANDLE_START_MS - 500L, "btcusd", 42_073.08, 42_073.08);
+        strategy.onPolymarketCryptoPrice(CANDLE_START_MS - 500L, "btcusd", "chainlink", 42_073.08, CANDLE_START_MS - 1_000L);
+
+        // Late T-1s TWAP arrives after boundary -> must NOT lock targetTwapOpenUsd (prob remains default 0.5)
+        strategy.onPolymarketCryptoTwap60s(
+                CANDLE_START_MS + 419L, "btcusd", "chainlink", 42_073.08, 60, CANDLE_START_MS - 1_000L);
+        assertThat(strategy.getLastModelProbabilityUp()).isCloseTo(0.5, within(1e-9));
+
+        // T=0s TWAP locks target = 42070.656 (< spot 42073.08 -> pUp > 0.5)
+        strategy.onPolymarketCryptoTwap60s(
+                CANDLE_START_MS + 952L, "btcusd", "chainlink", 42_070.656, 60, CANDLE_START_MS);
+        assertThat(strategy.getLastModelProbabilityUp()).isGreaterThan(0.5);
+
+        // Authoritative Gamma override (offset = 0ms) at 42080.00 (> spot 42073.08 -> pUp < 0.5)
+        strategy.onPolymarketCryptoTwap60s(
+                CANDLE_START_MS + 22_000L, "btcusd", "gamma-api", 42_080.00, 60, CANDLE_START_MS);
+        assertThat(strategy.getLastModelProbabilityUp()).isLessThan(0.5);
+
+        // Sticky Gamma target: subsequent non-Gamma T=0s tick must NOT overwrite Gamma's 42080.00
+        strategy.onPolymarketCryptoTwap60s(
+                CANDLE_START_MS + 23_000L, "btcusd", "chainlink", 42_060.00, 60, CANDLE_START_MS);
+        assertThat(strategy.getLastModelProbabilityUp()).isLessThan(0.5);
+
+        // Cross-candle guard: "gamma-api" for prior candle (CANDLE_START_MS) delivered after next candle rolled (CANDLE_END_MS + 1s)
+        // produces negative offsetFromStartMs = -900_000ms and must NOT poison the next candle!
+        strategy.onSpotTwap(CANDLE_END_MS + 500L, "btcusd", 42_073.08, 42_073.08);
+        strategy.onPolymarketCryptoTwap60s(
+                CANDLE_END_MS + 1_000L, "btcusd", "gamma-api", 42_080.00, 60, CANDLE_START_MS);
+        assertThat(strategy.getLastModelProbabilityUp()).isCloseTo(0.5, within(1e-9));
     }
 }

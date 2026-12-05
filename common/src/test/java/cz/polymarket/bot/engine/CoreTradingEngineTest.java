@@ -372,4 +372,94 @@ class CoreTradingEngineTest {
         // 2 seconds later with zero mutations -> decays back to quiet 326ms!
         assertThat(simDyn.computeOutboundMatchDelayMs(13_500L)).isEqualTo(326L);
     }
+
+    @Test
+    @DisplayName("Should apply authoritative target price only to matching candle and forward zero-offset boundary to strategy")
+    void shouldApplyAuthoritativeTargetPriceToMatchingCandleOnly() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        long[] lastForwarded = new long[2];
+        double[] lastPrice = new double[1];
+        String[] lastSource = new String[1];
+        TradingStrategy spyStrategy = new TradingStrategy() {
+            @Override
+            public void init(StrategyContext context) {
+            }
+
+            @Override
+            public void onOrderBookQuote(OrderBookQuote quote) {
+            }
+
+            @Override
+            public void onExecutionReport(ExecutionReport report) {
+            }
+
+            @Override
+            public void onPolymarketCryptoTwap60s(
+                    long timestampMs, String symbol, String source, double twapPrice, int windowSeconds, long twapTimestampMs) {
+                lastForwarded[0] = timestampMs;
+                lastForwarded[1] = twapTimestampMs;
+                lastPrice[0] = twapPrice;
+                lastSource[0] = source;
+            }
+        };
+
+        CoreTradingEngine engine = new CoreTradingEngine(book, List.of(), spyStrategy, "BTCUSDT", 1_000.0);
+        long candleStartSec = 1_796_473_800L;
+        long candleEndSec = candleStartSec + 900L;
+        engine.beginCandleCycle(candleStartSec, candleEndSec, 42_073.08, "UP-1", "DOWN-1", true);
+
+        // Stale candle override must be rejected
+        assertThat(engine.applyAuthoritativeTargetPrice(candleStartSec - 900L, 42_000.0, candleStartSec * 1_000L + 20_000L))
+                .isFalse();
+        assertThat(engine.getTwapOpenPrice()).isCloseTo(42_073.08, within(1e-9));
+
+        // Invalid prices must be rejected
+        assertThat(engine.applyAuthoritativeTargetPrice(candleStartSec, 0.0, candleStartSec * 1_000L + 20_000L))
+                .isFalse();
+        assertThat(engine.applyAuthoritativeTargetPrice(candleStartSec, Double.NaN, candleStartSec * 1_000L + 20_000L))
+                .isFalse();
+
+        // Valid authoritative Gamma override updates twapOpenPrice and replays zero-offset boundary into strategy
+        long nowMs = candleStartSec * 1_000L + 22_000L;
+        assertThat(engine.applyAuthoritativeTargetPrice(candleStartSec, 42_070.6560981891, nowMs)).isTrue();
+        assertThat(engine.getTwapOpenPrice()).isCloseTo(42_070.6560981891, within(1e-9));
+        assertThat(lastForwarded[0]).isEqualTo(nowMs);
+        assertThat(lastForwarded[1]).isEqualTo(candleStartSec * 1_000L);
+        assertThat(lastPrice[0]).isCloseTo(42_070.6560981891, within(1e-9));
+        assertThat(lastSource[0]).isEqualTo("gamma-api");
+
+        // Pre-HTTP/stale nowMs (< currentClockMs) must clamp deliveryTsMs to currentClockMs
+        long newerClockMs = nowMs + 5_000L;
+        engine.setCurrentClockMs(newerClockMs);
+        assertThat(engine.applyAuthoritativeTargetPrice(candleStartSec, 42_071.12, nowMs)).isTrue();
+        assertThat(lastForwarded[0]).isEqualTo(newerClockMs);
+
+        // Expired candle (currentClockMs >= candleEndMs or nowMs >= candleEndMs) must be rejected without mutating twapOpenPrice
+        long candleEndMs = candleEndSec * 1_000L;
+        engine.setCurrentClockMs(candleEndMs);
+        assertThat(engine.applyAuthoritativeTargetPrice(candleStartSec, 42_099.00, candleEndMs - 1_000L)).isFalse();
+        assertThat(engine.getTwapOpenPrice()).isCloseTo(42_071.12, within(1e-9));
+        assertThat(lastForwarded[0]).isEqualTo(newerClockMs);
+
+        // replayActiveCandleTargetPriceIfPresent must roll strategy across prior activeCandleEndMs == boundaryTsMs
+        cz.polymarket.bot.strategy.UtterParameciumStrategy utter = new cz.polymarket.bot.strategy.UtterParameciumStrategy(
+                cz.polymarket.bot.strategy.UtterParameciumStrategyConfig.defaultModelV1());
+        CoreTradingEngine replayEngine = new CoreTradingEngine(book, List.of(), utter, "BTCUSDT", 1_000.0);
+        long prevStartSec = candleStartSec - 900L;
+        replayEngine.beginCandleCycle(prevStartSec, candleStartSec, 42_000.0, "UP-0", "DOWN-0", true);
+        replayEngine.replayActiveCandleTargetPriceIfPresent();
+        assertThat(utter.getTargetPriceCents()).isEqualTo(4_200_000L);
+
+        replayEngine.beginCandleCycle(candleStartSec, candleEndSec, 42_070.66, "UP-1", "DOWN-1", true);
+        replayEngine.replayActiveCandleTargetPriceIfPresent();
+        assertThat(utter.getTargetPriceCents()).isEqualTo(4_207_066L);
+
+        // applyAuthoritativeTargetPrice with nowMs == boundaryTsMs must also roll past prior activeCandleEndMs == boundaryTsMs
+        long nextStartSec = candleEndSec;
+        long nextEndSec = nextStartSec + 900L;
+        long nextBoundaryMs = nextStartSec * 1_000L;
+        replayEngine.beginCandleCycle(nextStartSec, nextEndSec, 0.0, "UP-2", "DOWN-2", true);
+        assertThat(replayEngine.applyAuthoritativeTargetPrice(nextStartSec, 42_155.88, nextBoundaryMs)).isTrue();
+        assertThat(utter.getTargetPriceCents()).isEqualTo(4_215_588L);
+    }
 }

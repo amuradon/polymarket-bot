@@ -364,6 +364,24 @@ class RoundMainstreamStrategyTest {
         assertThat(registry.getStrategy("RoundMainstream")).isSameAs(strategy);
     }
 
+    @Test
+    @DisplayName("Should keep gamma-api target sticky against non-Gamma T=0s ticks and handle synthetic rollover boundary")
+    void shouldKeepAuthoritativeTargetStickyAndHandleSyntheticBoundary() {
+        long prevStartMs = CANDLE_START_MS - 900_000L;
+        strategy.onPolymarketCryptoTwap60s(prevStartMs, "btcusd", "chainlink", 42_000.00, 60, prevStartMs);
+        assertThat(strategy.getTargetPriceCents()).isEqualTo(4_200_000L);
+
+        // Synthetic "gamma-api" on candle boundary rolls active candle and sets target immediately
+        strategy.onPolymarketCryptoTwap60s(
+                CANDLE_START_MS + 20_000L, "btcusd", "gamma-api", 42_070.66, 60, CANDLE_START_MS);
+        assertThat(strategy.getTargetPriceCents()).isEqualTo(4_207_066L);
+
+        // Subsequent non-Gamma T=0s tick must NOT overwrite authoritative Gamma target
+        strategy.onPolymarketCryptoTwap60s(
+                CANDLE_START_MS + 21_000L, "btcusd", "chainlink", 42_073.08, 60, CANDLE_START_MS);
+        assertThat(strategy.getTargetPriceCents()).isEqualTo(4_207_066L);
+    }
+
     private void feedCalmUnderlying(long startMs, long endMs, double basePrice, String symbol) {
         double tickStep = basePrice * 0.000005; // 0.05 bps realistic quiet oscillation
         int i = 0;

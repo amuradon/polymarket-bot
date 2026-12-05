@@ -111,6 +111,8 @@ public class StrategyTradingEngine {
     private static final int MAX_LOCAL_REST_FILLS = 64;
     private static final long REALTIME_CLOCK_WINDOW_MS = 3_600_000L;
     private static final long MARKET_PREFETCH_LOOKAHEAD_SEC = 60L;
+    private static final long MAX_BOUNDARY_TWAP_OFFSET_MS = 10_000L;
+    private static final double GAMMA_PRICE_TO_BEAT_WARN_DIFF_USD = 0.01;
 
     private final StrategyParameterService strategyParameterService;
     private final PolymarketSecretsResolver secretsResolver;
@@ -137,6 +139,7 @@ public class StrategyTradingEngine {
     private final long defaultPaperOrderLatencyMs;
     private final long defaultPaperMaxOrderLatencyMs;
     private final long defaultPaperMakerOrderLatencyMs;
+    private final long priceToBeatPollDelaySeconds;
 
     private final Object strategyLock = new Object();
     private final SharedLiveWalletGuard sharedLiveWalletGuard = new SharedLiveWalletGuard();
@@ -227,7 +230,8 @@ public class StrategyTradingEngine {
             @ConfigProperty(name = "polymarket.paper.initial-capital", defaultValue = "10000.0") double defaultPaperCapital,
             @ConfigProperty(name = "polymarket.paper.order-latency-ms", defaultValue = "220") long defaultPaperOrderLatencyMs,
             @ConfigProperty(name = "polymarket.paper.max-order-latency-ms", defaultValue = "0") long defaultPaperMaxOrderLatencyMs,
-            @ConfigProperty(name = "polymarket.paper.maker-order-latency-ms", defaultValue = "40") long defaultPaperMakerOrderLatencyMs) {
+            @ConfigProperty(name = "polymarket.paper.maker-order-latency-ms", defaultValue = "40") long defaultPaperMakerOrderLatencyMs,
+            @ConfigProperty(name = "polymarket.trading.price-to-beat-poll-delay-seconds", defaultValue = "15") long priceToBeatPollDelaySeconds) {
         if (strategyParameterService == null || secretsResolver == null || clobRestClient == null
                 || relayerClient == null || gammaClient == null || clobWsClient == null || polyBoltClient == null
                 || binanceConnector == null || krakenConnector == null || coinbaseConnector == null
@@ -263,6 +267,7 @@ public class StrategyTradingEngine {
         this.defaultPaperOrderLatencyMs = Math.max(0L, defaultPaperOrderLatencyMs);
         this.defaultPaperMaxOrderLatencyMs = defaultPaperMaxOrderLatencyMs;
         this.defaultPaperMakerOrderLatencyMs = Math.max(0L, defaultPaperMakerOrderLatencyMs);
+        this.priceToBeatPollDelaySeconds = Math.max(0L, priceToBeatPollDelaySeconds);
 
         for (Timeframe tf : Timeframe.values()) {
             timeframeContexts.put(tf, new TimeframeMarketContext(tf));
@@ -348,13 +353,14 @@ public class StrategyTradingEngine {
                 }
                 tfCtx.lastBoundaryTwapStartSec = savedTf.candleStartSec();
                 tfCtx.lastBoundaryTwapPrice = savedTf.twapOpenPrice();
+                tfCtx.lastBoundaryTwapOffsetMs = savedTf.twapOpenPrice() > 0.0 ? 0L : Long.MAX_VALUE;
                 tfCtx.lastSpotPrice = savedTf.spotPrice();
                 if (savedTf.twapOpenPrice() > 0.0 || !savedTf.upTokenId().isBlank()) {
                     String slug = PolymarketMarketInfo.buildMarketSlug(symbol, tf.getCode(), savedTf.candleStartSec());
                     PolymarketMarketInfo restoredMarket = new PolymarketMarketInfo(
                             slug, "", savedTf.candleStartSec(), savedEndSec,
                             savedTf.upTokenId().isBlank() ? List.of() : List.of(savedTf.upTokenId(), savedTf.downTokenId()),
-                            false, null);
+                            false, savedTf.twapOpenPrice(), null);
                     tfCtx.activeMarketInfo.set(restoredMarket);
                     tfCtx.rememberMarketInfo(restoredMarket);
                     tfCtx.liveOrderBook.setMarketTokenIds(savedTf.upTokenId(), savedTf.downTokenId());
@@ -436,6 +442,9 @@ public class StrategyTradingEngine {
                 long startSec = market != null ? market.startSec() : tfCtx.lastBoundaryTwapStartSec;
                 long endSec = market != null ? market.endSec()
                         : (startSec > 0L ? startSec + tfCtx.durationSeconds : 0L);
+                double twapOpen = (startSec > 0L && tfCtx.lastBoundaryTwapStartSec == startSec)
+                        ? tfCtx.lastBoundaryTwapPrice
+                        : 0.0;
                 String upToken = market != null && market.yesTokenId() != null
                         ? market.yesTokenId() : tfCtx.liveOrderBook.getUpTokenId();
                 String downToken = market != null && market.noTokenId() != null
@@ -444,7 +453,7 @@ public class StrategyTradingEngine {
                         tf.getCode(),
                         startSec,
                         endSec,
-                        tfCtx.lastBoundaryTwapPrice,
+                        twapOpen,
                         tfCtx.lastSpotPrice,
                         upToken,
                         downToken
@@ -956,9 +965,22 @@ public class StrategyTradingEngine {
                     inst.coreEngine.setTradingEnabled(true);
                     inst.runtimeState = StrategyRuntimeState.RUNNING;
                     TimeframeMarketContext tfCtx = timeframeContexts.get(inst.config.timeframe());
-                    if (inst.coreEngine.getActiveCandleStartSec() != tfCtx.lastBoundaryTwapStartSec
-                            || inst.coreEngine.getTwapOpenPrice() <= 0.0) {
+                    PolymarketMarketInfo market = tfCtx.activeMarketInfo.get();
+                    long contextStartSec = market != null ? market.startSec() : tfCtx.lastBoundaryTwapStartSec;
+                    long instStartSec = inst.coreEngine.getActiveCandleStartSec();
+                    if (instStartSec < contextStartSec
+                            || (contextStartSec > 0L && instStartSec == contextStartSec
+                                && inst.coreEngine.getTwapOpenPrice() <= 0.0)) {
                         seedInstanceFromActiveContextLocked(inst);
+                    } else if (instStartSec > 0L
+                            && tfCtx.lastBoundaryTwapStartSec == instStartSec
+                            && tfCtx.gammaPriceToBeatVerifiedStartSec == instStartSec
+                            && tfCtx.lastBoundaryTwapPrice > 0.0
+                            && Math.abs(inst.coreEngine.getTwapOpenPrice() - tfCtx.lastBoundaryTwapPrice) > 1e-9) {
+                        inst.coreEngine.applyAuthoritativeTargetPrice(
+                                instStartSec,
+                                tfCtx.lastBoundaryTwapPrice,
+                                computeContextDeliveryMs(tfCtx, instStartSec));
                     }
                 }
             }
@@ -1097,7 +1119,7 @@ public class StrategyTradingEngine {
         for (Timeframe tf : Timeframe.values()) {
             TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
             if (!tfCtx.activeInstances.isEmpty()) {
-                discoverAndRotateMarket(tfCtx, nowEpochSec);
+                discoverAndRotateMarket(tfCtx, nowEpochSec, false);
             } else if (tfCtx.subscribedMarketSlug != null) {
                 clobWsClient.closeMarketStream(tfCtx.subscribedMarketSlug);
                 tfCtx.subscribedMarketSlug = null;
@@ -1720,7 +1742,7 @@ public class StrategyTradingEngine {
         for (Timeframe tf : Timeframe.values()) {
             TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
             if (!tfCtx.activeInstances.isEmpty()) {
-                discoverAndRotateMarket(tfCtx, nowSec);
+                discoverAndRotateMarket(tfCtx, nowSec, true);
             }
         }
     }
@@ -1734,6 +1756,144 @@ public class StrategyTradingEngine {
     }
 
     /**
+     * Periodically polls Gamma API {@code /markets/slug/{slug}} (every 10s once the active candle
+     * has elapsed past {@code priceToBeatPollDelaySeconds}) to obtain the authoritative
+     * {@code eventMetadata.priceToBeat} and reconcile any deviation {@code > $0.01} against our
+     * locally captured PolyBolt 60s TWAP strike price. Stops polling once verified for the candle.
+     */
+    @Scheduled(every = "${polymarket.trading.price-to-beat-poll-interval:10s}", concurrentExecution = Scheduled.ConcurrentExecution.SKIP)
+    public void scheduledPollGammaPriceToBeat() {
+        if (!streamsEnabled || !workersRunning.get()) {
+            return;
+        }
+        long nowSec = Instant.now().getEpochSecond();
+        for (Timeframe tf : Timeframe.values()) {
+            TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+            if (!tfCtx.activeInstances.isEmpty()) {
+                pollGammaPriceToBeat(tfCtx, nowSec, true);
+            }
+        }
+    }
+
+    /**
+     * Polls Gamma API for the active candle's authoritative {@code priceToBeat} for {@code timeframe}
+     * if {@code nowEpochSec} is at least {@code priceToBeatPollDelaySeconds} after candle open and
+     * the candle has not yet been verified from Gamma.
+     *
+     * @param timeframe   target candle timeframe
+     * @param nowEpochSec current epoch timestamp in seconds UTC
+     * @return {@code true} if Gamma returned a positive {@code priceToBeat} and reconciliation ran
+     */
+    public boolean pollGammaPriceToBeat(Timeframe timeframe, long nowEpochSec) {
+        if (timeframe == null) {
+            return false;
+        }
+        return pollGammaPriceToBeat(timeframeContexts.get(timeframe), nowEpochSec, false);
+    }
+
+    private boolean pollGammaPriceToBeat(TimeframeMarketContext tfCtx, long nowEpochSec, boolean useWallClockAfterFetch) {
+        if (tfCtx == null || nowEpochSec <= 0L) {
+            return false;
+        }
+        long cycleStartSec = PolymarketMarketInfo.alignCycleStart(nowEpochSec, tfCtx.durationSeconds);
+        long elapsedSec = nowEpochSec - cycleStartSec;
+        if (elapsedSec < priceToBeatPollDelaySeconds) {
+            return false;
+        }
+        if (tfCtx.gammaPriceToBeatVerifiedStartSec == cycleStartSec) {
+            return false;
+        }
+        String expectedSlug = PolymarketMarketInfo.buildMarketSlug(symbol, tfCtx.timeframe.getCode(), cycleStartSec);
+        Optional<PolymarketMarketInfo> fetched = gammaClient.fetchMarketBySlug(expectedSlug, tfCtx.durationSeconds);
+        if (fetched.isEmpty() || !fetched.get().hasPriceToBeat()) {
+            return false;
+        }
+        PolymarketMarketInfo market = fetched.get();
+        long deliveryNowMs = useWallClockAfterFetch ? System.currentTimeMillis() : (nowEpochSec * 1_000L);
+        return reconcileGammaPriceToBeat(
+                tfCtx, cycleStartSec, expectedSlug, market.priceToBeat(), deliveryNowMs);
+    }
+
+    private boolean reconcileGammaPriceToBeat(
+            TimeframeMarketContext tfCtx,
+            long cycleStartSec,
+            String slug,
+            double gammaPrice,
+            long nowMs) {
+        if (tfCtx == null || cycleStartSec <= 0L || !Double.isFinite(gammaPrice) || gammaPrice <= 0.0) {
+            return false;
+        }
+        long candleEndMs = (cycleStartSec + tfCtx.durationSeconds) * 1_000L;
+        if (nowMs >= candleEndMs) {
+            return false;
+        }
+        boolean anyUpdated = false;
+        synchronized (strategyLock) {
+            PolymarketMarketInfo currentMarket = tfCtx.activeMarketInfo.get();
+            if (tfCtx.lastBoundaryTwapStartSec > cycleStartSec
+                    || (currentMarket != null && currentMarket.startSec() > cycleStartSec)
+                    || tfCtx.gammaPriceToBeatVerifiedStartSec == cycleStartSec) {
+                return false;
+            }
+            tfCtx.gammaPriceToBeatVerifiedStartSec = cycleStartSec;
+
+            double currentPrice = (tfCtx.lastBoundaryTwapStartSec == cycleStartSec)
+                    ? tfCtx.lastBoundaryTwapPrice
+                    : 0.0;
+            boolean contextOverride;
+            if (currentPrice <= 0.0) {
+                Log.infof("[%s] Target price for %s initialized from Gamma priceToBeat: $%.6f",
+                        tfCtx.timeframe.getCode(), slug, gammaPrice);
+                contextOverride = true;
+            } else {
+                double diff = Math.abs(gammaPrice - currentPrice);
+                if (diff > GAMMA_PRICE_TO_BEAT_WARN_DIFF_USD) {
+                    Log.warnf("[%s] Target price mismatch for %s: PolyBolt TWAP=$%.6f vs Gamma priceToBeat=$%.6f (diff=$%.4f > $0.01); overriding with Gamma API",
+                            tfCtx.timeframe.getCode(), slug, currentPrice, gammaPrice, diff);
+                    contextOverride = true;
+                } else {
+                    Log.infof("[%s] Verified target price for %s: PolyBolt TWAP=$%.6f matches Gamma priceToBeat=$%.6f (diff=$%.4f)",
+                            tfCtx.timeframe.getCode(), slug, currentPrice, gammaPrice, diff);
+                    contextOverride = false;
+                }
+            }
+
+            if (contextOverride) {
+                tfCtx.lastBoundaryTwapStartSec = cycleStartSec;
+                tfCtx.lastBoundaryTwapPrice = gammaPrice;
+                tfCtx.lastBoundaryTwapOffsetMs = 0L;
+                anyUpdated = true;
+            }
+
+            for (int i = 0, n = tfCtx.activeInstances.size(); i < n; i++) {
+                ManagedStrategyInstance inst = tfCtx.activeInstances.get(i);
+                if (inst.runtimeState == StrategyRuntimeState.WAITING_FOR_RESTART) {
+                    continue;
+                }
+                long instStartSec = inst.coreEngine.getActiveCandleStartSec();
+                if (instStartSec > 0L && instStartSec != cycleStartSec) {
+                    continue;
+                }
+                double instPrice = inst.coreEngine.getTwapOpenPrice();
+                double instDiff = instPrice > 0.0 ? Math.abs(gammaPrice - instPrice) : Double.POSITIVE_INFINITY;
+                if (contextOverride || instPrice <= 0.0 || instDiff > GAMMA_PRICE_TO_BEAT_WARN_DIFF_USD) {
+                    if (!contextOverride && instPrice > 0.0) {
+                        Log.warnf("[%s] Instance %s target price mismatch for %s: local=$%.6f vs Gamma priceToBeat=$%.6f (diff=$%.4f > $0.01); overriding with Gamma API",
+                                tfCtx.timeframe.getCode(), inst.config.instanceId(), slug, instPrice, gammaPrice, instDiff);
+                    }
+                    if (inst.coreEngine.applyAuthoritativeTargetPrice(cycleStartSec, gammaPrice, nowMs)) {
+                        anyUpdated = true;
+                    }
+                }
+            }
+        }
+        if (anyUpdated) {
+            stateStore.save(captureStateSnapshot());
+        }
+        return true;
+    }
+
+    /**
      * Discovers and activates the active Polymarket market for {@code timeframe}.
      *
      * @param timeframe   target candle timeframe
@@ -1741,10 +1901,11 @@ public class StrategyTradingEngine {
      * @return discovered market if available
      */
     public Optional<PolymarketMarketInfo> discoverAndRotateMarket(Timeframe timeframe, long nowEpochSec) {
-        return discoverAndRotateMarket(timeframeContexts.get(timeframe), nowEpochSec);
+        return discoverAndRotateMarket(timeframeContexts.get(timeframe), nowEpochSec, false);
     }
 
-    private Optional<PolymarketMarketInfo> discoverAndRotateMarket(TimeframeMarketContext tfCtx, long nowEpochSec) {
+    private Optional<PolymarketMarketInfo> discoverAndRotateMarket(
+            TimeframeMarketContext tfCtx, long nowEpochSec, boolean useWallClockAfterFetch) {
         if (tfCtx == null) {
             return Optional.empty();
         }
@@ -1836,6 +1997,11 @@ public class StrategyTradingEngine {
             clobWsClient.closeMarketStream(previousSlugToClose);
         }
         openStrategyClobStreamForMarket(tfCtx, nextMarket);
+        if (nextMarket.hasPriceToBeat()) {
+            long deliveryNowMs = useWallClockAfterFetch ? System.currentTimeMillis() : (nowEpochSec * 1_000L);
+            reconcileGammaPriceToBeat(
+                    tfCtx, nextMarket.startSec(), nextMarket.slug(), nextMarket.priceToBeat(), deliveryNowMs);
+        }
 
         long nextCycleStartSec = cycleStartSec + tfCtx.durationSeconds;
         if (nowEpochSec >= nextCycleStartSec - MARKET_PREFETCH_LOOKAHEAD_SEC) {
@@ -1909,10 +2075,13 @@ public class StrategyTradingEngine {
                 if (tokensChanged) {
                     inst.coreEngine.invalidateLatestDispatchedQuote();
                 }
+                double activeTargetPrice = (tfCtx.lastBoundaryTwapStartSec == marketInfo.startSec())
+                        ? tfCtx.lastBoundaryTwapPrice
+                        : 0.0;
                 inst.coreEngine.beginCandleCycle(
                         marketInfo.startSec(),
                         marketInfo.endSec(),
-                        tfCtx.lastBoundaryTwapPrice,
+                        activeTargetPrice,
                         marketInfo.yesTokenId(),
                         marketInfo.noTokenId(),
                         true
@@ -1957,14 +2126,22 @@ public class StrategyTradingEngine {
         if (twapPrice <= 0.0 || timestampMs <= 0L) {
             return;
         }
+        long effectiveTsMs = twapTimestampMs > 0L ? twapTimestampMs : timestampMs;
         synchronized (strategyLock) {
             for (Timeframe tf : Timeframe.values()) {
                 TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
-                long boundaryMs = (timestampMs / (tfCtx.durationSeconds * 1_000L)) * (tfCtx.durationSeconds * 1_000L);
+                long durationMs = tfCtx.durationSeconds * 1_000L;
+                long boundaryMs = (effectiveTsMs / durationMs) * durationMs;
                 long boundarySec = boundaryMs / 1_000L;
-                if (Math.abs(timestampMs - boundaryMs) <= 10_000L && boundarySec > tfCtx.lastBoundaryTwapStartSec) {
+                long offsetFromBoundaryMs = effectiveTsMs - boundaryMs;
+                if (offsetFromBoundaryMs >= 0L && offsetFromBoundaryMs <= MAX_BOUNDARY_TWAP_OFFSET_MS
+                        && tfCtx.gammaPriceToBeatVerifiedStartSec != boundarySec
+                        && (boundarySec > tfCtx.lastBoundaryTwapStartSec
+                        || (boundarySec == tfCtx.lastBoundaryTwapStartSec
+                            && offsetFromBoundaryMs < tfCtx.lastBoundaryTwapOffsetMs))) {
                     tfCtx.lastBoundaryTwapStartSec = boundarySec;
                     tfCtx.lastBoundaryTwapPrice = twapPrice;
+                    tfCtx.lastBoundaryTwapOffsetMs = offsetFromBoundaryMs;
                 }
                 tfCtx.lastTwapOracleTsMs = Math.max(tfCtx.lastTwapOracleTsMs, twapTimestampMs);
                 for (int i = 0, n = tfCtx.activeInstances.size(); i < n; i++) {
@@ -1976,10 +2153,21 @@ public class StrategyTradingEngine {
                         long prevCandleStartSec = inst.coreEngine.getActiveCandleStartSec();
                         inst.coreEngine.onPolyBoltCryptoTwap60s(
                                 timestampMs, sym, source, twapPrice, windowSeconds, twapTimestampMs);
-                        if (inst.paperExecutionEngine != null
-                                && prevCandleStartSec > 0L
-                                && inst.coreEngine.getActiveCandleStartSec() > prevCandleStartSec) {
-                            inst.paperExecutionEngine.clearAllRestingOrders();
+                        long newCandleStartSec = inst.coreEngine.getActiveCandleStartSec();
+                        if (newCandleStartSec > prevCandleStartSec) {
+                            if (inst.paperExecutionEngine != null && prevCandleStartSec > 0L) {
+                                inst.paperExecutionEngine.clearAllRestingOrders();
+                            }
+                            if (tfCtx.gammaPriceToBeatVerifiedStartSec == newCandleStartSec
+                                    && tfCtx.lastBoundaryTwapStartSec == newCandleStartSec
+                                    && tfCtx.lastBoundaryTwapPrice > 0.0) {
+                                double instPrice = inst.coreEngine.getTwapOpenPrice();
+                                if (instPrice <= 0.0
+                                        || Math.abs(tfCtx.lastBoundaryTwapPrice - instPrice) > GAMMA_PRICE_TO_BEAT_WARN_DIFF_USD) {
+                                    inst.coreEngine.applyAuthoritativeTargetPrice(
+                                            newCandleStartSec, tfCtx.lastBoundaryTwapPrice, timestampMs);
+                                }
+                            }
                         }
                     } catch (Throwable t) {
                         inst.lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
@@ -2761,29 +2949,52 @@ public class StrategyTradingEngine {
             inst.privatePaperBook.copyRawExchangeBookFrom(tfCtx.liveOrderBook);
         }
         PolymarketMarketInfo market = tfCtx.activeMarketInfo.get();
+        long activeStartSec = 0L;
         if (market != null) {
+            activeStartSec = market.startSec();
+            double activeTargetPrice = (tfCtx.lastBoundaryTwapStartSec == activeStartSec)
+                    ? tfCtx.lastBoundaryTwapPrice
+                    : 0.0;
             inst.coreEngine.beginCandleCycle(
-                    market.startSec(),
+                    activeStartSec,
                     market.endSec(),
-                    tfCtx.lastBoundaryTwapPrice,
+                    activeTargetPrice,
                     market.yesTokenId(),
                     market.noTokenId(),
                     true
             );
         } else if (tfCtx.lastBoundaryTwapStartSec > 0L) {
+            activeStartSec = tfCtx.lastBoundaryTwapStartSec;
             inst.coreEngine.beginCandleCycle(
-                    tfCtx.lastBoundaryTwapStartSec,
-                    tfCtx.lastBoundaryTwapStartSec + tfCtx.durationSeconds,
+                    activeStartSec,
+                    activeStartSec + tfCtx.durationSeconds,
                     tfCtx.lastBoundaryTwapPrice,
                     tfCtx.liveOrderBook.getUpTokenId(),
                     tfCtx.liveOrderBook.getDownTokenId(),
                     true
             );
         }
+        if (activeStartSec > 0L && inst.coreEngine.getTwapOpenPrice() > 0.0) {
+            if (tfCtx.gammaPriceToBeatVerifiedStartSec == activeStartSec) {
+                inst.coreEngine.applyAuthoritativeTargetPrice(
+                        activeStartSec,
+                        inst.coreEngine.getTwapOpenPrice(),
+                        computeContextDeliveryMs(tfCtx, activeStartSec));
+            } else {
+                inst.coreEngine.replayActiveCandleTargetPriceIfPresent();
+            }
+        }
         if (tfCtx.lastSpotPrice > 0.0 && tfCtx.lastCryptoPriceOracleTsMs > 0L) {
             inst.coreEngine.onPolyBoltCryptoPrice(
                     tfCtx.lastCryptoPriceOracleTsMs, symbol, "cached-seed", tfCtx.lastSpotPrice, tfCtx.lastCryptoPriceOracleTsMs);
         }
+    }
+
+    private long computeContextDeliveryMs(TimeframeMarketContext tfCtx, long candleStartSec) {
+        long boundaryTsMs = candleStartSec * 1_000L;
+        long oracleTs = Math.max(tfCtx.lastTwapOracleTsMs, tfCtx.lastCryptoPriceOracleTsMs);
+        long deliveryMs = Math.max(oracleTs, boundaryTsMs + 1L);
+        return streamsEnabled ? Math.max(deliveryMs, System.currentTimeMillis()) : deliveryMs;
     }
 
     private void disableInstanceFailSafeLocked(ManagedStrategyInstance inst, String warning) {
@@ -3028,6 +3239,8 @@ public class StrategyTradingEngine {
         volatile String subscribedMarketSlug;
         volatile long lastBoundaryTwapStartSec = 0L;
         volatile double lastBoundaryTwapPrice = 0.0;
+        volatile long lastBoundaryTwapOffsetMs = Long.MAX_VALUE;
+        volatile long gammaPriceToBeatVerifiedStartSec = 0L;
         volatile double lastSpotPrice = 0.0;
         volatile long lastCryptoPriceOracleTsMs = -1L;
         volatile long lastTwapOracleTsMs = -1L;

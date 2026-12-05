@@ -84,6 +84,7 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
     private long activeCandleStartMs = 0L;
     private long activeCandleEndMs = 0L;
     private long targetPricePips = 0L;
+    private boolean authoritativeTargetLocked = false;
     private long nextCandleStartMs = 0L;
     private long nextCandleTargetPricePips = 0L;
     private boolean missingTargetPriceWarned = false;
@@ -233,6 +234,7 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
         activeCandleStartMs = 0L;
         activeCandleEndMs = 0L;
         targetPricePips = 0L;
+        authoritativeTargetLocked = false;
         nextCandleStartMs = 0L;
         nextCandleTargetPricePips = 0L;
         missingTargetPriceWarned = false;
@@ -305,6 +307,7 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
                     : 0L;
             nextCandleStartMs = 0L;
             nextCandleTargetPricePips = 0L;
+            authoritativeTargetLocked = false;
             missingTargetPriceWarned = false;
             resetMarketState();
         }
@@ -376,8 +379,10 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
         if (pips <= 0L) {
             return;
         }
+        boolean isAuthoritative = "gamma-api".equals(source);
+        boolean isSyntheticTarget = isAuthoritative || "restored-state".equals(source);
 
-        if (activeCandleStartMs > 0L && effectiveTsMs == activeCandleEndMs) {
+        if (!isSyntheticTarget && activeCandleStartMs > 0L && effectiveTsMs == activeCandleEndMs) {
             nextCandleStartMs = activeCandleEndMs;
             nextCandleTargetPricePips = pips;
             return;
@@ -385,11 +390,16 @@ public class RoundMainstreamStrategy implements TradingStrategy, SpotTwapListene
 
         ensureActiveCandle(timestampMs);
         long offsetFromStartMs = effectiveTsMs - activeCandleStartMs;
-        if (offsetFromStartMs == 0L
-                || (targetPricePips <= 0L && offsetFromStartMs > 0L && offsetFromStartMs <= MAX_TARGET_PRICE_OFFSET_MS)) {
+        if (offsetFromStartMs >= 0L && offsetFromStartMs <= MAX_TARGET_PRICE_OFFSET_MS
+                && (isAuthoritative || (!authoritativeTargetLocked
+                && (offsetFromStartMs == 0L || targetPricePips <= 0L)))) {
             targetPricePips = pips;
+            if (isAuthoritative) {
+                authoritativeTargetLocked = true;
+            }
         }
-        if (windowSeconds == 60
+        if (!isSyntheticTarget
+                && windowSeconds == 60
                 && effectiveTsMs > activeCandleStartMs
                 && effectiveTsMs < activeCandleEndMs
                 && effectiveTsMs >= lastLiveTwapEffectiveMs) {

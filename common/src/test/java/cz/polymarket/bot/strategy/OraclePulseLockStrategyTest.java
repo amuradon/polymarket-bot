@@ -127,4 +127,48 @@ class OraclePulseLockStrategyTest {
         assertThat(submittedOrders.getFirst().token()).isEqualTo("BTC-UP");
         assertThat(submittedOrders.getFirst().side()).isEqualTo("BUY");
     }
+
+    @Test
+    @DisplayName("Should reject negative-offset T-1s TWAP tick arriving after candle boundary and accept T=0s override")
+    void shouldRejectNegativeOffsetBoundaryTwapAndAcceptAuthoritativeOverride() {
+        long tEval = CANDLE_END_MS - 100_000L;
+
+        // Phase A: Late T-1s TWAP arrives after boundary -> must NOT lock targetTwapOpenUsd even when entering tau window
+        strategy.onPolymarketCryptoTwap60s(
+                CANDLE_START_MS + 419L, "btcusd", "chainlink", 42_073.08, 60, CANDLE_START_MS - 1_000L);
+        strategy.onPolymarketCryptoPrice(tEval - 500L, "btcusd", "chainlink", 42_073.08, tEval - 1_000L);
+        strategy.onOrderBookQuote(new OrderBookQuote(0.51, 0.50, 0.50, 0.49, 200.0, 200.0, tEval - 100L));
+        strategy.onFastSpotMicro(tEval, "btcusd", 42_073.08, 0.0, 0.0);
+        assertThat(strategy.getLastModelProbabilityUp()).isNaN();
+
+        // Phase B: T+1s locks 42070.00 (< spot 42073.08 -> pUp > 0.5), then Gamma override at 42080.00 flips pUp < 0.5
+        strategy.reset();
+        strategy.onPolymarketCryptoTwap60s(
+                CANDLE_START_MS + 419L, "btcusd", "chainlink", 42_073.08, 60, CANDLE_START_MS - 1_000L);
+        strategy.onPolymarketCryptoTwap60s(
+                CANDLE_START_MS + 1_900L, "btcusd", "chainlink", 42_070.00, 60, CANDLE_START_MS + 1_000L);
+        strategy.onPolymarketCryptoPrice(tEval - 500L, "btcusd", "chainlink", 42_073.08, tEval - 1_000L);
+        strategy.onOrderBookQuote(new OrderBookQuote(0.51, 0.50, 0.50, 0.49, 200.0, 200.0, tEval - 100L));
+        strategy.onFastSpotMicro(tEval, "btcusd", 42_073.08, 0.0, 0.0);
+        assertThat(strategy.getLastModelProbabilityUp()).isGreaterThan(0.5);
+
+        strategy.onPolymarketCryptoTwap60s(
+                tEval + 1_000L, "btcusd", "gamma-api", 42_080.00, 60, CANDLE_START_MS);
+        assertThat(strategy.getLastModelProbabilityUp()).isLessThan(0.5);
+
+        // Sticky Gamma target: subsequent non-Gamma T=0s tick must NOT overwrite Gamma's 42080.00 back to 42060.00
+        strategy.onPolymarketCryptoTwap60s(
+                tEval + 2_000L, "btcusd", "chainlink", 42_060.00, 60, CANDLE_START_MS);
+        assertThat(strategy.getLastModelProbabilityUp()).isLessThan(0.5);
+
+        // Phase C: "gamma-api" target without any prior PolyBolt TWAP tick must NOT poison lastTwap60PriceUsd
+        strategy.reset();
+        long lockInEval = CANDLE_END_MS - 40_000L;
+        strategy.onPolymarketCryptoTwap60s(
+                CANDLE_START_MS + 20_000L, "btcusd", "gamma-api", 42_070.00, 60, CANDLE_START_MS);
+        strategy.onPolymarketCryptoPrice(lockInEval - 500L, "btcusd", "chainlink", 42_075.00, lockInEval - 1_000L);
+        strategy.onOrderBookQuote(new OrderBookQuote(0.51, 0.50, 0.50, 0.49, 200.0, 200.0, lockInEval - 100L));
+        strategy.onFastSpotMicro(lockInEval, "btcusd", 42_075.00, 0.0, 0.0);
+        assertThat(strategy.getLastModelProbabilityUp()).isNaN();
+    }
 }

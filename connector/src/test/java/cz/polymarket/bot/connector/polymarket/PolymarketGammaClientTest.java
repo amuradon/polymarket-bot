@@ -68,6 +68,15 @@ class PolymarketGammaClientTest {
                                           "outcomePrices": "[\\"0.475\\", \\"0.525\\"]",
                                           "active": true,
                                           "closed": false,
+                                          "events": [
+                                            {
+                                              "id": "1505730",
+                                              "slug": "btc-updown-15m-1792741500",
+                                              "eventMetadata": {
+                                                "priceToBeat": 42070.656098189094
+                                              }
+                                            }
+                                          ],
                                           "clobTokenIds": "[\\"66369013841841957711596258160966320387479333440501225054235536600123613731292\\", \\"100885549506856203411133717430816201540241829528439305131467520579115934905068\\"]"
                                         }
                                         """);
@@ -84,6 +93,14 @@ class PolymarketGammaClientTest {
                                           "clobTokenIds": "[\\"token_up_100\\", \\"token_down_100\\"]",
                                           "positionIds": "[\\"ignored_pos_0\\", \\"ignored_pos_1\\"]",
                                           "outcomePrices": "[\\"1\\", \\"0\\"]",
+                                          "events": [
+                                            {
+                                              "id": "100",
+                                              "eventMetadata": {
+                                                "priceToBeat": "68450.125"
+                                              }
+                                            }
+                                          ],
                                           "closed": true
                                         }
                                         """);
@@ -99,6 +116,14 @@ class PolymarketGammaClientTest {
                                           "outcomes": "[\\"Up\\", \\"Down\\"]",
                                           "clobTokenIds": "[]",
                                           "positionIds": "[\\"5515916420422405602607978519901843165239895240026330750976\\", \\"5515916420422405602607978519901843165239895240026330750977\\"]",
+                                          "events": [
+                                            {
+                                              "id": "200",
+                                              "eventMetadata": {
+                                                "priceToBeat": 0
+                                              }
+                                            }
+                                          ],
                                           "closed": false
                                         }
                                         """);
@@ -129,6 +154,8 @@ class PolymarketGammaClientTest {
         assertThat(contractMarket.get().noTokenId())
                 .isEqualTo("100885549506856203411133717430816201540241829528439305131467520579115934905068");
         assertThat(contractMarket.get().closed()).isFalse();
+        assertThat(contractMarket.get().hasPriceToBeat()).isTrue();
+        assertThat(contractMarket.get().priceToBeat()).isEqualTo(42070.656098189094);
 
         Optional<PolymarketMarketInfo> resolved = client.fetchMarketBySlug("btc-updown-15m-1789041600", 900L);
         assertThat(resolved).isPresent();
@@ -140,6 +167,8 @@ class PolymarketGammaClientTest {
         assertThat(resolved.get().yesTokenId()).isEqualTo("token_up_100");
         assertThat(resolved.get().noTokenId()).isEqualTo("token_down_100");
         assertThat(resolved.get().closed()).isTrue();
+        assertThat(resolved.get().hasPriceToBeat()).isTrue();
+        assertThat(resolved.get().priceToBeat()).isEqualTo(68450.125);
         assertThat(resolved.get().rawJson()).contains("\"outcomePrices\"");
 
         Optional<PolymarketMarketInfo> v2Fallback = client.fetchMarketBySlug("btc-updown-5m-1796200000", 300L);
@@ -149,6 +178,8 @@ class PolymarketGammaClientTest {
         assertThat(v2Fallback.get().noTokenId())
                 .isEqualTo("5515916420422405602607978519901843165239895240026330750977");
         assertThat(v2Fallback.get().endSec()).isEqualTo(1796200300L);
+        assertThat(v2Fallback.get().hasPriceToBeat()).isFalse();
+        assertThat(v2Fallback.get().priceToBeat()).isEqualTo(0.0);
 
         Optional<PolymarketMarketInfo> missing = client.fetchMarketBySlug("btc-updown-15m-9999999999", 900L);
         assertThat(missing).isEmpty();

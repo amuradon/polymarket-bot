@@ -55,6 +55,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -62,6 +63,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.within;
 
 /**
  * Comprehensive synthetic tests for the multi-strategy, multi-timeframe {@link StrategyTradingEngine}:
@@ -117,6 +119,8 @@ class StrategyTradingEngineTest {
     private final AtomicReference<String> mockOrderIdPrefix = new AtomicReference<>("0xorder-live-maker-");
     private final AtomicLong orderSeq = new AtomicLong(1L);
     private final List<ServerWebSocket> wsClients = new CopyOnWriteArrayList<>();
+    private final ConcurrentHashMap<String, Double> mockGammaPriceToBeatBySlug = new ConcurrentHashMap<>();
+    private final AtomicLong gammaRequestCount = new AtomicLong(0L);
 
     @BeforeEach
     void setUp() throws Exception {
@@ -129,6 +133,8 @@ class StrategyTradingEngineTest {
         mockConditionalTokenMicroShares.set(100_000_000L);
         mockOpenOrdersJson.set("[]");
         orderSeq.set(1L);
+        mockGammaPriceToBeatBySlug.clear();
+        gammaRequestCount.set(0L);
 
         vertx = Vertx.vertx();
         marketWsRuntime = new MarketWebSocketRuntime(30L);
@@ -159,10 +165,15 @@ class StrategyTradingEngineTest {
         });
 
         router.get("/markets/slug/:slug").handler(ctx -> {
+            gammaRequestCount.incrementAndGet();
             String slug = ctx.pathParam("slug");
             boolean is5m = slug.contains("-5m-");
             String upTok = is5m ? TEST_TOKEN_UP_5M : TEST_TOKEN_UP_15M;
             String downTok = is5m ? TEST_TOKEN_DOWN_5M : TEST_TOKEN_DOWN_15M;
+            Double priceToBeat = mockGammaPriceToBeatBySlug.get(slug);
+            String eventsJson = priceToBeat != null
+                    ? ",\"events\":[{\"slug\":\"" + slug + "\",\"eventMetadata\":{\"priceToBeat\":" + priceToBeat + "}}]"
+                    : "";
             ctx.response()
                     .putHeader("Content-Type", "application/json")
                     .end("""
@@ -172,9 +183,9 @@ class StrategyTradingEngineTest {
                               "conditionId": "0xcond-%s",
                               "clobTokenIds": "[\\"%s\\", \\"%s\\"]",
                               "outcomes": "[\\"Up\\", \\"Down\\"]",
-                              "closed": false
+                              "closed": false%s
                             }
-                            """.formatted(is5m ? "5001" : "15001", slug, is5m ? "5m" : "15m", upTok, downTok));
+                            """.formatted(is5m ? "5001" : "15001", slug, is5m ? "5m" : "15m", upTok, downTok, eventsJson));
         });
 
         router.get("/time").handler(ctx -> ctx.response()
@@ -640,7 +651,7 @@ class StrategyTradingEngineTest {
                 new PolymarketStreamParser(objectMapper, "BTCUSDT"),
                 spotStreamProcessor, paperRepository, stateStore,
                 new SystemNetworkTelemetryMonitor(), vertx,
-                "BTCUSDT", false, 0.0, 250L, 1000.0, 0L, 0L, 0L
+                "BTCUSDT", false, 0.0, 250L, 1000.0, 0L, 0L, 0L, 15L
         );
         createdEngines.add(unconfiguredEngine);
         assertThatThrownBy(() -> unconfiguredEngine.createInstance(new StrategyInstanceRequestDto(
@@ -739,6 +750,128 @@ class StrategyTradingEngineTest {
                 .untilAsserted(() -> assertThat(paperCore.getOpenPositions()).hasSize(1));
     }
 
+    @Test
+    void shouldLockBoundaryTwapByOracleTimestampAndReconcileWithGammaPriceToBeat() {
+        StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
+        long t5mStartSec = 1_796_473_800L;
+        long t5mStartMs = t5mStartSec * 1_000L;
+        String slug5m = "btc-updown-5m-" + t5mStartSec;
+        String slug15m = "btc-updown-15m-" + t5mStartSec;
+
+        engine.startConfiguredInstances(t5mStartSec - 5L);
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-5m-target", "Paper-5m-Target", "UtterParameciumStrategy", "5m", "PAPER", 1_000.0,
+                null, null, 0L, 0L, Map.of()
+        ));
+        engine.discoverAndRotateMarket(Timeframe.FIVE_MINUTES, t5mStartSec);
+
+        // Reproduce exact btc-updown-5m-1796473800 sequence:
+        // seq 21496: oracle_ts = T - 1s, recv_ts = T + 419ms, value = 42073.0777677184 (must NOT lock)
+        engine.onPolymarketCryptoTwap60s(
+                t5mStartMs + 419L, "btcusd", "chainlink", 42_073.0777677184, 60, t5mStartMs - 1_000L);
+        assertThat(engine.getTwapOpenPrices().get("5m")).isZero();
+        assertThat(engine.getCoreEngine("paper-5m-target").getTwapOpenPrice()).isZero();
+
+        // seq 21497: oracle_ts = T = 0s, recv_ts = T + 952ms, value = 42070.6560981891 (exact match)
+        engine.onPolymarketCryptoTwap60s(
+                t5mStartMs + 952L, "btcusd", "chainlink", 42_070.6560981891, 60, t5mStartMs);
+        assertThat(engine.getTwapOpenPrices().get("5m")).isCloseTo(42_070.6560981891, within(1e-9));
+        assertThat(engine.getMarketStatuses().get("5m").twapOpenPrice()).isCloseTo(42_070.6560981891, within(1e-9));
+        assertThat(engine.getCoreEngine("paper-5m-target").getTwapOpenPrice()).isCloseTo(42_070.6560981891, within(1e-9));
+
+        // Gamma polling: before T + 15s delay -> skipped (0 HTTP requests beyond initial discovery)
+        long requestsAfterDiscovery = gammaRequestCount.get();
+        assertThat(engine.pollGammaPriceToBeat(Timeframe.FIVE_MINUTES, t5mStartSec + 14L)).isFalse();
+        assertThat(gammaRequestCount.get()).isEqualTo(requestsAfterDiscovery);
+
+        // At T + 20s Gamma publishes priceToBeat within $0.01 -> verified, local price kept, subsequent polls skipped
+        mockGammaPriceToBeatBySlug.put(slug5m, 42_070.656098189094);
+        assertThat(engine.pollGammaPriceToBeat(Timeframe.FIVE_MINUTES, t5mStartSec + 20L)).isTrue();
+        assertThat(gammaRequestCount.get()).isEqualTo(requestsAfterDiscovery + 1L);
+        assertThat(engine.getTwapOpenPrices().get("5m")).isCloseTo(42_070.6560981891, within(1e-9));
+
+        // Second poll in the same verified candle must be skipped
+        assertThat(engine.pollGammaPriceToBeat(Timeframe.FIVE_MINUTES, t5mStartSec + 30L)).isFalse();
+        assertThat(gammaRequestCount.get()).isEqualTo(requestsAfterDiscovery + 1L);
+
+        // Next 5m candle (T + 300s): local PolyBolt drifted by $2.42 (> $0.01) -> Gamma overrides local + coreEngine + stateStore
+        long next5mStartSec = t5mStartSec + 300L;
+        long next5mStartMs = next5mStartSec * 1_000L;
+        String nextSlug5m = "btc-updown-5m-" + next5mStartSec;
+        engine.discoverAndRotateMarket(Timeframe.FIVE_MINUTES, next5mStartSec + 1L);
+        engine.onPolymarketCryptoTwap60s(
+                next5mStartMs + 1_200L, "btcusd", "chainlink", 42_240.23, 60, next5mStartMs + 1_000L);
+        assertThat(engine.getTwapOpenPrices().get("5m")).isCloseTo(42_240.23, within(1e-9));
+
+        mockGammaPriceToBeatBySlug.put(nextSlug5m, 42_237.81204216716);
+        assertThat(engine.pollGammaPriceToBeat(Timeframe.FIVE_MINUTES, next5mStartSec + 20L)).isTrue();
+        assertThat(engine.getTwapOpenPrices().get("5m")).isCloseTo(42_237.81204216716, within(1e-9));
+        assertThat(engine.getCoreEngine("paper-5m-target").getTwapOpenPrice())
+                .isCloseTo(42_237.81204216716, within(1e-9));
+        assertThat(stateStore.load().orElseThrow().timeframes().get("5m").twapOpenPrice())
+                .isCloseTo(42_237.81204216716, within(1e-9));
+
+        // Mid-candle startup when PolyBolt boundary was missed: discoverAndRotateMarket + pollGammaPriceToBeat populate missing target
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-15m-mid", "Paper-15m-Mid", "UtterParameciumStrategy", "15m", "PAPER", 1_000.0,
+                null, null, 0L, 0L, Map.of()
+        ));
+        mockGammaPriceToBeatBySlug.put(slug15m, 42_070.656098189094);
+        engine.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, t5mStartSec + 45L);
+        assertThat(engine.getTwapOpenPrices().get("15m")).isCloseTo(42_070.656098189094, within(1e-9));
+        assertThat(engine.getCoreEngine("paper-15m-mid").getTwapOpenPrice())
+                .isCloseTo(42_070.656098189094, within(1e-9));
+
+        // Lagging instance rollover recovery: instance still on next5mStartSec when Gamma verifies (next5mStartSec + 300s)
+        // receives a late PolyBolt tick at T + 25s (offset > 10s) and must inherit Gamma's verified target price on rollover.
+        long third5mStartSec = next5mStartSec + 300L;
+        long third5mStartMs = third5mStartSec * 1_000L;
+        String thirdSlug5m = "btc-updown-5m-" + third5mStartSec;
+        mockGammaPriceToBeatBySlug.put(thirdSlug5m, 42_310.55);
+        assertThat(engine.pollGammaPriceToBeat(Timeframe.FIVE_MINUTES, third5mStartSec + 20L)).isTrue();
+        assertThat(engine.getCoreEngine("paper-5m-target").getActiveCandleStartSec()).isEqualTo(next5mStartSec);
+
+        engine.onPolymarketCryptoTwap60s(
+                third5mStartMs + 25_000L, "btcusd", "chainlink", 42_319.99, 60, third5mStartMs + 25_000L);
+        assertThat(engine.getCoreEngine("paper-5m-target").getActiveCandleStartSec()).isEqualTo(third5mStartSec);
+        assertThat(engine.getCoreEngine("paper-5m-target").getTwapOpenPrice())
+                .isCloseTo(42_310.55, within(1e-9));
+
+        // Verify verified-candle immutability: a late PolyBolt boundary tick for third5mStartSec must NOT overwrite tfCtx
+        engine.onPolymarketCryptoTwap60s(
+                third5mStartMs + 26_000L, "btcusd", "chainlink", 42_399.99, 60, third5mStartMs);
+        assertThat(engine.getTwapOpenPrices().get("5m")).isCloseTo(42_310.55, within(1e-9));
+
+        // Rotate to fourth 5m candle BEFORE any boundary TWAP / Gamma priceToBeat arrives for fourth5mStartSec:
+        // seeding a new instance mid-gap and captureStateSnapshot() must NOT inherit third5mStartSec's strike!
+        long fourth5mStartSec = third5mStartSec + 300L;
+        long fourth5mStartMs = fourth5mStartSec * 1_000L;
+        String fourthSlug5m = "btc-updown-5m-" + fourth5mStartSec;
+        engine.discoverAndRotateMarket(Timeframe.FIVE_MINUTES, fourth5mStartSec + 1L);
+        assertThat(engine.captureStateSnapshot().timeframes().get("5m").twapOpenPrice()).isZero();
+
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-5m-clean-seed", "Paper-5m-CleanSeed", "UtterParameciumStrategy", "5m", "PAPER", 1_000.0,
+                null, null, 0L, 0L, Map.of()
+        ));
+        assertThat(engine.getCoreEngine("paper-5m-clean-seed").getTwapOpenPrice()).isZero();
+
+        // Cooperative restart + Gamma verification while WAITING_FOR_RESTART -> cancelRestart() must reconcile target
+        engine.prepareRestart();
+        assertThat(engine.getInstanceStatus("paper-5m-clean-seed").runtimeState())
+                .isEqualTo(StrategyRuntimeState.WAITING_FOR_RESTART);
+        mockGammaPriceToBeatBySlug.put(fourthSlug5m, 42_412.34);
+        assertThat(engine.pollGammaPriceToBeat(Timeframe.FIVE_MINUTES, fourth5mStartSec + 20L)).isTrue();
+        engine.cancelRestart();
+        assertThat(engine.getCoreEngine("paper-5m-clean-seed").getTwapOpenPrice())
+                .isCloseTo(42_412.34, within(1e-9));
+        // Sticky Gamma target on resumed instance: non-Gamma T=0s tick must NOT overwrite 42412.34
+        engine.onPolymarketCryptoTwap60s(
+                fourth5mStartMs + 25_000L, "btcusd", "chainlink", 42_499.99, 60, fourth5mStartMs);
+        assertThat(engine.getCoreEngine("paper-5m-clean-seed").getTwapOpenPrice())
+                .isCloseTo(42_412.34, within(1e-9));
+    }
+
     private StrategyTradingEngine createEngine(boolean streamsEnabled, long maxQuoteAgeMs, long paperOrderLatencyMs) {
         return createEngineWithPaperMaxLatency(streamsEnabled, maxQuoteAgeMs, paperOrderLatencyMs, 0L);
     }
@@ -788,7 +921,8 @@ class StrategyTradingEngineTest {
                 1000.0,
                 paperOrderLatencyMs,
                 paperMaxOrderLatencyMs,
-                0L
+                0L,
+                15L
         );
         createdEngines.add(engine);
         return engine;

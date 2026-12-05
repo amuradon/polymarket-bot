@@ -49,8 +49,9 @@ public class PolymarketGammaClient {
 
     /**
      * Queries the Gamma API ({@code GET /markets/slug/{slug}}) for a specific market by its slug,
-     * extracting the condition ID, token IDs, and closed status needed for stream and order management
-     * while preserving the raw JSON response.
+     * extracting the condition ID, token IDs, closed status, and {@code priceToBeat} (when published
+     * in {@code events[0].eventMetadata.priceToBeat}) needed for stream, target-price reconciliation,
+     * and order management while preserving the raw JSON response.
      *
      * @param slug            market slug (e.g. btc-updown-15m-1789041600)
      * @param durationSeconds market interval duration in seconds (e.g. 900 for 15m)
@@ -117,6 +118,7 @@ public class PolymarketGammaClient {
                 return Optional.empty();
             }
             boolean closed = item.path("closed").asBoolean(false);
+            double priceToBeat = extractPriceToBeat(item);
             return Optional.of(new PolymarketMarketInfo(
                     slug,
                     conditionId,
@@ -124,12 +126,48 @@ public class PolymarketGammaClient {
                     endSec,
                     List.copyOf(clobTokens),
                     closed,
+                    priceToBeat,
                     objectMapper.writeValueAsString(item)
             ));
         } catch (Exception e) {
             Log.warnf("Failed to parse Gamma market node: %s", e.getMessage());
             return Optional.empty();
         }
+    }
+
+    private static double extractPriceToBeat(JsonNode item) {
+        JsonNode eventsNode = item.path("events");
+        if (eventsNode.isArray() && !eventsNode.isEmpty()) {
+            double fromEvent = parsePositivePrice(eventsNode.get(0).path("eventMetadata").path("priceToBeat"));
+            if (fromEvent > 0.0) {
+                return fromEvent;
+            }
+        }
+        double fromItemMeta = parsePositivePrice(item.path("eventMetadata").path("priceToBeat"));
+        if (fromItemMeta > 0.0) {
+            return fromItemMeta;
+        }
+        return parsePositivePrice(item.path("priceToBeat"));
+    }
+
+    private static double parsePositivePrice(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return 0.0;
+        }
+        double value = Double.NaN;
+        if (node.isNumber()) {
+            value = node.asDouble();
+        } else if (node.isTextual()) {
+            String raw = node.asText("").trim();
+            if (!raw.isEmpty()) {
+                try {
+                    value = Double.parseDouble(raw);
+                } catch (NumberFormatException ignored) {
+                    return 0.0;
+                }
+            }
+        }
+        return (Double.isFinite(value) && value > 0.0) ? value : 0.0;
     }
 
     private long extractStartSecFromSlug(String slug) {
