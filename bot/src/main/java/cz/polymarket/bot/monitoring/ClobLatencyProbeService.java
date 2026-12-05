@@ -292,7 +292,7 @@ public class ClobLatencyProbeService {
                 true
         );
 
-        clobRestClient.submitOrderAsync(envelope).whenComplete((resp, ex) -> {
+        clobRestClient.submitProbeOrderAsync(envelope).whenComplete((resp, ex) -> {
             long t2Ns = System.nanoTime();
             boolean accepted = ex == null && resp != null && resp.success();
             String outcome = OrderLatencyTracker.classifyOrderOutcome(resp, ex, false, false);
@@ -400,7 +400,7 @@ public class ClobLatencyProbeService {
                 false
         );
 
-        clobRestClient.submitOrderAsync(envelope).whenComplete((resp, ex) -> {
+        clobRestClient.submitProbeOrderAsync(envelope).whenComplete((resp, ex) -> {
             long t2Ns = System.nanoTime();
             boolean expectedMiss = OrderLatencyTracker.isExpectedFokMiss(resp, ex);
             String outcome = OrderLatencyTracker.classifyOrderOutcome(resp, ex, true, true);

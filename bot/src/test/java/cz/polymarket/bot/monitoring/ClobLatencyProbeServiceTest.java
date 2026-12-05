@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -65,7 +66,7 @@ class ClobLatencyProbeServiceTest {
         when(restClient.pingKeepaliveAsync()).thenReturn(CompletableFuture.completedFuture(200));
         when(engine.sendCoordinatedHeartbeatAsync()).thenReturn(
                 CompletableFuture.completedFuture(new HeartbeatResult(200, "hb-next", 0.45, 28.0, null)));
-        when(restClient.submitOrderAsync(any(ClobOrderEnvelope.class))).thenAnswer(inv -> {
+        when(restClient.submitProbeOrderAsync(any(ClobOrderEnvelope.class))).thenAnswer(inv -> {
             ClobOrderEnvelope env = inv.getArgument(0);
             String orderId = signer.computeOrderId(env.order());
             if ("FOK".equals(env.orderType())) {
@@ -90,6 +91,9 @@ class ClobLatencyProbeServiceTest {
         probeService.runHeartbeatBaselineProbe();
         probeService.runMakerCanaryProbe();
         probeService.runTakerFokProbe();
+
+        verify(restClient, times(2)).submitProbeOrderAsync(any());
+        verify(restClient, never()).submitOrderAsync(any());
 
         OrderLatencyQueryDto dto = tracker.query(null, null, "PROBE", "RAW", 0, true, 10);
         assertThat(dto.summary().get("BASELINE_TIME").count()).isEqualTo(1);
@@ -126,6 +130,7 @@ class ClobLatencyProbeServiceTest {
 
         probeService.runMakerCanaryProbe();
         probeService.runTakerFokProbe();
+        verify(restClient, never()).submitProbeOrderAsync(any());
         verify(restClient, never()).submitOrderAsync(any());
 
         probeService.setEnabled(false);

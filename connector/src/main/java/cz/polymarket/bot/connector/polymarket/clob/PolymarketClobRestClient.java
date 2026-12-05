@@ -107,11 +107,31 @@ public class PolymarketClobRestClient {
      * @return future completing with parsed {@link ClobOrderResponse}
      */
     public CompletableFuture<ClobOrderResponse> submitOrderAsync(ClobOrderEnvelope envelope) {
+        return submitOrderAsyncInternal(envelope, false);
+    }
+
+    /**
+     * Submits a synthetic latency-probe {@link ClobOrderEnvelope} asynchronously to {@code POST /order}
+     * without emitting {@code ERROR}-level alerts across any non-2xx HTTP responses ({@code DEBUG} for 4xx,
+     * {@code WARN} for {@code 429}/5xx) or serialization, transport, and JSON parse errors ({@code WARN}).
+     *
+     * @param envelope signed probe order envelope
+     * @return future completing with parsed {@link ClobOrderResponse}
+     */
+    public CompletableFuture<ClobOrderResponse> submitProbeOrderAsync(ClobOrderEnvelope envelope) {
+        return submitOrderAsyncInternal(envelope, true);
+    }
+
+    private CompletableFuture<ClobOrderResponse> submitOrderAsyncInternal(ClobOrderEnvelope envelope, boolean probeOrder) {
         try {
             byte[] bodyBytes = objectMapper.writeValueAsBytes(envelope);
-            return submitRawOrderJsonAsync(bodyBytes);
+            return submitRawOrderJsonAsync(bodyBytes, probeOrder);
         } catch (Exception e) {
-            Log.errorf("Failed to serialize CLOB order: %s", e.getMessage());
+            if (probeOrder) {
+                Log.warnf("Failed to serialize CLOB probe order: %s", e.getMessage());
+            } else {
+                Log.errorf("Failed to serialize CLOB order: %s", e.getMessage());
+            }
             return CompletableFuture.completedFuture(
                     new ClobOrderResponse(e.getMessage(), "", "0", "0", "error", List.of(), false));
         }
@@ -140,6 +160,10 @@ public class PolymarketClobRestClient {
      * @return future completing with parsed {@link ClobOrderResponse}
      */
     public CompletableFuture<ClobOrderResponse> submitRawOrderJsonAsync(byte[] jsonBodyBytes) {
+        return submitRawOrderJsonAsync(jsonBodyBytes, false);
+    }
+
+    private CompletableFuture<ClobOrderResponse> submitRawOrderJsonAsync(byte[] jsonBodyBytes, boolean probeOrder) {
         PolymarketCredentials creds = requireL2Credentials();
         if (Log.isTraceEnabled()) {
             Log.tracef("CLOB POST /order request payload: %s", new String(jsonBodyBytes, StandardCharsets.UTF_8));
@@ -153,7 +177,11 @@ public class PolymarketClobRestClient {
                 .handle((response, ex) -> {
                     if (ex != null) {
                         Throwable root = unwrap(ex);
-                        Log.errorf("CLOB POST /order transport error: %s", root.getMessage());
+                        if (probeOrder) {
+                            Log.warnf("CLOB probe POST /order transport error: %s", root.getMessage());
+                        } else {
+                            Log.errorf("CLOB POST /order transport error: %s", root.getMessage());
+                        }
                         throw new IllegalStateException("CLOB POST /order transport error: " + root.getMessage(), root);
                     }
                     if (Log.isTraceEnabled()) {
@@ -161,7 +189,13 @@ public class PolymarketClobRestClient {
                     }
                     if (response.statusCode() < 200 || response.statusCode() >= 300) {
                         String respBody = response.body() != null ? response.body() : "";
-                        if (response.statusCode() == 400
+                        if (probeOrder) {
+                            if (response.statusCode() >= 500 || response.statusCode() == 429) {
+                                Log.warnf("CLOB probe POST /order returned HTTP %d: %s", response.statusCode(), respBody);
+                            } else if (Log.isDebugEnabled()) {
+                                Log.debugf("CLOB probe POST /order returned HTTP %d: %s", response.statusCode(), respBody);
+                            }
+                        } else if (response.statusCode() == 400
                                 && (respBody.contains("no orders found to match with FAK order")
                                 || respBody.contains("post-only")
                                 || respBody.contains("post only"))) {
@@ -184,7 +218,11 @@ public class PolymarketClobRestClient {
                     try {
                         return objectMapper.readValue(response.body(), ClobOrderResponse.class);
                     } catch (Exception parseEx) {
-                        Log.errorf("CLOB POST /order transport error: %s", parseEx.getMessage());
+                        if (probeOrder) {
+                            Log.warnf("CLOB probe POST /order parse error: %s", parseEx.getMessage());
+                        } else {
+                            Log.errorf("CLOB POST /order transport error: %s", parseEx.getMessage());
+                        }
                         throw new IllegalStateException("CLOB POST /order transport error: " + parseEx.getMessage(), parseEx);
                     }
                 });
