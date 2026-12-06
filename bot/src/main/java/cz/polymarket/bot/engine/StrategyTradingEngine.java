@@ -141,9 +141,10 @@ public class StrategyTradingEngine {
     private final double defaultMakerFeeRate;
     private final long defaultMaxQuoteAgeMs;
     private final double defaultPaperCapital;
-    private final long defaultPaperOrderLatencyMs;
-    private final long defaultPaperMaxOrderLatencyMs;
-    private final long defaultPaperMakerOrderLatencyMs;
+    private final long defaultPaperNetworkLatencyMs;
+    private final long defaultPaperTakerClobLatencyMs;
+    private final long defaultPaperMaxTakerClobLatencyMs;
+    private final long defaultPaperMakerClobLatencyMs;
     private final long priceToBeatPollDelaySeconds;
 
     private final Object strategyLock = new Object();
@@ -239,9 +240,10 @@ public class StrategyTradingEngine {
             @ConfigProperty(name = "polymarket.trading.maker-fee-rate", defaultValue = "0.0") double defaultMakerFeeRate,
             @ConfigProperty(name = "polymarket.trading.max-quote-age-ms", defaultValue = "250") long defaultMaxQuoteAgeMs,
             @ConfigProperty(name = "polymarket.paper.initial-capital", defaultValue = "10000.0") double defaultPaperCapital,
-            @ConfigProperty(name = "polymarket.paper.order-latency-ms", defaultValue = "220") long defaultPaperOrderLatencyMs,
-            @ConfigProperty(name = "polymarket.paper.max-order-latency-ms", defaultValue = "0") long defaultPaperMaxOrderLatencyMs,
-            @ConfigProperty(name = "polymarket.paper.maker-order-latency-ms", defaultValue = "40") long defaultPaperMakerOrderLatencyMs,
+            @ConfigProperty(name = "polymarket.paper.network-latency-ms", defaultValue = "15") long defaultPaperNetworkLatencyMs,
+            @ConfigProperty(name = "polymarket.paper.taker-clob-latency-ms", defaultValue = "190") long defaultPaperTakerClobLatencyMs,
+            @ConfigProperty(name = "polymarket.paper.max-taker-clob-latency-ms", defaultValue = "0") long defaultPaperMaxTakerClobLatencyMs,
+            @ConfigProperty(name = "polymarket.paper.maker-clob-latency-ms", defaultValue = "10") long defaultPaperMakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.trading.price-to-beat-poll-delay-seconds", defaultValue = "15") long priceToBeatPollDelaySeconds) {
         if (strategyParameterService == null || secretsResolver == null || clobRestClient == null
                 || relayerClient == null || gammaClient == null || clobWsClient == null || polyBoltClient == null
@@ -274,12 +276,22 @@ public class StrategyTradingEngine {
         this.defaultMaxQuoteAgeMs = Math.max(10L, defaultMaxQuoteAgeMs);
         this.defaultPaperCapital = (Double.isFinite(defaultPaperCapital) && defaultPaperCapital > 0.0)
                 ? defaultPaperCapital : 10_000.0;
-        if (defaultPaperMaxOrderLatencyMs < 0L) {
-            throw new IllegalArgumentException("defaultPaperMaxOrderLatencyMs must be non-negative");
+        if (defaultPaperNetworkLatencyMs < 0L) {
+            throw new IllegalArgumentException("defaultPaperNetworkLatencyMs must be non-negative");
         }
-        this.defaultPaperOrderLatencyMs = Math.max(0L, defaultPaperOrderLatencyMs);
-        this.defaultPaperMaxOrderLatencyMs = defaultPaperMaxOrderLatencyMs;
-        this.defaultPaperMakerOrderLatencyMs = Math.max(0L, defaultPaperMakerOrderLatencyMs);
+        if (defaultPaperTakerClobLatencyMs < 0L) {
+            throw new IllegalArgumentException("defaultPaperTakerClobLatencyMs must be non-negative");
+        }
+        if (defaultPaperMaxTakerClobLatencyMs < 0L) {
+            throw new IllegalArgumentException("defaultPaperMaxTakerClobLatencyMs must be non-negative");
+        }
+        if (defaultPaperMakerClobLatencyMs < 0L) {
+            throw new IllegalArgumentException("defaultPaperMakerClobLatencyMs must be non-negative");
+        }
+        this.defaultPaperNetworkLatencyMs = defaultPaperNetworkLatencyMs;
+        this.defaultPaperTakerClobLatencyMs = defaultPaperTakerClobLatencyMs;
+        this.defaultPaperMaxTakerClobLatencyMs = defaultPaperMaxTakerClobLatencyMs;
+        this.defaultPaperMakerClobLatencyMs = defaultPaperMakerClobLatencyMs;
         this.priceToBeatPollDelaySeconds = Math.max(0L, priceToBeatPollDelaySeconds);
 
         for (Timeframe tf : Timeframe.values()) {
@@ -3048,8 +3060,9 @@ public class StrategyTradingEngine {
         double capital = req.allocatedCapitalUsd() != null ? req.allocatedCapitalUsd() : defaultPaperCapital;
         double makerFee = req.makerFeeRate() != null ? req.makerFeeRate() : defaultMakerFeeRate;
         long quoteAgeMs = req.maxQuoteAgeMs() != null ? req.maxQuoteAgeMs() : defaultMaxQuoteAgeMs;
-        long takerLatencyMs = req.paperOrderLatencyMs() != null ? req.paperOrderLatencyMs() : defaultPaperOrderLatencyMs;
-        long makerLatencyMs = req.paperMakerOrderLatencyMs() != null ? req.paperMakerOrderLatencyMs() : defaultPaperMakerOrderLatencyMs;
+        long networkLatencyMs = req.paperNetworkLatencyMs() != null ? req.paperNetworkLatencyMs() : defaultPaperNetworkLatencyMs;
+        long takerClobLatencyMs = req.paperTakerClobLatencyMs() != null ? req.paperTakerClobLatencyMs() : defaultPaperTakerClobLatencyMs;
+        long makerClobLatencyMs = req.paperMakerClobLatencyMs() != null ? req.paperMakerClobLatencyMs() : defaultPaperMakerClobLatencyMs;
 
         return new StrategyInstanceConfig(
                 instanceId,
@@ -3060,8 +3073,9 @@ public class StrategyTradingEngine {
                 capital,
                 makerFee,
                 quoteAgeMs,
-                takerLatencyMs,
-                makerLatencyMs,
+                networkLatencyMs,
+                takerClobLatencyMs,
+                makerClobLatencyMs,
                 req.strategyParams()
         );
     }
@@ -3083,9 +3097,13 @@ public class StrategyTradingEngine {
             privatePaperBook.copyRawExchangeBookFrom(tfCtx.liveOrderBook);
             instanceBook = privatePaperBook;
             paperSim = new SimulatedClobExecutionEngine(
-                    privatePaperBook, config.paperOrderLatencyMs(), config.paperMakerOrderLatencyMs());
-            if (defaultPaperMaxOrderLatencyMs > config.paperOrderLatencyMs()) {
-                paperSim.setMaxOrderGatewayDelayMs(defaultPaperMaxOrderLatencyMs);
+                    privatePaperBook,
+                    config.paperNetworkLatencyMs(),
+                    config.paperTakerClobLatencyMs(),
+                    config.paperMakerClobLatencyMs()
+            );
+            if (defaultPaperMaxTakerClobLatencyMs > config.paperTakerClobLatencyMs()) {
+                paperSim.setMaxTakerClobLatencyMs(defaultPaperMaxTakerClobLatencyMs);
             }
         } else {
             instanceBook = tfCtx.liveOrderBook;

@@ -98,9 +98,10 @@ public class BacktestEngine {
     private final String defaultStrategy;
     private final String defaultStartDate;
     private final double defaultCapital;
-    private final long defaultOrderGatewayDelayMs;
-    private final long defaultMaxOrderGatewayDelayMs;
-    private final long defaultMakerOrderLatencyMs;
+    private final long defaultNetworkLatencyMs;
+    private final long defaultTakerClobLatencyMs;
+    private final long defaultMaxTakerClobLatencyMs;
+    private final long defaultMakerClobLatencyMs;
     private final double defaultMakerFeeRate;
     private final ExchangeDelays defaultExchangeDelays;
     private HistoricalMakerFillMode defaultHistoricalMakerFillMode;
@@ -119,11 +120,12 @@ public class BacktestEngine {
      * @param spotFlowToxicityIndicatorConfig shared {@link SpotFlowToxicityIndicator} configuration
      * @param defaultStrategy                 default trading strategy name configured in application properties
      * @param defaultStartDate                default inclusive start date ({@code yyyy-MM-dd}) configured in application properties
-     * @param defaultCapital                  default initial trading balance in USD
-     * @param defaultOrderGatewayDelayMs      default Polymarket CLOB taker order gateway round-trip delay in ms (default {@code 220})
-     * @param defaultMaxOrderGatewayDelayMs   default upper ceiling in ms for dynamic taker speed-bump simulation (default {@code 0})
-     * @param defaultMakerOrderLatencyMs      default Polymarket CLOB maker placement &amp; cancel delay in ms (default {@code 40})
-     * @param defaultMakerFeeRate             default maker fee rate (default {@code 0.0})
+     * @param defaultCapital                 default initial trading balance in USD
+     * @param defaultNetworkLatencyMs        default symmetric one-way network latency in ms (default {@code 15})
+     * @param defaultTakerClobLatencyMs      default outbound Polymarket CLOB taker matching latency in ms (default {@code 190})
+     * @param defaultMaxTakerClobLatencyMs   default upper ceiling in ms for dynamic taker CLOB latency (default {@code 0})
+     * @param defaultMakerClobLatencyMs      default outbound Polymarket CLOB maker placement &amp; cancel latency in ms (default {@code 10})
+     * @param defaultMakerFeeRate            default maker fee rate (default {@code 0.0})
      * @param binanceDelayMs                  default simulated one-way feed delay for Binance in ms (default {@code 100})
      * @param krakenDelayMs                   default simulated one-way feed delay for Kraken in ms (default {@code 50})
      * @param coinbaseDelayMs                 default simulated one-way feed delay for Coinbase in ms (default {@code 50})
@@ -144,12 +146,14 @@ public class BacktestEngine {
             String defaultStartDate,
             @ConfigProperty(name = "polymarket.backtest.initial-capital", defaultValue = "10000.0")
             double defaultCapital,
-            @ConfigProperty(name = "polymarket.backtest.order-gateway-delay-ms", defaultValue = "220")
-            long defaultOrderGatewayDelayMs,
-            @ConfigProperty(name = "polymarket.backtest.max-order-gateway-delay-ms", defaultValue = "0")
-            long defaultMaxOrderGatewayDelayMs,
-            @ConfigProperty(name = "polymarket.backtest.maker-order-latency-ms", defaultValue = "40")
-            long defaultMakerOrderLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.network-latency-ms", defaultValue = "15")
+            long defaultNetworkLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.taker-clob-latency-ms", defaultValue = "190")
+            long defaultTakerClobLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.max-taker-clob-latency-ms", defaultValue = "0")
+            long defaultMaxTakerClobLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.maker-clob-latency-ms", defaultValue = "10")
+            long defaultMakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
             double defaultMakerFeeRate,
             @ConfigProperty(name = "backtest.binance.delay-ms", defaultValue = "100")
@@ -190,17 +194,21 @@ public class BacktestEngine {
             Log.fatal("Fatal initialization error in BacktestEngine: spotFlowToxicityIndicatorConfig cannot be null");
             throw new IllegalArgumentException("spotFlowToxicityIndicatorConfig cannot be null");
         }
-        if (defaultOrderGatewayDelayMs < 0L) {
-            Log.fatal("Fatal initialization error in BacktestEngine: defaultOrderGatewayDelayMs must be non-negative");
-            throw new IllegalArgumentException("defaultOrderGatewayDelayMs must be non-negative");
+        if (defaultNetworkLatencyMs < 0L) {
+            Log.fatal("Fatal initialization error in BacktestEngine: defaultNetworkLatencyMs must be non-negative");
+            throw new IllegalArgumentException("defaultNetworkLatencyMs must be non-negative");
         }
-        if (defaultMaxOrderGatewayDelayMs < 0L) {
-            Log.fatal("Fatal initialization error in BacktestEngine: defaultMaxOrderGatewayDelayMs must be non-negative");
-            throw new IllegalArgumentException("defaultMaxOrderGatewayDelayMs must be non-negative");
+        if (defaultTakerClobLatencyMs < 0L) {
+            Log.fatal("Fatal initialization error in BacktestEngine: defaultTakerClobLatencyMs must be non-negative");
+            throw new IllegalArgumentException("defaultTakerClobLatencyMs must be non-negative");
         }
-        if (defaultMakerOrderLatencyMs < 0L) {
-            Log.fatal("Fatal initialization error in BacktestEngine: defaultMakerOrderLatencyMs must be non-negative");
-            throw new IllegalArgumentException("defaultMakerOrderLatencyMs must be non-negative");
+        if (defaultMaxTakerClobLatencyMs < 0L) {
+            Log.fatal("Fatal initialization error in BacktestEngine: defaultMaxTakerClobLatencyMs must be non-negative");
+            throw new IllegalArgumentException("defaultMaxTakerClobLatencyMs must be non-negative");
+        }
+        if (defaultMakerClobLatencyMs < 0L) {
+            Log.fatal("Fatal initialization error in BacktestEngine: defaultMakerClobLatencyMs must be non-negative");
+            throw new IllegalArgumentException("defaultMakerClobLatencyMs must be non-negative");
         }
         if (!Double.isFinite(defaultMakerFeeRate)) {
             Log.fatal("Fatal initialization error in BacktestEngine: defaultMakerFeeRate must be finite");
@@ -222,16 +230,17 @@ public class BacktestEngine {
                 ? defaultStartDate.trim()
                 : "2026-10-12";
         this.defaultCapital = defaultCapital;
-        this.defaultOrderGatewayDelayMs = defaultOrderGatewayDelayMs;
-        this.defaultMaxOrderGatewayDelayMs = defaultMaxOrderGatewayDelayMs;
-        this.defaultMakerOrderLatencyMs = defaultMakerOrderLatencyMs;
+        this.defaultNetworkLatencyMs = defaultNetworkLatencyMs;
+        this.defaultTakerClobLatencyMs = defaultTakerClobLatencyMs;
+        this.defaultMaxTakerClobLatencyMs = defaultMaxTakerClobLatencyMs;
+        this.defaultMakerClobLatencyMs = defaultMakerClobLatencyMs;
         this.defaultMakerFeeRate = defaultMakerFeeRate;
         this.defaultHistoricalMakerFillMode = resolveConfiguredHistoricalMakerFillMode();
     }
 
-    /** Returns the configured default upper ceiling in ms for dynamic taker speed-bump simulation ({@code 0} when disabled). */
-    public long getDefaultMaxOrderGatewayDelayMs() {
-        return defaultMaxOrderGatewayDelayMs;
+    /** Returns the configured default upper ceiling in ms for dynamic taker CLOB latency ({@code 0} when disabled). */
+    public long getDefaultMaxTakerClobLatencyMs() {
+        return defaultMaxTakerClobLatencyMs;
     }
 
     /** Configures the historical maker fill mode applied to untyped {@code event_code = 3} rows. */
@@ -248,21 +257,30 @@ public class BacktestEngine {
     }
 
     /**
-     * Returns the configured default Polymarket CLOB order gateway round-trip delay in milliseconds.
+     * Returns the configured default symmetric one-way network latency in milliseconds.
      *
-     * @return default order gateway delay in milliseconds
+     * @return default one-way network latency in milliseconds
      */
-    public long getDefaultOrderGatewayDelayMs() {
-        return defaultOrderGatewayDelayMs;
+    public long getDefaultNetworkLatencyMs() {
+        return defaultNetworkLatencyMs;
     }
 
     /**
-     * Returns the configured default Polymarket CLOB maker placement and cancellation delay in milliseconds.
+     * Returns the configured default outbound Polymarket CLOB taker matching latency in milliseconds.
      *
-     * @return default maker order latency in milliseconds
+     * @return default taker CLOB latency in milliseconds
      */
-    public long getDefaultMakerOrderLatencyMs() {
-        return defaultMakerOrderLatencyMs;
+    public long getDefaultTakerClobLatencyMs() {
+        return defaultTakerClobLatencyMs;
+    }
+
+    /**
+     * Returns the configured default outbound Polymarket CLOB maker placement and cancellation latency in milliseconds.
+     *
+     * @return default maker CLOB latency in milliseconds
+     */
+    public long getDefaultMakerClobLatencyMs() {
+        return defaultMakerClobLatencyMs;
     }
 
     /**
@@ -338,31 +356,40 @@ public class BacktestEngine {
             throw new IllegalArgumentException("initialCapital must be greater than 0");
         }
 
-        long resolvedOrderGatewayDelayMs = (request.orderGatewayDelayMs() != null)
-                ? request.orderGatewayDelayMs()
-                : defaultOrderGatewayDelayMs;
-        if (resolvedOrderGatewayDelayMs < 0L) {
-            Log.errorf("Cannot start backtest: orderGatewayDelayMs must be non-negative (received %d)",
-                    resolvedOrderGatewayDelayMs);
-            throw new IllegalArgumentException("orderGatewayDelayMs must be non-negative");
+        long resolvedNetworkLatencyMs = (request.networkLatencyMs() != null)
+                ? request.networkLatencyMs()
+                : defaultNetworkLatencyMs;
+        if (resolvedNetworkLatencyMs < 0L) {
+            Log.errorf("Cannot start backtest: networkLatencyMs must be non-negative (received %d)",
+                    resolvedNetworkLatencyMs);
+            throw new IllegalArgumentException("networkLatencyMs must be non-negative");
         }
 
-        long resolvedMaxOrderGatewayDelayMs = (request.maxOrderGatewayDelayMs() != null)
-                ? request.maxOrderGatewayDelayMs()
-                : defaultMaxOrderGatewayDelayMs;
-        if (resolvedMaxOrderGatewayDelayMs < 0L) {
-            Log.errorf("Cannot start backtest: maxOrderGatewayDelayMs must be non-negative (received %d)",
-                    resolvedMaxOrderGatewayDelayMs);
-            throw new IllegalArgumentException("maxOrderGatewayDelayMs must be non-negative");
+        long resolvedTakerClobLatencyMs = (request.takerClobLatencyMs() != null)
+                ? request.takerClobLatencyMs()
+                : defaultTakerClobLatencyMs;
+        if (resolvedTakerClobLatencyMs < 0L) {
+            Log.errorf("Cannot start backtest: takerClobLatencyMs must be non-negative (received %d)",
+                    resolvedTakerClobLatencyMs);
+            throw new IllegalArgumentException("takerClobLatencyMs must be non-negative");
         }
 
-        long resolvedMakerOrderLatencyMs = (request.makerOrderLatencyMs() != null)
-                ? request.makerOrderLatencyMs()
-                : defaultMakerOrderLatencyMs;
-        if (resolvedMakerOrderLatencyMs < 0L) {
-            Log.errorf("Cannot start backtest: makerOrderLatencyMs must be non-negative (received %d)",
-                    resolvedMakerOrderLatencyMs);
-            throw new IllegalArgumentException("makerOrderLatencyMs must be non-negative");
+        long resolvedMaxTakerClobLatencyMs = (request.maxTakerClobLatencyMs() != null)
+                ? request.maxTakerClobLatencyMs()
+                : defaultMaxTakerClobLatencyMs;
+        if (resolvedMaxTakerClobLatencyMs < 0L) {
+            Log.errorf("Cannot start backtest: maxTakerClobLatencyMs must be non-negative (received %d)",
+                    resolvedMaxTakerClobLatencyMs);
+            throw new IllegalArgumentException("maxTakerClobLatencyMs must be non-negative");
+        }
+
+        long resolvedMakerClobLatencyMs = (request.makerClobLatencyMs() != null)
+                ? request.makerClobLatencyMs()
+                : defaultMakerClobLatencyMs;
+        if (resolvedMakerClobLatencyMs < 0L) {
+            Log.errorf("Cannot start backtest: makerClobLatencyMs must be non-negative (received %d)",
+                    resolvedMakerClobLatencyMs);
+            throw new IllegalArgumentException("makerClobLatencyMs must be non-negative");
         }
 
         double resolvedMakerFeeRate = (request.makerFeeRate() != null)
@@ -427,7 +454,7 @@ public class BacktestEngine {
         String explicitLabel = (request.label() != null && !request.label().isBlank())
                 ? request.label().trim()
                 : null;
-        long effectiveMaxOrderGatewayDelayMs = Math.max(resolvedOrderGatewayDelayMs, resolvedMaxOrderGatewayDelayMs);
+        long effectiveMaxTakerClobLatencyMs = Math.max(resolvedTakerClobLatencyMs, resolvedMaxTakerClobLatencyMs);
         Map<String, Object> indicatorOverrides = collectActiveIndicatorOverrides(activeStrategy);
         Map<String, Object> effectiveRunParams = configuredStrategy.effectiveParams();
         Map<String, Object> effectiveAppliedOverrides = configuredStrategy.appliedOverrides();
@@ -436,7 +463,7 @@ public class BacktestEngine {
                 && !effectiveRunParams.containsKey("timeframeCode")
                 && !effectiveRunParams.containsKey("timeframeLabel");
         if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO
-                || effectiveMaxOrderGatewayDelayMs > resolvedOrderGatewayDelayMs
+                || effectiveMaxTakerClobLatencyMs > resolvedTakerClobLatencyMs
                 || needsSyntheticTimeframeKey
                 || !indicatorOverrides.isEmpty()) {
             Map<String, Object> mergedParams = new LinkedHashMap<>(
@@ -445,8 +472,8 @@ public class BacktestEngine {
             if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO) {
                 mergedParams.put("_historicalMakerFillMode", defaultHistoricalMakerFillMode.name());
             }
-            if (effectiveMaxOrderGatewayDelayMs > resolvedOrderGatewayDelayMs) {
-                mergedParams.put("_maxOrderGatewayDelayMs", effectiveMaxOrderGatewayDelayMs);
+            if (effectiveMaxTakerClobLatencyMs > resolvedTakerClobLatencyMs) {
+                mergedParams.put("_maxTakerClobLatencyMs", effectiveMaxTakerClobLatencyMs);
             }
             if (needsSyntheticTimeframeKey) {
                 mergedParams.put("_timeframe", timeframe.getCode());
@@ -458,8 +485,9 @@ public class BacktestEngine {
                 activeStrategy.getName(),
                 sym,
                 capital,
-                resolvedOrderGatewayDelayMs,
-                resolvedMakerOrderLatencyMs,
+                resolvedNetworkLatencyMs,
+                resolvedTakerClobLatencyMs,
+                resolvedMakerClobLatencyMs,
                 resolvedMakerFeeRate,
                 effectiveDelays.binanceDelayMs(),
                 effectiveDelays.krakenDelayMs(),
@@ -483,9 +511,9 @@ public class BacktestEngine {
                                 + resolvedStartDate + " .. " + resolvedEndDate + ")");
 
         if (Log.isInfoEnabled()) {
-            Log.infof("Starting continuous backtest: runId=%s, merging=%s, overwriteExisting=%s, label=%s, strategy=%s, timeframe=%s, symbol=%s, startDate=%s, endDate=%s, initialCapital=%.2f, orderGatewayDelayMs=%d, delaysMs=[binance=%d, kraken=%d, coinbase=%d]",
+            Log.infof("Starting continuous backtest: runId=%s, merging=%s, overwriteExisting=%s, label=%s, strategy=%s, timeframe=%s, symbol=%s, startDate=%s, endDate=%s, initialCapital=%.2f, networkLatencyMs=%d, takerClobLatencyMs=%d, makerClobLatencyMs=%d, delaysMs=[binance=%d, kraken=%d, coinbase=%d]",
                     targetRunId, merging, overwriteExisting, resolvedLabel, activeStrategy.getName(), timeframe.getCode(), sym,
-                    resolvedStartDate, resolvedEndDate, capital, resolvedOrderGatewayDelayMs,
+                    resolvedStartDate, resolvedEndDate, capital, resolvedNetworkLatencyMs, resolvedTakerClobLatencyMs, resolvedMakerClobLatencyMs,
                     effectiveDelays.binanceDelayMs(), effectiveDelays.krakenDelayMs(), effectiveDelays.coinbaseDelayMs());
         }
 
@@ -609,11 +637,12 @@ public class BacktestEngine {
         }
         SimulatedClobExecutionEngine executionEngine = new SimulatedClobExecutionEngine(
                 orderBook,
-                resolvedOrderGatewayDelayMs,
-                resolvedMakerOrderLatencyMs
+                resolvedNetworkLatencyMs,
+                resolvedTakerClobLatencyMs,
+                resolvedMakerClobLatencyMs
         );
         executionEngine.setHistoricalMakerFillMode(defaultHistoricalMakerFillMode);
-        executionEngine.setMaxOrderGatewayDelayMs(effectiveMaxOrderGatewayDelayMs);
+        executionEngine.setMaxTakerClobLatencyMs(effectiveMaxTakerClobLatencyMs);
         coreEngine.setExecutionGateway(executionEngine);
 
         List<TradeRecord> currentMarketTrades = new ArrayList<>(8);
@@ -881,8 +910,9 @@ public class BacktestEngine {
                 resolvedStartDate,
                 resolvedEndDate,
                 capital,
-                resolvedOrderGatewayDelayMs,
-                resolvedMakerOrderLatencyMs,
+                resolvedNetworkLatencyMs,
+                resolvedTakerClobLatencyMs,
+                resolvedMakerClobLatencyMs,
                 resolvedMakerFeeRate,
                 effectiveDelays.binanceDelayMs(),
                 effectiveDelays.krakenDelayMs(),

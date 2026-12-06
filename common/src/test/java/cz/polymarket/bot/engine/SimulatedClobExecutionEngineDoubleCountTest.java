@@ -36,7 +36,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
     void shouldNeverDoubleCountQueueAheadRegardlessOfPriceChangeVsLastTradeOrder() {
         // Order A: price_change (100 -> 10) BEFORE last_trade_price (90) (41.17% of live CLOB trades)
         PolymarketOrderBook bookA = createBookWithQueue100At48c(900L, 890L);
-        SimulatedClobExecutionEngine simA = new SimulatedClobExecutionEngine(bookA, 0L, 0L);
+        SimulatedClobExecutionEngine simA = new SimulatedClobExecutionEngine(bookA, 0L, 0L, 0L);
         List<ExecutionReport> reportsA = new ArrayList<>();
         simA.bind(null, (r, ts, rtt) -> reportsA.add(r));
 
@@ -64,7 +64,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
 
         // Order B: last_trade_price (90) BEFORE price_change (100 -> 10) (58.83% of live CLOB trades)
         PolymarketOrderBook bookB = createBookWithQueue100At48c(900L, 890L);
-        SimulatedClobExecutionEngine simB = new SimulatedClobExecutionEngine(bookB, 0L, 0L);
+        SimulatedClobExecutionEngine simB = new SimulatedClobExecutionEngine(bookB, 0L, 0L, 0L);
         List<ExecutionReport> reportsB = new ArrayList<>();
         simB.bind(null, (r, ts, rtt) -> reportsB.add(r));
 
@@ -89,7 +89,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
     @DisplayName("price_change (100->0) followed by 112-share last_trade_price fills exact 12 surplus shares")
     void shouldFillExactSurplusWhenLevelClearedBeforeLastTradeArrives() {
         PolymarketOrderBook book = createBookWithQueue100At48c(900L, 890L);
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         List<ExecutionReport> reports = new ArrayList<>();
         sim.bind(null, (r, ts, rtt) -> reports.add(r));
 
@@ -113,7 +113,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
     void shouldSimulateHistoricalUntypedLastTradesInBothModes() {
         // 1. TRADE_CORRELATED_FIFO: ignores pure cancel, advances/fills on ec=3 within +-25ms even when ec=2 arrives first!
         PolymarketOrderBook bookFifo = createBookWithQueue100At48c(900L, 890L);
-        SimulatedClobExecutionEngine simFifo = new SimulatedClobExecutionEngine(bookFifo, 0L, 0L);
+        SimulatedClobExecutionEngine simFifo = new SimulatedClobExecutionEngine(bookFifo, 0L, 0L, 0L);
         List<ExecutionReport> fifoReports = new ArrayList<>();
         simFifo.bind(null, (r, ts, rtt) -> fifoReports.add(r));
 
@@ -157,7 +157,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
 
         // 2. CONSERVATIVE_LOWER_BOUND: touch (4800 == 4800) does NOT fill; strict cross (4700 < 4800) fills capped by depth & consumes book!
         PolymarketOrderBook bookLb = createBookWithQueue100At48c(900L, 890L);
-        SimulatedClobExecutionEngine simLb = new SimulatedClobExecutionEngine(bookLb, 0L, 0L);
+        SimulatedClobExecutionEngine simLb = new SimulatedClobExecutionEngine(bookLb, 0L, 0L, 0L);
         simLb.setHistoricalMakerFillMode(HistoricalMakerFillMode.CONSERVATIVE_LOWER_BOUND);
         List<ExecutionReport> lbReports = new ArrayList<>();
         simLb.bind(null, (r, ts, rtt) -> lbReports.add(r));
@@ -194,7 +194,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
     @DisplayName("Untyped historical mode must clamp queueAhead on pure cancellations so subsequent partial trades fill accurately")
     void shouldClampQueueAheadOnPureCancelInUntypedHistoricalMode() {
         PolymarketOrderBook book = createBookWithQueue100At48c(900L, 890L);
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         List<ExecutionReport> reports = new ArrayList<>();
         sim.bind(null, (r, ts, rtt) -> reports.add(r));
 
@@ -234,7 +234,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
     @DisplayName("Large maker clip must never fabricate shares on shallow L2 cross-through and must deplete opposite book")
     void shouldCapLargeMakerClipAtActualCrossThroughDepthAndDepleteOrderBook() {
         PolymarketOrderBook book = createBookWithQueue100At48c(900L, 890L);
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         List<ExecutionReport> reports = new ArrayList<>();
         sim.bind(null, (r, ts, rtt) -> reports.add(r));
 
@@ -277,7 +277,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         book.applyTickDelta(true, true, 4800, 50.0, 900L);
         book.applyTickDelta(true, false, 5200, 100.0, 900L);
 
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         List<ExecutionReport> reports = new ArrayList<>();
         sim.bind(null, (r, ts, rtt) -> reports.add(r));
 
@@ -329,7 +329,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         PolymarketOrderBook bookA = new PolymarketOrderBook();
         bookA.applyTickDelta(true, true, 4800, 100.0, 900L);
         bookA.applyTickDelta(true, false, 5200, 100.0, 900L);
-        SimulatedClobExecutionEngine simA = new SimulatedClobExecutionEngine(bookA, 0L, 0L);
+        SimulatedClobExecutionEngine simA = new SimulatedClobExecutionEngine(bookA, 0L, 0L, 0L);
         List<ExecutionReport> repA = new ArrayList<>();
         simA.bind(null, (r, ts, rtt) -> repA.add(r));
         simA.executeOrder(new OrderCommand(
@@ -354,7 +354,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         PolymarketOrderBook bookB = new PolymarketOrderBook();
         bookB.applyTickDelta(true, true, 4800, 100.0, 900L);
         bookB.applyTickDelta(true, false, 5200, 100.0, 900L);
-        SimulatedClobExecutionEngine simB = new SimulatedClobExecutionEngine(bookB, 0L, 0L);
+        SimulatedClobExecutionEngine simB = new SimulatedClobExecutionEngine(bookB, 0L, 0L, 0L);
         List<ExecutionReport> repB = new ArrayList<>();
         simB.bind(null, (r, ts, rtt) -> repB.add(r));
         simB.executeOrder(new OrderCommand(
@@ -377,7 +377,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         PolymarketOrderBook bookC = new PolymarketOrderBook();
         bookC.applyTickDelta(true, true, 4800, 100.0, 900L);
         bookC.applyTickDelta(true, false, 5200, 100.0, 900L);
-        SimulatedClobExecutionEngine simC = new SimulatedClobExecutionEngine(bookC, 0L, 0L);
+        SimulatedClobExecutionEngine simC = new SimulatedClobExecutionEngine(bookC, 0L, 0L, 0L);
         List<ExecutionReport> repC = new ArrayList<>();
         simC.bind(null, (r, ts, rtt) -> repC.add(r));
         simC.executeOrder(new OrderCommand(
@@ -403,7 +403,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         book.tryAcceptServerTimestamp(false, 900L);
         book.applyTickDelta(true, true, 4800, 10.0, 910L);
         book.applyTickDelta(true, false, 5200, 10.0, 910L);
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         List<ExecutionReport> reports = new ArrayList<>();
         sim.bind(null, (r, ts, rtt) -> reports.add(r));
 
@@ -435,7 +435,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
     @DisplayName("Should enforce self-trade prevention and emit CANCEL_REJECTED when cancel arrives after fill")
     void shouldEnforceSelfTradePreventionAndEmitCancelRejectedOnLateCancel() {
         PolymarketOrderBook book = createBookWithQueue100At48c(900L, 890L);
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         List<ExecutionReport> reports = new ArrayList<>();
         sim.bind(null, (r, ts, rtt) -> reports.add(r));
 
@@ -470,7 +470,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         book.applyTickDelta(true, true, 4800, 15.0, 910L);
         book.applyTickDelta(true, true, 4700, 15.0, 910L);
         book.applyTickDelta(true, false, 5200, 100.0, 910L);
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         List<ExecutionReport> reports = new ArrayList<>();
         sim.bind(null, (r, ts, rtt) -> reports.add(r));
 
@@ -501,7 +501,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
             book.applyTickDelta(true, true, 4900, 20.0, 900L);
             book.applyTickDelta(true, true, 4800, 30.0, 900L);
             book.applyTickDelta(true, false, 5200, 100.0, 900L);
-            SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
+            SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
             List<ExecutionReport> reports = new ArrayList<>();
             sim.bind(null, (r, ts, rtt) -> reports.add(r));
 
@@ -543,7 +543,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         PolymarketOrderBook book = new PolymarketOrderBook();
         book.applyTickDelta(true, true, 4800, 100.0, 900L);
         book.applyTickDelta(true, false, 5200, 100.0, 900L);
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         List<ExecutionReport> reports = new ArrayList<>();
         sim.bind(null, (r, ts, rtt) -> reports.add(r));
 
@@ -586,7 +586,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         book.applyTickDelta(true, true, 4900, 0.0, 900L);
         book.applyTickDelta(true, true, 4800, 0.0, 900L);
         book.applyTickDelta(true, false, 5200, 100.0, 900L);
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         List<ExecutionReport> reports = new ArrayList<>();
         sim.bind(null, (r, ts, rtt) -> {
             reports.add(r);

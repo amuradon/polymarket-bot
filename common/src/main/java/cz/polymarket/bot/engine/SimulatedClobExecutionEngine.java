@@ -21,21 +21,24 @@ import java.util.Set;
  * Models both taker and passive maker execution on a unified canonical {@code UP} binary grid
  * ({@code P_up + P_down = 1.0}) enforcing strict counterparty conservation:
  * <ul>
+ *   <li><b>Split Physical Latency Architecture (Network vs. CLOB Matching Queue)</b>:
+ *       Models symmetric one-way network transit ({@code networkLatencyMs}, default {@code 15 ms}) on
+ *       both outbound requests and inbound HTTP/{@code /ws/user} reports &amp; passive fills, while
+ *       Polymarket CLOB matching queue delays ({@code takerClobLatencyMs}, default {@code 190 ms};
+ *       {@code makerClobLatencyMs}, default {@code 10 ms}) apply strictly outbound prior to matching,
+ *       resting, or cancellation.</li>
  *   <li><b>Taker Orders ({@code FAK}, {@code FOK}, marketable {@code GTC})</b>:
- *       ~89% outbound + server-side taker speed bump ({@code ~196 ms} of {@code 220 ms}, optionally
- *       scaling up to {@code maxOrderGatewayDelayMs} under CLOB mutation bursts) before an atomic
- *       canonical L2 sweep on {@link PolymarketOrderBook} that depletes both explicit and complementary
- *       liquidity ({@code *Consumed}), plus ~11% (capped at {@code 24 ms}) HTTP/2 return transit.</li>
+ *       Outbound {@code networkLatencyMs + effectiveTakerClobLatencyMs} (optionally scaling dynamically up to
+ *       {@code maxTakerClobLatencyMs} under CLOB mutation bursts) before an atomic canonical L2 sweep on
+ *       {@link PolymarketOrderBook} depleting both explicit and complementary liquidity ({@code *Consumed}),
+ *       plus symmetric inbound {@code networkLatencyMs}.</li>
  *   <li><b>Maker Orders ({@code GTC_POST_ONLY}, passive {@code GTC}) &amp; Cancellations</b>:
- *       Separate {@code makerOrderLatencyMs} (default {@code 40 ms}: 50% outbound + 50% inbound) without
- *       the taker speed bump, self-trade prevention (STP), cancel-in-flight adverse-selection race with
- *       realistic {@code CANCEL_REJECTED} reports, segmented per-level FIFO queues ({@code peerGapAhead})
- *       accounting for own earlier orders, Cont–Kukanov pro-rata peer cancellation scaling paired with
- *       exact per-order restoration on matching trades inside a {@code 150 ms} clamp-credit ring (covering
- *       Polymarket's empirical {@code p99 = 108 ms} {@code price_change -> last_trade_price} lag), strict
- *       shared aggressor volume conservation including tail-peer depletion across swept levels, and
- *       volume-capped L2 strict cross-through consuming opposite-side liquidity directly from
- *       {@link PolymarketOrderBook}.</li>
+ *       Outbound {@code networkLatencyMs + makerClobLatencyMs + extraWsCongestionMs} and symmetric inbound
+ *       {@code networkLatencyMs}, supporting self-trade prevention (STP), cancel-in-flight adverse-selection
+ *       race with realistic {@code CANCEL_REJECTED} reports, segmented per-level FIFO queues ({@code peerGapAhead}),
+ *       Cont–Kukanov pro-rata peer cancellation scaling paired with exact per-order restoration inside a
+ *       {@code 150 ms} clamp-credit ring, strict shared aggressor volume conservation, and volume-capped L2
+ *       strict cross-through against {@link PolymarketOrderBook}.</li>
  *   <li><b>Pre-2026-11-28 Untyped {@code event_code = 3} Reconstruction</b>:
  *       Zero-GC causal {@code BboDepletionRing} correlating untyped {@code event_code = 3} server
  *       timestamps 1-to-1 against unclaimed BBO depth drops inside {@code [-15 ms, +120 ms]} (mode
@@ -46,20 +49,14 @@ import java.util.Set;
  */
 public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
 
-    /** Default total CLOB {@code POST /order} round-trip delay in milliseconds for taker orders. */
-    public static final long DEFAULT_ORDER_GATEWAY_DELAY_MS = 220L;
+    /** Default symmetric one-way network latency in milliseconds between bot host and Polymarket CLOB edge. */
+    public static final long DEFAULT_NETWORK_LATENCY_MS = 15L;
 
-    /** Default round-trip delay in milliseconds for passive maker placement and cancellations. */
-    public static final long DEFAULT_MAKER_ORDER_LATENCY_MS = 40L;
+    /** Default outbound Polymarket CLOB taker matching latency (speed bump + queue) in milliseconds. */
+    public static final long DEFAULT_TAKER_CLOB_LATENCY_MS = 190L;
 
-    /** Fraction of taker gateway delay elapsed before atomic CLOB matching (~196 ms of 220 ms). */
-    public static final double OUTBOUND_MATCH_DELAY_SHARE = 0.89;
-
-    /** Physical HTTP/2 return transit cap in ms from Polymarket CLOB (London) to {@code eu-west-1} (Dublin). */
-    public static final long MAX_TAKER_RETURN_REPORT_DELAY_MS = 24L;
-
-    /** Fraction of maker/cancel gateway delay elapsed before reaching the matching engine (50%). */
-    public static final double MAKER_OUTBOUND_DELAY_SHARE = 0.50;
+    /** Default outbound Polymarket CLOB maker placement and cancellation matching queue latency in milliseconds. */
+    public static final long DEFAULT_MAKER_CLOB_LATENCY_MS = 10L;
 
     /** Baseline healthy WebSocket one-way latency in milliseconds from Polymarket CLOB to {@code eu-west-1}. */
     private static final long BASELINE_WS_ONE_WAY_MS = 15L;
@@ -222,9 +219,10 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     }
 
     private final PolymarketOrderBook orderBook;
-    private final long orderGatewayDelayMs;
-    private final long makerOrderLatencyMs;
-    private long maxOrderGatewayDelayMs;
+    private final long networkLatencyMs;
+    private final long takerClobLatencyMs;
+    private final long makerClobLatencyMs;
+    private long maxTakerClobLatencyMs;
     private final Map<String, RestingOrder> restingOrders = new LinkedHashMap<>(8);
     private final Set<String> inFlightOrderIds = new HashSet<>(8);
     private final Set<String> pendingCancelIds = new HashSet<>(4);
@@ -293,50 +291,57 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     private SimulatedReportSink reportSink;
 
     /**
-     * Constructs a {@link SimulatedClobExecutionEngine} with explicit taker and maker gateway delays.
+     * Constructs a {@link SimulatedClobExecutionEngine} with separated one-way network transit latency
+     * and outbound-only CLOB taker and maker matching queue latencies.
      *
-     * @param orderBook           shared L2 order book
-     * @param orderGatewayDelayMs base taker {@code POST /order} round-trip delay in milliseconds ({@code >= 0})
-     * @param makerOrderLatencyMs base maker placement &amp; cancel round-trip delay in milliseconds ({@code >= 0})
+     * @param orderBook          shared L2 order book
+     * @param networkLatencyMs   symmetric one-way network latency applied outbound and inbound in ms ({@code >= 0})
+     * @param takerClobLatencyMs outbound CLOB taker matching latency in ms ({@code >= 0})
+     * @param makerClobLatencyMs outbound CLOB maker placement &amp; cancellation latency in ms ({@code >= 0})
      */
     public SimulatedClobExecutionEngine(
             PolymarketOrderBook orderBook,
-            long orderGatewayDelayMs,
-            long makerOrderLatencyMs) {
+            long networkLatencyMs,
+            long takerClobLatencyMs,
+            long makerClobLatencyMs) {
         if (orderBook == null) {
             throw new IllegalArgumentException("orderBook cannot be null");
         }
-        if (orderGatewayDelayMs < 0L) {
-            throw new IllegalArgumentException("orderGatewayDelayMs must be non-negative");
+        if (networkLatencyMs < 0L) {
+            throw new IllegalArgumentException("networkLatencyMs must be non-negative");
         }
-        if (makerOrderLatencyMs < 0L) {
-            throw new IllegalArgumentException("makerOrderLatencyMs must be non-negative");
+        if (takerClobLatencyMs < 0L) {
+            throw new IllegalArgumentException("takerClobLatencyMs must be non-negative");
+        }
+        if (makerClobLatencyMs < 0L) {
+            throw new IllegalArgumentException("makerClobLatencyMs must be non-negative");
         }
         this.orderBook = orderBook;
-        this.orderGatewayDelayMs = orderGatewayDelayMs;
-        this.makerOrderLatencyMs = makerOrderLatencyMs;
-        this.maxOrderGatewayDelayMs = orderGatewayDelayMs;
+        this.networkLatencyMs = networkLatencyMs;
+        this.takerClobLatencyMs = takerClobLatencyMs;
+        this.makerClobLatencyMs = makerClobLatencyMs;
+        this.maxTakerClobLatencyMs = takerClobLatencyMs;
     }
 
     /**
-     * Configures an optional upper ceiling in milliseconds for dynamic congestion-correlated taker speed-bump
-     * simulation ({@code [orderGatewayDelayMs .. maxOrderGatewayDelayMs]}, e.g. {@code [350 .. 3000]}).
-     * When equal to {@code orderGatewayDelayMs} (the default), taker speed bump uses the fixed base delay.
+     * Configures an optional upper ceiling in milliseconds for dynamic congestion-correlated taker CLOB
+     * latency simulation ({@code [takerClobLatencyMs .. maxTakerClobLatencyMs]}, e.g. {@code [190 .. 3000]}).
+     * When equal to {@code takerClobLatencyMs} (the default), taker matching uses the fixed base CLOB delay.
      *
-     * @param maxOrderGatewayDelayMs maximum taker gateway round-trip delay in ms ({@code >= orderGatewayDelayMs})
+     * @param maxTakerClobLatencyMs maximum outbound taker CLOB latency in ms ({@code >= takerClobLatencyMs})
      */
-    public void setMaxOrderGatewayDelayMs(long maxOrderGatewayDelayMs) {
-        if (maxOrderGatewayDelayMs < orderGatewayDelayMs) {
+    public void setMaxTakerClobLatencyMs(long maxTakerClobLatencyMs) {
+        if (maxTakerClobLatencyMs < takerClobLatencyMs) {
             throw new IllegalArgumentException(
-                    "maxOrderGatewayDelayMs (" + maxOrderGatewayDelayMs
-                            + ") must be >= orderGatewayDelayMs (" + orderGatewayDelayMs + ")");
+                    "maxTakerClobLatencyMs (" + maxTakerClobLatencyMs
+                            + ") must be >= takerClobLatencyMs (" + takerClobLatencyMs + ")");
         }
-        this.maxOrderGatewayDelayMs = maxOrderGatewayDelayMs;
+        this.maxTakerClobLatencyMs = maxTakerClobLatencyMs;
     }
 
-    /** Returns the configured upper ceiling in milliseconds for dynamic taker gateway round-trip delay. */
-    public long getMaxOrderGatewayDelayMs() {
-        return maxOrderGatewayDelayMs;
+    /** Returns the configured upper ceiling in milliseconds for dynamic taker CLOB latency. */
+    public long getMaxTakerClobLatencyMs() {
+        return maxTakerClobLatencyMs;
     }
 
     /**
@@ -363,14 +368,19 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         return historicalMakerFillMode;
     }
 
-    /** Returns the configured base taker order gateway round-trip delay in milliseconds. */
-    public long getOrderGatewayDelayMs() {
-        return orderGatewayDelayMs;
+    /** Returns the configured symmetric one-way network latency in milliseconds. */
+    public long getNetworkLatencyMs() {
+        return networkLatencyMs;
     }
 
-    /** Returns the configured base maker/cancel round-trip delay in milliseconds. */
-    public long getMakerOrderLatencyMs() {
-        return makerOrderLatencyMs;
+    /** Returns the configured outbound CLOB taker matching latency in milliseconds. */
+    public long getTakerClobLatencyMs() {
+        return takerClobLatencyMs;
+    }
+
+    /** Returns the configured outbound CLOB maker placement &amp; cancel latency in milliseconds. */
+    public long getMakerClobLatencyMs() {
+        return makerClobLatencyMs;
     }
 
     /** Returns the number of currently resting maker orders on the simulated book. */
@@ -405,76 +415,60 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     }
 
     /**
-     * Computes the outbound delay in milliseconds from taker order submission at {@code submitTimestampMs}
-     * to atomic CLOB matching. Caps HTTP/2 return transit at {@link #MAX_TAKER_RETURN_REPORT_DELAY_MS}
-     * ({@code 24 ms}) so ~99% of pessimistic speed bumps ({@code 1000..3000 ms}) elapse before matching,
-     * and scales deterministically up to {@code maxOrderGatewayDelayMs} under CLOB mutation bursts when configured.
+     * Computes the symmetric one-way network transit delay in milliseconds applied on inbound report
+     * delivery (taker fills/rejects, maker placement acks, cancellations, passive fills, and STP).
+     *
+     * @return one-way network return delay in milliseconds
+     */
+    public long computeNetworkOneWayDelayMs() {
+        return networkLatencyMs;
+    }
+
+    /**
+     * Computes the total outbound delay in milliseconds from taker order submission at {@code submitTimestampMs}
+     * to atomic CLOB matching: {@code networkLatencyMs + effectiveTakerClobLatencyMs}, scaling CLOB latency
+     * deterministically up to {@link #getMaxTakerClobLatencyMs()} under book mutation bursts when configured.
      *
      * @param submitTimestampMs submission timestamp in epoch milliseconds UTC
      * @return outbound taker match delay in milliseconds
      */
-    public long computeOutboundMatchDelayMs(long submitTimestampMs) {
-        if (orderGatewayDelayMs <= 0L) {
+    public long computeTakerOutboundDelayMs(long submitTimestampMs) {
+        if (networkLatencyMs <= 0L && takerClobLatencyMs <= 0L && maxTakerClobLatencyMs <= 0L) {
             return 0L;
         }
-        long returnDelayMs = computeReturnReportDelayMs();
-        long observedWsMs = orderBook.getLastObservedOneWayLatencyMs();
-        long extraCongestionMs = Math.max(0L, observedWsMs - BASELINE_WS_ONE_WAY_MS);
-        if (maxOrderGatewayDelayMs <= orderGatewayDelayMs) {
-            long basePreMatchMs = Math.max(0L, orderGatewayDelayMs - returnDelayMs);
-            return basePreMatchMs + extraCongestionMs;
+        long extraCongestionMs = computeExtraWsCongestionMs();
+        long effectiveClobMs;
+        if (maxTakerClobLatencyMs <= takerClobLatencyMs) {
+            effectiveClobMs = takerClobLatencyMs + extraCongestionMs;
+        } else {
+            int burst1s = countRecentActivity1s(submitTimestampMs);
+            long burstPenaltyMs = burst1s > QUIET_BOOK_EVENTS_PER_SEC
+                    ? (burst1s - QUIET_BOOK_EVENTS_PER_SEC) * DYNAMIC_BURST_MS_PER_EVENT
+                    : 0L;
+            long wsPenaltyMs = DYNAMIC_WS_LAG_MULTIPLIER * extraCongestionMs;
+            effectiveClobMs = Math.clamp(
+                    takerClobLatencyMs + burstPenaltyMs + wsPenaltyMs,
+                    takerClobLatencyMs,
+                    maxTakerClobLatencyMs);
         }
-        int burst1s = countRecentActivity1s(submitTimestampMs);
-        long burstPenaltyMs = burst1s > QUIET_BOOK_EVENTS_PER_SEC
-                ? (burst1s - QUIET_BOOK_EVENTS_PER_SEC) * DYNAMIC_BURST_MS_PER_EVENT
-                : 0L;
-        long wsPenaltyMs = DYNAMIC_WS_LAG_MULTIPLIER * extraCongestionMs;
-        long effectiveRttMs = Math.clamp(
-                orderGatewayDelayMs + burstPenaltyMs + wsPenaltyMs,
-                orderGatewayDelayMs,
-                maxOrderGatewayDelayMs);
-        return Math.max(0L, effectiveRttMs - returnDelayMs);
+        return networkLatencyMs + effectiveClobMs;
     }
 
     /**
-     * Computes the inbound delay in milliseconds from taker CLOB matching to HTTP/2 response receipt,
-     * physically bounded by {@link #MAX_TAKER_RETURN_REPORT_DELAY_MS} ({@code 24 ms} London-to-Dublin transit).
-     *
-     * @return taker return report delay in milliseconds
-     */
-    public long computeReturnReportDelayMs() {
-        if (orderGatewayDelayMs <= 0L) {
-            return 0L;
-        }
-        double returnShare = 1.0 - OUTBOUND_MATCH_DELAY_SHARE;
-        return Math.min(MAX_TAKER_RETURN_REPORT_DELAY_MS, Math.max(0L, Math.round(returnShare * orderGatewayDelayMs)));
-    }
-
-    /**
-     * Computes the outbound delay in milliseconds for maker placement or cancellation to reach CLOB.
+     * Computes the outbound delay in milliseconds for maker placement or cancellation to reach CLOB:
+     * {@code networkLatencyMs + makerClobLatencyMs + extraWsCongestionMs}.
      *
      * @return maker/cancel outbound delay in milliseconds
      */
     public long computeMakerOutboundDelayMs() {
-        if (makerOrderLatencyMs <= 0L) {
+        if (networkLatencyMs <= 0L && makerClobLatencyMs <= 0L) {
             return 0L;
         }
-        long observedWsMs = orderBook.getLastObservedOneWayLatencyMs();
-        long extraCongestionMs = Math.max(0L, observedWsMs - BASELINE_WS_ONE_WAY_MS);
-        return Math.max(0L, Math.round(MAKER_OUTBOUND_DELAY_SHARE * makerOrderLatencyMs) + extraCongestionMs);
+        return networkLatencyMs + makerClobLatencyMs + computeExtraWsCongestionMs();
     }
 
-    /**
-     * Computes the inbound delay in milliseconds for maker ack, fill, or cancel report delivery.
-     *
-     * @return maker/cancel return delay in milliseconds
-     */
-    public long computeMakerReturnDelayMs() {
-        if (makerOrderLatencyMs <= 0L) {
-            return 0L;
-        }
-        double returnShare = 1.0 - MAKER_OUTBOUND_DELAY_SHARE;
-        return Math.max(0L, Math.round(returnShare * makerOrderLatencyMs));
+    private long computeExtraWsCongestionMs() {
+        return Math.max(0L, orderBook.getLastObservedOneWayLatencyMs() - BASELINE_WS_ONE_WAY_MS);
     }
 
     @Override
@@ -500,9 +494,9 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         boolean useTakerLatency = !orderType.isRestingCapable()
                 || (orderType == OrderType.GTC && isMarketableNow(isUp, isBuy, limitTick));
         long outboundDelayMs = useTakerLatency
-                ? computeOutboundMatchDelayMs(submitTimestampMs)
+                ? computeTakerOutboundDelayMs(submitTimestampMs)
                 : computeMakerOutboundDelayMs();
-        long returnDelayMs = useTakerLatency ? computeReturnReportDelayMs() : computeMakerReturnDelayMs();
+        long returnDelayMs = computeNetworkOneWayDelayMs();
         long arriveTimestampMs = submitTimestampMs + outboundDelayMs;
         long totalRttMs = outboundDelayMs + returnDelayMs;
 
@@ -537,7 +531,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             return;
         }
         long outboundDelayMs = computeMakerOutboundDelayMs();
-        long returnDelayMs = computeMakerReturnDelayMs();
+        long returnDelayMs = computeNetworkOneWayDelayMs();
         long arriveTs = timestampMs + outboundDelayMs;
         long totalRttMs = outboundDelayMs + returnDelayMs;
 
@@ -586,7 +580,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             return;
         }
         long outboundDelayMs = computeMakerOutboundDelayMs();
-        long returnDelayMs = computeMakerReturnDelayMs();
+        long returnDelayMs = computeNetworkOneWayDelayMs();
         long arriveTs = timestampMs + outboundDelayMs;
         long totalRttMs = outboundDelayMs + returnDelayMs;
 
@@ -636,7 +630,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     public void onLastTrade(boolean isUp, boolean isBuyTaker, int tradeTick, double tradeSize, long eventTsMs) {
         typedTradesSeen = true;
         orderBook.recordTradeTimestamp(0L, eventTsMs);
-        if (maxOrderGatewayDelayMs > orderGatewayDelayMs) {
+        if (maxTakerClobLatencyMs > takerClobLatencyMs) {
             recordClobActivity(eventTsMs);
         }
         if (restingOrders.isEmpty() || reportSink == null
@@ -661,7 +655,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     public void onUntypedLastTradeTimestamp(long serverTsMs, long receiptTsMs) {
         typedTradesSeen = false;
         orderBook.recordTradeTimestamp(serverTsMs, receiptTsMs);
-        if (maxOrderGatewayDelayMs > orderGatewayDelayMs) {
+        if (maxTakerClobLatencyMs > takerClobLatencyMs) {
             recordClobActivity(receiptTsMs);
         }
         if (historicalMakerFillMode == HistoricalMakerFillMode.CONSERVATIVE_LOWER_BOUND) {
@@ -686,7 +680,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
      * @param eventTsMs book mutation timestamp in epoch milliseconds UTC
      */
     public void onOrderBookMutated(long eventTsMs) {
-        if (maxOrderGatewayDelayMs > orderGatewayDelayMs) {
+        if (maxTakerClobLatencyMs > takerClobLatencyMs) {
             recordClobActivity(eventTsMs);
         }
 
@@ -802,7 +796,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     private void applyStrictCrossThroughFills(long eventTsMs) {
         int curUpBid = orderBook.getEffectiveBestBidTick(true);
         int curUpAsk = orderBook.getEffectiveBestAskTick(true);
-        long returnDelayMs = computeMakerReturnDelayMs();
+        long returnDelayMs = computeNetworkOneWayDelayMs();
         long reportTs = eventTsMs + returnDelayMs;
 
         beginScratchGuard();
@@ -871,7 +865,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             sortScratchByPriceTimePriority(candidateCount);
 
             double remainingTradeSize = tradeSize;
-            long returnDelayMs = computeMakerReturnDelayMs();
+            long returnDelayMs = computeNetworkOneWayDelayMs();
             long reportTs = eventTsMs + returnDelayMs;
             String lazyFillMsg = null;
 
@@ -1231,13 +1225,13 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 ), totalRttMs);
                 return;
             }
-            applySelfTradePrevention(canonIsUpBid, canonUpTick, reportTs, computeMakerReturnDelayMs());
+            applySelfTradePrevention(canonIsUpBid, canonUpTick, reportTs, computeNetworkOneWayDelayMs());
             restOrderOnBook(command, limitPrice, canonIsUpBid, canonUpTick,
                     requestedShares, reportTs, returnDelayMs, totalRttMs);
             return;
         }
 
-        applySelfTradePrevention(canonIsUpBid, canonUpTick, reportTs, computeMakerReturnDelayMs());
+        applySelfTradePrevention(canonIsUpBid, canonUpTick, reportTs, computeNetworkOneWayDelayMs());
 
         if (orderType == OrderType.FAK) {
             PolymarketOrderBook.FillResult fill = orderBook.executeFill(isUp, isBuy, requestedShares, limitPrice);

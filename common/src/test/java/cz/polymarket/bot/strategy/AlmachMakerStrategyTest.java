@@ -1383,8 +1383,8 @@ class AlmachMakerStrategyTest {
         SpotVolatilityIndicator spotVol = new SpotVolatilityIndicator(SpotVolatilityIndicatorConfig.defaults(), fastMicro);
         CoreTradingEngine engine = new CoreTradingEngine(
                 book, List.of(twap, fastMicro, spotVol), takerPairStrat, "BTCUSDT", 10_000.0);
-        // Full pessimistic 3000ms taker speed bump (2976ms pre-match + 24ms return) + 40ms maker/cancel latency!
-        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 3_000L, 40L);
+        // Full pessimistic 3000ms taker RTT (15ms net out + 2970ms CLOB + 15ms net in) + 40ms maker/cancel RTT (15+10+15)
+        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 15L, 2_970L, 10L);
         java.util.PriorityQueue<ScheduledAction> pq = new java.util.PriorityQueue<>(
                 java.util.Comparator.comparingLong(ScheduledAction::ts).thenComparingLong(ScheduledAction::seq));
         long[] seqGen = {0L};
@@ -1488,7 +1488,7 @@ class AlmachMakerStrategyTest {
         SpotVolatilityIndicator spotVol = new SpotVolatilityIndicator(SpotVolatilityIndicatorConfig.defaults(), fastMicro);
         CoreTradingEngine engine = new CoreTradingEngine(
                 book, List.of(twap, fastMicro, spotVol), takerLockStrat, "BTCUSDT", 10_000.0);
-        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 3_000L, 40L);
+        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 15L, 2_970L, 10L);
         java.util.PriorityQueue<ScheduledAction> pq = new java.util.PriorityQueue<>(
                 java.util.Comparator.comparingLong(ScheduledAction::ts).thenComparingLong(ScheduledAction::seq));
         long[] seqGen = {0L};
@@ -2271,7 +2271,7 @@ class AlmachMakerStrategyTest {
                 "BTCUSDT",
                 capitalUsd
         );
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         sim.bind((ts, act) -> act.run(), engine::onExecutionReport);
         engine.setMergeSettlementDelayMs(CoreTradingEngine.DEFAULT_MERGE_SETTLEMENT_DELAY_MS);
         engine.setExecutionGateway(sim);

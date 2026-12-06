@@ -85,7 +85,7 @@ class BacktestApplicationTest {
                 100L,
                 42,
                 new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "15m", "2026-10-12", todayUtc,
-                        10000.0, 220L, 40L, 0.0, 100L, 50L, 50L, Map.of(), Map.of()),
+                        10000.0, 15L, 190L, 10L, 0.0, 100L, 50L, 50L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(10000.0),
                 List.of(),
                 List.of(),
@@ -104,9 +104,10 @@ class BacktestApplicationTest {
                 "2026-10-12",
                 Optional.empty(),
                 10000.0,
-                220L,
+                15L,
+                190L,
                 0L,
-                40L,
+                10L,
                 0.0,
                 true,
                 Optional.empty()
@@ -124,9 +125,10 @@ class BacktestApplicationTest {
         assertThat(req.startDate()).isEqualTo("2026-10-12");
         assertThat(req.endDate()).isEqualTo(todayUtc);
         assertThat(req.initialCapital()).isEqualTo(10000.0);
-        assertThat(req.orderGatewayDelayMs()).isEqualTo(220L);
-        assertThat(req.maxOrderGatewayDelayMs()).isEqualTo(0L);
-        assertThat(req.makerOrderLatencyMs()).isEqualTo(40L);
+        assertThat(req.networkLatencyMs()).isEqualTo(15L);
+        assertThat(req.takerClobLatencyMs()).isEqualTo(190L);
+        assertThat(req.maxTakerClobLatencyMs()).isEqualTo(0L);
+        assertThat(req.makerClobLatencyMs()).isEqualTo(10L);
         assertThat(req.makerFeeRate()).isEqualTo(0.0);
         assertThat(req.forceNewRun()).isTrue();
     }
@@ -144,7 +146,7 @@ class BacktestApplicationTest {
                 80L,
                 10,
                 new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "15m", "2026-10-15", "2026-10-20",
-                        25000.0, 250L, 25L, -0.01, 100L, 50L, 50L, Map.of(), Map.of()),
+                        25000.0, 12L, 226L, 25L, -0.01, 100L, 50L, 50L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(25000.0),
                 List.of(),
                 List.of(),
@@ -163,7 +165,8 @@ class BacktestApplicationTest {
                 "2026-10-15",
                 Optional.of("2026-10-20"),
                 25000.0,
-                250L,
+                12L,
+                226L,
                 3000L,
                 25L,
                 -0.01,
@@ -182,9 +185,10 @@ class BacktestApplicationTest {
         assertThat(req.startDate()).isEqualTo("2026-10-15");
         assertThat(req.endDate()).isEqualTo("2026-10-20");
         assertThat(req.initialCapital()).isEqualTo(25000.0);
-        assertThat(req.orderGatewayDelayMs()).isEqualTo(250L);
-        assertThat(req.maxOrderGatewayDelayMs()).isEqualTo(3000L);
-        assertThat(req.makerOrderLatencyMs()).isEqualTo(25L);
+        assertThat(req.networkLatencyMs()).isEqualTo(12L);
+        assertThat(req.takerClobLatencyMs()).isEqualTo(226L);
+        assertThat(req.maxTakerClobLatencyMs()).isEqualTo(3000L);
+        assertThat(req.makerClobLatencyMs()).isEqualTo(25L);
         assertThat(req.makerFeeRate()).isEqualTo(-0.01);
         assertThat(req.forceNewRun()).isFalse();
     }
@@ -205,9 +209,10 @@ class BacktestApplicationTest {
                 "2026-10-12",
                 Optional.of("2026-10-15"),
                 10000.0,
-                220L,
+                15L,
+                190L,
                 0L,
-                40L,
+                10L,
                 0.0,
                 true,
                 Optional.empty()

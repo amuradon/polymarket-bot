@@ -321,7 +321,7 @@ class StrategyTradingEngineTest {
 
         StrategyInstanceStatusDto created = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Oracle-5m", "OraclePulseLockStrategy", "5m", "PAPER", 500.0,
-                null, null, null, null, Map.of("maxRiskPerMarketUsd", 10.0)
+                null, null, null, null, null, Map.of("maxRiskPerMarketUsd", 10.0)
         ));
         assertThat(created.config().timeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
         assertThat(created.runtimeState()).isEqualTo(StrategyRuntimeState.RUNNING);
@@ -336,11 +336,11 @@ class StrategyTradingEngineTest {
 
         StrategyInstanceStatusDto live15m = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Live-15m", "UtterParameciumStrategy", "15m", "LIVE", 1000.0,
-                null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         StrategyInstanceStatusDto paper5m = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Paper-5m", "OraclePulseLockStrategy", "5m", "PAPER", 1000.0,
-                null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         String liveId = live15m.config().instanceId();
         String paperId = paper5m.config().instanceId();
@@ -433,7 +433,7 @@ class StrategyTradingEngineTest {
 
         StrategyInstanceStatusDto live = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Race-Live", "UtterParameciumStrategy", "15m", "LIVE", 1000.0,
-                null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         String liveId = live.config().instanceId();
         long cycleSec = (System.currentTimeMillis() / 1_000L / 900L) * 900L;
@@ -476,7 +476,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         StrategyInstanceStatusDto inst = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Oracle-Restart", "OraclePulseLockStrategy", "15m", "PAPER", 1000.0,
-                null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         String id = inst.config().instanceId();
 
@@ -534,7 +534,7 @@ class StrategyTradingEngineTest {
         engineA.initializeCredentialsAndSigner();
         StrategyInstanceStatusDto instA = engineA.createInstance(new StrategyInstanceRequestDto(
                 "live-reconcile", "Live-Reconcile", "UtterParameciumStrategy", "15m", "LIVE", 1000.0,
-                null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         engineA.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, cycleSec + 1L);
         mockOpenOrdersJson.set("""
@@ -561,7 +561,7 @@ class StrategyTradingEngineTest {
         );
         StrategyInstanceConfig cfgB = new StrategyInstanceConfig(
                 "live-mismatch", "Live-Mismatch", "UtterParameciumStrategy", Timeframe.FIFTEEN_MINUTES,
-                StrategyMode.LIVE, 1000.0, 0.0, 5_000L, 0L, 0L, Map.of()
+                StrategyMode.LIVE, 1000.0, 0.0, 5_000L, 0L, 0L, 0L, Map.of()
         );
         RuntimeStateSnapshot snap = new RuntimeStateSnapshot(
                 RuntimeStateSnapshot.CURRENT_SCHEMA_VERSION,
@@ -587,7 +587,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 120L);
         StrategyInstanceStatusDto inst = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Paper-Maker", "UtterParameciumStrategy", "15m", "PAPER", 1000.0,
-                null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         String id = inst.config().instanceId();
         CoreTradingEngine core = engine.getCoreEngine(id);
@@ -655,12 +655,12 @@ class StrategyTradingEngineTest {
                 new SystemNetworkTelemetryMonitor(),
                 new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-1").toString(), objectMapper)),
                 vertx,
-                "BTCUSDT", false, false, 0.0, 250L, 1000.0, 0L, 0L, 0L, 15L
+                "BTCUSDT", false, false, 0.0, 250L, 1000.0, 0L, 0L, 0L, 0L, 15L
         );
         createdEngines.add(unconfiguredEngine);
         assertThatThrownBy(() -> unconfiguredEngine.createInstance(new StrategyInstanceRequestDto(
                 null, "No-Creds-Live", "UtterParameciumStrategy", "15m", "LIVE", 1000.0,
-                null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ))).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("credentials");
     }
@@ -677,7 +677,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-restart-cap", "Paper-Restart-Cap", "UtterParameciumStrategy", "15m", "PAPER", 1_000.0,
-                null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         CoreTradingEngine paperCore = engine.getCoreEngine("paper-restart-cap");
         assertThat(paperCore.getAccountBalanceUsd()).isCloseTo(1_500.0, org.assertj.core.data.Offset.offset(1e-6));
@@ -687,7 +687,7 @@ class StrategyTradingEngineTest {
         StrategyInstanceConfig liveCfg = new StrategyInstanceConfig(
                 "live-restart-cap", "Live-Restart-Cap", "UtterParameciumStrategy",
                 Timeframe.FIFTEEN_MINUTES, StrategyMode.LIVE, 1_000.0,
-                0.0, 5_000L, 0L, 0L, Map.of()
+                0.0, 5_000L, 0L, 0L, 0L, Map.of()
         );
         long cycleSec = (System.currentTimeMillis() / 1_000L / 900L) * 900L;
         RuntimeStateSnapshot snap = new RuntimeStateSnapshot(
@@ -709,14 +709,14 @@ class StrategyTradingEngineTest {
     void shouldFailFastOnNegativePaperMaxLatencyAndScaleDynamicPaperSpeedBumpUnderClobBurst() throws Exception {
         assertThatThrownBy(() -> createEngineWithPaperMaxLatency(false, 5_000L, 50L, -1L))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("defaultPaperMaxOrderLatencyMs");
+                .hasMessageContaining("defaultPaperMaxTakerClobLatencyMs");
 
         StrategyTradingEngine engine = createEngineWithPaperMaxLatency(false, 5_000L, 50L, 650L);
         long nowSec = (System.currentTimeMillis() / 1_000L / 900L) * 900L;
         engine.startConfiguredInstances(nowSec);
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-dyn-bump", "Paper-Dyn-Bump", "UtterParameciumStrategy", "15m", "PAPER", 1_000.0,
-                null, null, 50L, 10L, Map.of()
+                null, null, 0L, 50L, 10L, Map.of()
         ));
         engine.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, nowSec + 1L);
 
@@ -765,7 +765,7 @@ class StrategyTradingEngineTest {
         engine.startConfiguredInstances(t5mStartSec - 5L);
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-5m-target", "Paper-5m-Target", "UtterParameciumStrategy", "5m", "PAPER", 1_000.0,
-                null, null, 0L, 0L, Map.of()
+                null, null, 0L, 0L, 0L, Map.of()
         ));
         engine.discoverAndRotateMarket(Timeframe.FIVE_MINUTES, t5mStartSec);
 
@@ -818,7 +818,7 @@ class StrategyTradingEngineTest {
         // Mid-candle startup when PolyBolt boundary was missed: discoverAndRotateMarket + pollGammaPriceToBeat populate missing target
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-15m-mid", "Paper-15m-Mid", "UtterParameciumStrategy", "15m", "PAPER", 1_000.0,
-                null, null, 0L, 0L, Map.of()
+                null, null, 0L, 0L, 0L, Map.of()
         ));
         mockGammaPriceToBeatBySlug.put(slug15m, 42_070.656098189094);
         engine.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, t5mStartSec + 45L);
@@ -856,7 +856,7 @@ class StrategyTradingEngineTest {
 
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-5m-clean-seed", "Paper-5m-CleanSeed", "UtterParameciumStrategy", "5m", "PAPER", 1_000.0,
-                null, null, 0L, 0L, Map.of()
+                null, null, 0L, 0L, 0L, Map.of()
         ));
         assertThat(engine.getCoreEngine("paper-5m-clean-seed").getTwapOpenPrice()).isZero();
 
@@ -876,15 +876,15 @@ class StrategyTradingEngineTest {
                 .isCloseTo(42_412.34, within(1e-9));
     }
 
-    private StrategyTradingEngine createEngine(boolean streamsEnabled, long maxQuoteAgeMs, long paperOrderLatencyMs) {
-        return createEngineWithPaperMaxLatency(streamsEnabled, maxQuoteAgeMs, paperOrderLatencyMs, 0L);
+    private StrategyTradingEngine createEngine(boolean streamsEnabled, long maxQuoteAgeMs, long paperTakerClobLatencyMs) {
+        return createEngineWithPaperMaxLatency(streamsEnabled, maxQuoteAgeMs, paperTakerClobLatencyMs, 0L);
     }
 
     private StrategyTradingEngine createEngineWithPaperMaxLatency(
             boolean streamsEnabled,
             long maxQuoteAgeMs,
-            long paperOrderLatencyMs,
-            long paperMaxOrderLatencyMs) {
+            long paperTakerClobLatencyMs,
+            long paperMaxTakerClobLatencyMs) {
         PolymarketSecretsResolver secretsResolver = new PolymarketSecretsResolver(
                 Optional.of(TEST_PRIVATE_KEY),
                 Optional.of("api-key-live"),
@@ -925,8 +925,9 @@ class StrategyTradingEngineTest {
                 0.0,
                 maxQuoteAgeMs,
                 1000.0,
-                paperOrderLatencyMs,
-                paperMaxOrderLatencyMs,
+                0L,
+                paperTakerClobLatencyMs,
+                paperMaxTakerClobLatencyMs,
                 0L,
                 15L
         );

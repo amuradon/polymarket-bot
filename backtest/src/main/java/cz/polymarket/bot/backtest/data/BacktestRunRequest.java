@@ -14,11 +14,12 @@ import java.util.Map;
  * @param startDate              optional start date filter in ISO format (yyyy-MM-dd)
  * @param endDate                optional end date filter in ISO format (yyyy-MM-dd)
  * @param fullRange              when true, evaluates the full available dataset date range for the requested symbol
- * @param initialCapital         optional initial starting capital in USD (defaults to configured initial capital)
- * @param orderGatewayDelayMs    optional base Polymarket CLOB {@code POST /order} gateway round-trip delay in ms (default {@code 220})
- * @param maxOrderGatewayDelayMs optional upper ceiling in ms for dynamic congestion-correlated taker speed-bump simulation ({@code 0} or {@code <= orderGatewayDelayMs} keeps fixed base delay)
- * @param makerOrderLatencyMs    optional maker order placement &amp; cancellation round-trip delay in ms (default {@code 40})
- * @param makerFeeRate           optional maker fee rate (default {@code 0.0}; negative values model maker rebates)
+ * @param initialCapital        optional initial starting capital in USD (defaults to configured initial capital)
+ * @param networkLatencyMs      optional symmetric one-way network latency in ms applied outbound and inbound (default {@code 15})
+ * @param takerClobLatencyMs    optional outbound CLOB taker matching latency in ms (default {@code 190})
+ * @param maxTakerClobLatencyMs optional upper ceiling in ms for dynamic congestion-correlated taker CLOB latency ({@code 0} or {@code <= takerClobLatencyMs} keeps fixed base delay)
+ * @param makerClobLatencyMs    optional outbound CLOB maker placement &amp; cancellation latency in ms (default {@code 10})
+ * @param makerFeeRate          optional maker fee rate (default {@code 0.0}; negative values model maker rebates)
  * @param binanceDelayMs         optional simulated Binance one-way feed delay in ms
  * @param krakenDelayMs          optional simulated Kraken one-way feed delay in ms
  * @param coinbaseDelayMs        optional simulated Coinbase one-way feed delay in ms
@@ -52,14 +53,17 @@ public record BacktestRunRequest(
         @Schema(description = "Optional initial capital in USD", examples = "10000.0")
         Double initialCapital,
 
-        @Schema(description = "Optional Polymarket CLOB taker order gateway round-trip delay in milliseconds (default 220)", examples = "220")
-        Long orderGatewayDelayMs,
+        @Schema(description = "Optional symmetric one-way network latency in milliseconds applied outbound and inbound (default 15)", examples = "15")
+        Long networkLatencyMs,
 
-        @Schema(description = "Optional upper ceiling in milliseconds for dynamic congestion-correlated taker speed-bump simulation (0 or <= orderGatewayDelayMs disables dynamic scaling)", examples = "3000")
-        Long maxOrderGatewayDelayMs,
+        @Schema(description = "Optional outbound Polymarket CLOB taker matching latency in milliseconds (default 190)", examples = "190")
+        Long takerClobLatencyMs,
 
-        @Schema(description = "Optional Polymarket CLOB maker placement and cancellation round-trip delay in milliseconds (default 40)", examples = "40")
-        Long makerOrderLatencyMs,
+        @Schema(description = "Optional upper ceiling in milliseconds for dynamic congestion-correlated taker CLOB latency (0 or <= takerClobLatencyMs disables dynamic scaling)", examples = "3000")
+        Long maxTakerClobLatencyMs,
+
+        @Schema(description = "Optional outbound Polymarket CLOB maker placement and cancellation latency in milliseconds (default 10)", examples = "10")
+        Long makerClobLatencyMs,
 
         @Schema(description = "Optional maker fee rate (default 0.0; negative values model maker rebates)", examples = "0.0")
         Double makerFeeRate,

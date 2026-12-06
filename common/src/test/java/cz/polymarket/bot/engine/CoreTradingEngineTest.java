@@ -74,9 +74,9 @@ class CoreTradingEngineTest {
                 1_000.0
         );
 
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 220L, 40L);
-        assertThat(simClob.computeOutboundMatchDelayMs(1_000L)).isEqualTo(196L);
-        assertThat(simClob.computeReturnReportDelayMs()).isEqualTo(24L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L);
+        assertThat(simClob.computeTakerOutboundDelayMs(1_000L)).isEqualTo(205L);
+        assertThat(simClob.computeNetworkOneWayDelayMs()).isEqualTo(15L);
 
         PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
                 Comparator.comparingLong(ScheduledTask::tsMs).thenComparingLong(ScheduledTask::seq));
@@ -152,7 +152,7 @@ class CoreTradingEngineTest {
                 "BTC",
                 60.0 // Tight $60 initial capital!
         );
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 0L, 0L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         simClob.bind(null, engine::onExecutionReport);
         engine.setExecutionGateway(simClob);
         engine.beginCandleCycle(1_800_000L, 1_800_900L, 70_000.0, "UP-1", "DOWN-1", false);
@@ -319,11 +319,11 @@ class CoreTradingEngineTest {
         engine.beginCandleCycle(1_795_200_000L, 1_795_200_900L, 90_000.0, "BTC-UP", "BTC-DOWN", false);
         assertThat(capturedCtx[0].getTakerFeeRate()).isCloseTo(0.05, within(1e-9));
 
-        // 1. Pessimistic 3000ms speed bump: 2976ms pre-match + 24ms HTTP/2 return (NOT 2670ms + 330ms!)
-        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 3_000L, 40L);
-        assertThat(sim3000.computeReturnReportDelayMs()).isEqualTo(24L);
-        assertThat(sim3000.computeOutboundMatchDelayMs(1_000L)).isEqualTo(2_976L);
-        assertThatThrownBy(() -> sim3000.setMaxOrderGatewayDelayMs(2_999L))
+        // 1. Pessimistic 3000ms taker speed bump: 2985ms outbound (15ms net + 2970ms CLOB) + 15ms inbound return
+        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 15L, 2_970L, 10L);
+        assertThat(sim3000.computeNetworkOneWayDelayMs()).isEqualTo(15L);
+        assertThat(sim3000.computeTakerOutboundDelayMs(1_000L)).isEqualTo(2_985L);
+        assertThatThrownBy(() -> sim3000.setMaxTakerClobLatencyMs(2_969L))
                 .isInstanceOf(IllegalArgumentException.class);
 
         PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
@@ -338,7 +338,7 @@ class CoreTradingEngineTest {
                 "BUY", new BigDecimal("0.500"), new BigDecimal("20"), OrderType.FAK
         ));
 
-        // Maker cancels 0.50 ask at t = 3_900ms (2.90s after submit — inside 2976ms pre-match speed bump!)
+        // Maker cancels 0.50 ask at t = 3_900ms (2.90s after submit — inside 2985ms outbound speed bump!)
         book.applyTickDelta(true, false, 5000, 0.0, 3_900L);
         book.applyTickDelta(true, false, 5500, 100.0, 3_900L);
         while (!pq.isEmpty()) {
@@ -350,27 +350,35 @@ class CoreTradingEngineTest {
         assertThat(reports.getFirst().status()).isEqualTo("REJECTED");
         assertThat(reports.getFirst().timestampMs()).isEqualTo(4_000L);
 
-        // 2. Dynamic Burst-Congestion [350ms .. 3000ms] scaling
-        SimulatedClobExecutionEngine simDyn = new SimulatedClobExecutionEngine(book, 350L, 40L);
-        simDyn.setMaxOrderGatewayDelayMs(3_000L);
-        assertThat(simDyn.getMaxOrderGatewayDelayMs()).isEqualTo(3_000L);
-        assertThat(simDyn.computeReturnReportDelayMs()).isEqualTo(24L);
-        assertThat(simDyn.computeOutboundMatchDelayMs(10_000L)).isEqualTo(326L); // quiet: 350 - 24
+        // 2. Dynamic Burst-Congestion [320ms .. 2970ms] CLOB scaling + 15ms one-way network (total [350ms .. 3000ms])
+        SimulatedClobExecutionEngine simDyn = new SimulatedClobExecutionEngine(book, 15L, 320L, 10L);
+        simDyn.setMaxTakerClobLatencyMs(2_970L);
+        assertThat(simDyn.getMaxTakerClobLatencyMs()).isEqualTo(2_970L);
+        assertThat(simDyn.computeNetworkOneWayDelayMs()).isEqualTo(15L);
+        assertThat(simDyn.computeTakerOutboundDelayMs(10_000L)).isEqualTo(335L); // quiet: 15 + 320
 
-        // Inject 55 book mutations across trailing 1s -> (55 - 15) * 20 = +800ms -> 1150ms RTT (1126ms outbound)
+        // Inject 55 book mutations across trailing 1s -> (55 - 15) * 20 = +800ms -> 1135ms outbound (1150ms RTT)
         for (int i = 0; i < 55; i++) {
             simDyn.onOrderBookMutated(10_100L + (i * 15L));
         }
-        assertThat(simDyn.computeOutboundMatchDelayMs(10_950L)).isEqualTo(1_126L);
+        assertThat(simDyn.computeTakerOutboundDelayMs(10_950L)).isEqualTo(1_135L);
 
-        // Inject 120 more mutations -> saturates cleanly at 3000ms cap (2976ms outbound)
+        // Inject 120 more mutations -> saturates cleanly at 2970ms CLOB cap (2985ms outbound, 3000ms RTT)
         for (int i = 0; i < 120; i++) {
             simDyn.onOrderBookMutated(10_960L + i);
         }
-        assertThat(simDyn.computeOutboundMatchDelayMs(11_080L)).isEqualTo(2_976L);
+        assertThat(simDyn.computeTakerOutboundDelayMs(11_080L)).isEqualTo(2_985L);
 
-        // 2 seconds later with zero mutations -> decays back to quiet 326ms!
-        assertThat(simDyn.computeOutboundMatchDelayMs(13_500L)).isEqualTo(326L);
+        // 2 seconds later with zero mutations -> decays back to quiet 335ms outbound!
+        assertThat(simDyn.computeTakerOutboundDelayMs(13_500L)).isEqualTo(335L);
+
+        // 3. Dynamic [0 .. max] scaling must remain active even when base network and CLOB delays are 0
+        SimulatedClobExecutionEngine simZeroBaseDyn = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
+        simZeroBaseDyn.setMaxTakerClobLatencyMs(1_000L);
+        for (int i = 0; i < 30; i++) {
+            simZeroBaseDyn.onOrderBookMutated(20_100L + (i * 15L));
+        }
+        assertThat(simZeroBaseDyn.computeTakerOutboundDelayMs(20_600L)).isEqualTo(300L);
     }
 
     @Test

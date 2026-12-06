@@ -14,9 +14,10 @@ import java.util.Map;
  * @param allocatedCapitalUsd      capital budget in USD
  * @param makerFeeRate             optional maker fee rate override
  * @param maxQuoteAgeMs            optional max quote staleness override in ms
- * @param paperOrderLatencyMs      optional virtual taker RTT override in ms
- * @param paperMakerOrderLatencyMs optional virtual maker/cancel RTT override in ms
- * @param strategyParams           optional strategy parameter overrides
+ * @param paperNetworkLatencyMs   optional symmetric one-way network latency override in ms for {@code PAPER} mode
+ * @param paperTakerClobLatencyMs optional outbound CLOB taker matching latency override in ms for {@code PAPER} mode
+ * @param paperMakerClobLatencyMs optional outbound CLOB maker place/cancel latency override in ms for {@code PAPER} mode
+ * @param strategyParams          optional strategy parameter overrides
  */
 public record StrategyInstanceRequestDto(
         String instanceId,
@@ -27,8 +28,9 @@ public record StrategyInstanceRequestDto(
         Double allocatedCapitalUsd,
         Double makerFeeRate,
         Long maxQuoteAgeMs,
-        Long paperOrderLatencyMs,
-        Long paperMakerOrderLatencyMs,
+        Long paperNetworkLatencyMs,
+        Long paperTakerClobLatencyMs,
+        Long paperMakerClobLatencyMs,
         Map<String, Object> strategyParams
 ) {
 }

@@ -40,9 +40,10 @@ public class BacktestApplication implements QuarkusApplication {
     private final String startDate;
     private final Optional<String> endDate;
     private final double initialCapital;
-    private final long orderGatewayDelayMs;
-    private final long maxOrderGatewayDelayMs;
-    private final long makerOrderLatencyMs;
+    private final long networkLatencyMs;
+    private final long takerClobLatencyMs;
+    private final long maxTakerClobLatencyMs;
+    private final long makerClobLatencyMs;
     private final double makerFeeRate;
     private final boolean forceNewRun;
     private final Optional<String> label;
@@ -57,11 +58,12 @@ public class BacktestApplication implements QuarkusApplication {
      * @param timeframe              optional candle timeframe override ({@code 5m} or {@code 15m})
      * @param startDate              inclusive start date in {@code yyyy-MM-dd} format (default {@code 2026-10-12})
      * @param endDate                optional inclusive end date in {@code yyyy-MM-dd} format (defaults to current UTC date if omitted)
-     * @param initialCapital         initial account balance in USD (default {@code 10000.0})
-     * @param orderGatewayDelayMs    simulated Polymarket CLOB taker order gateway round-trip delay in milliseconds (default {@code 220})
-     * @param maxOrderGatewayDelayMs optional upper ceiling in ms for dynamic congestion-correlated taker speed-bump simulation (default {@code 0})
-     * @param makerOrderLatencyMs    simulated Polymarket CLOB maker placement &amp; cancel delay in milliseconds (default {@code 40})
-     * @param makerFeeRate           simulated maker fee rate (default {@code 0.0})
+     * @param initialCapital        initial account balance in USD (default {@code 10000.0})
+     * @param networkLatencyMs      symmetric one-way network latency applied outbound and inbound in ms (default {@code 15})
+     * @param takerClobLatencyMs    outbound Polymarket CLOB taker matching latency in ms (default {@code 190})
+     * @param maxTakerClobLatencyMs optional upper ceiling in ms for dynamic congestion-correlated taker CLOB latency (default {@code 0})
+     * @param makerClobLatencyMs    outbound Polymarket CLOB maker placement &amp; cancel latency in ms (default {@code 10})
+     * @param makerFeeRate          simulated maker fee rate (default {@code 0.0})
      * @param forceNewRun            {@code true} to execute a fresh isolated run bypassing {@code configHash} run merging (default {@code true})
      * @param label                  optional human-readable label stored with the persisted run
      */
@@ -82,12 +84,14 @@ public class BacktestApplication implements QuarkusApplication {
             Optional<String> endDate,
             @ConfigProperty(name = "polymarket.backtest.initial-capital", defaultValue = "10000.0")
             double initialCapital,
-            @ConfigProperty(name = "polymarket.backtest.order-gateway-delay-ms", defaultValue = "220")
-            long orderGatewayDelayMs,
-            @ConfigProperty(name = "polymarket.backtest.max-order-gateway-delay-ms", defaultValue = "0")
-            long maxOrderGatewayDelayMs,
-            @ConfigProperty(name = "polymarket.backtest.maker-order-latency-ms", defaultValue = "40")
-            long makerOrderLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.network-latency-ms", defaultValue = "15")
+            long networkLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.taker-clob-latency-ms", defaultValue = "190")
+            long takerClobLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.max-taker-clob-latency-ms", defaultValue = "0")
+            long maxTakerClobLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.maker-clob-latency-ms", defaultValue = "10")
+            long makerClobLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
             double makerFeeRate,
             @ConfigProperty(name = "polymarket.backtest.force-new-run", defaultValue = "true")
@@ -106,9 +110,10 @@ public class BacktestApplication implements QuarkusApplication {
         this.startDate = startDate;
         this.endDate = endDate != null ? endDate : Optional.empty();
         this.initialCapital = initialCapital;
-        this.orderGatewayDelayMs = orderGatewayDelayMs;
-        this.maxOrderGatewayDelayMs = maxOrderGatewayDelayMs;
-        this.makerOrderLatencyMs = makerOrderLatencyMs;
+        this.networkLatencyMs = networkLatencyMs;
+        this.takerClobLatencyMs = takerClobLatencyMs;
+        this.maxTakerClobLatencyMs = maxTakerClobLatencyMs;
+        this.makerClobLatencyMs = makerClobLatencyMs;
         this.makerFeeRate = makerFeeRate;
         this.forceNewRun = forceNewRun;
         this.label = label != null ? label : Optional.empty();
@@ -167,9 +172,10 @@ public class BacktestApplication implements QuarkusApplication {
                     resolvedEndDate,
                     false,
                     initialCapital,
-                    orderGatewayDelayMs,
-                    maxOrderGatewayDelayMs,
-                    makerOrderLatencyMs,
+                    networkLatencyMs,
+                    takerClobLatencyMs,
+                    maxTakerClobLatencyMs,
+                    makerClobLatencyMs,
                     makerFeeRate,
                     null,
                     null,

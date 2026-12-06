@@ -25,8 +25,9 @@ import java.util.TreeMap;
  * @param startDate           inclusive UTC start date ({@code yyyy-MM-dd})
  * @param endDate             inclusive UTC end date ({@code yyyy-MM-dd})
  * @param initialCapital      initial account capital in USD
- * @param orderGatewayDelayMs simulated Polymarket CLOB taker {@code POST /order} gateway round-trip delay in milliseconds
- * @param makerOrderLatencyMs simulated Polymarket CLOB maker placement &amp; cancellation round-trip delay in milliseconds
+ * @param networkLatencyMs    symmetric one-way network latency applied outbound and inbound in milliseconds
+ * @param takerClobLatencyMs  outbound Polymarket CLOB taker matching latency in milliseconds
+ * @param makerClobLatencyMs  outbound Polymarket CLOB maker placement &amp; cancellation latency in milliseconds
  * @param makerFeeRate        simulated maker fee rate (negative values model maker rebates)
  * @param binanceDelayMs      simulated Binance one-way feed delay in milliseconds
  * @param krakenDelayMs       simulated Kraken one-way feed delay in milliseconds
@@ -41,8 +42,9 @@ public record BacktestRunConfig(
         String startDate,
         String endDate,
         double initialCapital,
-        long orderGatewayDelayMs,
-        long makerOrderLatencyMs,
+        long networkLatencyMs,
+        long takerClobLatencyMs,
+        long makerClobLatencyMs,
         double makerFeeRate,
         long binanceDelayMs,
         long krakenDelayMs,
@@ -67,8 +69,9 @@ public record BacktestRunConfig(
                 strategyName,
                 symbol,
                 initialCapital,
-                orderGatewayDelayMs,
-                makerOrderLatencyMs,
+                networkLatencyMs,
+                takerClobLatencyMs,
+                makerClobLatencyMs,
                 makerFeeRate,
                 binanceDelayMs,
                 krakenDelayMs,
@@ -79,28 +82,30 @@ public record BacktestRunConfig(
 
     /**
      * Computes a deterministic 64-character lowercase SHA-256 hash over strategy name, symbol,
-     * initial capital, CLOB taker/maker delays, maker fee rate, exchange feed delays, and normalized
+     * initial capital, network &amp; CLOB taker/maker delays, maker fee rate, exchange feed delays, and normalized
      * strategy parameters. Date bounds and human-readable labels are intentionally excluded so incremental
      * runs over new dates automatically resolve to the same configuration hash.
      *
-     * @param strategyName        evaluated trading strategy name
-     * @param symbol              evaluated cryptocurrency symbol
-     * @param initialCapital      initial account capital in USD
-     * @param orderGatewayDelayMs simulated CLOB taker order gateway delay in milliseconds
-     * @param makerOrderLatencyMs simulated CLOB maker/cancel delay in milliseconds
-     * @param makerFeeRate        simulated maker fee rate
-     * @param binanceDelayMs      simulated Binance one-way feed delay in milliseconds
-     * @param krakenDelayMs       simulated Kraken one-way feed delay in milliseconds
-     * @param coinbaseDelayMs     simulated Coinbase one-way feed delay in milliseconds
-     * @param strategyParams      complete effective strategy parameters map
+     * @param strategyName       evaluated trading strategy name
+     * @param symbol             evaluated cryptocurrency symbol
+     * @param initialCapital     initial account capital in USD
+     * @param networkLatencyMs   symmetric one-way network latency in milliseconds
+     * @param takerClobLatencyMs outbound CLOB taker matching latency in milliseconds
+     * @param makerClobLatencyMs outbound CLOB maker placement &amp; cancellation latency in milliseconds
+     * @param makerFeeRate       simulated maker fee rate
+     * @param binanceDelayMs     simulated Binance one-way feed delay in milliseconds
+     * @param krakenDelayMs      simulated Kraken one-way feed delay in milliseconds
+     * @param coinbaseDelayMs    simulated Coinbase one-way feed delay in milliseconds
+     * @param strategyParams     complete effective strategy parameters map
      * @return 64-character lowercase hex SHA-256 digest
      */
     public static String computeConfigHash(
             String strategyName,
             String symbol,
             double initialCapital,
-            long orderGatewayDelayMs,
-            long makerOrderLatencyMs,
+            long networkLatencyMs,
+            long takerClobLatencyMs,
+            long makerClobLatencyMs,
             double makerFeeRate,
             long binanceDelayMs,
             long krakenDelayMs,
@@ -119,8 +124,9 @@ public record BacktestRunConfig(
         canonicalPayload.put("strategyName", strategyName != null ? strategyName.trim() : "");
         canonicalPayload.put("symbol", symbol != null ? symbol.trim().toUpperCase(Locale.ROOT) : "");
         canonicalPayload.put("initialCapital", canonicalDouble(initialCapital));
-        canonicalPayload.put("orderGatewayDelayMs", orderGatewayDelayMs);
-        canonicalPayload.put("makerOrderLatencyMs", makerOrderLatencyMs);
+        canonicalPayload.put("networkLatencyMs", networkLatencyMs);
+        canonicalPayload.put("takerClobLatencyMs", takerClobLatencyMs);
+        canonicalPayload.put("makerClobLatencyMs", makerClobLatencyMs);
         canonicalPayload.put("makerFeeRate", canonicalDouble(makerFeeRate));
         canonicalPayload.put("binanceDelayMs", binanceDelayMs);
         canonicalPayload.put("krakenDelayMs", krakenDelayMs);

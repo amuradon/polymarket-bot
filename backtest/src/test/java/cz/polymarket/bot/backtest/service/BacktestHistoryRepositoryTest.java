@@ -56,7 +56,7 @@ class BacktestHistoryRepositoryTest {
         );
         BacktestRunConfig cfg1 = new BacktestRunConfig(
                 "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-03",
-                10000.0, 220L, 40L, 0.0, 100L, 50L, 50L,
+                10000.0, 15L, 190L, 10L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000L, "maxSpread", 0.026),
                 Map.of()
         );
@@ -76,7 +76,7 @@ class BacktestHistoryRepositoryTest {
         );
         BacktestRunConfig cfg2 = new BacktestRunConfig(
                 "OraclePulseLockStrategy", "BTCUSDT", "5m", "2026-08-01", "2026-08-03",
-                10000.0, 250L, 40L, 0.0, 100L, 50L, 50L,
+                10000.0, 15L, 220L, 10L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 5000L, "maxSpread", 0.026),
                 Map.of("minTauMs", 5000L)
         );
@@ -106,7 +106,9 @@ class BacktestHistoryRepositoryTest {
 
             RunDetailDto detail = reopened.getRun("run-2").orElseThrow();
             assertThat(detail.config().timeframe()).isEqualTo("5m");
-            assertThat(detail.config().orderGatewayDelayMs()).isEqualTo(250L);
+            assertThat(detail.config().networkLatencyMs()).isEqualTo(15L);
+            assertThat(detail.config().takerClobLatencyMs()).isEqualTo(220L);
+            assertThat(detail.config().makerClobLatencyMs()).isEqualTo(10L);
             assertThat(detail.config().strategyOverrides()).containsEntry("minTauMs", 5000);
 
             // MARKET granularity across full range includes 0-trade markets (4 points)
@@ -117,7 +119,7 @@ class BacktestHistoryRepositoryTest {
             assertThat(fullMarket.series().get(0).points().get(1).tradesCount()).isZero();
             assertThat(fullMarket.series().get(0).points().get(1).cumulativePnlUsd()).isCloseTo(98.0, within(1e-6));
 
-            // Parameter diff highlights timeframe, orderGatewayDelayMs, and minTauMs, while maxSpread is identical
+            // Parameter diff highlights timeframe, takerClobLatencyMs, and minTauMs, while maxSpread is identical
             assertThat(fullMarket.parameterDiffs())
                     .anySatisfy(row -> {
                         assertThat(row.scope()).isEqualTo("ENGINE");
@@ -125,7 +127,7 @@ class BacktestHistoryRepositoryTest {
                         assertThat(row.differs()).isTrue();
                     })
                     .anySatisfy(row -> {
-                        assertThat(row.parameter()).isEqualTo("orderGatewayDelayMs");
+                        assertThat(row.parameter()).isEqualTo("takerClobLatencyMs");
                         assertThat(row.differs()).isTrue();
                     })
                     .anySatisfy(row -> {
@@ -168,13 +170,13 @@ class BacktestHistoryRepositoryTest {
     @DisplayName("Should match configHash across Integer/Long param types and merge appended/backfilled/overwritten days chronologically")
     void shouldMatchConfigHashAndMergeDaysChronologically(@TempDir Path tempDir) {
         String hashWithInt = BacktestRunConfig.computeConfigHash(
-                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 220L, 40L, 0.0, 100L, 50L, 50L,
+                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 15L, 190L, 10L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000, "maxSpread", 0.026));
         String hashWithLong = BacktestRunConfig.computeConfigHash(
-                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 220L, 40L, 0.0, 100L, 50L, 50L,
+                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 15L, 190L, 10L, 0.0, 100L, 50L, 50L,
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentMaker = BacktestRunConfig.computeConfigHash(
-                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 220L, 25L, -0.01, 100L, 50L, 50L,
+                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 15L, 190L, 25L, -0.01, 100L, 50L, 50L,
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         assertThat(hashWithInt).isEqualTo(hashWithLong);
         assertThat(hashDifferentMaker).isNotEqualTo(hashWithLong);
@@ -187,7 +189,7 @@ class BacktestHistoryRepositoryTest {
         TradeRecord day2Trade = new TradeRecord("2026-08-02T00:10:00Z", day2T1, TradeDirection.UP, 0.50, 1.00, 100.0, 200.0, 2.0, 100.0, "Resolution", 0.70, 0.50, 0.20, true, 10100.0);
         BacktestRunConfig initialCfg = new BacktestRunConfig(
                 "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-08-02", "2026-08-02",
-                10000.0, 220L, 40L, 0.0, 100L, 50L, 50L,
+                10000.0, 15L, 190L, 10L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000, "maxSpread", 0.026), Map.of()
         );
         BacktestResult initialRes = new BacktestResult(
@@ -303,7 +305,7 @@ class BacktestHistoryRepositoryTest {
 
         BacktestRunConfig cfg = new BacktestRunConfig(
                 "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-03",
-                10000.0, 220L, 40L, 0.0, 100L, 50L, 50L,
+                10000.0, 15L, 190L, 10L, 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000L), Map.of()
         );
         BacktestResult largeRun1 = new BacktestResult(
@@ -426,6 +428,89 @@ class BacktestHistoryRepositoryTest {
             assertThat(fiveMinRuns).hasSize(1);
             assertThat(fiveMinRuns.get(0).runId()).isEqualTo("legacy-5m");
             assertThat(fiveMinRuns.get(0).timeframe()).isEqualTo("5m");
+        }
+    }
+
+    @Test
+    @DisplayName("Should migrate legacy order_gateway_delay_ms and maker_order_latency_ms rows without hash collisions and drop legacy columns")
+    void shouldMigrateLegacyLatencyColumnsWithoutHashCollisionAndDropLegacyColumns(@TempDir Path tempDir) throws Exception {
+        Path dbFile = tempDir.resolve("legacy-split-latency.duckdb");
+        try (BacktestHistoryRepository bootstrap = new BacktestHistoryRepository(dbFile, new ObjectMapper(), CALC)) {
+            assertThat(bootstrap.listRuns(null, null, null)).isEmpty();
+        }
+        try (Connection rawConn = DriverManager.getConnection("jdbc:duckdb:" + dbFile);
+             Statement stmt = rawConn.createStatement()) {
+            stmt.execute("ALTER TABLE backtest_runs DROP COLUMN network_latency_ms");
+            stmt.execute("ALTER TABLE backtest_runs DROP COLUMN taker_clob_latency_ms");
+            stmt.execute("ALTER TABLE backtest_runs DROP COLUMN maker_clob_latency_ms");
+            stmt.execute("ALTER TABLE backtest_runs ADD COLUMN order_gateway_delay_ms BIGINT DEFAULT 220");
+            stmt.execute("ALTER TABLE backtest_runs ADD COLUMN maker_order_latency_ms BIGINT DEFAULT 40");
+
+            String insertPrefix = """
+                    INSERT INTO backtest_runs (
+                        run_id, label, strategy_name, symbol, timeframe, start_date, end_date,
+                        initial_capital, order_gateway_delay_ms, maker_order_latency_ms, maker_fee_rate,
+                        binance_delay_ms, kraken_delay_ms, coinbase_delay_ms,
+                        strategy_params_json, strategy_overrides_json,
+                        total_markets, total_trades, winning_trades, losing_trades,
+                        win_rate_pct, total_net_pnl, total_fees, gross_pnl, gross_profit, gross_loss,
+                        profit_factor, max_drawdown_usd, max_drawdown_pct, expected_value_per_trade,
+                        sharpe_ratio, sortino_ratio, brier_score, final_balance,
+                        execution_time_utc, duration_ms, config_hash
+                    ) VALUES (
+                    """;
+            stmt.execute(insertPrefix + """
+                        'leg-def', 'Legacy 220/40', 'OraclePulseLockStrategy', 'BTCUSDT', '15m', '2026-08-01', '2026-08-01',
+                        10000.0, 220, 40, 0.0, 100, 50, 50, '{}', '{}',
+                        1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                        0.0, 0.0, 0.25, 10000.0, '2026-08-02T00:00:00Z', 10, 'old1'
+                    )""");
+            stmt.execute(insertPrefix + """
+                        'leg-350-25', 'Legacy 350/25', 'OraclePulseLockStrategy', 'BTCUSDT', '15m', '2026-08-01', '2026-08-01',
+                        10000.0, 350, 25, 0.0, 100, 50, 50, '{}', '{}',
+                        1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                        0.0, 0.0, 0.25, 10000.0, '2026-08-02T00:01:00Z', 10, 'old2'
+                    )""");
+            stmt.execute(insertPrefix + """
+                        'leg-zero', 'Legacy 0/0', 'OraclePulseLockStrategy', 'BTCUSDT', '15m', '2026-08-01', '2026-08-01',
+                        10000.0, 0, 0, 0.0, 100, 50, 50, '{}', '{}',
+                        1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                        0.0, 0.0, 0.25, 10000.0, '2026-08-02T00:02:00Z', 10, 'old3'
+                    )""");
+        }
+
+        try (BacktestHistoryRepository migrated = new BacktestHistoryRepository(dbFile, new ObjectMapper(), CALC)) {
+            RunDetailDto def = migrated.getRun("leg-def").orElseThrow();
+            assertThat(def.config().networkLatencyMs()).isEqualTo(15L);
+            assertThat(def.config().takerClobLatencyMs()).isEqualTo(190L);
+            assertThat(def.config().makerClobLatencyMs()).isEqualTo(10L);
+
+            RunDetailDto custom = migrated.getRun("leg-350-25").orElseThrow();
+            assertThat(custom.config().networkLatencyMs()).isEqualTo(12L);
+            assertThat(custom.config().takerClobLatencyMs()).isEqualTo(326L);
+            assertThat(custom.config().makerClobLatencyMs()).isEqualTo(1L);
+
+            RunDetailDto zero = migrated.getRun("leg-zero").orElseThrow();
+            assertThat(zero.config().networkLatencyMs()).isZero();
+            assertThat(zero.config().takerClobLatencyMs()).isZero();
+            assertThat(zero.config().makerClobLatencyMs()).isZero();
+
+            assertThat(def.config().configHash())
+                    .isNotEqualTo(custom.config().configHash())
+                    .isNotEqualTo(zero.config().configHash());
+            assertThat(migrated.findLatestRunByConfigHash(custom.config().configHash()))
+                    .isPresent().get().extracting(RunSummaryDto::runId).isEqualTo("leg-350-25");
+            assertThat(migrated.findLatestRunByConfigHash(zero.config().configHash()))
+                    .isPresent().get().extracting(RunSummaryDto::runId).isEqualTo("leg-zero");
+        }
+
+        try (Connection rawConn = DriverManager.getConnection("jdbc:duckdb:" + dbFile);
+             Statement stmt = rawConn.createStatement()) {
+            try (ResultSet rs = stmt.executeQuery(
+                    "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'backtest_runs' AND column_name IN ('order_gateway_delay_ms', 'maker_order_latency_ms')")) {
+                assertThat(rs.next()).isTrue();
+                assertThat(rs.getInt(1)).isZero();
+            }
         }
     }
 }

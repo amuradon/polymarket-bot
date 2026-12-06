@@ -79,8 +79,9 @@ class BacktestResourceTest {
                 .contentType(ContentType.JSON)
                 .body("defaultStrategy", equalTo("OraclePulseLockStrategy"))
                 .body("defaultInitialCapital", equalTo(10000.0f))
-                .body("defaultOrderGatewayDelayMs", equalTo(220))
-                .body("defaultMakerOrderLatencyMs", equalTo(40))
+                .body("defaultNetworkLatencyMs", equalTo(15))
+                .body("defaultTakerClobLatencyMs", equalTo(190))
+                .body("defaultMakerClobLatencyMs", equalTo(10))
                 .body("defaultMakerFeeRate", equalTo(0.0f))
                 .body("timeframes", org.hamcrest.Matchers.contains("15m", "5m"))
                 .body("strategies.size()", greaterThanOrEqualTo(9));
@@ -119,31 +120,41 @@ class BacktestResourceTest {
                 .contentType(ContentType.JSON)
                 .body(Map.of(
                         "strategyName", "UtterParameciumStrategy",
-                        "orderGatewayDelayMs", -10))
+                        "networkLatencyMs", -10))
                 .when().post("/api/backtest/run")
                 .then()
                 .statusCode(400)
-                .body("error", containsString("orderGatewayDelayMs must be non-negative"));
+                .body("error", containsString("networkLatencyMs must be non-negative"));
 
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
                         "strategyName", "UtterParameciumStrategy",
-                        "makerOrderLatencyMs", -5))
+                        "takerClobLatencyMs", -10))
                 .when().post("/api/backtest/run")
                 .then()
                 .statusCode(400)
-                .body("error", containsString("makerOrderLatencyMs must be non-negative"));
+                .body("error", containsString("takerClobLatencyMs must be non-negative"));
 
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
                         "strategyName", "UtterParameciumStrategy",
-                        "maxOrderGatewayDelayMs", -5))
+                        "makerClobLatencyMs", -5))
                 .when().post("/api/backtest/run")
                 .then()
                 .statusCode(400)
-                .body("error", containsString("maxOrderGatewayDelayMs must be non-negative"));
+                .body("error", containsString("makerClobLatencyMs must be non-negative"));
+
+        given()
+                .contentType(ContentType.JSON)
+                .body(Map.of(
+                        "strategyName", "UtterParameciumStrategy",
+                        "maxTakerClobLatencyMs", -5))
+                .when().post("/api/backtest/run")
+                .then()
+                .statusCode(400)
+                .body("error", containsString("maxTakerClobLatencyMs must be non-negative"));
 
         given()
                 .contentType(ContentType.JSON)
@@ -499,7 +510,7 @@ class BacktestResourceTest {
     void shouldReturnNullTotalMarketsWithoutNpeForQueuedJob() {
         BacktestJob queuedJob = new BacktestJob(new BacktestRunRequest(
                 null, "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-10-12", "2026-11-21",
-                false, 10000.0, 220L, null, 40L, 0.0, 100L, 50L, 50L, Map.of(), false, false
+                false, 10000.0, 15L, 190L, null, 10L, 0.0, 100L, 50L, 50L, Map.of(), false, false
         ));
 
         BacktestJobManager mockJobManager = Mockito.mock(BacktestJobManager.class);
@@ -513,8 +524,9 @@ class BacktestResourceTest {
                 "OraclePulseLockStrategy",
                 "2026-10-12",
                 10000.0,
-                220L,
-                40L,
+                15L,
+                190L,
+                10L,
                 0.0,
                 100L,
                 50L,

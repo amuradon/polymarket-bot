@@ -53,7 +53,7 @@ class RuntimeStateStoreTest {
 
         StrategyInstanceConfig cfg5m = new StrategyInstanceConfig(
                 "inst-5m", "MM-5m-Paper", "UtterParameciumStrategy", Timeframe.FIVE_MINUTES,
-                StrategyMode.PAPER, 1000.0, 0.0, 250L, 220L, 40L, Map.of("maxOrderShares", 25)
+                StrategyMode.PAPER, 1000.0, 0.0, 250L, 15L, 190L, 10L, Map.of("maxOrderShares", 25)
         );
         StrategyInstanceStateSnapshot instState = new StrategyInstanceStateSnapshot(
                 cfg5m, 944.0, 944.0, 1_795_000_000L, List.of(openPos), ""
@@ -139,8 +139,9 @@ class RuntimeStateStoreTest {
                         "allocatedCapitalUsd": 500.0,
                         "makerFeeRate": 0.0,
                         "maxQuoteAgeMs": 5000,
-                        "paperOrderLatencyMs": 0,
-                        "paperMakerOrderLatencyMs": 0,
+                        "paperNetworkLatencyMs": 0,
+                        "paperTakerClobLatencyMs": 0,
+                        "paperMakerClobLatencyMs": 0,
                         "strategyParams": {},
                         "legacyConfigExtra": true
                       },

@@ -53,8 +53,9 @@ public class BacktestResource {
     private final String defaultStrategy;
     private final String defaultStartDate;
     private final double defaultInitialCapital;
-    private final long defaultOrderGatewayDelayMs;
-    private final long defaultMakerOrderLatencyMs;
+    private final long defaultNetworkLatencyMs;
+    private final long defaultTakerClobLatencyMs;
+    private final long defaultMakerClobLatencyMs;
     private final double defaultMakerFeeRate;
     private final ExchangeDelays defaultExchangeDelays;
 
@@ -66,10 +67,11 @@ public class BacktestResource {
      * @param datasetService             dataset discovery service for available symbols and date bounds
      * @param defaultStrategy            default trading strategy name configured in application properties
      * @param defaultStartDate           default inclusive start date ({@code yyyy-MM-dd}) configured in application properties
-     * @param defaultInitialCapital      default initial capital in USD
-     * @param defaultOrderGatewayDelayMs default Polymarket CLOB taker order gateway round-trip delay in milliseconds
-     * @param defaultMakerOrderLatencyMs default Polymarket CLOB maker placement &amp; cancel delay in milliseconds
-     * @param defaultMakerFeeRate        default maker fee rate
+     * @param defaultInitialCapital     default initial capital in USD
+     * @param defaultNetworkLatencyMs   default symmetric one-way network latency in milliseconds
+     * @param defaultTakerClobLatencyMs default outbound Polymarket CLOB taker matching latency in milliseconds
+     * @param defaultMakerClobLatencyMs default outbound Polymarket CLOB maker placement &amp; cancel latency in milliseconds
+     * @param defaultMakerFeeRate       default maker fee rate
      * @param binanceDelayMs             default simulated Binance one-way feed delay in milliseconds
      * @param krakenDelayMs              default simulated Kraken one-way feed delay in milliseconds
      * @param coinbaseDelayMs            default simulated Coinbase one-way feed delay in milliseconds
@@ -85,10 +87,12 @@ public class BacktestResource {
             String defaultStartDate,
             @ConfigProperty(name = "polymarket.backtest.initial-capital", defaultValue = "10000.0")
             double defaultInitialCapital,
-            @ConfigProperty(name = "polymarket.backtest.order-gateway-delay-ms", defaultValue = "220")
-            long defaultOrderGatewayDelayMs,
-            @ConfigProperty(name = "polymarket.backtest.maker-order-latency-ms", defaultValue = "40")
-            long defaultMakerOrderLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.network-latency-ms", defaultValue = "15")
+            long defaultNetworkLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.taker-clob-latency-ms", defaultValue = "190")
+            long defaultTakerClobLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.maker-clob-latency-ms", defaultValue = "10")
+            long defaultMakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
             double defaultMakerFeeRate,
             @ConfigProperty(name = "backtest.binance.delay-ms", defaultValue = "100")
@@ -109,11 +113,14 @@ public class BacktestResource {
             Log.fatal("Fatal initialization error in BacktestResource: datasetService must not be null");
             throw new NullPointerException("datasetService must not be null");
         }
-        if (defaultOrderGatewayDelayMs < 0L) {
-            throw new IllegalArgumentException("defaultOrderGatewayDelayMs must be non-negative");
+        if (defaultNetworkLatencyMs < 0L) {
+            throw new IllegalArgumentException("defaultNetworkLatencyMs must be non-negative");
         }
-        if (defaultMakerOrderLatencyMs < 0L) {
-            throw new IllegalArgumentException("defaultMakerOrderLatencyMs must be non-negative");
+        if (defaultTakerClobLatencyMs < 0L) {
+            throw new IllegalArgumentException("defaultTakerClobLatencyMs must be non-negative");
+        }
+        if (defaultMakerClobLatencyMs < 0L) {
+            throw new IllegalArgumentException("defaultMakerClobLatencyMs must be non-negative");
         }
         if (!Double.isFinite(defaultMakerFeeRate)) {
             throw new IllegalArgumentException("defaultMakerFeeRate must be finite");
@@ -128,8 +135,9 @@ public class BacktestResource {
                 ? defaultStartDate.trim()
                 : "2026-10-12";
         this.defaultInitialCapital = defaultInitialCapital;
-        this.defaultOrderGatewayDelayMs = defaultOrderGatewayDelayMs;
-        this.defaultMakerOrderLatencyMs = defaultMakerOrderLatencyMs;
+        this.defaultNetworkLatencyMs = defaultNetworkLatencyMs;
+        this.defaultTakerClobLatencyMs = defaultTakerClobLatencyMs;
+        this.defaultMakerClobLatencyMs = defaultMakerClobLatencyMs;
         this.defaultMakerFeeRate = defaultMakerFeeRate;
         this.defaultExchangeDelays = new ExchangeDelays(binanceDelayMs, krakenDelayMs, coinbaseDelayMs);
     }
@@ -185,8 +193,9 @@ public class BacktestResource {
                 "BTCUSDT",
                 defaultStartDate,
                 defaultInitialCapital,
-                defaultOrderGatewayDelayMs,
-                defaultMakerOrderLatencyMs,
+                defaultNetworkLatencyMs,
+                defaultTakerClobLatencyMs,
+                defaultMakerClobLatencyMs,
                 defaultMakerFeeRate,
                 defaultExchangeDelays,
                 timeframes,
@@ -327,19 +336,24 @@ public class BacktestResource {
                     .build();
         }
 
-        if (request.orderGatewayDelayMs() != null && request.orderGatewayDelayMs() < 0L) {
+        if (request.networkLatencyMs() != null && request.networkLatencyMs() < 0L) {
             return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(Map.of("error", "orderGatewayDelayMs must be non-negative"))
+                    .entity(Map.of("error", "networkLatencyMs must be non-negative"))
                     .build();
         }
-        if (request.maxOrderGatewayDelayMs() != null && request.maxOrderGatewayDelayMs() < 0L) {
+        if (request.takerClobLatencyMs() != null && request.takerClobLatencyMs() < 0L) {
             return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(Map.of("error", "maxOrderGatewayDelayMs must be non-negative"))
+                    .entity(Map.of("error", "takerClobLatencyMs must be non-negative"))
                     .build();
         }
-        if (request.makerOrderLatencyMs() != null && request.makerOrderLatencyMs() < 0L) {
+        if (request.maxTakerClobLatencyMs() != null && request.maxTakerClobLatencyMs() < 0L) {
             return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(Map.of("error", "makerOrderLatencyMs must be non-negative"))
+                    .entity(Map.of("error", "maxTakerClobLatencyMs must be non-negative"))
+                    .build();
+        }
+        if (request.makerClobLatencyMs() != null && request.makerClobLatencyMs() < 0L) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(Map.of("error", "makerClobLatencyMs must be non-negative"))
                     .build();
         }
         if (request.makerFeeRate() != null && !Double.isFinite(request.makerFeeRate())) {
@@ -388,9 +402,10 @@ public class BacktestResource {
                 resolvedEndDate,
                 Boolean.TRUE.equals(request.fullRange()),
                 request.initialCapital(),
-                request.orderGatewayDelayMs(),
-                request.maxOrderGatewayDelayMs(),
-                request.makerOrderLatencyMs(),
+                request.networkLatencyMs(),
+                request.takerClobLatencyMs(),
+                request.maxTakerClobLatencyMs(),
+                request.makerClobLatencyMs(),
                 request.makerFeeRate(),
                 request.binanceDelayMs(),
                 request.krakenDelayMs(),
@@ -583,8 +598,9 @@ public class BacktestResource {
             String defaultSymbol,
             String defaultStartDate,
             double defaultInitialCapital,
-            long defaultOrderGatewayDelayMs,
-            long defaultMakerOrderLatencyMs,
+            long defaultNetworkLatencyMs,
+            long defaultTakerClobLatencyMs,
+            long defaultMakerClobLatencyMs,
             double defaultMakerFeeRate,
             ExchangeDelays defaultExchangeDelays,
             List<String> timeframes,

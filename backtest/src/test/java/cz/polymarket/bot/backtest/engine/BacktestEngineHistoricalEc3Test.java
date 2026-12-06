@@ -127,9 +127,10 @@ class BacktestEngineHistoricalEc3Test {
                         probeStrategy.getName(),
                         TEST_DATE,
                         1_000.0,
-                        220L,
+                        15L,
+                        190L,
                         0L,
-                        40L,
+                        10L,
                         0.0,
                         100L,
                         50L,
@@ -137,7 +138,7 @@ class BacktestEngineHistoricalEc3Test {
                 );
                 BacktestResult resFifo = engineFifo.runBacktest(null, new BacktestRunRequest(
                         "FIFO Run", probeStrategy.getName(), "BTCUSDT", null, TEST_DATE, TEST_DATE,
-                        false, 1_000.0, 220L, null, 40L, 0.0, 100L, 50L, 50L, null, true, true),
+                        false, 1_000.0, 15L, 190L, null, 10L, 0.0, 100L, 50L, 50L, null, true, true),
                         BacktestProgressListener.NOOP);
 
                 assertThat(resFifo.trades()).hasSize(1);
@@ -162,9 +163,10 @@ class BacktestEngineHistoricalEc3Test {
                         lbStrategy.getName(),
                         TEST_DATE,
                         1_000.0,
-                        220L,
+                        15L,
+                        190L,
                         0L,
-                        40L,
+                        10L,
                         0.0,
                         100L,
                         50L,
@@ -173,7 +175,7 @@ class BacktestEngineHistoricalEc3Test {
                 engineLb.setDefaultHistoricalMakerFillMode(HistoricalMakerFillMode.CONSERVATIVE_LOWER_BOUND);
                 BacktestResult resLb = engineLb.runBacktest(null, new BacktestRunRequest(
                         "LB Run", lbStrategy.getName(), "BTCUSDT", null, TEST_DATE, TEST_DATE,
-                        false, 1_000.0, 220L, null, 40L, 0.0, 100L, 50L, 50L, null, false, false),
+                        false, 1_000.0, 15L, 190L, null, 10L, 0.0, 100L, 50L, 50L, null, false, false),
                         BacktestProgressListener.NOOP);
 
                 assertThat(resLb.runId()).isNotEqualTo(resFifo.runId());

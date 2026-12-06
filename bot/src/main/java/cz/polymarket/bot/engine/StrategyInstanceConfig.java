@@ -18,8 +18,9 @@ import java.util.Map;
  * @param allocatedCapitalUsd     capital allocation ceiling in USD (enforced locally for {@code LIVE} and as starting capital for {@code PAPER})
  * @param makerFeeRate            maker fee rate fraction (e.g. {@code 0.0})
  * @param maxQuoteAgeMs           maximum CLOB quote age in milliseconds before skipping stale ticks
- * @param paperOrderLatencyMs     simulated REST taker RTT in milliseconds for {@code PAPER} mode
- * @param paperMakerOrderLatencyMs simulated maker place/cancel RTT in milliseconds for {@code PAPER} mode
+ * @param paperNetworkLatencyMs   symmetric one-way network latency in ms applied outbound and inbound for {@code PAPER} mode
+ * @param paperTakerClobLatencyMs outbound CLOB taker matching latency in ms for {@code PAPER} mode
+ * @param paperMakerClobLatencyMs outbound CLOB maker place/cancel latency in ms for {@code PAPER} mode
  * @param strategyParams          optional map of strategy parameter overrides
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -32,8 +33,9 @@ public record StrategyInstanceConfig(
         double allocatedCapitalUsd,
         double makerFeeRate,
         long maxQuoteAgeMs,
-        long paperOrderLatencyMs,
-        long paperMakerOrderLatencyMs,
+        long paperNetworkLatencyMs,
+        long paperTakerClobLatencyMs,
+        long paperMakerClobLatencyMs,
         Map<String, Object> strategyParams
 ) {
 
@@ -70,7 +72,7 @@ public record StrategyInstanceConfig(
         if (maxQuoteAgeMs < 1L) {
             throw new IllegalArgumentException("maxQuoteAgeMs must be >= 1");
         }
-        if (paperOrderLatencyMs < 0L || paperMakerOrderLatencyMs < 0L) {
+        if (paperNetworkLatencyMs < 0L || paperTakerClobLatencyMs < 0L || paperMakerClobLatencyMs < 0L) {
             throw new IllegalArgumentException("paper latency values must be >= 0");
         }
         strategyParams = strategyParams != null
@@ -94,8 +96,9 @@ public record StrategyInstanceConfig(
                 allocatedCapitalUsd,
                 makerFeeRate,
                 maxQuoteAgeMs,
-                paperOrderLatencyMs,
-                paperMakerOrderLatencyMs,
+                paperNetworkLatencyMs,
+                paperTakerClobLatencyMs,
+                paperMakerClobLatencyMs,
                 strategyParams
         );
     }
