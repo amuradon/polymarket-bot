@@ -598,4 +598,130 @@ class PolymarketClobClientTest {
 
         client.stopAll();
     }
+
+    @Test
+    void shouldComputeIdenticalFingerprintRegardlessOfStructuralJsonWhitespaceWhilePreservingStringWhitespace() {
+        String compactTrade = "{\"market\":\"0xabc\",\"asset_id\":\"123\",\"price\":\"0.33\",\"size\":\"12.5\",\"side\":\"SELL\",\"timestamp\":\"1796561701625\",\"event_type\":\"last_trade_price\"}";
+        String spacedTrade = "{\"market\":\"0xabc\", \"asset_id\":\"123\", \"price\":\"0.33\", \"size\":\"12.5\", \"side\":\"SELL\", \"timestamp\":\"1796561701625\", \"event_type\":\"last_trade_price\"}";
+        String prettyTrade = "{\n\t\"market\" : \"0xabc\",\r\n  \"asset_id\": \"123\",\n  \"price\": \"0.33\", \"size\": \"12.5\", \"side\": \"SELL\", \"timestamp\": \"1796561701625\", \"event_type\": \"last_trade_price\"\n}";
+
+        long fpCompactTrade = PolymarketClobClient.PayloadDeduplicator.computeFingerprint(compactTrade.getBytes(StandardCharsets.UTF_8));
+        long fpSpacedTrade = PolymarketClobClient.PayloadDeduplicator.computeFingerprint(spacedTrade.getBytes(StandardCharsets.UTF_8));
+        long fpPrettyTrade = PolymarketClobClient.PayloadDeduplicator.computeFingerprint(prettyTrade.getBytes(StandardCharsets.UTF_8));
+        assertThat(fpCompactTrade).isNotZero().isEqualTo(fpSpacedTrade).isEqualTo(fpPrettyTrade);
+
+        String compactBook = "{\"event_type\":\"book\",\"asset_id\":\"123\",\"bids\":[{\"price\":\"0.01\",\"size\":\"100\"},{\"price\":\"0.02\",\"size\":\"200\"}]}";
+        String spacedBook = "{\"event_type\":\"book\", \"asset_id\":\"123\", \"bids\":[{\"price\":\"0.01\", \"size\":\"100\"}, {\"price\":\"0.02\", \"size\":\"200\"}]}";
+        assertThat(PolymarketClobClient.PayloadDeduplicator.computeFingerprint(compactBook.getBytes(StandardCharsets.UTF_8)))
+                .isEqualTo(PolymarketClobClient.PayloadDeduplicator.computeFingerprint(spacedBook.getBytes(StandardCharsets.UTF_8)));
+
+        String compactPc = "{\"event_type\":\"price_change\",\"price_changes\":[{\"asset_id\":\"123\",\"price\":\"0.5\",\"size\":\"94\"}],\"timestamp\":\"1796561701626\"}";
+        String spacedPc = "{\"event_type\":\"price_change\", \"price_changes\":[{\"asset_id\":\"123\", \"price\":\"0.5\", \"size\":\"94\"}], \"timestamp\":\"1796561701626\"}";
+        assertThat(PolymarketClobClient.PayloadDeduplicator.computeFingerprint(compactPc.getBytes(StandardCharsets.UTF_8)))
+                .isEqualTo(PolymarketClobClient.PayloadDeduplicator.computeFingerprint(spacedPc.getBytes(StandardCharsets.UTF_8)));
+
+        String compactBba = "{\"event_type\":\"best_bid_ask\",\"asset_id\":\"123\",\"best_bid\":\"0.33\",\"best_ask\":\"0.34\",\"timestamp\":\"1796561701627\"}";
+        String spacedBba = "{\"event_type\":\"best_bid_ask\", \"asset_id\":\"123\", \"best_bid\":\"0.33\", \"best_ask\":\"0.34\", \"timestamp\":\"1796561701627\"}";
+        assertThat(PolymarketClobClient.PayloadDeduplicator.computeFingerprint(compactBba.getBytes(StandardCharsets.UTF_8)))
+                .isEqualTo(PolymarketClobClient.PayloadDeduplicator.computeFingerprint(spacedBba.getBytes(StandardCharsets.UTF_8)));
+
+        // Whitespace inside JSON string literals must remain significant (with proper escape handling)
+        String strWithSpace = "{\"msg\":\"hello world\",\"escaped\":\"a \\\" b \\\\ c\"}";
+        String strWithoutSpace = "{\"msg\":\"helloworld\",\"escaped\":\"a \\\" b \\\\ c\"}";
+        String strEscapedSpacedOutside = "{\"msg\":\"hello world\", \"escaped\":\"a \\\" b \\\\ c\"}";
+        long fpStrSpace = PolymarketClobClient.PayloadDeduplicator.computeFingerprint(strWithSpace.getBytes(StandardCharsets.UTF_8));
+        long fpStrNoSpace = PolymarketClobClient.PayloadDeduplicator.computeFingerprint(strWithoutSpace.getBytes(StandardCharsets.UTF_8));
+        long fpStrSpacedOutside = PolymarketClobClient.PayloadDeduplicator.computeFingerprint(strEscapedSpacedOutside.getBytes(StandardCharsets.UTF_8));
+        assertThat(fpStrSpace).isNotEqualTo(fpStrNoSpace);
+        assertThat(fpStrSpace).isEqualTo(fpStrSpacedOutside);
+
+        // All-whitespace payload has zero significant bytes -> 0L
+        assertThat(PolymarketClobClient.PayloadDeduplicator.computeFingerprint("  \t\r\n ".getBytes(StandardCharsets.UTF_8)))
+                .isZero();
+    }
+
+    @Test
+    void shouldDeduplicateWhitespaceDivergentFramesAcrossPrimaryAndBackupForBothCollectorAndStrategy() throws Exception {
+        List<ServerWebSocket> serverSockets = new CopyOnWriteArrayList<>();
+        AtomicInteger subscribedCount = new AtomicInteger(0);
+
+        String compactTrade = "{\"market\":\"0xabc\",\"asset_id\":\"token_up_1\",\"price\":\"0.48\",\"size\":\"25\",\"side\":\"BUY\",\"timestamp\":\"1796561701625\",\"event_type\":\"last_trade_price\"}";
+        String spacedTrade = "{\"market\":\"0xabc\", \"asset_id\":\"token_up_1\", \"price\":\"0.48\", \"size\":\"25\", \"side\":\"BUY\", \"timestamp\":\"1796561701625\", \"event_type\":\"last_trade_price\"}";
+        String compactBba = "{\"event_type\":\"best_bid_ask\",\"asset_id\":\"token_up_1\",\"best_bid\":\"0.48\",\"best_ask\":\"0.49\",\"timestamp\":\"1796561701626\"}";
+        String spacedBba = "{\"event_type\":\"best_bid_ask\", \"asset_id\":\"token_up_1\", \"best_bid\":\"0.48\", \"best_ask\":\"0.49\", \"timestamp\":\"1796561701626\"}";
+
+        server = vertx.createHttpServer()
+                .webSocketHandler(ws -> {
+                    serverSockets.add(ws);
+                    ws.textMessageHandler(msg -> {
+                        if (msg.contains("token_up_1") && subscribedCount.incrementAndGet() == 2) {
+                            ServerWebSocket primaryWs = serverSockets.get(0);
+                            ServerWebSocket backupWs = serverSockets.get(1);
+                            primaryWs.writeTextMessage(compactTrade);
+                            backupWs.writeTextMessage(spacedTrade);
+                            primaryWs.writeTextMessage(spacedBba);
+                            backupWs.writeTextMessage(compactBba);
+                        }
+                    });
+                });
+
+        int port = server.listen(0).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS).actualPort();
+        PolymarketClobClient client = new PolymarketClobClient(
+                vertx,
+                marketWsRuntime,
+                "ws://localhost:" + port + "/ws/market",
+                3000L,
+                0L
+        );
+
+        String slug = "btc-updown-5m-1796561700";
+        List<String> collectorPayloads = new CopyOnWriteArrayList<>();
+        List<String> strategyPayloads = new CopyOnWriteArrayList<>();
+
+        client.openCollectorMarketStream(
+                slug,
+                List.of("token_up_1", "token_down_1"),
+                new RawWebSocketListener() {
+                    @Override
+                    public void onMessage(String rawJson, long recvTs) {
+                        collectorPayloads.add(rawJson);
+                    }
+
+                    @Override
+                    public void onMessageBytes(TimestampedFrame frame) {
+                        collectorPayloads.add(new String(frame.rawUtf8Bytes(), StandardCharsets.UTF_8));
+                    }
+                },
+                null,
+                null
+        );
+
+        client.openMarketStreamBatch(
+                slug,
+                List.of("token_up_1", "token_down_1"),
+                batch -> {
+                    for (TimestampedFrame f : batch) {
+                        strategyPayloads.add(f.rawText());
+                    }
+                },
+                null
+        );
+
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> {
+                    assertThat(subscribedCount.get()).isEqualTo(2);
+                    assertThat(collectorPayloads).hasSize(2);
+                    assertThat(strategyPayloads).hasSize(2);
+                });
+
+        // Wait briefly to confirm duplicate whitespace-divergent frames are suppressed on both paths
+        Thread.sleep(150L);
+        assertThat(collectorPayloads).hasSize(2);
+        assertThat(strategyPayloads).hasSize(2);
+
+        client.closeMarketStream(slug);
+        client.closeCollectorMarketStream(slug);
+        client.stopAll();
+    }
 }

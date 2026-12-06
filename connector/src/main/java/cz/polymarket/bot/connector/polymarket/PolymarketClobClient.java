@@ -19,9 +19,6 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jctools.queues.MpscUnboundedArrayQueue;
 
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.VarHandle;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -942,8 +939,12 @@ public class PolymarketClobClient {
 
     /**
      * Fast, fixed-footprint 16-way set-associative FIFO fingerprint cache (256 sets x 16 ways = 4,096 slots)
-     * that deduplicates identical raw UTF-8 WebSocket frames across the primary and backup market streams
-     * before {@link String} decoding or Jackson JSON parsing.
+     * that deduplicates semantically identical raw UTF-8 JSON WebSocket frames across the primary and backup
+     * market streams before {@link String} decoding or Jackson JSON parsing.
+     * <p>
+     * Structural JSON whitespace ({@code ' '}, {@code '\t'}, {@code '\r'}, {@code '\n'}) outside JSON string
+     * literals is ignored so compact ({@code ","}) and spaced ({@code ", "}) serializations from heterogeneous
+     * Polymarket CLOB backend nodes produce identical 64-bit fingerprints with zero heap allocations.
      */
     static final class PayloadDeduplicator {
 
@@ -952,8 +953,6 @@ public class PolymarketClobClient {
         private static final int WAYS_SHIFT = 4;
         private static final int WAYS_PER_SET = 1 << WAYS_SHIFT;
         private static final int WAY_MASK = WAYS_PER_SET - 1;
-        private static final VarHandle LONG_ARRAY_HANDLE =
-                MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
 
         private final long[] cache = new long[SET_COUNT * WAYS_PER_SET];
         private final byte[] wayCursors = new byte[SET_COUNT];
@@ -996,25 +995,60 @@ public class PolymarketClobClient {
             return false;
         }
 
+        /**
+         * Computes a deterministic 64-bit fingerprint over {@code bytes}, ignoring structural JSON whitespace
+         * outside quoted string literals while preserving all bytes inside string literals.
+         *
+         * @param bytes raw UTF-8 JSON payload bytes
+         * @return non-zero 64-bit fingerprint, or {@code 0L} if {@code bytes} is null, empty, or all whitespace
+         */
         static long computeFingerprint(byte[] bytes) {
             if (bytes == null || bytes.length == 0) {
                 return 0L;
             }
-            int len = bytes.length;
-            long h = 0xcbf29ce484222325L ^ ((long) len * 0x9e3779b97f4a7c15L);
-            int i = 0;
-            int limit = len - 8;
-            while (i <= limit) {
-                long word = (long) LONG_ARRAY_HANDLE.get(bytes, i);
+            long h = 0xcbf29ce484222325L;
+            long word = 0L;
+            int shift = 0;
+            int significantBytes = 0;
+            boolean inString = false;
+            boolean escaped = false;
+
+            for (int i = 0, len = bytes.length; i < len; i++) {
+                byte b = bytes[i];
+                if (inString) {
+                    if (escaped) {
+                        escaped = false;
+                    } else if (b == '\\') {
+                        escaped = true;
+                    } else if (b == '"') {
+                        inString = false;
+                    }
+                } else {
+                    if (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+                        continue;
+                    }
+                    if (b == '"') {
+                        inString = true;
+                    }
+                }
+                word |= (b & 0xFFL) << shift;
+                shift += 8;
+                significantBytes++;
+                if (shift == 64) {
+                    h ^= Long.rotateLeft(word * 0xbf58476d1ce4e5b9L, 31);
+                    h = Long.rotateLeft(h, 27) * 0x94d049bb133111ebL + 0x52dce729L;
+                    word = 0L;
+                    shift = 0;
+                }
+            }
+            if (significantBytes == 0) {
+                return 0L;
+            }
+            if (shift > 0) {
                 h ^= Long.rotateLeft(word * 0xbf58476d1ce4e5b9L, 31);
                 h = Long.rotateLeft(h, 27) * 0x94d049bb133111ebL + 0x52dce729L;
-                i += 8;
             }
-            while (i < len) {
-                h ^= (bytes[i] & 0xFFL);
-                h *= 0x100000001b3L;
-                i++;
-            }
+            h ^= (long) significantBytes * 0x9e3779b97f4a7c15L;
             h ^= (h >>> 33);
             h *= 0xff51afd7ed558ccdL;
             h ^= (h >>> 33);

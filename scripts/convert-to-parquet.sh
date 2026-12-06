@@ -503,11 +503,32 @@ EOF
             local raw_src
             raw_src=$(cat <<EOF
     SELECT
-        row_number() OVER () AS frame_id,
+        row_number() OVER (ORDER BY orig_row_num ASC) AS frame_id,
         ts,
-        COALESCE(payload->>'event_type', type) AS event_type,
+        event_type,
         payload
-    FROM read_json('$input_path', columns={'ts': 'UBIGINT', 'type': 'VARCHAR', 'payload': 'JSON'}, format='newline_delimited', maximum_object_size=67108864)
+    FROM (
+        SELECT
+            orig_row_num,
+            ts,
+            event_type,
+            payload,
+            LAG(ts) OVER (
+                PARTITION BY event_type, CAST(to_json(payload) AS VARCHAR)
+                ORDER BY ts ASC, orig_row_num ASC
+            ) AS prev_dup_ts
+        FROM (
+            SELECT
+                row_number() OVER () AS orig_row_num,
+                ts,
+                COALESCE(payload->>'event_type', type) AS event_type,
+                payload
+            FROM read_json('$input_path', columns={'ts': 'UBIGINT', 'type': 'VARCHAR', 'payload': 'JSON'}, format='newline_delimited', maximum_object_size=67108864)
+        )
+    )
+    WHERE event_type = 'market_discovered'
+       OR prev_dup_ts IS NULL
+       OR (CAST(ts AS BIGINT) - CAST(prev_dup_ts AS BIGINT)) > 2000
 EOF
 )
             get_typed_clob_select_query "$raw_src"
