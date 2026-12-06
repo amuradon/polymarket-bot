@@ -21,6 +21,7 @@ import java.util.Map;
  * @param paperNetworkLatencyMs   symmetric one-way network latency in ms applied outbound and inbound for {@code PAPER} mode
  * @param paperTakerClobLatencyMs outbound CLOB taker matching latency in ms for {@code PAPER} mode
  * @param paperMakerClobLatencyMs outbound CLOB maker place/cancel latency in ms for {@code PAPER} mode
+ * @param paperUserWsLatencyMs    additional inbound {@code /ws/user} fill push latency in ms for {@code PAPER} mode
  * @param strategyParams          optional map of strategy parameter overrides
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -36,6 +37,7 @@ public record StrategyInstanceConfig(
         long paperNetworkLatencyMs,
         long paperTakerClobLatencyMs,
         long paperMakerClobLatencyMs,
+        long paperUserWsLatencyMs,
         Map<String, Object> strategyParams
 ) {
 
@@ -72,7 +74,8 @@ public record StrategyInstanceConfig(
         if (maxQuoteAgeMs < 1L) {
             throw new IllegalArgumentException("maxQuoteAgeMs must be >= 1");
         }
-        if (paperNetworkLatencyMs < 0L || paperTakerClobLatencyMs < 0L || paperMakerClobLatencyMs < 0L) {
+        if (paperNetworkLatencyMs < 0L || paperTakerClobLatencyMs < 0L
+                || paperMakerClobLatencyMs < 0L || paperUserWsLatencyMs < 0L) {
             throw new IllegalArgumentException("paper latency values must be >= 0");
         }
         strategyParams = strategyParams != null
@@ -99,6 +102,7 @@ public record StrategyInstanceConfig(
                 paperNetworkLatencyMs,
                 paperTakerClobLatencyMs,
                 paperMakerClobLatencyMs,
+                paperUserWsLatencyMs,
                 strategyParams
         );
     }

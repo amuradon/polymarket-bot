@@ -19,6 +19,7 @@ import java.util.Map;
  * @param takerClobLatencyMs    optional outbound CLOB taker matching latency in ms (default {@code 190})
  * @param maxTakerClobLatencyMs optional upper ceiling in ms for dynamic congestion-correlated taker CLOB latency ({@code 0} or {@code <= takerClobLatencyMs} keeps fixed base delay)
  * @param makerClobLatencyMs    optional outbound CLOB maker placement &amp; cancellation latency in ms (default {@code 10})
+ * @param userWsLatencyMs       optional additional inbound {@code /ws/user} fill push latency in ms (default {@code 0})
  * @param makerFeeRate          optional maker fee rate (default {@code 0.0}; negative values model maker rebates)
  * @param binanceDelayMs         optional simulated Binance one-way feed delay in ms
  * @param krakenDelayMs          optional simulated Kraken one-way feed delay in ms
@@ -64,6 +65,9 @@ public record BacktestRunRequest(
 
         @Schema(description = "Optional outbound Polymarket CLOB maker placement and cancellation latency in milliseconds (default 10)", examples = "10")
         Long makerClobLatencyMs,
+
+        @Schema(description = "Optional additional inbound /ws/user server-side push latency for passive maker fills in milliseconds (default 0)", examples = "120")
+        Long userWsLatencyMs,
 
         @Schema(description = "Optional maker fee rate (default 0.0; negative values model maker rebates)", examples = "0.0")
         Double makerFeeRate,

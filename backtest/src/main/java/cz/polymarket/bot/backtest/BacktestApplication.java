@@ -44,6 +44,7 @@ public class BacktestApplication implements QuarkusApplication {
     private final long takerClobLatencyMs;
     private final long maxTakerClobLatencyMs;
     private final long makerClobLatencyMs;
+    private final long userWsLatencyMs;
     private final double makerFeeRate;
     private final boolean forceNewRun;
     private final Optional<String> label;
@@ -63,6 +64,7 @@ public class BacktestApplication implements QuarkusApplication {
      * @param takerClobLatencyMs    outbound Polymarket CLOB taker matching latency in ms (default {@code 190})
      * @param maxTakerClobLatencyMs optional upper ceiling in ms for dynamic congestion-correlated taker CLOB latency (default {@code 0})
      * @param makerClobLatencyMs    outbound Polymarket CLOB maker placement &amp; cancel latency in ms (default {@code 10})
+     * @param userWsLatencyMs       additional inbound {@code /ws/user} fill push latency in ms (default {@code 0})
      * @param makerFeeRate          simulated maker fee rate (default {@code 0.0})
      * @param forceNewRun            {@code true} to execute a fresh isolated run bypassing {@code configHash} run merging (default {@code true})
      * @param label                  optional human-readable label stored with the persisted run
@@ -92,6 +94,8 @@ public class BacktestApplication implements QuarkusApplication {
             long maxTakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.maker-clob-latency-ms", defaultValue = "10")
             long makerClobLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.user-ws-latency-ms", defaultValue = "0")
+            long userWsLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
             double makerFeeRate,
             @ConfigProperty(name = "polymarket.backtest.force-new-run", defaultValue = "true")
@@ -114,6 +118,7 @@ public class BacktestApplication implements QuarkusApplication {
         this.takerClobLatencyMs = takerClobLatencyMs;
         this.maxTakerClobLatencyMs = maxTakerClobLatencyMs;
         this.makerClobLatencyMs = makerClobLatencyMs;
+        this.userWsLatencyMs = userWsLatencyMs;
         this.makerFeeRate = makerFeeRate;
         this.forceNewRun = forceNewRun;
         this.label = label != null ? label : Optional.empty();
@@ -176,6 +181,7 @@ public class BacktestApplication implements QuarkusApplication {
                     takerClobLatencyMs,
                     maxTakerClobLatencyMs,
                     makerClobLatencyMs,
+                    userWsLatencyMs,
                     makerFeeRate,
                     null,
                     null,

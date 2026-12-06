@@ -308,7 +308,7 @@
                         <input type="number" id="run-maker-fee-rate" class="input" step="0.001" value="0.0" required>
                     </div>
                 </div>
-                <div class="form-grid-3 mt-8">
+                <div class="form-grid-2 mt-8">
                     <div class="form-field">
                         <label for="run-network-latency">Network latency one-way (ms)</label>
                         <input type="number" id="run-network-latency" class="input" step="1" min="0" value="15" required>
@@ -317,9 +317,15 @@
                         <label for="run-taker-clob-latency">Taker CLOB latency (ms)</label>
                         <input type="number" id="run-taker-clob-latency" class="input" step="5" min="0" value="190" required>
                     </div>
+                </div>
+                <div class="form-grid-2 mt-8">
                     <div class="form-field">
                         <label for="run-maker-clob-latency">Maker CLOB latency (ms)</label>
                         <input type="number" id="run-maker-clob-latency" class="input" step="5" min="0" value="10" required>
+                    </div>
+                    <div class="form-field">
+                        <label for="run-user-ws-latency">User WS fill lag (ms)</label>
+                        <input type="number" id="run-user-ws-latency" class="input" step="5" min="0" value="0" required>
                     </div>
                 </div>
                 <div class="form-grid-3 mt-8">

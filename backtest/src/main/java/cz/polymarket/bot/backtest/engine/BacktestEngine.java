@@ -102,6 +102,7 @@ public class BacktestEngine {
     private final long defaultTakerClobLatencyMs;
     private final long defaultMaxTakerClobLatencyMs;
     private final long defaultMakerClobLatencyMs;
+    private final long defaultUserWsLatencyMs;
     private final double defaultMakerFeeRate;
     private final ExchangeDelays defaultExchangeDelays;
     private HistoricalMakerFillMode defaultHistoricalMakerFillMode;
@@ -125,6 +126,7 @@ public class BacktestEngine {
      * @param defaultTakerClobLatencyMs      default outbound Polymarket CLOB taker matching latency in ms (default {@code 190})
      * @param defaultMaxTakerClobLatencyMs   default upper ceiling in ms for dynamic taker CLOB latency (default {@code 0})
      * @param defaultMakerClobLatencyMs      default outbound Polymarket CLOB maker placement &amp; cancel latency in ms (default {@code 10})
+     * @param defaultUserWsLatencyMs         default additional inbound {@code /ws/user} fill push latency in ms (default {@code 0})
      * @param defaultMakerFeeRate            default maker fee rate (default {@code 0.0})
      * @param binanceDelayMs                  default simulated one-way feed delay for Binance in ms (default {@code 100})
      * @param krakenDelayMs                   default simulated one-way feed delay for Kraken in ms (default {@code 50})
@@ -154,6 +156,8 @@ public class BacktestEngine {
             long defaultMaxTakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.maker-clob-latency-ms", defaultValue = "10")
             long defaultMakerClobLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.user-ws-latency-ms", defaultValue = "0")
+            long defaultUserWsLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
             double defaultMakerFeeRate,
             @ConfigProperty(name = "backtest.binance.delay-ms", defaultValue = "100")
@@ -210,6 +214,10 @@ public class BacktestEngine {
             Log.fatal("Fatal initialization error in BacktestEngine: defaultMakerClobLatencyMs must be non-negative");
             throw new IllegalArgumentException("defaultMakerClobLatencyMs must be non-negative");
         }
+        if (defaultUserWsLatencyMs < 0L) {
+            Log.fatal("Fatal initialization error in BacktestEngine: defaultUserWsLatencyMs must be non-negative");
+            throw new IllegalArgumentException("defaultUserWsLatencyMs must be non-negative");
+        }
         if (!Double.isFinite(defaultMakerFeeRate)) {
             Log.fatal("Fatal initialization error in BacktestEngine: defaultMakerFeeRate must be finite");
             throw new IllegalArgumentException("defaultMakerFeeRate must be finite");
@@ -234,6 +242,7 @@ public class BacktestEngine {
         this.defaultTakerClobLatencyMs = defaultTakerClobLatencyMs;
         this.defaultMaxTakerClobLatencyMs = defaultMaxTakerClobLatencyMs;
         this.defaultMakerClobLatencyMs = defaultMakerClobLatencyMs;
+        this.defaultUserWsLatencyMs = defaultUserWsLatencyMs;
         this.defaultMakerFeeRate = defaultMakerFeeRate;
         this.defaultHistoricalMakerFillMode = resolveConfiguredHistoricalMakerFillMode();
     }
@@ -281,6 +290,15 @@ public class BacktestEngine {
      */
     public long getDefaultMakerClobLatencyMs() {
         return defaultMakerClobLatencyMs;
+    }
+
+    /**
+     * Returns the configured default additional inbound {@code /ws/user} fill push latency in milliseconds.
+     *
+     * @return default {@code /ws/user} fill latency in milliseconds
+     */
+    public long getDefaultUserWsLatencyMs() {
+        return defaultUserWsLatencyMs;
     }
 
     /**
@@ -392,6 +410,15 @@ public class BacktestEngine {
             throw new IllegalArgumentException("makerClobLatencyMs must be non-negative");
         }
 
+        long resolvedUserWsLatencyMs = (request.userWsLatencyMs() != null)
+                ? request.userWsLatencyMs()
+                : defaultUserWsLatencyMs;
+        if (resolvedUserWsLatencyMs < 0L) {
+            Log.errorf("Cannot start backtest: userWsLatencyMs must be non-negative (received %d)",
+                    resolvedUserWsLatencyMs);
+            throw new IllegalArgumentException("userWsLatencyMs must be non-negative");
+        }
+
         double resolvedMakerFeeRate = (request.makerFeeRate() != null)
                 ? request.makerFeeRate()
                 : defaultMakerFeeRate;
@@ -488,6 +515,7 @@ public class BacktestEngine {
                 resolvedNetworkLatencyMs,
                 resolvedTakerClobLatencyMs,
                 resolvedMakerClobLatencyMs,
+                resolvedUserWsLatencyMs,
                 resolvedMakerFeeRate,
                 effectiveDelays.binanceDelayMs(),
                 effectiveDelays.krakenDelayMs(),
@@ -511,10 +539,10 @@ public class BacktestEngine {
                                 + resolvedStartDate + " .. " + resolvedEndDate + ")");
 
         if (Log.isInfoEnabled()) {
-            Log.infof("Starting continuous backtest: runId=%s, merging=%s, overwriteExisting=%s, label=%s, strategy=%s, timeframe=%s, symbol=%s, startDate=%s, endDate=%s, initialCapital=%.2f, networkLatencyMs=%d, takerClobLatencyMs=%d, makerClobLatencyMs=%d, delaysMs=[binance=%d, kraken=%d, coinbase=%d]",
+            Log.infof("Starting continuous backtest: runId=%s, merging=%s, overwriteExisting=%s, label=%s, strategy=%s, timeframe=%s, symbol=%s, startDate=%s, endDate=%s, initialCapital=%.2f, networkLatencyMs=%d, takerClobLatencyMs=%d, makerClobLatencyMs=%d, userWsLatencyMs=%d, delaysMs=[binance=%d, kraken=%d, coinbase=%d]",
                     targetRunId, merging, overwriteExisting, resolvedLabel, activeStrategy.getName(), timeframe.getCode(), sym,
                     resolvedStartDate, resolvedEndDate, capital, resolvedNetworkLatencyMs, resolvedTakerClobLatencyMs, resolvedMakerClobLatencyMs,
-                    effectiveDelays.binanceDelayMs(), effectiveDelays.krakenDelayMs(), effectiveDelays.coinbaseDelayMs());
+                    resolvedUserWsLatencyMs, effectiveDelays.binanceDelayMs(), effectiveDelays.krakenDelayMs(), effectiveDelays.coinbaseDelayMs());
         }
 
         List<CollectorMarketMetadata> markets = datasetService.discoverMarkets(sym, timeframe, resolvedStartDate, resolvedEndDate);
@@ -639,7 +667,8 @@ public class BacktestEngine {
                 orderBook,
                 resolvedNetworkLatencyMs,
                 resolvedTakerClobLatencyMs,
-                resolvedMakerClobLatencyMs
+                resolvedMakerClobLatencyMs,
+                resolvedUserWsLatencyMs
         );
         executionEngine.setHistoricalMakerFillMode(defaultHistoricalMakerFillMode);
         executionEngine.setMaxTakerClobLatencyMs(effectiveMaxTakerClobLatencyMs);
@@ -913,6 +942,7 @@ public class BacktestEngine {
                 resolvedNetworkLatencyMs,
                 resolvedTakerClobLatencyMs,
                 resolvedMakerClobLatencyMs,
+                resolvedUserWsLatencyMs,
                 resolvedMakerFeeRate,
                 effectiveDelays.binanceDelayMs(),
                 effectiveDelays.krakenDelayMs(),

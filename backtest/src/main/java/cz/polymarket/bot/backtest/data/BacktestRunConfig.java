@@ -28,6 +28,7 @@ import java.util.TreeMap;
  * @param networkLatencyMs    symmetric one-way network latency applied outbound and inbound in milliseconds
  * @param takerClobLatencyMs  outbound Polymarket CLOB taker matching latency in milliseconds
  * @param makerClobLatencyMs  outbound Polymarket CLOB maker placement &amp; cancellation latency in milliseconds
+ * @param userWsLatencyMs     additional inbound {@code /ws/user} push latency for passive fills in milliseconds
  * @param makerFeeRate        simulated maker fee rate (negative values model maker rebates)
  * @param binanceDelayMs      simulated Binance one-way feed delay in milliseconds
  * @param krakenDelayMs       simulated Kraken one-way feed delay in milliseconds
@@ -45,6 +46,7 @@ public record BacktestRunConfig(
         long networkLatencyMs,
         long takerClobLatencyMs,
         long makerClobLatencyMs,
+        long userWsLatencyMs,
         double makerFeeRate,
         long binanceDelayMs,
         long krakenDelayMs,
@@ -72,6 +74,7 @@ public record BacktestRunConfig(
                 networkLatencyMs,
                 takerClobLatencyMs,
                 makerClobLatencyMs,
+                userWsLatencyMs,
                 makerFeeRate,
                 binanceDelayMs,
                 krakenDelayMs,
@@ -92,6 +95,7 @@ public record BacktestRunConfig(
      * @param networkLatencyMs   symmetric one-way network latency in milliseconds
      * @param takerClobLatencyMs outbound CLOB taker matching latency in milliseconds
      * @param makerClobLatencyMs outbound CLOB maker placement &amp; cancellation latency in milliseconds
+     * @param userWsLatencyMs    additional inbound {@code /ws/user} push latency for passive fills in milliseconds
      * @param makerFeeRate       simulated maker fee rate
      * @param binanceDelayMs     simulated Binance one-way feed delay in milliseconds
      * @param krakenDelayMs      simulated Kraken one-way feed delay in milliseconds
@@ -106,6 +110,7 @@ public record BacktestRunConfig(
             long networkLatencyMs,
             long takerClobLatencyMs,
             long makerClobLatencyMs,
+            long userWsLatencyMs,
             double makerFeeRate,
             long binanceDelayMs,
             long krakenDelayMs,
@@ -127,6 +132,7 @@ public record BacktestRunConfig(
         canonicalPayload.put("networkLatencyMs", networkLatencyMs);
         canonicalPayload.put("takerClobLatencyMs", takerClobLatencyMs);
         canonicalPayload.put("makerClobLatencyMs", makerClobLatencyMs);
+        canonicalPayload.put("userWsLatencyMs", userWsLatencyMs);
         canonicalPayload.put("makerFeeRate", canonicalDouble(makerFeeRate));
         canonicalPayload.put("binanceDelayMs", binanceDelayMs);
         canonicalPayload.put("krakenDelayMs", krakenDelayMs);

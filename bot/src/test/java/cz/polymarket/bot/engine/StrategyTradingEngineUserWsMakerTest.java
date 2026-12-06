@@ -711,7 +711,7 @@ class StrategyTradingEngineUserWsMakerTest {
                 new ProbeStrategy(recordedReports, quoteCallbacks), false, "");
         StrategyInstanceStatusDto paper = engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-frame-1", "Paper-Frame", "ProbeStrategy", "15m", "PAPER", 100.0,
-                0.0, 5_000L, 0L, 0L, 0L, Map.of()
+                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
         ));
         rotateAndSeedBook(engine, 1795200000L, TOKEN_UP_C1, TOKEN_DOWN_C1);
 
@@ -974,7 +974,7 @@ class StrategyTradingEngineUserWsMakerTest {
     private String createLiveProbeInstance(StrategyTradingEngine engine, double capitalUsd) {
         StrategyInstanceStatusDto dto = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Probe-Live", "ProbeStrategy", "15m", "LIVE", capitalUsd,
-                0.0, 5_000L, 0L, 0L, 0L, Map.of()
+                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
         ));
         return dto.config().instanceId();
     }
@@ -1040,6 +1040,7 @@ class StrategyTradingEngineUserWsMakerTest {
                 0.0,
                 5_000L,
                 1_000.0,
+                0L,
                 0L,
                 0L,
                 0L,

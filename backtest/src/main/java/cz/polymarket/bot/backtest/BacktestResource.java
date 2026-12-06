@@ -56,6 +56,7 @@ public class BacktestResource {
     private final long defaultNetworkLatencyMs;
     private final long defaultTakerClobLatencyMs;
     private final long defaultMakerClobLatencyMs;
+    private final long defaultUserWsLatencyMs;
     private final double defaultMakerFeeRate;
     private final ExchangeDelays defaultExchangeDelays;
 
@@ -71,6 +72,7 @@ public class BacktestResource {
      * @param defaultNetworkLatencyMs   default symmetric one-way network latency in milliseconds
      * @param defaultTakerClobLatencyMs default outbound Polymarket CLOB taker matching latency in milliseconds
      * @param defaultMakerClobLatencyMs default outbound Polymarket CLOB maker placement &amp; cancel latency in milliseconds
+     * @param defaultUserWsLatencyMs    default additional inbound {@code /ws/user} fill push latency in milliseconds
      * @param defaultMakerFeeRate       default maker fee rate
      * @param binanceDelayMs             default simulated Binance one-way feed delay in milliseconds
      * @param krakenDelayMs              default simulated Kraken one-way feed delay in milliseconds
@@ -93,6 +95,8 @@ public class BacktestResource {
             long defaultTakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.maker-clob-latency-ms", defaultValue = "10")
             long defaultMakerClobLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.user-ws-latency-ms", defaultValue = "0")
+            long defaultUserWsLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
             double defaultMakerFeeRate,
             @ConfigProperty(name = "backtest.binance.delay-ms", defaultValue = "100")
@@ -122,6 +126,9 @@ public class BacktestResource {
         if (defaultMakerClobLatencyMs < 0L) {
             throw new IllegalArgumentException("defaultMakerClobLatencyMs must be non-negative");
         }
+        if (defaultUserWsLatencyMs < 0L) {
+            throw new IllegalArgumentException("defaultUserWsLatencyMs must be non-negative");
+        }
         if (!Double.isFinite(defaultMakerFeeRate)) {
             throw new IllegalArgumentException("defaultMakerFeeRate must be finite");
         }
@@ -138,6 +145,7 @@ public class BacktestResource {
         this.defaultNetworkLatencyMs = defaultNetworkLatencyMs;
         this.defaultTakerClobLatencyMs = defaultTakerClobLatencyMs;
         this.defaultMakerClobLatencyMs = defaultMakerClobLatencyMs;
+        this.defaultUserWsLatencyMs = defaultUserWsLatencyMs;
         this.defaultMakerFeeRate = defaultMakerFeeRate;
         this.defaultExchangeDelays = new ExchangeDelays(binanceDelayMs, krakenDelayMs, coinbaseDelayMs);
     }
@@ -196,6 +204,7 @@ public class BacktestResource {
                 defaultNetworkLatencyMs,
                 defaultTakerClobLatencyMs,
                 defaultMakerClobLatencyMs,
+                defaultUserWsLatencyMs,
                 defaultMakerFeeRate,
                 defaultExchangeDelays,
                 timeframes,
@@ -356,6 +365,11 @@ public class BacktestResource {
                     .entity(Map.of("error", "makerClobLatencyMs must be non-negative"))
                     .build();
         }
+        if (request.userWsLatencyMs() != null && request.userWsLatencyMs() < 0L) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(Map.of("error", "userWsLatencyMs must be non-negative"))
+                    .build();
+        }
         if (request.makerFeeRate() != null && !Double.isFinite(request.makerFeeRate())) {
             return Response.status(Response.Status.BAD_REQUEST)
                     .entity(Map.of("error", "makerFeeRate must be finite"))
@@ -406,6 +420,7 @@ public class BacktestResource {
                 request.takerClobLatencyMs(),
                 request.maxTakerClobLatencyMs(),
                 request.makerClobLatencyMs(),
+                request.userWsLatencyMs(),
                 request.makerFeeRate(),
                 request.binanceDelayMs(),
                 request.krakenDelayMs(),
@@ -601,6 +616,7 @@ public class BacktestResource {
             long defaultNetworkLatencyMs,
             long defaultTakerClobLatencyMs,
             long defaultMakerClobLatencyMs,
+            long defaultUserWsLatencyMs,
             double defaultMakerFeeRate,
             ExchangeDelays defaultExchangeDelays,
             List<String> timeframes,

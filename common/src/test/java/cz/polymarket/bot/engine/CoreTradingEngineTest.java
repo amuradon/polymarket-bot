@@ -74,7 +74,7 @@ class CoreTradingEngineTest {
                 1_000.0
         );
 
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L, 0L);
         assertThat(simClob.computeTakerOutboundDelayMs(1_000L)).isEqualTo(205L);
         assertThat(simClob.computeNetworkOneWayDelayMs()).isEqualTo(15L);
 
@@ -152,7 +152,7 @@ class CoreTradingEngineTest {
                 "BTC",
                 60.0 // Tight $60 initial capital!
         );
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L, 0L);
         simClob.bind(null, engine::onExecutionReport);
         engine.setExecutionGateway(simClob);
         engine.beginCandleCycle(1_800_000L, 1_800_900L, 70_000.0, "UP-1", "DOWN-1", false);
@@ -320,7 +320,7 @@ class CoreTradingEngineTest {
         assertThat(capturedCtx[0].getTakerFeeRate()).isCloseTo(0.05, within(1e-9));
 
         // 1. Pessimistic 3000ms taker speed bump: 2985ms outbound (15ms net + 2970ms CLOB) + 15ms inbound return
-        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 15L, 2_970L, 10L);
+        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 15L, 2_970L, 10L, 0L);
         assertThat(sim3000.computeNetworkOneWayDelayMs()).isEqualTo(15L);
         assertThat(sim3000.computeTakerOutboundDelayMs(1_000L)).isEqualTo(2_985L);
         assertThatThrownBy(() -> sim3000.setMaxTakerClobLatencyMs(2_969L))
@@ -351,7 +351,7 @@ class CoreTradingEngineTest {
         assertThat(reports.getFirst().timestampMs()).isEqualTo(4_000L);
 
         // 2. Dynamic Burst-Congestion [320ms .. 2970ms] CLOB scaling + 15ms one-way network (total [350ms .. 3000ms])
-        SimulatedClobExecutionEngine simDyn = new SimulatedClobExecutionEngine(book, 15L, 320L, 10L);
+        SimulatedClobExecutionEngine simDyn = new SimulatedClobExecutionEngine(book, 15L, 320L, 10L, 0L);
         simDyn.setMaxTakerClobLatencyMs(2_970L);
         assertThat(simDyn.getMaxTakerClobLatencyMs()).isEqualTo(2_970L);
         assertThat(simDyn.computeNetworkOneWayDelayMs()).isEqualTo(15L);
@@ -373,7 +373,7 @@ class CoreTradingEngineTest {
         assertThat(simDyn.computeTakerOutboundDelayMs(13_500L)).isEqualTo(335L);
 
         // 3. Dynamic [0 .. max] scaling must remain active even when base network and CLOB delays are 0
-        SimulatedClobExecutionEngine simZeroBaseDyn = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
+        SimulatedClobExecutionEngine simZeroBaseDyn = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L, 0L);
         simZeroBaseDyn.setMaxTakerClobLatencyMs(1_000L);
         for (int i = 0; i < 30; i++) {
             simZeroBaseDyn.onOrderBookMutated(20_100L + (i * 15L));

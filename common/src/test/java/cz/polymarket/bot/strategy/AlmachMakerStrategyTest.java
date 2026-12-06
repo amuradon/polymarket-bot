@@ -1384,7 +1384,7 @@ class AlmachMakerStrategyTest {
         CoreTradingEngine engine = new CoreTradingEngine(
                 book, List.of(twap, fastMicro, spotVol), takerPairStrat, "BTCUSDT", 10_000.0);
         // Full pessimistic 3000ms taker RTT (15ms net out + 2970ms CLOB + 15ms net in) + 40ms maker/cancel RTT (15+10+15)
-        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 15L, 2_970L, 10L);
+        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 15L, 2_970L, 10L, 0L);
         java.util.PriorityQueue<ScheduledAction> pq = new java.util.PriorityQueue<>(
                 java.util.Comparator.comparingLong(ScheduledAction::ts).thenComparingLong(ScheduledAction::seq));
         long[] seqGen = {0L};
@@ -1410,7 +1410,7 @@ class AlmachMakerStrategyTest {
         int fillTick = (int) Math.round(openUpOrd.limitPrice() * 10_000.0);
         double peerQueue = book.getRestingDepthAtTick(true, true, fillTick);
         sim3000.onLastTrade(true, false, fillTick, peerQueue + 50.0, t0 + 100L);
-        drainScheduled(pq, engine, t0 + 150L);
+        drainScheduled(pq, engine, t0 + 200L);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(50.0, within(1e-6));
 
         // 1. BTC drops to 89_990 -> zHeld < 0.05, DOWN jumps to $0.23/$0.24 (stranding passive $0.21 Profit-Merge bid by >= 2c!).
@@ -1422,7 +1422,7 @@ class AlmachMakerStrategyTest {
         engine.onPolyBoltCryptoTwap60s(tRev1, "btcusd", "chainlink", 89_999.0, 60, tRev1 - 500L);
         setBook(book, tRev1, 7400, 7600, 2300, 2400);
         engine.onOrderBookUpdated(tRev1);
-        drainScheduled(pq, engine, tRev1 + 60L); // drains 40ms maker cancel of stranded $0.21 bid so Escape FAK is now in flight!
+        drainScheduled(pq, engine, tRev1 + 100L); // drains serialized maker place/cancel RTT (40ms + 40ms) so Escape FAK is now in flight!
 
         var inFlightFak1 = engine.getOpenOrders().stream()
                 .filter(o -> o.orderType() == OrderType.FAK && o.side() == TradeDirection.DOWN)
@@ -1438,7 +1438,7 @@ class AlmachMakerStrategyTest {
         // and passive DOWN rescue quote is immediately restored on the REJECTED callback!
         book.applyTickDelta(false, false, 2400, 0.0, tRev1 + 1_500L);
         book.applyTickDelta(false, false, 3500, 100.0, tRev1 + 1_500L);
-        drainScheduled(pq, engine, tRev1 + 3_100L);
+        drainScheduled(pq, engine, tRev1 + 3_200L);
         assertThat(engine.getOpenShares(TradeDirection.DOWN)).isCloseTo(0.0, within(1e-6));
         assertThat(engine.getOpenOrders())
                 .anyMatch(o -> o.side() == TradeDirection.DOWN && o.orderType() == OrderType.GTC_POST_ONLY);
@@ -1488,7 +1488,7 @@ class AlmachMakerStrategyTest {
         SpotVolatilityIndicator spotVol = new SpotVolatilityIndicator(SpotVolatilityIndicatorConfig.defaults(), fastMicro);
         CoreTradingEngine engine = new CoreTradingEngine(
                 book, List.of(twap, fastMicro, spotVol), takerLockStrat, "BTCUSDT", 10_000.0);
-        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 15L, 2_970L, 10L);
+        SimulatedClobExecutionEngine sim3000 = new SimulatedClobExecutionEngine(book, 15L, 2_970L, 10L, 0L);
         java.util.PriorityQueue<ScheduledAction> pq = new java.util.PriorityQueue<>(
                 java.util.Comparator.comparingLong(ScheduledAction::ts).thenComparingLong(ScheduledAction::seq));
         long[] seqGen = {0L};
@@ -2271,7 +2271,7 @@ class AlmachMakerStrategyTest {
                 "BTCUSDT",
                 capitalUsd
         );
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L, 0L);
         sim.bind((ts, act) -> act.run(), engine::onExecutionReport);
         engine.setMergeSettlementDelayMs(CoreTradingEngine.DEFAULT_MERGE_SETTLEMENT_DELAY_MS);
         engine.setExecutionGateway(sim);

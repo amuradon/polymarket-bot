@@ -85,7 +85,7 @@ class BacktestApplicationTest {
                 100L,
                 42,
                 new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "15m", "2026-10-12", todayUtc,
-                        10000.0, 15L, 190L, 10L, 0.0, 100L, 50L, 50L, Map.of(), Map.of()),
+                        10000.0, 15L, 190L, 10L, 0L, 0.0, 100L, 50L, 50L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(10000.0),
                 List.of(),
                 List.of(),
@@ -108,6 +108,7 @@ class BacktestApplicationTest {
                 190L,
                 0L,
                 10L,
+                0L,
                 0.0,
                 true,
                 Optional.empty()
@@ -129,6 +130,7 @@ class BacktestApplicationTest {
         assertThat(req.takerClobLatencyMs()).isEqualTo(190L);
         assertThat(req.maxTakerClobLatencyMs()).isEqualTo(0L);
         assertThat(req.makerClobLatencyMs()).isEqualTo(10L);
+        assertThat(req.userWsLatencyMs()).isEqualTo(0L);
         assertThat(req.makerFeeRate()).isEqualTo(0.0);
         assertThat(req.forceNewRun()).isTrue();
     }
@@ -146,7 +148,7 @@ class BacktestApplicationTest {
                 80L,
                 10,
                 new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "15m", "2026-10-15", "2026-10-20",
-                        25000.0, 12L, 226L, 25L, -0.01, 100L, 50L, 50L, Map.of(), Map.of()),
+                        25000.0, 12L, 226L, 25L, 120L, -0.01, 100L, 50L, 50L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(25000.0),
                 List.of(),
                 List.of(),
@@ -169,6 +171,7 @@ class BacktestApplicationTest {
                 226L,
                 3000L,
                 25L,
+                120L,
                 -0.01,
                 false,
                 Optional.of("  Iter 1 Test  ")
@@ -189,6 +192,7 @@ class BacktestApplicationTest {
         assertThat(req.takerClobLatencyMs()).isEqualTo(226L);
         assertThat(req.maxTakerClobLatencyMs()).isEqualTo(3000L);
         assertThat(req.makerClobLatencyMs()).isEqualTo(25L);
+        assertThat(req.userWsLatencyMs()).isEqualTo(120L);
         assertThat(req.makerFeeRate()).isEqualTo(-0.01);
         assertThat(req.forceNewRun()).isFalse();
     }
@@ -213,6 +217,7 @@ class BacktestApplicationTest {
                 190L,
                 0L,
                 10L,
+                0L,
                 0.0,
                 true,
                 Optional.empty()

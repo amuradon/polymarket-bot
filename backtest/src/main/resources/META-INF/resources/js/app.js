@@ -541,6 +541,7 @@ function renderRunsList() {
                 networkLatencyMs: cfg.networkLatencyMs,
                 takerClobLatencyMs: cfg.takerClobLatencyMs,
                 makerClobLatencyMs: cfg.makerClobLatencyMs,
+                userWsLatencyMs: cfg.userWsLatencyMs,
                 makerFeeRate: cfg.makerFeeRate,
                 binanceDelayMs: cfg.binanceDelayMs,
                 krakenDelayMs: cfg.krakenDelayMs,

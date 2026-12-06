@@ -28,6 +28,7 @@ export class RunnerModalController {
         this.networkLatencyInput = document.getElementById("run-network-latency");
         this.takerClobLatencyInput = document.getElementById("run-taker-clob-latency");
         this.makerClobLatencyInput = document.getElementById("run-maker-clob-latency");
+        this.userWsLatencyInput = document.getElementById("run-user-ws-latency");
         this.makerFeeRateInput = document.getElementById("run-maker-fee-rate");
         this.binanceDelayInput = document.getElementById("run-binance-delay");
         this.krakenDelayInput = document.getElementById("run-kraken-delay");
@@ -146,6 +147,7 @@ export class RunnerModalController {
         this.networkLatencyInput.value = String(this.metadata.defaultNetworkLatencyMs ?? 15);
         this.takerClobLatencyInput.value = String(this.metadata.defaultTakerClobLatencyMs ?? 190);
         this.makerClobLatencyInput.value = String(this.metadata.defaultMakerClobLatencyMs ?? 10);
+        this.userWsLatencyInput.value = String(this.metadata.defaultUserWsLatencyMs ?? 0);
         this.makerFeeRateInput.value = String(this.metadata.defaultMakerFeeRate ?? 0.0);
         const delays = this.metadata.defaultExchangeDelays || {};
         this.binanceDelayInput.value = String(delays.binanceDelayMs ?? 100);
@@ -205,6 +207,7 @@ export class RunnerModalController {
         this.networkLatencyInput.value = String(cfg.networkLatencyMs ?? 15);
         this.takerClobLatencyInput.value = String(cfg.takerClobLatencyMs ?? 190);
         this.makerClobLatencyInput.value = String(cfg.makerClobLatencyMs ?? 10);
+        this.userWsLatencyInput.value = String(cfg.userWsLatencyMs ?? 0);
         this.makerFeeRateInput.value = String(cfg.makerFeeRate ?? 0.0);
         this.binanceDelayInput.value = String(cfg.binanceDelayMs ?? 100);
         this.krakenDelayInput.value = String(cfg.krakenDelayMs ?? 50);
@@ -496,6 +499,7 @@ export class RunnerModalController {
             networkLatencyMs: Number(this.networkLatencyInput.value),
             takerClobLatencyMs: Number(this.takerClobLatencyInput.value),
             makerClobLatencyMs: Number(this.makerClobLatencyInput.value),
+            userWsLatencyMs: Number(this.userWsLatencyInput.value),
             makerFeeRate: Number(this.makerFeeRateInput.value),
             binanceDelayMs: Number(this.binanceDelayInput.value),
             krakenDelayMs: Number(this.krakenDelayInput.value),

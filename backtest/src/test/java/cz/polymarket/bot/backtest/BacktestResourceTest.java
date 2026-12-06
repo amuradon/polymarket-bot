@@ -510,7 +510,7 @@ class BacktestResourceTest {
     void shouldReturnNullTotalMarketsWithoutNpeForQueuedJob() {
         BacktestJob queuedJob = new BacktestJob(new BacktestRunRequest(
                 null, "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-10-12", "2026-11-21",
-                false, 10000.0, 15L, 190L, null, 10L, 0.0, 100L, 50L, 50L, Map.of(), false, false
+                false, 10000.0, 15L, 190L, null, 10L, 0L, 0.0, 100L, 50L, 50L, Map.of(), false, false
         ));
 
         BacktestJobManager mockJobManager = Mockito.mock(BacktestJobManager.class);
@@ -527,6 +527,7 @@ class BacktestResourceTest {
                 15L,
                 190L,
                 10L,
+                0L,
                 0.0,
                 100L,
                 50L,

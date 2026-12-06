@@ -8,11 +8,10 @@ import cz.polymarket.bot.strategy.TradeDirection;
 
 import java.math.BigDecimal;
 import java.util.Arrays;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * First-principles Polymarket CLOB L2 order matching simulator shared identically by {@code PAPER} trading
@@ -21,24 +20,26 @@ import java.util.Set;
  * Models both taker and passive maker execution on a unified canonical {@code UP} binary grid
  * ({@code P_up + P_down = 1.0}) enforcing strict counterparty conservation:
  * <ul>
- *   <li><b>Split Physical Latency Architecture (Network vs. CLOB Matching Queue)</b>:
+ *   <li><b>Split Physical Latency Architecture (Network, CLOB Matching Queue &amp; {@code /ws/user} Fill Lag)</b>:
  *       Models symmetric one-way network transit ({@code networkLatencyMs}, default {@code 15 ms}) on
- *       both outbound requests and inbound HTTP/{@code /ws/user} reports &amp; passive fills, while
- *       Polymarket CLOB matching queue delays ({@code takerClobLatencyMs}, default {@code 190 ms};
- *       {@code makerClobLatencyMs}, default {@code 10 ms}) apply strictly outbound prior to matching,
- *       resting, or cancellation.</li>
+ *       both outbound requests and inbound HTTP responses, outbound-only Polymarket CLOB matching queue delays
+ *       ({@code takerClobLatencyMs}, default {@code 190 ms}; {@code makerClobLatencyMs}, default {@code 10 ms}),
+ *       and an optional static server-side {@code /ws/user} push lag ({@code userWsLatencyMs}, default {@code 0 ms})
+ *       added on top of {@code networkLatencyMs} for inbound passive maker fill notifications.</li>
  *   <li><b>Taker Orders ({@code FAK}, {@code FOK}, marketable {@code GTC})</b>:
  *       Outbound {@code networkLatencyMs + effectiveTakerClobLatencyMs} (optionally scaling dynamically up to
  *       {@code maxTakerClobLatencyMs} under CLOB mutation bursts) before an atomic canonical L2 sweep on
  *       {@link PolymarketOrderBook} depleting both explicit and complementary liquidity ({@code *Consumed}),
  *       plus symmetric inbound {@code networkLatencyMs}.</li>
- *   <li><b>Maker Orders ({@code GTC_POST_ONLY}, passive {@code GTC}) &amp; Cancellations</b>:
+ *   <li><b>Maker Orders ({@code GTC_POST_ONLY}, passive {@code GTC}) &amp; Serialized In-Flight Cancellations</b>:
  *       Outbound {@code networkLatencyMs + makerClobLatencyMs + extraWsCongestionMs} and symmetric inbound
- *       {@code networkLatencyMs}, supporting self-trade prevention (STP), cancel-in-flight adverse-selection
- *       race with realistic {@code CANCEL_REJECTED} reports, segmented per-level FIFO queues ({@code peerGapAhead}),
- *       Cont–Kukanov pro-rata peer cancellation scaling paired with exact per-order restoration inside a
- *       {@code 150 ms} clamp-credit ring, strict shared aggressor volume conservation, and volume-capped L2
- *       strict cross-through against {@link PolymarketOrderBook}.</li>
+ *       {@code networkLatencyMs} for HTTP acks/cancels ({@code networkLatencyMs + userWsLatencyMs} for passive
+ *       fills), strictly serializing cancellations requested while {@code POST /order} is still in flight until
+ *       the HTTP ack returns the {@code clobOrderId} (mirroring {@code LiveOrderExecutionManager}), supporting
+ *       self-trade prevention (STP), cancel-in-flight adverse-selection race with realistic {@code CANCEL_REJECTED}
+ *       reports, segmented per-level FIFO queues ({@code peerGapAhead}), Cont–Kukanov pro-rata peer cancellation
+ *       scaling paired with exact per-order restoration inside a {@code 150 ms} clamp-credit ring, strict shared
+ *       aggressor volume conservation, and volume-capped L2 strict cross-through against {@link PolymarketOrderBook}.</li>
  *   <li><b>Pre-2026-11-28 Untyped {@code event_code = 3} Reconstruction</b>:
  *       Zero-GC causal {@code BboDepletionRing} correlating untyped {@code event_code = 3} server
  *       timestamps 1-to-1 against unclaimed BBO depth drops inside {@code [-15 ms, +120 ms]} (mode
@@ -57,6 +58,9 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
 
     /** Default outbound Polymarket CLOB maker placement and cancellation matching queue latency in milliseconds. */
     public static final long DEFAULT_MAKER_CLOB_LATENCY_MS = 10L;
+
+    /** Default additional server-side {@code /ws/user} push latency for inbound passive maker fills in milliseconds. */
+    public static final long DEFAULT_USER_WS_LATENCY_MS = 0L;
 
     /** Baseline healthy WebSocket one-way latency in milliseconds from Polymarket CLOB to {@code eu-west-1}. */
     private static final long BASELINE_WS_ONE_WAY_MS = 15L;
@@ -162,6 +166,10 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         void onSimulatedExecutionReport(ExecutionReport report, long reportTimestampMs, long totalRttMs);
     }
 
+    private static final class InFlightOrder {
+        boolean cancelRequested;
+    }
+
     private static final class RestingOrder {
         final OrderCommand command;
         final String simOrderId;
@@ -169,6 +177,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         final boolean canonIsUpBid;
         final int canonUpTick;
         final long arrivalSeq;
+        final long ackTimestampMs;
         double remainingShares;
         double peerGapAhead;
         double lastObservedLevelPeerDepth;
@@ -183,6 +192,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 boolean canonIsUpBid,
                 int canonUpTick,
                 long arrivalSeq,
+                long ackTimestampMs,
                 double remainingShares,
                 double peerGapAhead,
                 double levelPeerDepth) {
@@ -192,6 +202,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             this.canonIsUpBid = canonIsUpBid;
             this.canonUpTick = canonUpTick;
             this.arrivalSeq = arrivalSeq;
+            this.ackTimestampMs = ackTimestampMs;
             this.remainingShares = remainingShares;
             this.peerGapAhead = Math.max(0.0, peerGapAhead);
             this.lastObservedLevelPeerDepth = Math.max(0.0, levelPeerDepth);
@@ -222,10 +233,10 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     private final long networkLatencyMs;
     private final long takerClobLatencyMs;
     private final long makerClobLatencyMs;
+    private final long userWsLatencyMs;
     private long maxTakerClobLatencyMs;
     private final Map<String, RestingOrder> restingOrders = new LinkedHashMap<>(8);
-    private final Set<String> inFlightOrderIds = new HashSet<>(8);
-    private final Set<String> pendingCancelIds = new HashSet<>(4);
+    private final Map<String, InFlightOrder> inFlightOrders = new HashMap<>(8);
     private RestingOrder[] scratchOrders = new RestingOrder[16];
 
     // Re-entrancy guard buffer for synchronous report delivery while iterating scratchOrders
@@ -291,19 +302,21 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     private SimulatedReportSink reportSink;
 
     /**
-     * Constructs a {@link SimulatedClobExecutionEngine} with separated one-way network transit latency
-     * and outbound-only CLOB taker and maker matching queue latencies.
+     * Constructs a {@link SimulatedClobExecutionEngine} with separated one-way network transit latency,
+     * outbound-only CLOB taker and maker matching queue latencies, and inbound {@code /ws/user} passive fill lag.
      *
      * @param orderBook          shared L2 order book
      * @param networkLatencyMs   symmetric one-way network latency applied outbound and inbound in ms ({@code >= 0})
      * @param takerClobLatencyMs outbound CLOB taker matching latency in ms ({@code >= 0})
      * @param makerClobLatencyMs outbound CLOB maker placement &amp; cancellation latency in ms ({@code >= 0})
+     * @param userWsLatencyMs    additional inbound {@code /ws/user} server-side push latency for passive maker fills in ms ({@code >= 0})
      */
     public SimulatedClobExecutionEngine(
             PolymarketOrderBook orderBook,
             long networkLatencyMs,
             long takerClobLatencyMs,
-            long makerClobLatencyMs) {
+            long makerClobLatencyMs,
+            long userWsLatencyMs) {
         if (orderBook == null) {
             throw new IllegalArgumentException("orderBook cannot be null");
         }
@@ -316,10 +329,14 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         if (makerClobLatencyMs < 0L) {
             throw new IllegalArgumentException("makerClobLatencyMs must be non-negative");
         }
+        if (userWsLatencyMs < 0L) {
+            throw new IllegalArgumentException("userWsLatencyMs must be non-negative");
+        }
         this.orderBook = orderBook;
         this.networkLatencyMs = networkLatencyMs;
         this.takerClobLatencyMs = takerClobLatencyMs;
         this.makerClobLatencyMs = makerClobLatencyMs;
+        this.userWsLatencyMs = userWsLatencyMs;
         this.maxTakerClobLatencyMs = takerClobLatencyMs;
     }
 
@@ -383,6 +400,11 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         return makerClobLatencyMs;
     }
 
+    /** Returns the configured additional inbound {@code /ws/user} server-side push latency for passive fills in milliseconds. */
+    public long getUserWsLatencyMs() {
+        return userWsLatencyMs;
+    }
+
     /** Returns the number of currently resting maker orders on the simulated book. */
     public int getRestingOrderCount() {
         return restingOrders.size();
@@ -392,8 +414,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     public void clearAllRestingOrders() {
         epochGeneration++;
         restingOrders.clear();
-        inFlightOrderIds.clear();
-        pendingCancelIds.clear();
+        inFlightOrders.clear();
         Arrays.fill(activityCounts100Ms, 0);
         lastActivityBucket100Ms = Long.MIN_VALUE;
         clampRingCursor = 0;
@@ -415,13 +436,26 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     }
 
     /**
-     * Computes the symmetric one-way network transit delay in milliseconds applied on inbound report
-     * delivery (taker fills/rejects, maker placement acks, cancellations, passive fills, and STP).
+     * Computes the symmetric one-way network transit delay in milliseconds applied on inbound HTTP report
+     * delivery (taker fills/rejects, maker placement acks, cancellations, and STP).
      *
      * @return one-way network return delay in milliseconds
      */
     public long computeNetworkOneWayDelayMs() {
         return networkLatencyMs;
+    }
+
+    /**
+     * Computes the total inbound delivery delay in milliseconds for passive maker fill notifications
+     * pushed over Polymarket {@code /ws/user}: {@code networkLatencyMs + userWsLatencyMs}.
+     *
+     * @return inbound {@code /ws/user} passive fill delay in milliseconds
+     */
+    public long computeUserWsInboundDelayMs() {
+        if (networkLatencyMs <= 0L && userWsLatencyMs <= 0L) {
+            return 0L;
+        }
+        return networkLatencyMs + userWsLatencyMs;
     }
 
     /**
@@ -501,25 +535,10 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         long totalRttMs = outboundDelayMs + returnDelayMs;
 
         String clientOrderId = command.clientOrderId();
-        inFlightOrderIds.add(clientOrderId);
+        inFlightOrders.put(clientOrderId, new InFlightOrder());
 
         scheduleOrRun(arriveTimestampMs, outboundDelayMs, () -> {
-            inFlightOrderIds.remove(clientOrderId);
             long reportTs = arriveTimestampMs + returnDelayMs;
-            if (pendingCancelIds.remove(clientOrderId)) {
-                ExecutionReport cancelled = new ExecutionReport(
-                        clientOrderId,
-                        "sim-cancel-" + clientOrderId,
-                        "CANCELLED",
-                        BigDecimal.ZERO,
-                        BigDecimal.ZERO,
-                        reportTs,
-                        "Order cancelled before arrival",
-                        false
-                );
-                deliverAt(reportTs, returnDelayMs, cancelled, totalRttMs);
-                return;
-            }
             processOrderArrival(command, isUp, isBuy, limitPriceMc, limitTick, normalizedShares,
                     reportTs, returnDelayMs, totalRttMs);
         });
@@ -530,6 +549,15 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         if (clientOrderId == null || clientOrderId.isBlank() || reportSink == null) {
             return;
         }
+        InFlightOrder inFlight = inFlightOrders.get(clientOrderId);
+        if (inFlight != null) {
+            inFlight.cancelRequested = true;
+            return;
+        }
+        dispatchCancelOrder(clientOrderId, clobOrderId, timestampMs);
+    }
+
+    private void dispatchCancelOrder(String clientOrderId, String clobOrderId, long timestampMs) {
         long outboundDelayMs = computeMakerOutboundDelayMs();
         long returnDelayMs = computeNetworkOneWayDelayMs();
         long arriveTs = timestampMs + outboundDelayMs;
@@ -550,8 +578,6 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                         false
                 );
                 deliverAt(reportTs, returnDelayMs, cancelled, totalRttMs);
-            } else if (inFlightOrderIds.contains(clientOrderId)) {
-                pendingCancelIds.add(clientOrderId);
             } else {
                 String rejectedId = (clobOrderId != null && !clobOrderId.isBlank())
                         ? clobOrderId
@@ -579,24 +605,45 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         if (reportSink == null) {
             return;
         }
+        for (InFlightOrder inFlight : inFlightOrders.values()) {
+            inFlight.cancelRequested = true;
+        }
+        boolean hasAckedResting = false;
+        for (RestingOrder order : restingOrders.values()) {
+            if (order.ackTimestampMs <= timestampMs) {
+                hasAckedResting = true;
+                break;
+            }
+        }
+        if (!hasAckedResting) {
+            return;
+        }
         long outboundDelayMs = computeMakerOutboundDelayMs();
         long returnDelayMs = computeNetworkOneWayDelayMs();
         long arriveTs = timestampMs + outboundDelayMs;
         long totalRttMs = outboundDelayMs + returnDelayMs;
 
         scheduleOrRun(arriveTs, outboundDelayMs, () -> {
-            pendingCancelIds.addAll(inFlightOrderIds);
             if (restingOrders.isEmpty()) {
                 return;
             }
             beginScratchGuard();
             try {
-                int count = copyRestingOrdersToScratch();
-                restingOrders.clear();
+                ensureScratchCapacity(restingOrders.size());
+                int count = 0;
+                for (RestingOrder order : restingOrders.values()) {
+                    if (order.ackTimestampMs <= timestampMs) {
+                        scratchOrders[count++] = order;
+                    }
+                }
+                if (count == 0) {
+                    return;
+                }
                 long reportTs = arriveTs + returnDelayMs;
                 for (int i = 0; i < count; i++) {
                     RestingOrder order = scratchOrders[i];
                     scratchOrders[i] = null;
+                    removeRestingOrderAndMergeGap(order.command.clientOrderId());
                     ExecutionReport cancelled = new ExecutionReport(
                             order.command.clientOrderId(),
                             order.simOrderId,
@@ -796,8 +843,8 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     private void applyStrictCrossThroughFills(long eventTsMs) {
         int curUpBid = orderBook.getEffectiveBestBidTick(true);
         int curUpAsk = orderBook.getEffectiveBestAskTick(true);
-        long returnDelayMs = computeNetworkOneWayDelayMs();
-        long reportTs = eventTsMs + returnDelayMs;
+        long fillReturnDelayMs = computeUserWsInboundDelayMs();
+        long reportTs = eventTsMs + fillReturnDelayMs;
 
         beginScratchGuard();
         try {
@@ -825,7 +872,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                         order.canonIsUpBid, order.canonUpTick, order.remainingShares);
                 if (filled > EPS) {
                     order.peerGapAhead = 0.0;
-                    emitMakerFill(order, filled, reportTs, returnDelayMs,
+                    emitMakerFill(order, filled, reportTs, fillReturnDelayMs,
                             "Simulated CLOB maker fill (L2 strict cross-through)");
                     if (order.canonIsUpBid) {
                         curUpAsk = orderBook.getEffectiveBestAskTick(true);
@@ -865,8 +912,8 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             sortScratchByPriceTimePriority(candidateCount);
 
             double remainingTradeSize = tradeSize;
-            long returnDelayMs = computeNetworkOneWayDelayMs();
-            long reportTs = eventTsMs + returnDelayMs;
+            long fillReturnDelayMs = computeUserWsInboundDelayMs();
+            long reportTs = eventTsMs + fillReturnDelayMs;
             String lazyFillMsg = null;
 
             int idx = 0;
@@ -937,7 +984,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                                         ? RECONSTRUCTED_FILL_MSG
                                         : ("Simulated CLOB maker fill (tradeTick=" + canonTradeTick + ")");
                             }
-                            emitMakerFill(order, fill, reportTs, returnDelayMs, lazyFillMsg);
+                            emitMakerFill(order, fill, reportTs, fillReturnDelayMs, lazyFillMsg);
                         }
                     }
                 }
@@ -1219,10 +1266,10 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
 
         if (orderType == OrderType.GTC_POST_ONLY) {
             if (isMarketableNow(isUp, isBuy, limitTick)) {
-                deliverAt(reportTs, returnDelayMs, new ExecutionReport(
+                deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
                         clientOrderId, "sim-reject-" + clientOrderId, "REJECTED",
                         BigDecimal.ZERO, BigDecimal.ZERO, reportTs, POST_ONLY_CROSS_ERROR, false
-                ), totalRttMs);
+                ), totalRttMs, false);
                 return;
             }
             applySelfTradePrevention(canonIsUpBid, canonUpTick, reportTs, computeNetworkOneWayDelayMs());
@@ -1236,20 +1283,20 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         if (orderType == OrderType.FAK) {
             PolymarketOrderBook.FillResult fill = orderBook.executeFill(isUp, isBuy, requestedShares, limitPrice);
             if (fill.executedShares() <= EPS) {
-                deliverAt(reportTs, returnDelayMs, new ExecutionReport(
+                deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
                         clientOrderId, "sim-reject-" + clientOrderId, "REJECTED",
                         BigDecimal.ZERO, BigDecimal.ZERO, reportTs, FAK_NO_MATCH_ERROR, false
-                ), totalRttMs);
+                ), totalRttMs, false);
                 return;
             }
             if (!typedTradesSeen) {
                 refreshPrevCanonicalBboSnapshot();
             }
-            deliverAt(reportTs, returnDelayMs, new ExecutionReport(
+            deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
                     clientOrderId, (isBuy ? "sim-fill-" : "sim-exit-") + clientOrderId, "FILLED",
                     BigDecimal.valueOf(fill.avgPrice()), BigDecimal.valueOf(fill.executedShares()),
                     reportTs, "Simulated CLOB FAK match (rtt=" + totalRttMs + "ms)", false
-            ), totalRttMs);
+            ), totalRttMs, false);
             return;
         }
 
@@ -1258,21 +1305,21 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                     ? orderBook.estimateBuyFillableShares(isUp, limitPrice)
                     : orderBook.estimateSellFillableShares(isUp, limitPrice);
             if (fillable + EPS < requestedShares) {
-                deliverAt(reportTs, returnDelayMs, new ExecutionReport(
+                deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
                         clientOrderId, "sim-reject-" + clientOrderId, "REJECTED",
                         BigDecimal.ZERO, BigDecimal.ZERO, reportTs, FOK_NO_MATCH_ERROR, false
-                ), totalRttMs);
+                ), totalRttMs, false);
                 return;
             }
             PolymarketOrderBook.FillResult fill = orderBook.executeFill(isUp, isBuy, requestedShares, limitPrice);
             if (!typedTradesSeen) {
                 refreshPrevCanonicalBboSnapshot();
             }
-            deliverAt(reportTs, returnDelayMs, new ExecutionReport(
+            deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
                     clientOrderId, (isBuy ? "sim-fill-" : "sim-exit-") + clientOrderId, "FILLED",
                     BigDecimal.valueOf(fill.avgPrice()), BigDecimal.valueOf(fill.executedShares()),
                     reportTs, "Simulated CLOB FOK match (rtt=" + totalRttMs + "ms)", false
-            ), totalRttMs);
+            ), totalRttMs, false);
             return;
         }
 
@@ -1285,11 +1332,11 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 refreshPrevCanonicalBboSnapshot();
             }
             if (executed > EPS && remaining <= EPS) {
-                deliverAt(reportTs, returnDelayMs, new ExecutionReport(
+                deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
                         clientOrderId, (isBuy ? "sim-fill-" : "sim-exit-") + clientOrderId, "FILLED",
                         BigDecimal.valueOf(fill.avgPrice()), BigDecimal.valueOf(executed),
                         reportTs, "Simulated CLOB GTC taker match (rtt=" + totalRttMs + "ms)", false
-                ), totalRttMs);
+                ), totalRttMs, false);
                 return;
             }
             if (executed > EPS) {
@@ -1299,12 +1346,12 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 double peerGapForNew = computePeerGapForNewOrder(canonIsUpBid, canonUpTick, levelDepth);
                 restingOrders.put(clientOrderId, new RestingOrder(
                         command, simId, limitPrice, canonIsUpBid, canonUpTick,
-                        ++arrivalSequence, remaining, peerGapForNew, levelDepth));
-                deliverAt(reportTs, returnDelayMs, new ExecutionReport(
+                        ++arrivalSequence, reportTs, remaining, peerGapForNew, levelDepth));
+                deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
                         clientOrderId, simId, "PARTIALLY_FILLED",
                         BigDecimal.valueOf(fill.avgPrice()), BigDecimal.valueOf(executed),
                         reportTs, "Simulated CLOB GTC partial taker match, remainder resting", false
-                ), totalRttMs);
+                ), totalRttMs, true);
                 return;
             }
         }
@@ -1339,12 +1386,12 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
 
         restingOrders.put(clientOrderId, new RestingOrder(
                 command, simId, limitPrice, canonIsUpBid, canonUpTick,
-                ++arrivalSequence, shares, peerGapForNew, levelPeerDepth));
-        deliverAt(reportTs, returnDelayMs, new ExecutionReport(
+                ++arrivalSequence, reportTs, shares, peerGapForNew, levelPeerDepth));
+        deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
                 clientOrderId, simId, "NEW",
                 BigDecimal.ZERO, BigDecimal.ZERO, reportTs,
                 "Simulated CLOB maker order resting (queueAhead=" + totalQueueAhead + ")", false
-        ), totalRttMs);
+        ), totalRttMs, true);
     }
 
     private double computePeerGapForNewOrder(boolean canonIsUpBid, int canonUpTick, double levelPeerDepth) {
@@ -1575,6 +1622,22 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 }
             });
         }
+    }
+
+    private void deliverOrderAckAt(
+            String clientOrderId,
+            long reportTs,
+            long returnDelayMs,
+            ExecutionReport report,
+            long totalRttMs,
+            boolean restedOnBook) {
+        scheduleOrRun(reportTs, returnDelayMs, () -> {
+            InFlightOrder completed = inFlightOrders.remove(clientOrderId);
+            reportSink.onSimulatedExecutionReport(report, reportTs, totalRttMs);
+            if (restedOnBook && completed != null && completed.cancelRequested) {
+                dispatchCancelOrder(clientOrderId, report.exchangeOrderId(), reportTs);
+            }
+        });
     }
 
     private void deliverAt(long reportTs, long returnDelayMs, ExecutionReport report, long totalRttMs) {

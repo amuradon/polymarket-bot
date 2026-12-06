@@ -17,6 +17,7 @@ import java.util.Map;
  * @param paperNetworkLatencyMs   optional symmetric one-way network latency override in ms for {@code PAPER} mode
  * @param paperTakerClobLatencyMs optional outbound CLOB taker matching latency override in ms for {@code PAPER} mode
  * @param paperMakerClobLatencyMs optional outbound CLOB maker place/cancel latency override in ms for {@code PAPER} mode
+ * @param paperUserWsLatencyMs    optional inbound {@code /ws/user} fill push latency override in ms for {@code PAPER} mode
  * @param strategyParams          optional strategy parameter overrides
  */
 public record StrategyInstanceRequestDto(
@@ -31,6 +32,7 @@ public record StrategyInstanceRequestDto(
         Long paperNetworkLatencyMs,
         Long paperTakerClobLatencyMs,
         Long paperMakerClobLatencyMs,
+        Long paperUserWsLatencyMs,
         Map<String, Object> strategyParams
 ) {
 }
