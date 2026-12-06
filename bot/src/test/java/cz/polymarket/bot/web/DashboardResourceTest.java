@@ -253,6 +253,7 @@ class DashboardResourceTest {
                 .then()
                 .statusCode(200)
                 .body(containsString("CLOB Order &amp; Network Latency Monitor"))
+                .body(containsString("latencyTimeframeSelect"))
                 .body(containsString("/vendor/echarts.min.js"))
                 .body(containsString("/js/latency-monitor.js"));
 
@@ -265,16 +266,19 @@ class DashboardResourceTest {
                 .when().get("/js/latency-monitor.js")
                 .then()
                 .statusCode(200)
-                .body(containsString("orderLatencyMainChart"));
+                .body(containsString("orderLatencyMainChart"))
+                .body(containsString("legendselectchanged"));
 
         given()
-                .when().get("/api/telemetry/order-latency?source=ALL&stat=P95&bucketSec=60")
+                .when().get("/api/telemetry/order-latency?source=ALL&timeframe=5m&stat=P95&bucketSec=60")
                 .then()
                 .statusCode(200)
                 .body("stat", equalTo("P95"))
                 .body("probeIntervalSec", equalTo(10))
                 .body("summary.MAKER_PLACE", notNullValue())
-                .body("summary.BASELINE_TIME", notNullValue());
+                .body("summary.BASELINE_TIME", notNullValue())
+                .body("timeframeSummary.5m.MAKER_PLACE", notNullValue())
+                .body("timeframeSummary.15m.MAKER_PLACE", notNullValue());
 
         given()
                 .when().post("/api/telemetry/order-latency/probe?enabled=true")

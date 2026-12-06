@@ -15,6 +15,7 @@ import java.util.Map;
  * @param bucketSec         effective aggregation bucket size in seconds ({@code 0} for unbucketed raw points)
  * @param stat              effective aggregation statistic ({@code "RAW"}, {@code "AVG"}, {@code "P50"}, {@code "P95"}, {@code "P99"}, or {@code "MAX"})
  * @param summary           per-category summary KPIs computed over the queried window
+ * @param timeframeSummary  per-timeframe ({@code "5m"}, {@code "15m"}) category KPIs over the queried time window and source filter
  * @param points            time-ordered chart points for ECharts rendering
  */
 public record OrderLatencyQueryDto(
@@ -27,6 +28,7 @@ public record OrderLatencyQueryDto(
         int bucketSec,
         String stat,
         Map<String, CategoryStatsDto> summary,
+        Map<String, Map<String, CategoryStatsDto>> timeframeSummary,
         List<LatencyPointDto> points
 ) {
     /**

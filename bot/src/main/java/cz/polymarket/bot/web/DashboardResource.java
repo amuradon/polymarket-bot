@@ -146,6 +146,7 @@ public class DashboardResource {
      * @param fromMs    optional UTC epoch window start in milliseconds
      * @param toMs      optional UTC epoch window end in milliseconds
      * @param source    source filter ({@code "ALL"}, {@code "PROBE"}, or {@code "LIVE_ORDER"})
+     * @param timeframe timeframe filter ({@code "ALL"}, {@code "5m"}, or {@code "15m"})
      * @param stat      aggregation statistic ({@code "RAW"}, {@code "AVG"}, {@code "P50"}, {@code "P95"}, {@code "P99"}, or {@code "MAX"})
      * @param bucketSec optional time-bucket size in seconds ({@code 0} for raw or auto-bucketed)
      * @return HTTP 200 with {@link OrderLatencyQueryDto}
@@ -157,6 +158,7 @@ public class DashboardResource {
             @QueryParam("fromMs") Long fromMs,
             @QueryParam("toMs") Long toMs,
             @QueryParam("source") String source,
+            @QueryParam("timeframe") String timeframe,
             @QueryParam("stat") String stat,
             @QueryParam("bucketSec") Integer bucketSec) {
         int resolvedBucket = bucketSec != null ? Math.max(0, bucketSec) : 0;
@@ -164,6 +166,7 @@ public class DashboardResource {
                 fromMs,
                 toMs,
                 source,
+                timeframe,
                 stat,
                 resolvedBucket,
                 latencyProbeService.isEnabled(),

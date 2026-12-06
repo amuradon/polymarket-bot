@@ -60,8 +60,10 @@ class ClobLatencyProbeServiceTest {
         when(engine.hasProbeCredentials()).thenReturn(true);
         when(engine.getCredentials()).thenReturn(creds);
         when(engine.getEip712Signer()).thenReturn(signer);
-        when(engine.getActiveProbeTarget()).thenReturn(new ProbeTargetSnapshot(
-                "5m", "10001", "10002", 0.52, 0.54, 0.46, 0.48, 45_000L, 12L));
+        when(engine.getActiveProbeTargets()).thenReturn(List.of(
+                new ProbeTargetSnapshot("5m", "10001", "10002", 0.52, 0.54, 0.46, 0.48, 45_000L, 12L),
+                new ProbeTargetSnapshot("15m", "20001", "20002", 0.61, 0.63, 0.37, 0.39, 180_000L, 14L)
+        ));
 
         when(restClient.pingKeepaliveAsync()).thenReturn(CompletableFuture.completedFuture(200));
         when(engine.sendCoordinatedHeartbeatAsync()).thenReturn(
@@ -89,25 +91,31 @@ class ClobLatencyProbeServiceTest {
 
         probeService.runTimeBaselineProbe();
         probeService.runHeartbeatBaselineProbe();
-        probeService.runMakerCanaryProbe();
-        probeService.runTakerFokProbe();
+        probeService.runMakerCanaryProbe("5m");
+        probeService.runTakerFokProbe("5m");
+        probeService.runMakerCanaryProbe("15m");
+        probeService.runTakerFokProbe("15m");
 
-        verify(restClient, times(2)).submitProbeOrderAsync(any());
+        verify(restClient, times(4)).submitProbeOrderAsync(any());
         verify(restClient, never()).submitOrderAsync(any());
 
-        OrderLatencyQueryDto dto = tracker.query(null, null, "PROBE", "RAW", 0, true, 10);
+        OrderLatencyQueryDto dto = tracker.query(null, null, "PROBE", "ALL", "RAW", 0, true, 10);
         assertThat(dto.summary().get("BASELINE_TIME").count()).isEqualTo(1);
         assertThat(dto.summary().get("BASELINE_HEARTBEAT").count()).isEqualTo(1);
-        assertThat(dto.summary().get("MAKER_PLACE").count()).isEqualTo(1);
-        assertThat(dto.summary().get("MAKER_CANCEL").count()).isEqualTo(1);
-        assertThat(dto.summary().get("TAKER_ORDER").count()).isEqualTo(1);
+        assertThat(dto.summary().get("MAKER_PLACE").count()).isEqualTo(2);
+        assertThat(dto.summary().get("MAKER_CANCEL").count()).isEqualTo(2);
+        assertThat(dto.summary().get("TAKER_ORDER").count()).isEqualTo(2);
+        assertThat(dto.timeframeSummary().get("5m").get("MAKER_PLACE").count()).isEqualTo(1);
+        assertThat(dto.timeframeSummary().get("15m").get("MAKER_PLACE").count()).isEqualTo(1);
+        assertThat(dto.timeframeSummary().get("5m").get("TAKER_ORDER").count()).isEqualTo(1);
+        assertThat(dto.timeframeSummary().get("15m").get("TAKER_ORDER").count()).isEqualTo(1);
         assertThat(dto.summary().get("MAKER_PLACE").avgAppSignMs()).isGreaterThan(0.0);
         assertThat(dto.summary().get("MAKER_PLACE").avgWsAckMs()).isNotNull();
         assertThat(dto.summary().get("MAKER_CANCEL").avgWsAckMs()).isNotNull();
         assertThat(dto.points())
                 .filteredOn(p -> "TAKER_ORDER".equals(p.cat()))
-                .singleElement()
-                .satisfies(p -> {
+                .hasSize(2)
+                .allSatisfy(p -> {
                     assertThat(p.ok()).isTrue();
                     assertThat(p.out()).isEqualTo("FOK_MISS");
                 });
@@ -122,14 +130,16 @@ class ClobLatencyProbeServiceTest {
                 new DailyOrderLatencyStorageManager(tempDir.toString(), new ObjectMapper());
         OrderLatencyTracker tracker = new OrderLatencyTracker(storage);
 
-        when(engine.getActiveProbeTarget()).thenReturn(new ProbeTargetSnapshot(
-                "5m", "10001", "10002", 0.05, 0.08, 0.04, 0.06, 5_000L, 10L));
+        when(engine.getActiveProbeTargets()).thenReturn(List.of(
+                new ProbeTargetSnapshot("5m", "10001", "10002", 0.05, 0.08, 0.04, 0.06, 5_000L, 10L)
+        ));
 
         ClobLatencyProbeService probeService = new ClobLatencyProbeService(
                 restClient, engine, tracker, true, "10s", 0.15);
 
-        probeService.runMakerCanaryProbe();
-        probeService.runTakerFokProbe();
+        probeService.runMakerCanaryProbe("5m");
+        probeService.runTakerFokProbe("5m");
+        probeService.runMakerCanaryProbe("15m"); // inactive timeframe
         verify(restClient, never()).submitProbeOrderAsync(any());
         verify(restClient, never()).submitOrderAsync(any());
 

@@ -12,24 +12,26 @@
     };
 
     var SERIES_CONFIG = {
-        MAKER_PLACE: { label: "Maker Place", color: "#3b82f6" },
-        MAKER_CANCEL: { label: "Maker Cancel", color: "#f59e0b" },
-        TAKER_ORDER: { label: "Taker (FOK/FAK)", color: "#a855f7" },
+        MAKER_PLACE: { label: "Maker Place", color: "#3b82f6", color15m: "#60a5fa" },
+        MAKER_CANCEL: { label: "Maker Cancel", color: "#f59e0b", color15m: "#fbbf24" },
+        TAKER_ORDER: { label: "Taker (FOK/FAK)", color: "#a855f7", color15m: "#d8b4fe" },
         BASELINE_HEARTBEAT: { label: "Heartbeat (L2)", color: "#10b981" },
         BASELINE_TIME: { label: "GET /time (Edge)", color: "#94a3b8" },
-        WS_ACK_MAKER: { label: "/ws/user Ack (Place)", color: "#38bdf8" },
-        WS_ACK_CANCEL: { label: "/ws/user Ack (Cancel)", color: "#fb923c" }
+        WS_ACK_MAKER: { label: "/ws/user Ack (Place)", color: "#38bdf8", color15m: "#7dd3fc" },
+        WS_ACK_CANCEL: { label: "/ws/user Ack (Cancel)", color: "#fb923c", color15m: "#fdba74" }
     };
 
     var state = {
         preset: "15m",
         stat: "RAW",
         source: "ALL",
+        timeframe: "ALL",
         metricView: "TOTAL",
         liveFollow: true,
         customFromMs: null,
         customToMs: null,
         probeEnabled: true,
+        legendSelected: {},
         mainChart: null,
         appChart: null,
         pollTimer: null,
@@ -137,12 +139,37 @@
         };
     }
 
+    function formatTfSplitMeta(catKey, tfSummary, baseMeta) {
+        if (state.timeframe !== "ALL" || !tfSummary) {
+            return baseMeta;
+        }
+        var s5 = (tfSummary["5m"] && tfSummary["5m"][catKey]) || {};
+        var s15 = (tfSummary["15m"] && tfSummary["15m"][catKey]) || {};
+        if ((s5.count || 0) === 0 && (s15.count || 0) === 0) {
+            return baseMeta;
+        }
+        return "5m p50 " + fmtMs(s5.p50Ms) + " (n=" + (s5.count || 0) + ") | 15m p50 " + fmtMs(s15.p50Ms) + " (n=" + (s15.count || 0) + ")";
+    }
+
+    function formatWsTfSplitMeta(tfSummary) {
+        if (state.timeframe !== "ALL" || !tfSummary) {
+            return "HTTP send → /ws/user frame";
+        }
+        var s5 = (tfSummary["5m"] && tfSummary["5m"].MAKER_PLACE) || {};
+        var s15 = (tfSummary["15m"] && tfSummary["15m"].MAKER_PLACE) || {};
+        if (s5.avgWsAckMs == null && s15.avgWsAckMs == null) {
+            return "HTTP send → /ws/user frame";
+        }
+        return "Place avg: 5m " + fmtMs(s5.avgWsAckMs) + " | 15m " + fmtMs(s15.avgWsAckMs);
+    }
+
     function renderKpis(data) {
         var strip = document.getElementById("latencyKpiStrip");
         if (!strip || !data || !data.summary) {
             return;
         }
         var s = data.summary;
+        var tfSummary = data.timeframeSummary || null;
         var mp = s.MAKER_PLACE || {};
         var mc = s.MAKER_CANCEL || {};
         var tk = s.TAKER_ORDER || {};
@@ -156,7 +183,7 @@
                 stat: mp,
                 val: fmtMs(mp.lastMs),
                 sub: "p50 " + fmtMs(mp.p50Ms) + " | p95 " + fmtMs(mp.p95Ms) + " | max " + fmtMs(mp.maxMs),
-                meta: "n=" + (mp.count || 0) + " (P:" + (mp.probeCount || 0) + " / L:" + (mp.liveCount || 0) + ")"
+                meta: formatTfSplitMeta("MAKER_PLACE", tfSummary, "n=" + (mp.count || 0) + " (P:" + (mp.probeCount || 0) + " / L:" + (mp.liveCount || 0) + ")")
             },
             {
                 label: "Maker Cancel",
@@ -164,7 +191,7 @@
                 stat: mc,
                 val: fmtMs(mc.lastMs),
                 sub: "p50 " + fmtMs(mc.p50Ms) + " | p95 " + fmtMs(mc.p95Ms) + " | max " + fmtMs(mc.maxMs),
-                meta: "n=" + (mc.count || 0) + " (P:" + (mc.probeCount || 0) + " / L:" + (mc.liveCount || 0) + ")"
+                meta: formatTfSplitMeta("MAKER_CANCEL", tfSummary, "n=" + (mc.count || 0) + " (P:" + (mc.probeCount || 0) + " / L:" + (mc.liveCount || 0) + ")")
             },
             {
                 label: "Taker (FOK/FAK)",
@@ -172,7 +199,7 @@
                 stat: tk,
                 val: fmtMs(tk.lastMs),
                 sub: "p50 " + fmtMs(tk.p50Ms) + " | p95 " + fmtMs(tk.p95Ms) + " | max " + fmtMs(tk.maxMs),
-                meta: "n=" + (tk.count || 0) + " (P:" + (tk.probeCount || 0) + " / L:" + (tk.liveCount || 0) + ")"
+                meta: formatTfSplitMeta("TAKER_ORDER", tfSummary, "n=" + (tk.count || 0) + " (P:" + (tk.probeCount || 0) + " / L:" + (tk.liveCount || 0) + ")")
             },
             {
                 label: "App Sign (EIP-712)",
@@ -186,7 +213,7 @@
                 color: SERIES_CONFIG.WS_ACK_MAKER.color,
                 val: "avg " + fmtMs(mp.avgWsAckMs),
                 sub: "Place p95: " + fmtMs(mp.p95WsAckMs) + " | Cancel p95: " + fmtMs(mc.p95WsAckMs),
-                meta: "HTTP send → /ws/user frame"
+                meta: formatWsTfSplitMeta(tfSummary)
             },
             {
                 label: "Baseline (Edge / L2)",
@@ -213,7 +240,8 @@
         if (metaEl) {
             var spanSec = Math.max(1, Math.round((data.toMs - data.fromMs) / 1000));
             metaEl.textContent = "Window: " + fmtTime(data.fromMs) + " – " + fmtTime(data.toMs)
-                + " (" + spanSec + "s) | Today retained: " + data.totalSamplesToday
+                + " (" + spanSec + "s) | Market: " + state.timeframe
+                + " | Today retained: " + data.totalSamplesToday
                 + (data.bucketSec > 0 ? (" | Bucket: " + data.bucketSec + "s " + data.stat) : " | Raw");
         }
     }
@@ -230,13 +258,16 @@
             if (!p) {
                 continue;
             }
+            var tfTag = p.tf
+                ? (" <span style='color:#60a5fa;font-weight:700;'>[" + escapeHtml(p.tf) + "]</span>")
+                : "";
             var srcTag = p.src === "LIVE_ORDER"
                 ? "<span style='color:#f87171;font-weight:700;'>[LIVE " + escapeHtml(p.inst || "") + "]</span>"
                 : (p.src === "COMBINED" ? "[PROBE+LIVE x" + p.cnt + "]" : "[PROBE" + (p.cnt > 1 ? (" x" + p.cnt) : "") + "]");
             var tauStr = p.tauMs >= 0 ? (" | tau=" + Math.round(p.tauMs / 1000) + "s") : "";
             lines.push(
                 "<div style='margin:2px 0;'>"
-                + item.marker + " <strong>" + escapeHtml(item.seriesName) + "</strong> " + srcTag
+                + item.marker + " <strong>" + escapeHtml(item.seriesName) + "</strong>" + tfTag + " " + srcTag
                 + "<div style='padding-left:14px;font-size:11px;color:#cbd5e1;'>"
                 + "Total: <b>" + fmtMs(p.totMs) + "</b>"
                 + " | HTTP: " + fmtMs(p.httpMs)
@@ -264,6 +295,15 @@
             state.appChart = window.echarts.init(appEl, null, { renderer: "canvas" });
             window.echarts.connect([state.mainChart, state.appChart]);
 
+            state.mainChart.on("legendselectchanged", function (evt) {
+                if (evt && evt.selected) {
+                    var names = Object.keys(evt.selected);
+                    for (var k = 0; k < names.length; k++) {
+                        state.legendSelected[names[k]] = evt.selected[names[k]];
+                    }
+                }
+            });
+
             state.mainChart.on("datazoom", function (evt) {
                 if (state.suppressZoomEvent) {
                     return;
@@ -277,14 +317,25 @@
         }
 
         var points = (data && data.points) ? data.points : [];
-        var byCat = {
+        var compareTimeframes = state.timeframe === "ALL";
+        var bySeriesKey = {
             MAKER_PLACE: [],
+            MAKER_PLACE_5m: [],
+            MAKER_PLACE_15m: [],
             MAKER_CANCEL: [],
+            MAKER_CANCEL_5m: [],
+            MAKER_CANCEL_15m: [],
             TAKER_ORDER: [],
+            TAKER_ORDER_5m: [],
+            TAKER_ORDER_15m: [],
             BASELINE_HEARTBEAT: [],
             BASELINE_TIME: [],
             WS_ACK_MAKER: [],
-            WS_ACK_CANCEL: []
+            WS_ACK_MAKER_5m: [],
+            WS_ACK_MAKER_15m: [],
+            WS_ACK_CANCEL: [],
+            WS_ACK_CANCEL_5m: [],
+            WS_ACK_CANCEL_15m: []
         };
         var appByCat = {
             MAKER_PLACE: [],
@@ -294,21 +345,26 @@
 
         for (var i = 0; i < points.length; i++) {
             var p = points[i];
+            var tfSuffix = (p.tf === "5m" || p.tf === "15m") ? ("_" + p.tf) : "";
             if (state.metricView === "WS") {
                 if (p.cat === "MAKER_PLACE" && p.wsMs !== null && p.wsMs !== undefined) {
-                    byCat.WS_ACK_MAKER.push(buildSeriesDatum(p, p.wsMs));
+                    pushBucketDatum(bySeriesKey, "WS_ACK_MAKER", tfSuffix, compareTimeframes, buildSeriesDatum(p, p.wsMs));
                 } else if (p.cat === "MAKER_CANCEL" && p.wsMs !== null && p.wsMs !== undefined) {
-                    byCat.WS_ACK_CANCEL.push(buildSeriesDatum(p, p.wsMs));
+                    pushBucketDatum(bySeriesKey, "WS_ACK_CANCEL", tfSuffix, compareTimeframes, buildSeriesDatum(p, p.wsMs));
                 } else if (p.cat === "TAKER_ORDER" && p.wsMs !== null && p.wsMs !== undefined) {
-                    byCat.TAKER_ORDER.push(buildSeriesDatum(p, p.wsMs));
+                    pushBucketDatum(bySeriesKey, "TAKER_ORDER", tfSuffix, compareTimeframes, buildSeriesDatum(p, p.wsMs));
                 }
             } else {
                 var val = pickMetricValue(p);
-                if (val !== null && val !== undefined && byCat[p.cat]) {
-                    byCat[p.cat].push(buildSeriesDatum(p, val));
+                if (val !== null && val !== undefined) {
+                    if (p.cat === "BASELINE_HEARTBEAT" || p.cat === "BASELINE_TIME") {
+                        bySeriesKey[p.cat].push(buildSeriesDatum(p, val));
+                    } else if (bySeriesKey[p.cat]) {
+                        pushBucketDatum(bySeriesKey, p.cat, tfSuffix, compareTimeframes, buildSeriesDatum(p, val));
+                    }
                 }
                 if (p.cat === "MAKER_PLACE" && p.wsMs !== null && p.wsMs !== undefined) {
-                    byCat.WS_ACK_MAKER.push(buildSeriesDatum(p, p.wsMs));
+                    pushBucketDatum(bySeriesKey, "WS_ACK_MAKER", tfSuffix, compareTimeframes, buildSeriesDatum(p, p.wsMs));
                 }
             }
             if (appByCat[p.cat]) {
@@ -317,20 +373,44 @@
         }
 
         var mainSeries;
-        if (state.metricView === "WS") {
+        if (compareTimeframes) {
+            if (state.metricView === "WS") {
+                mainSeries = [
+                    makeTimeframeLineSeries("WS_ACK_MAKER", "5m", false, bySeriesKey.WS_ACK_MAKER_5m),
+                    makeTimeframeLineSeries("WS_ACK_MAKER", "15m", true, bySeriesKey.WS_ACK_MAKER_15m),
+                    makeTimeframeLineSeries("WS_ACK_CANCEL", "5m", false, bySeriesKey.WS_ACK_CANCEL_5m),
+                    makeTimeframeLineSeries("WS_ACK_CANCEL", "15m", true, bySeriesKey.WS_ACK_CANCEL_15m),
+                    makeTimeframeLineSeries("TAKER_ORDER", "5m", false, bySeriesKey.TAKER_ORDER_5m),
+                    makeTimeframeLineSeries("TAKER_ORDER", "15m", true, bySeriesKey.TAKER_ORDER_15m)
+                ];
+            } else {
+                mainSeries = [
+                    makeTimeframeLineSeries("MAKER_PLACE", "5m", false, bySeriesKey.MAKER_PLACE_5m),
+                    makeTimeframeLineSeries("MAKER_PLACE", "15m", true, bySeriesKey.MAKER_PLACE_15m),
+                    makeTimeframeLineSeries("MAKER_CANCEL", "5m", false, bySeriesKey.MAKER_CANCEL_5m),
+                    makeTimeframeLineSeries("MAKER_CANCEL", "15m", true, bySeriesKey.MAKER_CANCEL_15m),
+                    makeTimeframeLineSeries("TAKER_ORDER", "5m", false, bySeriesKey.TAKER_ORDER_5m),
+                    makeTimeframeLineSeries("TAKER_ORDER", "15m", true, bySeriesKey.TAKER_ORDER_15m),
+                    makeLineSeries("BASELINE_HEARTBEAT", bySeriesKey.BASELINE_HEARTBEAT, false),
+                    makeLineSeries("BASELINE_TIME", bySeriesKey.BASELINE_TIME, false),
+                    makeTimeframeLineSeries("WS_ACK_MAKER", "5m", true, bySeriesKey.WS_ACK_MAKER_5m),
+                    makeTimeframeLineSeries("WS_ACK_MAKER", "15m", true, bySeriesKey.WS_ACK_MAKER_15m)
+                ];
+            }
+        } else if (state.metricView === "WS") {
             mainSeries = [
-                makeLineSeries("WS_ACK_MAKER", byCat.WS_ACK_MAKER, false),
-                makeLineSeries("WS_ACK_CANCEL", byCat.WS_ACK_CANCEL, false),
-                makeLineSeries("TAKER_ORDER", byCat.TAKER_ORDER, false)
+                makeLineSeries("WS_ACK_MAKER", bySeriesKey.WS_ACK_MAKER, false),
+                makeLineSeries("WS_ACK_CANCEL", bySeriesKey.WS_ACK_CANCEL, false),
+                makeLineSeries("TAKER_ORDER", bySeriesKey.TAKER_ORDER, false)
             ];
         } else {
             mainSeries = [
-                makeLineSeries("MAKER_PLACE", byCat.MAKER_PLACE, false),
-                makeLineSeries("MAKER_CANCEL", byCat.MAKER_CANCEL, false),
-                makeLineSeries("TAKER_ORDER", byCat.TAKER_ORDER, false),
-                makeLineSeries("BASELINE_HEARTBEAT", byCat.BASELINE_HEARTBEAT, false),
-                makeLineSeries("BASELINE_TIME", byCat.BASELINE_TIME, false),
-                makeLineSeries("WS_ACK_MAKER", byCat.WS_ACK_MAKER, true)
+                makeLineSeries("MAKER_PLACE", bySeriesKey.MAKER_PLACE, false),
+                makeLineSeries("MAKER_CANCEL", bySeriesKey.MAKER_CANCEL, false),
+                makeLineSeries("TAKER_ORDER", bySeriesKey.TAKER_ORDER, false),
+                makeLineSeries("BASELINE_HEARTBEAT", bySeriesKey.BASELINE_HEARTBEAT, false),
+                makeLineSeries("BASELINE_TIME", bySeriesKey.BASELINE_TIME, false),
+                makeLineSeries("WS_ACK_MAKER", bySeriesKey.WS_ACK_MAKER, true)
             ];
         }
 
@@ -348,11 +428,17 @@
                     formatter: formatTooltip
                 },
                 legend: {
+                    type: "scroll",
                     top: 2,
                     left: 8,
+                    right: 64,
                     textStyle: { color: "#94a3b8", fontSize: 11 },
+                    pageIconColor: "#94a3b8",
+                    pageIconInactiveColor: "#334155",
+                    pageTextStyle: { color: "#94a3b8", fontSize: 10 },
                     itemWidth: 14,
-                    itemHeight: 8
+                    itemHeight: 8,
+                    selected: buildLegendSelected(mainSeries)
                 },
                 toolbox: {
                     right: 12,
@@ -469,20 +555,52 @@
         }
     }
 
+    function pushBucketDatum(bySeriesKey, baseKey, tfSuffix, compareTimeframes, datum) {
+        if (compareTimeframes) {
+            var targetKey = tfSuffix ? (baseKey + tfSuffix) : (baseKey + "_5m");
+            if (bySeriesKey[targetKey]) {
+                bySeriesKey[targetKey].push(datum);
+            }
+            return;
+        }
+        if (bySeriesKey[baseKey]) {
+            bySeriesKey[baseKey].push(datum);
+        }
+    }
+
+    function buildLegendSelected(seriesList) {
+        var selected = {};
+        for (var i = 0; i < seriesList.length; i++) {
+            var name = seriesList[i].name;
+            selected[name] = state.legendSelected[name] !== false;
+        }
+        return selected;
+    }
+
     function makeLineSeries(key, dataArr, dashed) {
         var cfg = SERIES_CONFIG[key] || { label: key, color: "#cbd5e1" };
+        return buildStyledSeries(cfg.label, cfg.color, dataArr, dashed);
+    }
+
+    function makeTimeframeLineSeries(key, tfLabel, dashed, dataArr) {
+        var cfg = SERIES_CONFIG[key] || { label: key, color: "#cbd5e1" };
+        var color = (tfLabel === "15m" && cfg.color15m) ? cfg.color15m : cfg.color;
+        return buildStyledSeries(cfg.label + " (" + tfLabel + ")", color, dataArr, dashed);
+    }
+
+    function buildStyledSeries(name, color, dataArr, dashed) {
         return {
-            name: cfg.label,
+            name: name,
             type: "line",
             showSymbol: true,
             smooth: false,
             connectNulls: false,
             lineStyle: {
-                width: dashed ? 1.4 : 1.8,
+                width: dashed ? 1.5 : 1.8,
                 type: dashed ? "dashed" : "solid",
-                color: cfg.color
+                color: color
             },
-            itemStyle: { color: cfg.color },
+            itemStyle: { color: color },
             data: dataArr
         };
     }
@@ -540,6 +658,7 @@
             var url = "/api/telemetry/order-latency?fromMs=" + bounds.fromMs
                 + "&toMs=" + bounds.toMs
                 + "&source=" + encodeURIComponent(state.source)
+                + "&timeframe=" + encodeURIComponent(state.timeframe)
                 + "&stat=" + encodeURIComponent(state.stat)
                 + "&bucketSec=" + bucketSec;
             var res = await fetch(url);
@@ -583,6 +702,14 @@
         if (sourceSelect) {
             sourceSelect.addEventListener("change", function () {
                 state.source = this.value;
+                refreshLatencyData();
+            });
+        }
+
+        var timeframeSelect = document.getElementById("latencyTimeframeSelect");
+        if (timeframeSelect) {
+            timeframeSelect.addEventListener("change", function () {
+                state.timeframe = this.value;
                 refreshLatencyData();
             });
         }

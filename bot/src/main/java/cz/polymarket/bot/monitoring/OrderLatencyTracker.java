@@ -346,6 +346,7 @@ public class OrderLatencyTracker {
      * @param requestedFromMs  optional inclusive window start in UTC epoch ms (defaults to UTC midnight today)
      * @param requestedToMs    optional inclusive window end in UTC epoch ms (defaults to current time)
      * @param sourceFilter     source filter ({@code "ALL"}, {@code "PROBE"}, or {@code "LIVE_ORDER"})
+     * @param timeframeFilter  timeframe filter ({@code "ALL"}, {@code "5m"}, or {@code "15m"}); global network baselines are retained
      * @param statParam        aggregation statistic ({@code "RAW"}, {@code "AVG"}, {@code "P50"}, {@code "P95"}, {@code "P99"}, or {@code "MAX"})
      * @param requestedBucketS bucket interval in seconds ({@code 0} for raw points or {@code > 0} for time buckets)
      * @param probeEnabled     current runtime state of the canary probe toggle
@@ -356,6 +357,7 @@ public class OrderLatencyTracker {
             Long requestedFromMs,
             Long requestedToMs,
             String sourceFilter,
+            String timeframeFilter,
             String statParam,
             int requestedBucketS,
             boolean probeEnabled,
@@ -371,9 +373,10 @@ public class OrderLatencyTracker {
         }
 
         OrderLatencySource filterSource = parseSourceFilter(sourceFilter);
+        String filterTimeframe = normalizeTimeframeFilter(timeframeFilter);
         String stat = normalizeStat(statParam);
 
-        List<OrderLatencySample> filtered = new ArrayList<>();
+        List<OrderLatencySample> windowSourceSamples = new ArrayList<>();
         int totalToday;
         synchronized (samplesLock) {
             prunePreviousDaysLocked(todayUtc);
@@ -385,11 +388,13 @@ public class OrderLatencyTracker {
                 if (filterSource != null && s.source() != filterSource) {
                     continue;
                 }
-                filtered.add(s);
+                windowSourceSamples.add(s);
             }
         }
-        filtered.sort(Comparator.comparingLong(OrderLatencySample::timestampMs));
+        windowSourceSamples.sort(Comparator.comparingLong(OrderLatencySample::timestampMs));
 
+        Map<String, Map<String, CategoryStatsDto>> timeframeSummary = buildTimeframeSummary(windowSourceSamples);
+        List<OrderLatencySample> filtered = filterSamplesByTimeframe(windowSourceSamples, filterTimeframe);
         Map<String, CategoryStatsDto> summary = buildSummary(filtered);
 
         int effectiveBucketSec = Math.max(0, requestedBucketS);
@@ -416,6 +421,7 @@ public class OrderLatencyTracker {
                 effectiveBucketSec,
                 effectiveStat,
                 summary,
+                timeframeSummary,
                 points
         );
     }
@@ -669,7 +675,8 @@ public class OrderLatencyTracker {
         Map<String, List<OrderLatencySample>> grouped = new LinkedHashMap<>();
         for (OrderLatencySample s : samples) {
             long bucketTs = (s.timestampMs() / bucketMs) * bucketMs;
-            String key = bucketTs + "|" + s.category().name();
+            String tf = s.timeframe() != null ? s.timeframe() : "";
+            String key = bucketTs + "|" + s.category().name() + "|" + tf;
             grouped.computeIfAbsent(key, ignored -> new ArrayList<>()).add(s);
         }
         List<LatencyPointDto> out = new ArrayList<>(grouped.size());
@@ -677,6 +684,7 @@ public class OrderLatencyTracker {
             int n = group.size();
             long bucketTs = (group.getFirst().timestampMs() / bucketMs) * bucketMs;
             String catName = group.getFirst().category().name();
+            String tf = group.getFirst().timeframe() != null ? group.getFirst().timeframe() : "";
             boolean hasProbe = false;
             boolean hasLive = false;
             boolean allOk = true;
@@ -718,7 +726,7 @@ public class OrderLatencyTracker {
                     allOk,
                     -1L,
                     "",
-                    "",
+                    tf,
                     stat,
                     n
             ));
@@ -769,6 +777,53 @@ public class OrderLatencyTracker {
             return 60;
         }
         return 300;
+    }
+
+    private static Map<String, Map<String, CategoryStatsDto>> buildTimeframeSummary(List<OrderLatencySample> samples) {
+        List<OrderLatencySample> samples5m = new ArrayList<>();
+        List<OrderLatencySample> samples15m = new ArrayList<>();
+        for (OrderLatencySample s : samples) {
+            if ("5m".equalsIgnoreCase(s.timeframe())) {
+                samples5m.add(s);
+            } else if ("15m".equalsIgnoreCase(s.timeframe())) {
+                samples15m.add(s);
+            }
+        }
+        Map<String, Map<String, CategoryStatsDto>> result = new LinkedHashMap<>();
+        result.put("5m", buildSummary(samples5m));
+        result.put("15m", buildSummary(samples15m));
+        return result;
+    }
+
+    private static List<OrderLatencySample> filterSamplesByTimeframe(
+            List<OrderLatencySample> samples,
+            String filterTimeframe) {
+        if (filterTimeframe == null) {
+            return samples;
+        }
+        List<OrderLatencySample> out = new ArrayList<>(samples.size());
+        for (OrderLatencySample s : samples) {
+            if (filterTimeframe.equalsIgnoreCase(s.timeframe()) || isGlobalBaseline(s.category())) {
+                out.add(s);
+            }
+        }
+        return out;
+    }
+
+    private static boolean isGlobalBaseline(OrderLatencyCategory category) {
+        return category == OrderLatencyCategory.BASELINE_TIME
+                || category == OrderLatencyCategory.BASELINE_HEARTBEAT;
+    }
+
+    private static String normalizeTimeframeFilter(String timeframeFilter) {
+        if (timeframeFilter == null || timeframeFilter.isBlank() || "ALL".equalsIgnoreCase(timeframeFilter.trim())) {
+            return null;
+        }
+        String norm = timeframeFilter.trim().toLowerCase(Locale.ROOT);
+        if ("5m".equals(norm) || "15m".equals(norm)) {
+            return norm;
+        }
+        return null;
     }
 
     private static OrderLatencySource parseSourceFilter(String sourceFilter) {

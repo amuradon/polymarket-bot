@@ -2955,18 +2955,19 @@ public class StrategyTradingEngine {
     }
 
     /**
-     * Returns an active market snapshot with live L2 BBOs (preferring {@code 5m}, falling back to {@code 15m})
-     * for {@link cz.polymarket.bot.monitoring.ClobLatencyProbeService}, or {@code null} if no live book is active.
-     * Reads a single {@code volatile} immutable snapshot published by {@code CPU #2} with zero cross-thread races.
+     * Returns immutable live L2 BBO snapshots for all active, non-expired market timeframes ({@code 5m} and {@code 15m})
+     * used by {@link cz.polymarket.bot.monitoring.ClobLatencyProbeService}.
+     * Reads only {@code volatile} snapshots published by {@code CPU #2} with zero cross-thread races.
      *
-     * @return {@link ProbeTargetSnapshot} or {@code null}
+     * @return immutable list of active {@link ProbeTargetSnapshot}s ordered by timeframe
      */
-    public ProbeTargetSnapshot getActiveProbeTarget() {
+    public List<ProbeTargetSnapshot> getActiveProbeTargets() {
         if (!workersRunning.get()) {
-            return null;
+            return List.of();
         }
         long nowMs = System.currentTimeMillis();
         Timeframe[] preferredOrder = {Timeframe.FIVE_MINUTES, Timeframe.FIFTEEN_MINUTES};
+        List<ProbeTargetSnapshot> targets = new ArrayList<>(preferredOrder.length);
         for (Timeframe tf : preferredOrder) {
             TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
             if (tfCtx == null || tfCtx.subscribedMarketSlug == null) {
@@ -2981,7 +2982,7 @@ public class StrategyTradingEngine {
             }
             long tauMs = published.endSec() > 0L ? Math.max(0L, published.endSec() * 1_000L - nowMs) : -1L;
             ProbeTargetSnapshot s = published.snapshot();
-            return new ProbeTargetSnapshot(
+            targets.add(new ProbeTargetSnapshot(
                     s.timeframe(),
                     s.upTokenId(),
                     s.downTokenId(),
@@ -2991,9 +2992,9 @@ public class StrategyTradingEngine {
                     s.bestAskDown(),
                     tauMs,
                     s.wsMarketLagMs()
-            );
+            ));
         }
-        return null;
+        return List.copyOf(targets);
     }
 
     private void publishProbeStateLocked(TimeframeMarketContext tfCtx, PolymarketMarketInfo info) {

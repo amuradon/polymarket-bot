@@ -26,15 +26,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Automated 10-second staggered Polymarket CLOB latency probe service running strictly off both
  * the trading hot path and the Vert.x event loop on a dedicated daemon worker thread.
  * <p>
- * Measures four orthogonal latency legs without executing real trades:
+ * Measures baseline edge endpoints and per-market order latency legs for all active timeframes
+ * ({@code 5m} and {@code 15m}) in parallel within each 10-second cycle using staggered 2.5s slots:
  * <ol>
  *   <li>{@code t + 0 ms}: {@code GET /time} ({@link OrderLatencyCategory#BASELINE_TIME})</li>
  *   <li>{@code t + 150 ms}: {@code POST /v1/heartbeats} ({@link OrderLatencyCategory#BASELINE_HEARTBEAT})</li>
- *   <li>{@code t + 300 ms}: {@code GTC_POST_ONLY} BUY {@code 5 shares @ $0.01} ({@link OrderLatencyCategory#MAKER_PLACE})
- *       immediately followed by {@code DELETE /order} ({@link OrderLatencyCategory#MAKER_CANCEL}), guarded by
- *       {@code bestBid >= minSafeBbo}</li>
- *   <li>{@code t + 1500 ms}: {@code FOK} BUY {@code 100 shares @ $0.01} ({@link OrderLatencyCategory#TAKER_ORDER}),
- *       guarded by {@code bestAsk >= minSafeBbo}</li>
+ *   <li>{@code t + 300 ms + slot * 2500 ms}: {@code GTC_POST_ONLY} BUY {@code 5 shares @ $0.01}
+ *       ({@link OrderLatencyCategory#MAKER_PLACE}) immediately followed by {@code DELETE /order}
+ *       ({@link OrderLatencyCategory#MAKER_CANCEL}), guarded by {@code bestBid >= minSafeBbo}</li>
+ *   <li>{@code t + 1500 ms + slot * 2500 ms}: {@code FOK} BUY {@code 100 shares @ $0.01}
+ *       ({@link OrderLatencyCategory#TAKER_ORDER}), guarded by {@code bestAsk >= minSafeBbo}</li>
  * </ol>
  */
 @ApplicationScoped
@@ -46,6 +47,7 @@ public class ClobLatencyProbeService {
     private static final long HEARTBEAT_DELAY_MS = 150L;
     private static final long MAKER_DELAY_MS = 300L;
     private static final long TAKER_DELAY_MS = 1_500L;
+    private static final long TARGET_SLOT_STAGGER_MS = 2_500L;
 
     private final PolymarketClobRestClient clobRestClient;
     private final StrategyTradingEngine tradingEngine;
@@ -133,8 +135,21 @@ public class ClobLatencyProbeService {
         }
         probeExecutor.execute(this::runTimeBaselineProbe);
         probeExecutor.schedule(this::runHeartbeatBaselineProbe, HEARTBEAT_DELAY_MS, TimeUnit.MILLISECONDS);
-        probeExecutor.schedule(this::runMakerCanaryProbe, MAKER_DELAY_MS, TimeUnit.MILLISECONDS);
-        probeExecutor.schedule(this::runTakerFokProbe, TAKER_DELAY_MS, TimeUnit.MILLISECONDS);
+        List<ProbeTargetSnapshot> targets = tradingEngine.getActiveProbeTargets();
+        for (int i = 0; i < targets.size(); i++) {
+            String timeframe = targets.get(i).timeframe();
+            long slotOffsetMs = i * TARGET_SLOT_STAGGER_MS;
+            probeExecutor.schedule(
+                    () -> runMakerCanaryProbe(timeframe),
+                    MAKER_DELAY_MS + slotOffsetMs,
+                    TimeUnit.MILLISECONDS
+            );
+            probeExecutor.schedule(
+                    () -> runTakerFokProbe(timeframe),
+                    TAKER_DELAY_MS + slotOffsetMs,
+                    TimeUnit.MILLISECONDS
+            );
+        }
     }
 
     /**
@@ -224,11 +239,11 @@ public class ClobLatencyProbeService {
         });
     }
 
-    void runMakerCanaryProbe() {
+    void runMakerCanaryProbe(String timeframe) {
         if (!enabled.get()) {
             return;
         }
-        ProbeTargetSnapshot target = tradingEngine.getActiveProbeTarget();
+        ProbeTargetSnapshot target = findActiveTarget(timeframe);
         if (target == null) {
             return;
         }
@@ -333,11 +348,11 @@ public class ClobLatencyProbeService {
         });
     }
 
-    void runTakerFokProbe() {
+    void runTakerFokProbe(String timeframe) {
         if (!enabled.get()) {
             return;
         }
-        ProbeTargetSnapshot target = tradingEngine.getActiveProbeTarget();
+        ProbeTargetSnapshot target = findActiveTarget(timeframe);
         if (target == null) {
             return;
         }
@@ -406,6 +421,19 @@ public class ClobLatencyProbeService {
             String outcome = OrderLatencyTracker.classifyOrderOutcome(resp, ex, true, true);
             latencyTracker.onHttpCompleted(preId, OrderLatencyCategory.TAKER_ORDER, t2Ns, expectedMiss, outcome);
         });
+    }
+
+    private ProbeTargetSnapshot findActiveTarget(String timeframe) {
+        if (timeframe == null || timeframe.isBlank()) {
+            return null;
+        }
+        List<ProbeTargetSnapshot> targets = tradingEngine.getActiveProbeTargets();
+        for (ProbeTargetSnapshot target : targets) {
+            if (timeframe.equalsIgnoreCase(target.timeframe())) {
+                return target;
+            }
+        }
+        return null;
     }
 
     private String selectSafeBidToken(ProbeTargetSnapshot target) {
