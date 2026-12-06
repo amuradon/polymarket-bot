@@ -51,6 +51,7 @@ public class DashboardResource {
     private final OrderLatencyTracker orderLatencyTracker;
     private final ClobLatencyProbeService latencyProbeService;
     private final Template dashboardTemplate;
+    private final long assetVersion = System.currentTimeMillis();
 
     /**
      * Constructs the unified dashboard REST resource.
@@ -98,7 +99,9 @@ public class DashboardResource {
     @GET
     @Produces(MediaType.TEXT_HTML)
     public TemplateInstance getDashboard() {
-        return dashboardTemplate.data("status", coordinator.getStatus());
+        return dashboardTemplate
+                .data("status", coordinator.getStatus())
+                .data("assetVersion", assetVersion);
     }
 
     /**

@@ -255,7 +255,7 @@ class DashboardResourceTest {
                 .body(containsString("CLOB Order &amp; Network Latency Monitor"))
                 .body(containsString("latencyTimeframeSelect"))
                 .body(containsString("/vendor/echarts.min.js"))
-                .body(containsString("/js/latency-monitor.js"));
+                .body(containsString("/js/latency-monitor.js?v="));
 
         given()
                 .when().get("/vendor/echarts.min.js")

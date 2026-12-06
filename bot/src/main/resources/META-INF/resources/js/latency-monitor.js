@@ -431,7 +431,7 @@
                     type: "scroll",
                     top: 2,
                     left: 8,
-                    right: 64,
+                    right: 96,
                     textStyle: { color: "#94a3b8", fontSize: 11 },
                     pageIconColor: "#94a3b8",
                     pageIconInactiveColor: "#334155",
@@ -448,7 +448,7 @@
                     },
                     iconStyle: { borderColor: "#94a3b8" }
                 },
-                grid: { left: 58, right: 20, top: 36, bottom: 26 },
+                grid: { left: 58, right: 20, top: 52, bottom: 26 },
                 xAxis: {
                     type: "time",
                     min: data.fromMs,
@@ -482,7 +482,7 @@
                     textStyle: { color: "#f8fafc", fontSize: 12 },
                     formatter: formatTooltip
                 },
-                grid: { left: 58, right: 20, top: 18, bottom: 44 },
+                grid: { left: 58, right: 20, top: 28, bottom: 44 },
                 xAxis: {
                     type: "time",
                     min: data.fromMs,
