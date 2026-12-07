@@ -78,13 +78,13 @@ class BacktestApplicationTest {
         String todayUtc = LocalDate.now(ZoneOffset.UTC).toString();
         BacktestResult expectedResult = new BacktestResult(
                 "run-default",
-                "UtterParameciumStrategy (2026-10-12 .. " + todayUtc + ")",
-                "UtterParameciumStrategy",
+                "AlmachMakerStrategy (2026-10-12 .. " + todayUtc + ")",
+                "AlmachMakerStrategy",
                 "BTCUSDT",
                 Instant.now(),
                 100L,
                 42,
-                new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "15m", "2026-10-12", todayUtc,
+                new BacktestRunConfig("AlmachMakerStrategy", "BTCUSDT", "15m", "2026-10-12", todayUtc,
                         10000.0, 15L, 190L, 10L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 100L, 50L, 50L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(10000.0),
                 List.of(),
@@ -98,7 +98,7 @@ class BacktestApplicationTest {
         BacktestApplication batchApp = new BacktestApplication(
                 mockEngine,
                 true,
-                "UtterParameciumStrategy",
+                "AlmachMakerStrategy",
                 "BTCUSDT",
                 Optional.empty(),
                 "2026-10-12",
@@ -123,7 +123,7 @@ class BacktestApplicationTest {
         verify(mockEngine).runBacktest(isNull(), captor.capture(), any());
         BacktestRunRequest req = captor.getValue();
         assertThat(req.label()).isNull();
-        assertThat(req.strategyName()).isEqualTo("UtterParameciumStrategy");
+        assertThat(req.strategyName()).isEqualTo("AlmachMakerStrategy");
         assertThat(req.symbol()).isEqualTo("BTCUSDT");
         assertThat(req.startDate()).isEqualTo("2026-10-12");
         assertThat(req.endDate()).isEqualTo(todayUtc);
@@ -144,12 +144,12 @@ class BacktestApplicationTest {
         BacktestResult expectedResult = new BacktestResult(
                 "run-custom",
                 "Iter 1 Test",
-                "UtterParameciumStrategy",
+                "AlmachMakerStrategy",
                 "BTCUSDT",
                 Instant.now(),
                 80L,
                 10,
-                new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "15m", "2026-10-15", "2026-10-20",
+                new BacktestRunConfig("AlmachMakerStrategy", "BTCUSDT", "15m", "2026-10-15", "2026-10-20",
                         25000.0, 12L, 226L, 25L, 120L, "HEURISTIC_ONLY", "PESSIMISTIC", Map.of(), -0.01, 100L, 50L, 50L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(25000.0),
                 List.of(),
@@ -163,7 +163,7 @@ class BacktestApplicationTest {
         BacktestApplication batchApp = new BacktestApplication(
                 mockEngine,
                 true,
-                "UtterParameciumStrategy",
+                "AlmachMakerStrategy",
                 "BTCUSDT",
                 Optional.of("5m"),
                 "2026-10-15",

@@ -32,7 +32,7 @@ Automated low-latency algorithmic trading platform for **Polymarket binary predi
 ### `common` (Shared Domain, L2 Order Book, Core Engine & Strategy Library)
 - **Domain & Order Book**: Allocation-free `OrderBookQuote`, `TradeRecord`, `Position`, and canonical 1-bps bitset `PolymarketOrderBook` (with symmetric `UP` ↔ `DOWN` complementarity, per-side `server_ts` guards, non-fabricating `applyBboHint`, and on-demand L2 VWAP sweep queries).
 - **Unified Engine & Simulator**: `CoreTradingEngine` (single-writer event engine shared across `LIVE`, `PAPER`, and `BACKTEST`), `OrderExecutionGateway`, and `SimulatedClobExecutionEngine` (`220 ms` two-phase CLOB latency calibrated from `eu-west-1`).
-- **Indicators & Strategies**: `SpotTwapIndicator`, `FastSpotMicroIndicator`, `PerformanceMetricsCalculator`, `TradingStrategy`, `StrategyContext`, `ExecutionRouter`, `StrategyRegistry`, and strategy implementations (`OraclePulseLockStrategy`, `PricingModelStrategy`, `RoundMainstreamStrategy`, `UtterParameciumStrategy` v0–v4).
+- **Indicators & Strategies**: `SpotTwapIndicator`, `FastSpotMicroIndicator`, `PerformanceMetricsCalculator`, `TradingStrategy`, `StrategyContext`, `ExecutionRouter`, `StrategyRegistry`, and strategy implementations (`AlmachMakerStrategy`).
 
 ### `connector` (Exchange & Polymarket Connectivity Library — Zero `common` Dependency)
 - **Consolidated 1-EventLoop Reader (`MarketWebSocketRuntime`)**: Single `epoll` + BoringSSL `market-ws-io-reader` (`CPU #1`) servicing all WebSocket sockets into lock-free MPSC queues.

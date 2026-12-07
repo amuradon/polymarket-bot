@@ -36,28 +36,7 @@ public class StrategyParameterService {
                     "minTauMs", "maxTauMs", "pre60MaxUnpairedShares", "maxUnpairedSharesPerSide",
                     "freshClipEquityFraction", "clipEquityFraction", "maxPre60EntryPrice",
                     "entryEdgeMargin", "maxEscapePairCostSum", "minLockInEdge"
-            ),
-            "OraclePulseLockStrategy", Set.of(
-                    "minTauMs", "maxTauMs", "minModelProb", "minLogitEdgePre60", "minLogitEdgeLate",
-                    "maxSpread", "maxRiskPerMarketUsd", "kellyBankrollUsd", "maxClipsPerMarket", "takerFeeRate"
-            ),
-            "PricingModelStrategy", Set.of(
-                    "minTauMs", "maxTauMs", "minNetEdgeMc", "minFillNetEdgeMc", "maxSpreadMc",
-                    "minOpenPriceMc", "maxOpenPriceMc", "maxOrderShares", "maxInventoryShares", "takerFeeRateBps"
-            ),
-            "RoundMainstreamStrategy", Set.of(
-                    "minTauMs", "maxTauMs", "minCompressionEdgeMc", "minEffectiveSweepShares",
-                    "minBidWallShares", "maxSpreadMc", "maxOrderShares", "maxInventorySharesPerSide", "takerFeeRateBps"
-            ),
-            "UtterParameciumStrategy", Set.of(
-                    "minTauMs", "maxTauMs", "minModelProbMc", "minEdgeMc", "maxSpreadMc",
-                    "minEntryPriceMc", "maxEntryPriceMc", "maxOrderShares", "maxInventorySharesPerSide", "takerFeeRateBps"
             )
-    );
-
-    private static final Set<String> UTTER_VERSION_KEY_PARAMS = Set.of(
-            "minTauMs", "maxTauMs", "minModelProbMc", "minEdgeMc", "maxSpreadMc",
-            "minEntryPriceMc", "maxEntryPriceMc", "maxOrderShares", "maxInventorySharesPerSide", "takerFeeRateBps"
     );
 
     private final StrategyRegistry strategyRegistry;
@@ -524,14 +503,7 @@ public class StrategyParameterService {
     }
 
     private static Set<String> resolveKeyParams(String strategyName) {
-        Set<String> explicit = KEY_PARAMS_BY_STRATEGY.get(strategyName);
-        if (explicit != null) {
-            return explicit;
-        }
-        if (strategyName.startsWith("UtterParameciumStrategy")) {
-            return UTTER_VERSION_KEY_PARAMS;
-        }
-        return Set.of();
+        return KEY_PARAMS_BY_STRATEGY.getOrDefault(strategyName, Set.of());
     }
 
     private static String classifyGroup(String paramName) {

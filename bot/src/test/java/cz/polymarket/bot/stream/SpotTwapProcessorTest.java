@@ -3,15 +3,10 @@ package cz.polymarket.bot.stream;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cz.polymarket.bot.connector.binance.BinanceStreamType;
 import cz.polymarket.bot.connector.ws.TimestampedFrame;
-import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
 import cz.polymarket.bot.indicators.SpotTwapListener;
-import cz.polymarket.bot.strategy.ExecutionRouter;
-import cz.polymarket.bot.strategy.OrderCommand;
-import cz.polymarket.bot.strategy.UtterParameciumStrategy;
-import cz.polymarket.bot.strategy.UtterParameciumStrategyConfig;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -112,83 +107,6 @@ class SpotTwapProcessorTest {
         assertThat(recordedSpotTwap.getLast()[1]).isCloseTo(expectedBlendedSpot, within(1e-2));
         assertThat(secondarySpotTwap.getLast()[1]).isCloseTo(expectedBlendedSpot, within(1e-2));
         assertThat(indicator.getLastSpotPriceUsd()).isCloseTo(expectedBlendedSpot, within(1e-2));
-    }
-
-    @Test
-    void shouldDriveUtterParameciumStrategyBreakoutFromThreeSpotStreams() {
-        UtterParameciumStrategy strategy = new UtterParameciumStrategy(UtterParameciumStrategyConfig.defaultModelV1());
-        List<OrderCommand> submittedOrders = new ArrayList<>();
-        strategy.init(() -> new ExecutionRouter() {
-            @Override
-            public void submitOrder(OrderCommand command) {
-                submittedOrders.add(command);
-            }
-
-            @Override
-            public void cancelOrder(String clientOrderId) {
-            }
-        });
-        indicator.addListener(strategy);
-
-        long candleStartMs = 1_785_542_400_000L;
-        long candleEndMs = candleStartMs + 900_000L;
-        strategy.onPolymarketCryptoTwap60s(candleStartMs, "btcusd", "chainlink", 90_000.00, 60, candleStartMs);
-
-        processor.processKrakenFrame(
-                "USDTUSD",
-                "{\"channel\":\"trade\",\"type\":\"update\",\"data\":[{\"symbol\":\"USDT/USD\",\"price\":1.0000,\"qty\":500.0}]}",
-                candleEndMs - 61_000L
-        );
-
-        long windowStartMs = candleEndMs - 60_000L;
-        for (int s = 0; s <= 14; s++) {
-            long ts = windowStartMs + s * 1_000L;
-            double osc = (s % 2 == 0) ? 0.75 : -0.75;
-            double spotVal = 89_995.00 + osc;
-            processor.processBinanceFrame(
-                    BinanceStreamType.SPOT_AGG_TRADES,
-                    "{\"e\":\"aggTrade\",\"p\":\"" + spotVal + "\",\"q\":\"1.0\",\"m\":false}",
-                    ts - 250L
-            );
-            processor.processCoinbaseFrame(
-                    "BTCUSD",
-                    "{\"type\":\"match\",\"price\":\"" + spotVal + "\",\"size\":\"1.0\"}",
-                    ts - 220L
-            );
-            processor.processKrakenFrame(
-                    "BTCUSD",
-                    "{\"channel\":\"trade\",\"type\":\"update\",\"data\":[{\"symbol\":\"BTC/USD\",\"price\":" + spotVal + ",\"qty\":1.0}]}",
-                    ts - 200L
-            );
-            strategy.onPolymarketCryptoPrice(ts, "btcusd", "chainlink", 89_997.00 + osc, ts);
-        }
-
-        long tau46Ms = candleEndMs - 46_000L;
-        strategy.onOrderBookQuote(new OrderBookQuote(
-                0.46, 0.44, 0.72, 0.70, 100.0, 100.0, tau46Ms + 100L
-        ));
-        assertThat(submittedOrders).isEmpty();
-
-        long breakoutTs = tau46Ms + 400L;
-        processor.processBinanceFrame(
-                BinanceStreamType.SPOT_AGG_TRADES,
-                "{\"e\":\"aggTrade\",\"p\":\"90018.00\",\"q\":\"2.5\",\"m\":false}",
-                breakoutTs
-        );
-        processor.processCoinbaseFrame(
-                "BTCUSD",
-                "{\"type\":\"match\",\"price\":\"90018.50\",\"size\":\"1.8\"}",
-                breakoutTs + 10L
-        );
-        processor.processKrakenFrame(
-                "BTCUSD",
-                "{\"channel\":\"trade\",\"type\":\"update\",\"data\":[{\"symbol\":\"BTC/USD\",\"price\":90018.25,\"qty\":1.2}]}",
-                breakoutTs + 20L
-        );
-
-        assertThat(submittedOrders).hasSize(1);
-        assertThat(submittedOrders.getFirst().token()).isEqualTo("BTC-UP");
-        assertThat(submittedOrders.getFirst().side()).isEqualTo("BUY");
     }
 
     @Test
@@ -305,7 +223,7 @@ class SpotTwapProcessorTest {
         assertThat(fastIndicator.getLastAssetTimestampMs()).isEqualTo(-1L);
         assertThat(fastIndicator.getUsdtUsdEma()).isEqualTo(1.0);
 
-        // 2. Only FastSpotMicroListener registered (e.g. OraclePulseLockStrategy) -> SpotTwapIndicator untouched
+        // 2. Only FastSpotMicroListener registered -> SpotTwapIndicator untouched
         List<Double> fastPrices = new ArrayList<>();
         fastIndicator.addListener((ts, sym, fastDirectUsd, ofi, sync) -> fastPrices.add(fastDirectUsd));
         assertThat(fastIndicator.hasListeners()).isTrue();
@@ -324,7 +242,7 @@ class SpotTwapProcessorTest {
         assertThat(indicator.getLastAssetTimestampMs()).isEqualTo(-1L);
         assertThat(indicator.getUsdtUsdEma()).isEqualTo(1.0);
 
-        // 3. Only SpotTwapListener registered (e.g. UtterParameciumStrategy) -> FastSpotMicroIndicator untouched
+        // 3. Only SpotTwapListener registered -> FastSpotMicroIndicator untouched
         fastIndicator.clearListeners();
         processor.reset();
         List<Double> twapPrices = new ArrayList<>();

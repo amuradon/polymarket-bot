@@ -52,8 +52,8 @@ class RuntimeStateStoreTest {
         );
 
         StrategyInstanceConfig cfg5m = new StrategyInstanceConfig(
-                "inst-5m", "MM-5m-Paper", "UtterParameciumStrategy", Timeframe.FIVE_MINUTES,
-                StrategyMode.PAPER, 1000.0, 0.0, 250L, 15L, 190L, 10L, 0L, Map.of("maxOrderShares", 25)
+                "inst-5m", "MM-5m-Paper", "AlmachMakerStrategy", Timeframe.FIVE_MINUTES,
+                StrategyMode.PAPER, 1000.0, 0.0, 250L, 15L, 190L, 10L, 0L, Map.of("baseClipShares", 25)
         );
         StrategyInstanceStateSnapshot instState = new StrategyInstanceStateSnapshot(
                 cfg5m, 944.0, 944.0, 1_795_000_000L, List.of(openPos), ""

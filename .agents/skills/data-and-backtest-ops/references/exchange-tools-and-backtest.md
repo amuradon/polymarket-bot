@@ -41,7 +41,7 @@ python3 download_coinbase_trades.py --symbol BTCUSD --from 2026-11-24 --to 2026-
 | Property | Default | Description |
 | :--- | :--- | :--- |
 | `polymarket.backtest.batchMode` | `false` | `true` = execute simulation on startup, persist to DuckDB history, and exit; `false` = start REST & Web UI Studio on `:8083` |
-| `polymarket.backtest.strategy` | `OraclePulseLockStrategy` | Strategy class/name |
+| `polymarket.backtest.strategy` | `AlmachMakerStrategy` | Strategy class/name |
 | `polymarket.backtest.symbol` | `BTCUSDT` | Traded symbol |
 | `polymarket.backtest.initial-capital` | `10000.0` | Starting capital in USD |
 | `polymarket.backtest.from` | `2026-10-12` | Inclusive start date (`yyyy-MM-dd`) |
@@ -65,7 +65,7 @@ python3 download_coinbase_trades.py --symbol BTCUSD --from 2026-11-24 --to 2026-
 ./mvnw package -pl backtest -am -DskipTests
 java --enable-native-access=ALL-UNNAMED -XX:+UseZGC -Xmx4g \
   -Dpolymarket.backtest.batchMode=true \
-  -Dpolymarket.backtest.strategy=OraclePulseLockStrategy \
+  -Dpolymarket.backtest.strategy=AlmachMakerStrategy \
   -Dpolymarket.backtest.from=2026-11-24 \
   -Dpolymarket.backtest.to=2026-11-25 \
   -jar backtest/target/quarkus-app/quarkus-run.jar

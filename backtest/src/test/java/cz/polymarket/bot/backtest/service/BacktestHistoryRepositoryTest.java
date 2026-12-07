@@ -55,13 +55,13 @@ class BacktestHistoryRepositoryTest {
                 new MarketEquityPoint(day3T1, "2026-08-03", 1, 1, 118.0, 2.0, 0.04, true, 10094.0)
         );
         BacktestRunConfig cfg1 = new BacktestRunConfig(
-                "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-03",
+                "AlmachMakerStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-03",
                 10000.0, 15L, 190L, 10L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000L, "maxSpread", 0.026),
                 Map.of()
         );
         BacktestResult res1 = new BacktestResult(
-                "run-1", "Oracle Default", "OraclePulseLockStrategy", "BTCUSDT",
+                "run-1", "Almach Default", "AlmachMakerStrategy", "BTCUSDT",
                 Instant.parse("2026-08-04T10:00:00Z"), 150L, 4, cfg1,
                 CALC.calculate(List.of(r1t1, r1t2, r1t3), 10000.0, 0.185, 3.0),
                 r1Points, List.of(r1t1, r1t2, r1t3), false, 0
@@ -75,13 +75,13 @@ class BacktestHistoryRepositoryTest {
                 new MarketEquityPoint(day3T1, "2026-08-03", 0, 0, 0.0, 0.0, 0.25, true, 10098.0)
         );
         BacktestRunConfig cfg2 = new BacktestRunConfig(
-                "OraclePulseLockStrategy", "BTCUSDT", "5m", "2026-08-01", "2026-08-03",
+                "AlmachMakerStrategy", "BTCUSDT", "5m", "2026-08-01", "2026-08-03",
                 10000.0, 15L, 220L, 10L, 120L, "HEURISTIC_ONLY", "PESSIMISTIC", Map.of("seed", 42L), 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 5000L, "maxSpread", 0.026),
                 Map.of("minTauMs", 5000L)
         );
         BacktestResult res2 = new BacktestResult(
-                "run-2", "Oracle Tau 5s", "OraclePulseLockStrategy", "BTCUSDT",
+                "run-2", "Almach Tau 5s", "AlmachMakerStrategy", "BTCUSDT",
                 Instant.parse("2026-08-04T11:00:00Z"), 120L, 4, cfg2,
                 CALC.calculate(List.of(r2t1), 10000.0, 0.21, 3.0),
                 r2Points, List.of(r2t1), false, 0
@@ -178,27 +178,27 @@ class BacktestHistoryRepositoryTest {
     @DisplayName("Should match configHash across Integer/Long param types and merge appended/backfilled/overwritten days chronologically")
     void shouldMatchConfigHashAndMergeDaysChronologically(@TempDir Path tempDir) {
         String hashWithInt = BacktestRunConfig.computeConfigHash(
-                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 15L, 190L, 10L, 0L,
+                "AlmachMakerStrategy", "BTCUSDT", 10000.0, 15L, 190L, 10L, 0L,
                 "STATIC", "EMPIRICAL", Map.of(), 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000, "maxSpread", 0.026));
         String hashWithLong = BacktestRunConfig.computeConfigHash(
-                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 15L, 190L, 10L, 0L,
+                "AlmachMakerStrategy", "BTCUSDT", 10000.0, 15L, 190L, 10L, 0L,
                 "STATIC", "EMPIRICAL", Map.of(), 0.0, 100L, 50L, 50L,
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentMaker = BacktestRunConfig.computeConfigHash(
-                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 15L, 190L, 25L, 0L,
+                "AlmachMakerStrategy", "BTCUSDT", 10000.0, 15L, 190L, 25L, 0L,
                 "STATIC", "EMPIRICAL", Map.of(), -0.01, 100L, 50L, 50L,
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentUserWs = BacktestRunConfig.computeConfigHash(
-                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 15L, 190L, 10L, 120L,
+                "AlmachMakerStrategy", "BTCUSDT", 10000.0, 15L, 190L, 10L, 120L,
                 "STATIC", "EMPIRICAL", Map.of(), 0.0, 100L, 50L, 50L,
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentMode = BacktestRunConfig.computeConfigHash(
-                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 15L, 190L, 10L, 0L,
+                "AlmachMakerStrategy", "BTCUSDT", 10000.0, 15L, 190L, 10L, 0L,
                 "HEURISTIC_ONLY", "EMPIRICAL", Map.of(), 0.0, 100L, 50L, 50L,
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentPreset = BacktestRunConfig.computeConfigHash(
-                "OraclePulseLockStrategy", "BTCUSDT", 10000.0, 15L, 190L, 10L, 0L,
+                "AlmachMakerStrategy", "BTCUSDT", 10000.0, 15L, 190L, 10L, 0L,
                 "HEURISTIC_ONLY", "SEVERE", Map.of(), 0.0, 100L, 50L, 50L,
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         assertThat(hashWithInt).isEqualTo(hashWithLong);
@@ -214,12 +214,12 @@ class BacktestHistoryRepositoryTest {
 
         TradeRecord day2Trade = new TradeRecord("2026-08-02T00:10:00Z", day2T1, TradeDirection.UP, 0.50, 1.00, 100.0, 200.0, 2.0, 100.0, "Resolution", 0.70, 0.50, 0.20, true, 10100.0);
         BacktestRunConfig initialCfg = new BacktestRunConfig(
-                "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-08-02", "2026-08-02",
+                "AlmachMakerStrategy", "BTCUSDT", "15m", "2026-08-02", "2026-08-02",
                 10000.0, 15L, 190L, 10L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000, "maxSpread", 0.026), Map.of()
         );
         BacktestResult initialRes = new BacktestResult(
-                "run-merge", "OraclePulseLockStrategy (2026-08-02 .. 2026-08-02)", "OraclePulseLockStrategy", "BTCUSDT",
+                "run-merge", "AlmachMakerStrategy (2026-08-02 .. 2026-08-02)", "AlmachMakerStrategy", "BTCUSDT",
                 Instant.parse("2026-08-02T23:00:00Z"), 50L, 1, initialCfg,
                 CALC.calculate(List.of(day2Trade), 10000.0, 0.09, 1.0),
                 List.of(new MarketEquityPoint(day2T1, "2026-08-02", 1, 1, 100.0, 2.0, 0.09, true, 10100.0)),
@@ -251,7 +251,7 @@ class BacktestHistoryRepositoryTest {
 
             assertThat(merged.mergedIntoExisting()).isTrue();
             assertThat(merged.skippedDays()).isEqualTo(1);
-            assertThat(merged.label()).isEqualTo("OraclePulseLockStrategy [15m] (2026-08-01 .. 2026-08-03)");
+            assertThat(merged.label()).isEqualTo("AlmachMakerStrategy [15m] (2026-08-01 .. 2026-08-03)");
             assertThat(merged.config().startDate()).isEqualTo("2026-08-01");
             assertThat(merged.config().endDate()).isEqualTo("2026-08-03");
             // Chronological balance replay: 10000 + 50 (day1) + 100 (day2) - 40 (day3) = 10110
@@ -330,14 +330,14 @@ class BacktestHistoryRepositoryTest {
         List<TradeRecord> trades350 = trades600.subList(0, 350);
 
         BacktestRunConfig cfg = new BacktestRunConfig(
-                "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-03",
+                "AlmachMakerStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-03",
                 10000.0, 15L, 190L, 10L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000L), Map.of()
         );
         BacktestResult largeRun1 = new BacktestResult(
                 "1c2bf32f-7ffa-4980-ae14-f3bf408a6f48",
                 "Oracle Large 600",
-                "OraclePulseLockStrategy",
+                "AlmachMakerStrategy",
                 "BTCUSDT",
                 Instant.parse("2026-08-04T10:00:00Z"),
                 250L,
@@ -352,7 +352,7 @@ class BacktestHistoryRepositoryTest {
         BacktestResult largeRun2 = new BacktestResult(
                 "6493f360-d36a-4140-a6d1-2dbcfa02e57c",
                 "Oracle Large 350",
-                "OraclePulseLockStrategy",
+                "AlmachMakerStrategy",
                 "BTCUSDT",
                 Instant.parse("2026-08-04T11:00:00Z"),
                 190L,
@@ -487,19 +487,19 @@ class BacktestHistoryRepositoryTest {
                     ) VALUES (
                     """;
             stmt.execute(insertPrefix + """
-                        'leg-def', 'Legacy 220/40', 'OraclePulseLockStrategy', 'BTCUSDT', '15m', '2026-08-01', '2026-08-01',
+                        'leg-def', 'Legacy 220/40', 'AlmachMakerStrategy', 'BTCUSDT', '15m', '2026-08-01', '2026-08-01',
                         10000.0, 220, 40, 0.0, 100, 50, 50, '{}', '{}',
                         1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                         0.0, 0.0, 0.25, 10000.0, '2026-08-02T00:00:00Z', 10, 'old1'
                     )""");
             stmt.execute(insertPrefix + """
-                        'leg-350-25', 'Legacy 350/25', 'OraclePulseLockStrategy', 'BTCUSDT', '15m', '2026-08-01', '2026-08-01',
+                        'leg-350-25', 'Legacy 350/25', 'AlmachMakerStrategy', 'BTCUSDT', '15m', '2026-08-01', '2026-08-01',
                         10000.0, 350, 25, 0.0, 100, 50, 50, '{}', '{}',
                         1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                         0.0, 0.0, 0.25, 10000.0, '2026-08-02T00:01:00Z', 10, 'old2'
                     )""");
             stmt.execute(insertPrefix + """
-                        'leg-zero', 'Legacy 0/0', 'OraclePulseLockStrategy', 'BTCUSDT', '15m', '2026-08-01', '2026-08-01',
+                        'leg-zero', 'Legacy 0/0', 'AlmachMakerStrategy', 'BTCUSDT', '15m', '2026-08-01', '2026-08-01',
                         10000.0, 0, 0, 0.0, 100, 50, 50, '{}', '{}',
                         1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                         0.0, 0.0, 0.25, 10000.0, '2026-08-02T00:02:00Z', 10, 'old3'

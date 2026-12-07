@@ -25,15 +25,13 @@ import cz.polymarket.bot.state.RuntimeStateStore;
 import cz.polymarket.bot.state.StrategyInstanceStateSnapshot;
 import cz.polymarket.bot.state.TimeframeStateSnapshot;
 import cz.polymarket.bot.storage.PaperTradeRepository;
-import cz.polymarket.bot.strategy.OraclePulseLockStrategy;
-import cz.polymarket.bot.strategy.OraclePulseLockStrategyConfig;
+import cz.polymarket.bot.strategy.AlmachMakerStrategy;
+import cz.polymarket.bot.strategy.AlmachMakerStrategyConfig;
 import cz.polymarket.bot.strategy.OrderCommand;
 import cz.polymarket.bot.strategy.OrderType;
 import cz.polymarket.bot.strategy.StrategyParameterService;
 import cz.polymarket.bot.strategy.StrategyRegistry;
 import cz.polymarket.bot.strategy.TradeDirection;
-import cz.polymarket.bot.strategy.UtterParameciumStrategy;
-import cz.polymarket.bot.strategy.UtterParameciumStrategyConfig;
 import cz.polymarket.bot.stream.SpotTwapProcessor;
 import cz.polymarket.bot.web.CancelResultDto;
 import cz.polymarket.bot.web.RestartStatusDto;
@@ -320,8 +318,8 @@ class StrategyTradingEngineTest {
         assertThat(engine.evaluateStrategyHealth(new java.util.ArrayList<>())).isTrue();
 
         StrategyInstanceStatusDto created = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Oracle-5m", "OraclePulseLockStrategy", "5m", "PAPER", 500.0,
-                null, null, null, null, null, null, Map.of("maxRiskPerMarketUsd", 10.0)
+                null, "Almach-5m", "AlmachMakerStrategy", "5m", "PAPER", 500.0,
+                null, null, null, null, null, null, Map.of("entryEdgeMargin", 0.025)
         ));
         assertThat(created.config().timeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
         assertThat(created.runtimeState()).isEqualTo(StrategyRuntimeState.RUNNING);
@@ -335,11 +333,11 @@ class StrategyTradingEngineTest {
         engine.syncAccountBalance(500.0);
 
         StrategyInstanceStatusDto live15m = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Live-15m", "UtterParameciumStrategy", "15m", "LIVE", 1000.0,
+                null, "Live-15m", "AlmachMakerStrategy", "15m", "LIVE", 1000.0,
                 null, null, null, null, null, null, Map.of()
         ));
         StrategyInstanceStatusDto paper5m = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Paper-5m", "OraclePulseLockStrategy", "5m", "PAPER", 1000.0,
+                null, "Paper-5m", "AlmachMakerStrategy", "5m", "PAPER", 1000.0,
                 null, null, null, null, null, null, Map.of()
         ));
         String liveId = live15m.config().instanceId();
@@ -432,7 +430,7 @@ class StrategyTradingEngineTest {
         engine.syncAccountBalance(500.0);
 
         StrategyInstanceStatusDto live = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Race-Live", "UtterParameciumStrategy", "15m", "LIVE", 1000.0,
+                null, "Race-Live", "AlmachMakerStrategy", "15m", "LIVE", 1000.0,
                 null, null, null, null, null, null, Map.of()
         ));
         String liveId = live.config().instanceId();
@@ -475,7 +473,7 @@ class StrategyTradingEngineTest {
     void shouldCoordinateCooperativeRestartWaitingForRestartSnapshotAndCancelRestart() {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         StrategyInstanceStatusDto inst = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Oracle-Restart", "OraclePulseLockStrategy", "15m", "PAPER", 1000.0,
+                null, "Almach-Restart", "AlmachMakerStrategy", "15m", "PAPER", 1000.0,
                 null, null, null, null, null, null, Map.of()
         ));
         String id = inst.config().instanceId();
@@ -490,7 +488,7 @@ class StrategyTradingEngineTest {
                 ]
                 """.formatted(TEST_TOKEN_UP_15M, tBook, TEST_TOKEN_DOWN_15M, tBook), tBook);
 
-        // Open a paper position so OraclePulseLockStrategy has exposure (isSafeToRestart=false until candle ends)
+        // Open a paper position so AlmachMakerStrategy has exposure (isSafeToRestart=false until candle ends)
         CoreTradingEngine core = engine.getCoreEngine(id);
         core.submitOrder(new OrderCommand(
                 "pos-hold-1", "mkt-15m", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
@@ -503,11 +501,12 @@ class StrategyTradingEngineTest {
         assertThat(initialRestart.readyForRestart()).isFalse();
         assertThat(engine.getInstanceStatus(id).runtimeState()).isEqualTo(StrategyRuntimeState.STOPPING_FOR_RESTART);
 
-        // Simulate candle boundary settlement clearing exposure so OraclePulseLockStrategy reports safeToRestart=true
+        // Simulate candle boundary settlement clearing exposure and releasing the 31s paper redeem settlement queue
         long nextCycle = cycleSec + 900L;
         engine.onPolymarketCryptoTwap60s(cycleSec * 1000L, "btcusd", "chainlink", 90_000.0, 60, cycleSec * 1000L);
         engine.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, nextCycle + 1L);
         engine.onPolymarketCryptoTwap60s(nextCycle * 1000L + 500L, "btcusd", "chainlink", 90_100.0, 60, nextCycle * 1000L + 500L);
+        engine.onPolymarketCryptoTwap60s(nextCycle * 1000L + 35_000L, "btcusd", "chainlink", 90_100.0, 60, nextCycle * 1000L + 35_000L);
 
         RestartStatusDto ready = engine.getRestartStatus();
         assertThat(ready.restartRequested()).isTrue();
@@ -533,7 +532,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engineA = createEngine(false, 5_000L, 0L);
         engineA.initializeCredentialsAndSigner();
         StrategyInstanceStatusDto instA = engineA.createInstance(new StrategyInstanceRequestDto(
-                "live-reconcile", "Live-Reconcile", "UtterParameciumStrategy", "15m", "LIVE", 1000.0,
+                "live-reconcile", "Live-Reconcile", "AlmachMakerStrategy", "15m", "LIVE", 1000.0,
                 null, null, null, null, null, null, Map.of()
         ));
         engineA.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, cycleSec + 1L);
@@ -560,7 +559,7 @@ class StrategyTradingEngineTest {
                 0.70, 0.55, 0.15, 0.56, false
         );
         StrategyInstanceConfig cfgB = new StrategyInstanceConfig(
-                "live-mismatch", "Live-Mismatch", "UtterParameciumStrategy", Timeframe.FIFTEEN_MINUTES,
+                "live-mismatch", "Live-Mismatch", "AlmachMakerStrategy", Timeframe.FIFTEEN_MINUTES,
                 StrategyMode.LIVE, 1000.0, 0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
         );
         RuntimeStateSnapshot snap = new RuntimeStateSnapshot(
@@ -586,7 +585,7 @@ class StrategyTradingEngineTest {
     void shouldSimulatePaperMakerLastTradeFillsAndSpeedBumpInMultiStrategyEngine() throws Exception {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 120L);
         StrategyInstanceStatusDto inst = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Paper-Maker", "UtterParameciumStrategy", "15m", "PAPER", 1000.0,
+                null, "Paper-Maker", "AlmachMakerStrategy", "15m", "PAPER", 1000.0,
                 null, null, null, null, null, null, Map.of()
         ));
         String id = inst.config().instanceId();
@@ -659,7 +658,7 @@ class StrategyTradingEngineTest {
         );
         createdEngines.add(unconfiguredEngine);
         assertThatThrownBy(() -> unconfiguredEngine.createInstance(new StrategyInstanceRequestDto(
-                null, "No-Creds-Live", "UtterParameciumStrategy", "15m", "LIVE", 1000.0,
+                null, "No-Creds-Live", "AlmachMakerStrategy", "15m", "LIVE", 1000.0,
                 null, null, null, null, null, null, Map.of()
         ))).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("credentials");
@@ -676,7 +675,7 @@ class StrategyTradingEngineTest {
 
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-restart-cap", "Paper-Restart-Cap", "UtterParameciumStrategy", "15m", "PAPER", 1_000.0,
+                "paper-restart-cap", "Paper-Restart-Cap", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
                 null, null, null, null, null, null, Map.of()
         ));
         CoreTradingEngine paperCore = engine.getCoreEngine("paper-restart-cap");
@@ -685,7 +684,7 @@ class StrategyTradingEngineTest {
 
         StrategyTradingEngine liveRestartEngine = createEngine(false, 5_000L, 0L);
         StrategyInstanceConfig liveCfg = new StrategyInstanceConfig(
-                "live-restart-cap", "Live-Restart-Cap", "UtterParameciumStrategy",
+                "live-restart-cap", "Live-Restart-Cap", "AlmachMakerStrategy",
                 Timeframe.FIFTEEN_MINUTES, StrategyMode.LIVE, 1_000.0,
                 0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
         );
@@ -715,7 +714,7 @@ class StrategyTradingEngineTest {
         long nowSec = (System.currentTimeMillis() / 1_000L / 900L) * 900L;
         engine.startConfiguredInstances(nowSec);
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-dyn-bump", "Paper-Dyn-Bump", "UtterParameciumStrategy", "15m", "PAPER", 1_000.0,
+                "paper-dyn-bump", "Paper-Dyn-Bump", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
                 null, null, 0L, 50L, 10L, 0L, Map.of()
         ));
         engine.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, nowSec + 1L);
@@ -764,7 +763,7 @@ class StrategyTradingEngineTest {
 
         engine.startConfiguredInstances(t5mStartSec - 5L);
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-5m-target", "Paper-5m-Target", "UtterParameciumStrategy", "5m", "PAPER", 1_000.0,
+                "paper-5m-target", "Paper-5m-Target", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
                 null, null, 0L, 0L, 0L, 0L, Map.of()
         ));
         engine.discoverAndRotateMarket(Timeframe.FIVE_MINUTES, t5mStartSec);
@@ -817,7 +816,7 @@ class StrategyTradingEngineTest {
 
         // Mid-candle startup when PolyBolt boundary was missed: discoverAndRotateMarket + pollGammaPriceToBeat populate missing target
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-15m-mid", "Paper-15m-Mid", "UtterParameciumStrategy", "15m", "PAPER", 1_000.0,
+                "paper-15m-mid", "Paper-15m-Mid", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
                 null, null, 0L, 0L, 0L, 0L, Map.of()
         ));
         mockGammaPriceToBeatBySlug.put(slug15m, 42_070.656098189094);
@@ -855,7 +854,7 @@ class StrategyTradingEngineTest {
         assertThat(engine.captureStateSnapshot().timeframes().get("5m").twapOpenPrice()).isZero();
 
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-5m-clean-seed", "Paper-5m-CleanSeed", "UtterParameciumStrategy", "5m", "PAPER", 1_000.0,
+                "paper-5m-clean-seed", "Paper-5m-CleanSeed", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
                 null, null, 0L, 0L, 0L, 0L, Map.of()
         ));
         assertThat(engine.getCoreEngine("paper-5m-clean-seed").getTwapOpenPrice()).isZero();
@@ -937,11 +936,9 @@ class StrategyTradingEngineTest {
     }
 
     private StrategyParameterService createParameterService() {
-        OraclePulseLockStrategy oracle = new OraclePulseLockStrategy(OraclePulseLockStrategyConfig.defaults());
-        UtterParameciumStrategy utter = new UtterParameciumStrategy(UtterParameciumStrategyConfig.defaultModelV1());
+        AlmachMakerStrategy almach = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
         return new StrategyParameterService(new StrategyRegistry(Map.of(
-                oracle.getName(), oracle,
-                utter.getName(), utter
+                almach.getName(), almach
         )));
     }
 }

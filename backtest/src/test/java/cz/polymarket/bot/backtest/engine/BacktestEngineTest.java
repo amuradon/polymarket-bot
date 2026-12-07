@@ -31,14 +31,12 @@ import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.OrderCommand;
 import cz.polymarket.bot.strategy.OrderType;
-import cz.polymarket.bot.strategy.OraclePulseLockStrategy;
-import cz.polymarket.bot.strategy.OraclePulseLockStrategyConfig;
+import cz.polymarket.bot.strategy.AlmachMakerStrategy;
+import cz.polymarket.bot.strategy.AlmachMakerStrategyConfig;
 import cz.polymarket.bot.strategy.StrategyContext;
 import cz.polymarket.bot.strategy.StrategyRegistry;
 import cz.polymarket.bot.strategy.TradeDirection;
 import cz.polymarket.bot.strategy.TradingStrategy;
-import cz.polymarket.bot.strategy.UtterParameciumStrategy;
-import cz.polymarket.bot.strategy.UtterParameciumStrategyConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -221,13 +219,11 @@ class BacktestEngineTest {
         }
 
         TradingStrategy polymarketOnlyStrategy = new PolymarketOnlyBatchStrategy();
-        UtterParameciumStrategy utterStrategy = new UtterParameciumStrategy(UtterParameciumStrategyConfig.defaultModelV1());
-        OraclePulseLockStrategy oraclePulseLockStrategy = new OraclePulseLockStrategy(OraclePulseLockStrategyConfig.defaults());
+        AlmachMakerStrategy almachStrategy = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
 
         StrategyRegistry strategyRegistry = new StrategyRegistry(Map.of(
                 polymarketOnlyStrategy.getName(), polymarketOnlyStrategy,
-                utterStrategy.getName(), utterStrategy,
-                oraclePulseLockStrategy.getName(), oraclePulseLockStrategy
+                almachStrategy.getName(), almachStrategy
         ));
 
         backtestEngine = new BacktestEngine(
@@ -239,7 +235,7 @@ class BacktestEngineTest {
                 FastSpotMicroIndicatorConfig.defaults(),
                 SpotVolatilityIndicatorConfig.defaults(),
                 SpotFlowToxicityIndicatorConfig.defaults(),
-                "OraclePulseLockStrategy",
+                "AlmachMakerStrategy",
                 "2026-08-01",
                 10000.0,
                 15L,
@@ -301,128 +297,6 @@ class BacktestEngineTest {
         assertThat(polymarketCryptoPriceCount.get()).isEqualTo(3);
         // 3 authoritative Gamma-API boundary locks (one per CANDLE_START) + 3 PolyBolt TWAP stream updates
         assertThat(polymarketTwap60sCount.get()).isEqualTo(6);
-    }
-
-    @Test
-    @DisplayName("Should execute UtterParameciumStrategy final-minute TWAP lock-in sniping via normalized name")
-    void shouldExecuteUtterParameciumStrategyInFinalMinuteWindow(@TempDir Path tempDir) throws Exception {
-        try (DuckDbSessionManager localDuckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
-            Path collectorDir = tempDir.resolve("collector_utter");
-            CollectorParquetDatasetService localDataset = new CollectorParquetDatasetService(collectorDir.toString(), localDuckDb);
-
-            long c1Start = BASE_START;
-            long c2MissingTwapStart = BASE_START + 1800L;
-            Path pmFile1 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c1Start);
-            Path pmFile2 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, c2MissingTwapStart);
-            Path cryptoPriceFile = localDataset.getPolymarketCryptoPriceFile("BTCUSDT", "2026-08-01");
-            Path twap60sFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", "2026-08-01");
-
-            Files.createDirectories(pmFile1.getParent());
-            Files.createDirectories(cryptoPriceFile.getParent());
-            Files.createDirectories(twap60sFile.getParent());
-
-            try (Connection conn = localDuckDb.openSession();
-                 Statement stmt = conn.createStatement()) {
-
-                String normTwap = twap60sFile.toAbsolutePath().toString().replace('\\', '/');
-                stmt.execute("COPY (SELECT * FROM (VALUES " +
-                        "(" + (c1Start * 1000L) + "::UBIGINT, 1::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60000.0::DOUBLE, '60000.0'::VARCHAR, 60::INT, " + (c1Start * 1000L) + "::UBIGINT), " +
-                        "(" + ((c1Start + 900L) * 1000L) + "::UBIGINT, 2::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60050.0::DOUBLE, '60050.0'::VARCHAR, 60::INT, " + ((c1Start + 900L) * 1000L) + "::UBIGINT)" +
-                        ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
-
-                String normCrypto = cryptoPriceFile.toAbsolutePath().toString().replace('\\', '/');
-                StringBuilder cryptoValues = new StringBuilder();
-                for (int sec = 835; sec <= 885; sec++) {
-                    if (cryptoValues.length() > 0) {
-                        cryptoValues.append(", ");
-                    }
-                    long tsMs = (c1Start + sec) * 1000L;
-                    double price = 60050.0 + (sec % 2 == 0 ? 1.0 : -1.0);
-                    cryptoValues.append("(")
-                            .append(tsMs).append("::UBIGINT, ")
-                            .append(sec).append("::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, ")
-                            .append(price).append("::DOUBLE, '").append(price).append("'::VARCHAR, ")
-                            .append(tsMs).append("::UBIGINT)");
-                }
-                stmt.execute("COPY (SELECT * FROM (VALUES " + cryptoValues +
-                        ") AS t(ts, seq, symbol, source, price, full_accuracy_price, price_timestamp)) TO '" + normCrypto + "' (FORMAT PARQUET)");
-
-                long bookTs1 = (c1Start + 845L) * 1000L;
-                long bookTs2 = (c1Start + 860L) * 1000L;
-                TypedClobParquetTestHelper.writeParquet(stmt, pmFile1, List.of(
-                        ClobRow.discovered(c1Start * 1000L - 5000L, "101", "102"),
-                        ClobRow.bookLevel(bookTs1, bookTs1 - 12L, 4, true, true, 5300, 300.0),
-                        ClobRow.bookLevel(bookTs1, bookTs1 - 12L, 4, true, false, 5500, 300.0),
-                        ClobRow.bookLevel(bookTs2, bookTs2 - 10L, 8, true, true, 5400, 300.0),
-                        ClobRow.bookLevel(bookTs2, bookTs2 - 10L, 8, true, false, 5600, 300.0)
-                ));
-
-                long m2BookTs = (c2MissingTwapStart + 850L) * 1000L;
-                TypedClobParquetTestHelper.writeParquet(stmt, pmFile2, List.of(
-                        ClobRow.discovered(c2MissingTwapStart * 1000L - 5000L, "201", "202"),
-                        ClobRow.bookLevel(m2BookTs, m2BookTs - 10L, 4, true, true, 5300, 300.0),
-                        ClobRow.bookLevel(m2BookTs, m2BookTs - 10L, 4, true, false, 5500, 300.0)
-                ));
-
-                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
-                        stmt,
-                        localDataset,
-                        "BTCUSDT",
-                        Timeframe.FIFTEEN_MINUTES,
-                        "2026-08-01",
-                        (c1Start - 7_200L) * 1_000L,
-                        60_000.0,
-                        List.of(GammaMetadataRow.of("BTCUSDT", c1Start, 900L, "101", "102", 60_000.0, 60_050.0))
-                );
-            }
-
-            UtterParameciumStrategy utterStrategy = new UtterParameciumStrategy(UtterParameciumStrategyConfig.defaultModelV1());
-            StrategyRegistry localRegistry = new StrategyRegistry(Map.of(utterStrategy.getName(), utterStrategy));
-            PerformanceMetricsCalculator localCalc = new PerformanceMetricsCalculator();
-            try (BacktestHistoryRepository localHistory = new BacktestHistoryRepository(
-                    tempDir.resolve("history_utter.duckdb"), new ObjectMapper(), localCalc)) {
-                BacktestEngine utterEngine = new BacktestEngine(
-                        localDataset,
-                        new StrategyParameterService(localRegistry),
-                        localCalc,
-                        localHistory,
-                        SpotTwapIndicatorConfig.defaults(),
-                        FastSpotMicroIndicatorConfig.defaults(),
-                        SpotVolatilityIndicatorConfig.defaults(),
-                        SpotFlowToxicityIndicatorConfig.defaults(),
-                        "UtterParameciumStrategy",
-                        "2026-08-01",
-                        10000.0,
-                        15L,
-                        190L,
-                        0L,
-                        10L,
-                        0L,
-                        0.0,
-                        100L,
-                        50L,
-                        50L
-                );
-
-                BacktestResult result = utterEngine.runBacktest(
-                        null,
-                        new BacktestRunRequest(
-                                null, "utter_paramecium", "BTCUSDT", null, "2026-08-01", "2026-08-01",
-                                false, 10000.0, 15L, 190L, null, null, null, null, null, null, null, null, null, null, null, false, false),
-                        BacktestProgressListener.NOOP
-                );
-
-                assertThat(result).isNotNull();
-                assertThat(result.totalMarkets()).isEqualTo(2);
-                assertThat(result.trades()).isNotEmpty();
-                assertThat(result.trades()).allSatisfy(trade -> {
-                    assertThat(trade.intervalStartSec()).isEqualTo(c1Start);
-                    assertThat(trade.isWin()).isTrue();
-                    assertThat(trade.exitPrice()).isEqualTo(1.0);
-                    assertThat(trade.netPnl()).isGreaterThan(0.0);
-                });
-            }
-        }
     }
 
     @Test
@@ -503,35 +377,75 @@ class BacktestEngineTest {
                 );
             }
 
-            UtterParameciumStrategyConfig cfg = UtterParameciumStrategyConfig.defaultModelV1();
-            UtterParameciumStrategy windowedStrategy = new UtterParameciumStrategy(cfg);
-            UtterParameciumStrategy fullReplayStrategy = new UtterParameciumStrategy(cfg) {
+            class FinalMinuteWindowStrategy implements TradingStrategy {
+                private final String name;
+                private final long lookbackMs;
+                private StrategyContext ctx;
+                private double targetPrice;
+                private double lastOraclePrice;
+                private boolean traded;
+                private int orderSeq;
+
+                FinalMinuteWindowStrategy(String name, long lookbackMs) {
+                    this.name = name;
+                    this.lookbackMs = lookbackMs;
+                }
+
                 @Override
                 public String getName() {
-                    return "UtterParameciumFullReplay";
+                    return name;
                 }
 
                 @Override
                 public long getRequiredClobLookbackMs() {
-                    return Long.MAX_VALUE;
+                    return lookbackMs;
                 }
 
                 @Override
-                public TradingStrategy createInstance() {
-                    UtterParameciumStrategy delegate = this;
-                    return new UtterParameciumStrategy(cfg) {
-                        @Override
-                        public String getName() {
-                            return delegate.getName();
-                        }
-
-                        @Override
-                        public long getRequiredClobLookbackMs() {
-                            return Long.MAX_VALUE;
-                        }
-                    };
+                public void init(StrategyContext context) {
+                    this.ctx = context;
                 }
-            };
+
+                @Override
+                public void onPolymarketCryptoTwap60s(long tsMs, String symbol, String source,
+                                                       double twap60s, int sampleCount, long windowEndMs) {
+                    if (windowEndMs % 900_000L == 0L) {
+                        this.targetPrice = twap60s;
+                        this.traded = false;
+                    }
+                }
+
+                @Override
+                public void onPolymarketCryptoPrice(long tsMs, String symbol, String source,
+                                                    double price, long priceTimestampMs) {
+                    this.lastOraclePrice = price;
+                }
+
+                @Override
+                public void onOrderBookQuote(OrderBookQuote quote) {
+                    long candleEndMs = ((quote.timestampMs() / 900_000L) + 1L) * 900_000L;
+                    long tauMs = candleEndMs - quote.timestampMs();
+                    if (!traded && targetPrice > 0.0 && lastOraclePrice > targetPrice + 10.0
+                            && tauMs <= 60_000L && tauMs >= 5_000L
+                            && quote.bestAskUp() > 0.0 && quote.bestAskUp() < 0.90) {
+                        traded = true;
+                        ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                                name + "-" + (++orderSeq), "BTC-15m", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                                "BUY", BigDecimal.valueOf(quote.bestAskUp()), BigDecimal.valueOf(15.0), OrderType.FAK));
+                    }
+                }
+
+                @Override
+                public void onExecutionReport(ExecutionReport report) {}
+
+                @Override
+                public TradingStrategy createInstance() {
+                    return new FinalMinuteWindowStrategy(name, lookbackMs);
+                }
+            }
+
+            TradingStrategy windowedStrategy = new FinalMinuteWindowStrategy("BoundedWindowStrategy", 76_000L);
+            TradingStrategy fullReplayStrategy = new FinalMinuteWindowStrategy("FullReplayStrategy", Long.MAX_VALUE);
 
             StrategyRegistry registry = new StrategyRegistry(Map.of(
                     windowedStrategy.getName(), windowedStrategy,
@@ -549,7 +463,7 @@ class BacktestEngineTest {
                         FastSpotMicroIndicatorConfig.defaults(),
                         SpotVolatilityIndicatorConfig.defaults(),
                         SpotFlowToxicityIndicatorConfig.defaults(),
-                        "UtterParameciumStrategy",
+                        windowedStrategy.getName(),
                         "2026-08-01",
                         10000.0,
                         15L,
@@ -864,7 +778,7 @@ class BacktestEngineTest {
     }
 
     @Test
-    @DisplayName("Exact PAPER == BACKTEST Parity: OraclePulseLockStrategy produces 100% bit-for-bit identical trades, fees, and equity in PAPER and BACKTEST")
+    @DisplayName("Exact PAPER == BACKTEST Parity: identical strategy produces 100% bit-for-bit identical trades, fees, and equity in PAPER and BACKTEST")
     void shouldProduceExactBitForBitParityBetweenPaperEngineAndBacktestEngine(@TempDir Path tempDir) throws Exception {
         try (DuckDbSessionManager localDuckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
             Path collectorDir = tempDir.resolve("collector_parity");
@@ -898,9 +812,86 @@ class BacktestEngineTest {
                 }
             }
 
-            // Build an identical 2-candle realistic scenario (OraclePulseLockStrategy) for both Parquet BACKTEST and direct PAPER
-            OraclePulseLockStrategyConfig cfg = OraclePulseLockStrategyConfig.defaults();
-            OraclePulseLockStrategy paperStrategy = new OraclePulseLockStrategy(cfg);
+            class ParityImpulseStrategy implements TradingStrategy, FastSpotMicroListener {
+                private StrategyContext ctx;
+                private long activeCandleStartMs = -1L;
+                private double targetPrice;
+                private double lastFastSpot;
+                private OrderBookQuote lastQuote;
+                private boolean tradedInCandle;
+                private int seqNum;
+
+                @Override
+                public String getName() {
+                    return "ParityImpulseStrategy";
+                }
+
+                @Override
+                public void init(StrategyContext context) {
+                    this.ctx = context;
+                }
+
+                @Override
+                public void onPolymarketCryptoTwap60s(long tsMs, String symbol, String source,
+                                                       double twap60s, int sampleCount, long windowEndMs) {
+                    if (windowEndMs % 900_000L == 0L && windowEndMs != activeCandleStartMs) {
+                        activeCandleStartMs = windowEndMs;
+                        targetPrice = twap60s;
+                        tradedInCandle = false;
+                    }
+                }
+
+                @Override
+                public void onFastSpotMicro(long timestampMs, String symbol, double fastDirectUsd,
+                                            double ofiScore, double syncImpulseUsd) {
+                    this.lastFastSpot = fastDirectUsd;
+                    maybeTrade(timestampMs);
+                }
+
+                @Override
+                public void onOrderBookQuote(OrderBookQuote quote) {
+                    this.lastQuote = quote;
+                    maybeTrade(quote.timestampMs());
+                }
+
+                private void maybeTrade(long nowMs) {
+                    if (tradedInCandle || activeCandleStartMs < 0L || targetPrice <= 0.0 || lastFastSpot <= 0.0) {
+                        return;
+                    }
+                    long candleEndMs = activeCandleStartMs + 900_000L;
+                    long tauMs = candleEndMs - nowMs;
+                    if (tauMs > 30_000L || tauMs < 5_000L) {
+                        return;
+                    }
+                    OrderBookQuote q = lastQuote;
+                    if (q == null) {
+                        return;
+                    }
+                    double delta = lastFastSpot - targetPrice;
+                    if (delta > 100.0 && q.bestAskUp() > 0.0 && q.bestAskUp() < 0.80) {
+                        tradedInCandle = true;
+                        ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                                "parity-" + (++seqNum), "BTC-15m", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
+                                "BUY", BigDecimal.valueOf(q.bestAskUp()), BigDecimal.valueOf(20.0), OrderType.FAK));
+                    } else if (delta < -100.0 && q.bestAskDown() > 0.0 && q.bestAskDown() < 0.80) {
+                        tradedInCandle = true;
+                        ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                                "parity-" + (++seqNum), "BTC-15m", "BTC-DOWN", Timeframe.FIFTEEN_MINUTES,
+                                "BUY", BigDecimal.valueOf(q.bestAskDown()), BigDecimal.valueOf(20.0), OrderType.FAK));
+                    }
+                }
+
+                @Override
+                public void onExecutionReport(ExecutionReport report) {}
+
+                @Override
+                public TradingStrategy createInstance() {
+                    return new ParityImpulseStrategy();
+                }
+            }
+
+            // Build an identical 2-candle realistic scenario for both Parquet BACKTEST and direct PAPER
+            TradingStrategy paperStrategy = new ParityImpulseStrategy();
             PolymarketOrderBook paperBook = new PolymarketOrderBook();
             FastSpotMicroIndicator paperFastMicro = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
             CoreTradingEngine paperEngine = new CoreTradingEngine(
@@ -1072,7 +1063,7 @@ class BacktestEngineTest {
                 );
             }
 
-            OraclePulseLockStrategy btStrategy = new OraclePulseLockStrategy(cfg);
+            TradingStrategy btStrategy = new ParityImpulseStrategy();
             PerformanceMetricsCalculator calc = new PerformanceMetricsCalculator();
             try (BacktestHistoryRepository localHistory = new BacktestHistoryRepository(
                     tempDir.resolve("history_parity.duckdb"), new ObjectMapper(), calc)) {
@@ -1125,7 +1116,7 @@ class BacktestEngineTest {
     @DisplayName("Should throw IllegalArgumentException when required backtest data is missing for symbol")
     void shouldThrowWhenNoMarketRowsAvailable() {
         BacktestRunRequest req = new BacktestRunRequest(
-                null, "UtterParameciumStrategy", "UNKNOWN_SYMBOL", null, null, null, false, 10000.0, null, null, null, null, null, null, null, null, null, null, null, null, null, false, false);
+                null, "AlmachMakerStrategy", "UNKNOWN_SYMBOL", null, null, null, false, 10000.0, null, null, null, null, null, null, null, null, null, null, null, null, null, false, false);
         assertThatThrownBy(() -> backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Missing required backtest data");
@@ -1136,18 +1127,18 @@ class BacktestEngineTest {
     void shouldResolveDefaultParametersWhenOmitted() {
         BacktestRunRequest req = new BacktestRunRequest(
                 null, null, "BTCUSDT", null, null, null, true, null, null, null, null, null, null, null, null, null, null, null, null, null,
-                Map.of("minTauMs", 3000L), false, false);
+                Map.of("minTauMs", 4000L), false, false);
         BacktestResult result = backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP);
 
         assertThat(result).isNotNull();
-        assertThat(result.strategyName()).isEqualTo("OraclePulseLockStrategy");
+        assertThat(result.strategyName()).isEqualTo("AlmachMakerStrategy");
         assertThat(result.totalMarkets()).isEqualTo(3);
         assertThat(result.metrics().initialCapital()).isEqualTo(10000.0);
         assertThat(result.config().networkLatencyMs()).isEqualTo(15L);
         assertThat(result.config().takerClobLatencyMs()).isEqualTo(190L);
         assertThat(result.config().makerClobLatencyMs()).isEqualTo(10L);
         assertThat(result.config().makerFeeRate()).isEqualTo(0.0);
-        assertThat(result.config().strategyOverrides()).containsEntry("minTauMs", 3000L);
+        assertThat(result.config().strategyOverrides()).containsEntry("minTauMs", 4000L);
         assertThat(result.marketPoints()).hasSize(3);
     }
 
@@ -1155,7 +1146,7 @@ class BacktestEngineTest {
     @DisplayName("Should throw IllegalArgumentException when startDate is after endDate")
     void shouldThrowWhenStartDateIsAfterEndDate() {
         BacktestRunRequest req = new BacktestRunRequest(
-                null, "UtterParameciumStrategy", "BTCUSDT", null, "2026-08-10", "2026-08-01",
+                null, "AlmachMakerStrategy", "BTCUSDT", null, "2026-08-10", "2026-08-01",
                 false, 10000.0, null, null, null, null, null, null, null, null, null, null, null, null, null, false, false);
         assertThatThrownBy(() -> backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -1193,84 +1184,84 @@ class BacktestEngineTest {
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, null, fmCfg, svCfg, sftCfg,
-                "UtterParameciumStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
+                "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
                 10L, 0L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("spotTwapIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, null, svCfg, sftCfg,
-                "UtterParameciumStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
+                "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
                 10L, 0L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("fastSpotMicroIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, null, sftCfg,
-                "UtterParameciumStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
+                "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
                 10L, 0L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("spotVolatilityIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, null,
-                "UtterParameciumStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
+                "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
                 10L, 0L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("spotFlowToxicityIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "UtterParameciumStrategy", "2026-08-01", 10000.0, -1L, 190L, 0L,
+                "AlmachMakerStrategy", "2026-08-01", 10000.0, -1L, 190L, 0L,
                 10L, 0L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultNetworkLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "UtterParameciumStrategy", "2026-08-01", 10000.0, 15L, -1L, 0L,
+                "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, -1L, 0L,
                 10L, 0L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultTakerClobLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "UtterParameciumStrategy", "2026-08-01", 10000.0, 15L, 190L, -1L,
+                "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, -1L,
                 10L, 0L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultMaxTakerClobLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "UtterParameciumStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
+                "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
                 -1L, 0L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultMakerClobLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "UtterParameciumStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
+                "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
                 10L, -1L, 0.0, 100L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultUserWsLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "UtterParameciumStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
+                "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
                 10L, 0L, 0.0, -1L, 50L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("binanceDelayMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "UtterParameciumStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
+                "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
                 10L, 0L, 0.0, 100L, -1L, 50L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("krakenDelayMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "UtterParameciumStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
+                "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
                 10L, 0L, 0.0, 100L, 50L, -1L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("coinbaseDelayMs");
@@ -2077,9 +2068,8 @@ class BacktestEngineTest {
 
                 // Also verify configurable 15m-default strategy auto-adapts maxTauMs to 285000 when requested with timeframe="5m"
                 StrategyParameterService realParamService = new StrategyParameterService(new StrategyRegistry(Map.of(
-                        "RoundMainstreamStrategy",
-                        new cz.polymarket.bot.strategy.RoundMainstreamStrategy(
-                                cz.polymarket.bot.strategy.RoundMainstreamStrategyConfig.defaultModelV1())
+                        "AlmachMakerStrategy",
+                        new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults())
                 )));
                 BacktestEngine real5mEngine = new BacktestEngine(
                         localDataset,
@@ -2090,7 +2080,7 @@ class BacktestEngineTest {
                         FastSpotMicroIndicatorConfig.defaults(),
                         SpotVolatilityIndicatorConfig.defaults(),
                         SpotFlowToxicityIndicatorConfig.defaults(),
-                        "RoundMainstreamStrategy",
+                        "AlmachMakerStrategy",
                         curDate,
                         1_000.0,
                         0L,
@@ -2103,7 +2093,7 @@ class BacktestEngineTest {
                         0L,
                         0L);
                 BacktestResult adaptedRes = real5mEngine.runBacktest(null, new BacktestRunRequest(
-                        null, "RoundMainstreamStrategy", "BTCUSDT", "5m", null, null,
+                        null, "AlmachMakerStrategy", "BTCUSDT", "5m", null, null,
                         true, 1_000.0, 0L, 0L, null, 0L, 0L, null, null, null, 0.0, 0L, 0L, 0L, null, true, false),
                         BacktestProgressListener.NOOP);
                 assertThat(adaptedRes.label()).contains("[5m]");

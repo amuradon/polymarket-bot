@@ -33,7 +33,7 @@ class StrategyRegistryTest {
     @DisplayName("Should retrieve strategy by exact or case-insensitive name")
     void shouldFindStrategyByName() {
         TradingStrategy s1 = new DummyStrategy("CustomMomentumStrategy");
-        TradingStrategy s2 = new DummyStrategy("UtterParameciumStrategy");
+        TradingStrategy s2 = new DummyStrategy("AlmachMakerStrategy");
 
         StrategyRegistry registry = new StrategyRegistry(Map.of(
                 s1.getName(), s1,
@@ -42,11 +42,11 @@ class StrategyRegistryTest {
 
         assertThat(registry.getStrategy("CustomMomentumStrategy")).isSameAs(s1);
         assertThat(registry.getStrategy("custommomentumstrategy")).isSameAs(s1);
-        assertThat(registry.getStrategy("UtterParameciumStrategy")).isSameAs(s2);
-        assertThat(registry.getStrategy("utter_paramecium")).isSameAs(s2);
-        assertThat(registry.getStrategy("utter-paramecium")).isSameAs(s2);
-        assertThat(registry.getStrategy("UtterParamecium")).isSameAs(s2);
-        assertThat(registry.getAvailableStrategies()).containsExactlyInAnyOrder("CustomMomentumStrategy", "UtterParameciumStrategy");
+        assertThat(registry.getStrategy("AlmachMakerStrategy")).isSameAs(s2);
+        assertThat(registry.getStrategy("almach_maker")).isSameAs(s2);
+        assertThat(registry.getStrategy("almach-maker")).isSameAs(s2);
+        assertThat(registry.getStrategy("AlmachMaker")).isSameAs(s2);
+        assertThat(registry.getAvailableStrategies()).containsExactlyInAnyOrder("CustomMomentumStrategy", "AlmachMakerStrategy");
     }
 
     @Test

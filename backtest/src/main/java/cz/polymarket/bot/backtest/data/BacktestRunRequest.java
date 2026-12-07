@@ -33,10 +33,10 @@ import java.util.Map;
  */
 @Schema(name = "BacktestRunRequest", description = "Parameters for executing a backtest simulation run")
 public record BacktestRunRequest(
-        @Schema(description = "Optional custom label for the backtest run", examples = "OraclePulse v2 tight spread")
+        @Schema(description = "Optional custom label for the backtest run", examples = "AlmachMaker tight edge")
         String label,
 
-        @Schema(description = "Optional trading strategy name to execute (default OraclePulseLockStrategy)", examples = "OraclePulseLockStrategy")
+        @Schema(description = "Optional trading strategy name to execute (default AlmachMakerStrategy)", examples = "AlmachMakerStrategy")
         String strategyName,
 
         @Schema(description = "Optional symbol to evaluate (default BTCUSDT)", examples = "BTCUSDT")

@@ -56,7 +56,7 @@ public class BacktestApplication implements QuarkusApplication {
      *
      * @param backtestEngine         simulation engine executing the backtest
      * @param batchMode              {@code true} to execute backtest on startup and exit; {@code false} for REST/UI server mode
-     * @param strategyName           trading strategy name (default {@code OraclePulseLockStrategy})
+     * @param strategyName           trading strategy name (default {@code AlmachMakerStrategy})
      * @param symbol                 trading symbol (default {@code BTCUSDT})
      * @param timeframe              optional candle timeframe override ({@code 5m} or {@code 15m})
      * @param startDate              inclusive start date in {@code yyyy-MM-dd} format (default {@code 2026-10-12})
@@ -78,7 +78,7 @@ public class BacktestApplication implements QuarkusApplication {
             BacktestEngine backtestEngine,
             @ConfigProperty(name = "polymarket.backtest.batchMode", defaultValue = "false")
             boolean batchMode,
-            @ConfigProperty(name = "polymarket.backtest.strategy", defaultValue = "OraclePulseLockStrategy")
+            @ConfigProperty(name = "polymarket.backtest.strategy", defaultValue = "AlmachMakerStrategy")
             String strategyName,
             @ConfigProperty(name = "polymarket.backtest.symbol", defaultValue = "BTCUSDT")
             String symbol,

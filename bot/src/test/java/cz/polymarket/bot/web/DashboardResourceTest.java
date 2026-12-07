@@ -36,9 +36,8 @@ class DashboardResourceTest {
                 .when().get("/api/strategies/catalog")
                 .then()
                 .statusCode(200)
-                .body("size()", greaterThanOrEqualTo(4))
-                .body("name", hasItem("UtterParameciumStrategy"))
-                .body("name", hasItem("OraclePulseLockStrategy"));
+                .body("size()", greaterThanOrEqualTo(1))
+                .body("name", hasItem("AlmachMakerStrategy"));
 
         given()
                 .when().get("/")
@@ -55,13 +54,13 @@ class DashboardResourceTest {
                 .contentType(ContentType.JSON)
                 .body("""
                         {
-                          "label": "Oracle-5m",
-                          "strategyName": "OraclePulseLockStrategy",
+                          "label": "Almach-5m",
+                          "strategyName": "AlmachMakerStrategy",
                           "timeframe": "5m",
                           "mode": "PAPER",
                           "allocatedCapitalUsd": 500.0,
                           "strategyParams": {
-                            "maxRiskPerMarketUsd": 15.0
+                            "entryEdgeMargin": 0.025
                           }
                         }
                         """)
@@ -71,15 +70,15 @@ class DashboardResourceTest {
                 .body("config.instanceId", notNullValue())
                 .body("config.timeframe", equalTo("5m"))
                 .body("config.mode", equalTo("PAPER"))
-                .body("appliedOverrides.maxRiskPerMarketUsd", equalTo(15.0f))
+                .body("appliedOverrides.entryEdgeMargin", equalTo(0.025f))
                 .extract().path("config.instanceId");
 
         String inst15mId = given()
                 .contentType(ContentType.JSON)
                 .body("""
                         {
-                          "label": "Utter-15m",
-                          "strategyName": "UtterParameciumStrategy",
+                          "label": "Almach-15m",
+                          "strategyName": "AlmachMakerStrategy",
                           "timeframe": "15m",
                           "mode": "PAPER",
                           "allocatedCapitalUsd": 1000.0,
@@ -115,13 +114,13 @@ class DashboardResourceTest {
                     .contentType(ContentType.JSON)
                     .body("""
                             {
-                              "label": "Oracle-5m-Updated",
-                              "strategyName": "OraclePulseLockStrategy",
+                              "label": "Almach-5m-Updated",
+                              "strategyName": "AlmachMakerStrategy",
                               "timeframe": "5m",
                               "mode": "OFF",
                               "allocatedCapitalUsd": 600.0,
                               "strategyParams": {
-                                "maxRiskPerMarketUsd": 25.0
+                                "entryEdgeMargin": 0.03
                               }
                             }
                             """)
@@ -144,21 +143,21 @@ class DashboardResourceTest {
                     .contentType(ContentType.JSON)
                     .body("""
                             {
-                              "label": "Oracle-5m-Updated",
-                              "strategyName": "OraclePulseLockStrategy",
+                              "label": "Almach-5m-Updated",
+                              "strategyName": "AlmachMakerStrategy",
                               "timeframe": "5m",
                               "mode": "OFF",
                               "allocatedCapitalUsd": 600.0,
                               "strategyParams": {
-                                "maxRiskPerMarketUsd": 25.0
+                                "entryEdgeMargin": 0.03
                               }
                             }
                             """)
                     .when().put("/api/strategies/" + inst5mId)
                     .then()
                     .statusCode(200)
-                    .body("config.label", equalTo("Oracle-5m-Updated"))
-                    .body("appliedOverrides.maxRiskPerMarketUsd", equalTo(25.0f));
+                    .body("config.label", equalTo("Almach-5m-Updated"))
+                    .body("appliedOverrides.entryEdgeMargin", equalTo(0.03f));
 
             given()
                     .contentType(ContentType.JSON)

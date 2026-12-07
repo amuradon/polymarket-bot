@@ -77,14 +77,14 @@ class BacktestResourceTest {
                 .then()
                 .statusCode(200)
                 .contentType(ContentType.JSON)
-                .body("defaultStrategy", equalTo("OraclePulseLockStrategy"))
+                .body("defaultStrategy", equalTo("AlmachMakerStrategy"))
                 .body("defaultInitialCapital", equalTo(10000.0f))
                 .body("defaultNetworkLatencyMs", equalTo(15))
                 .body("defaultTakerClobLatencyMs", equalTo(190))
                 .body("defaultMakerClobLatencyMs", equalTo(10))
                 .body("defaultMakerFeeRate", equalTo(0.0f))
                 .body("timeframes", org.hamcrest.Matchers.contains("15m", "5m"))
-                .body("strategies.size()", greaterThanOrEqualTo(9));
+                .body("strategies.size()", greaterThanOrEqualTo(1));
     }
 
     @Test
@@ -109,7 +109,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "OraclePulseLockStrategy",
+                        "strategyName", "AlmachMakerStrategy",
                         "strategyParams", Map.of("unknownParam", 123)))
                 .when().post("/api/backtest/run")
                 .then()
@@ -119,7 +119,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "UtterParameciumStrategy",
+                        "strategyName", "AlmachMakerStrategy",
                         "networkLatencyMs", -10))
                 .when().post("/api/backtest/run")
                 .then()
@@ -129,7 +129,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "UtterParameciumStrategy",
+                        "strategyName", "AlmachMakerStrategy",
                         "takerClobLatencyMs", -10))
                 .when().post("/api/backtest/run")
                 .then()
@@ -139,7 +139,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "UtterParameciumStrategy",
+                        "strategyName", "AlmachMakerStrategy",
                         "makerClobLatencyMs", -5))
                 .when().post("/api/backtest/run")
                 .then()
@@ -149,7 +149,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "UtterParameciumStrategy",
+                        "strategyName", "AlmachMakerStrategy",
                         "maxTakerClobLatencyMs", -5))
                 .when().post("/api/backtest/run")
                 .then()
@@ -159,7 +159,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "UtterParameciumStrategy",
+                        "strategyName", "AlmachMakerStrategy",
                         "timeframe", "10m"))
                 .when().post("/api/backtest/run")
                 .then()
@@ -169,7 +169,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "UtterParameciumStrategy",
+                        "strategyName", "AlmachMakerStrategy",
                         "binanceDelayMs", -5))
                 .when().post("/api/backtest/run")
                 .then()
@@ -231,12 +231,12 @@ class BacktestResourceTest {
                 .contentType(ContentType.JSON)
                 .body(Map.of(
                         "label", "Integration Test Run",
-                        "strategyName", "UtterParameciumStrategy",
+                        "strategyName", "AlmachMakerStrategy",
                         "symbol", "BTCUSDT",
                         "startDate", "2026-08-01",
                         "endDate", "2026-08-01",
                         "initialCapital", 5000.0,
-                        "strategyParams", Map.of("minEdgeMc", 25)
+                        "strategyParams", Map.of("minTauMs", 4000)
                 ))
                 .when().post("/api/backtest/run")
                 .then()
@@ -245,7 +245,7 @@ class BacktestResourceTest {
                 .body("jobId", notNullValue())
                 .body("runId", notNullValue())
                 .body("label", equalTo("Integration Test Run"))
-                .body("strategyName", equalTo("UtterParameciumStrategy"))
+                .body("strategyName", equalTo("AlmachMakerStrategy"))
                 .body("symbol", equalTo("BTCUSDT"))
                 .body("timeframe", equalTo("15m"))
                 .extract();
@@ -269,12 +269,12 @@ class BacktestResourceTest {
         var mergedSubmit = given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "UtterParameciumStrategy",
+                        "strategyName", "AlmachMakerStrategy",
                         "symbol", "BTCUSDT",
                         "startDate", "2026-08-01",
                         "endDate", "2026-08-01",
                         "initialCapital", 5000.0,
-                        "strategyParams", Map.of("minEdgeMc", 25)
+                        "strategyParams", Map.of("minTauMs", 4000)
                 ))
                 .when().post("/api/backtest/run")
                 .then()
@@ -298,12 +298,12 @@ class BacktestResourceTest {
         var forcedSubmit = given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "UtterParameciumStrategy",
+                        "strategyName", "AlmachMakerStrategy",
                         "symbol", "BTCUSDT",
                         "startDate", "2026-08-01",
                         "endDate", "2026-08-01",
                         "initialCapital", 5000.0,
-                        "strategyParams", Map.of("minEdgeMc", 25),
+                        "strategyParams", Map.of("minTauMs", 4000),
                         "forceNewRun", true
                 ))
                 .when().post("/api/backtest/run")
@@ -338,7 +338,7 @@ class BacktestResourceTest {
                 .body("summary.timeframe", equalTo("15m"))
                 .body("config.timeframe", equalTo("15m"))
                 .body("config.initialCapital", equalTo(5000.0f))
-                .body("config.strategyOverrides.minEdgeMc", equalTo(25));
+                .body("config.strategyOverrides.minTauMs", equalTo(4000));
 
         given()
                 .queryParam("timeframe", "15m")
@@ -488,7 +488,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "UtterParameciumStrategy",
+                        "strategyName", "AlmachMakerStrategy",
                         "symbol", "BTCUSDT",
                         "timeframe", "15m",
                         "startDate", "2026-09-20",
@@ -509,7 +509,7 @@ class BacktestResourceTest {
     @DisplayName("listJobs and getJobStatus should return null totalMarkets without NPE when job is still QUEUED")
     void shouldReturnNullTotalMarketsWithoutNpeForQueuedJob() {
         BacktestJob queuedJob = new BacktestJob(new BacktestRunRequest(
-                null, "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-10-12", "2026-11-21",
+                null, "AlmachMakerStrategy", "BTCUSDT", "15m", "2026-10-12", "2026-11-21",
                 false, 10000.0, 15L, 190L, null, 10L, 0L, null, null, null, 0.0, 100L, 50L, 50L, Map.of(), false, false
         ));
 
@@ -521,7 +521,7 @@ class BacktestResourceTest {
                 mockJobManager,
                 Mockito.mock(StrategyParameterService.class),
                 datasetService,
-                "OraclePulseLockStrategy",
+                "AlmachMakerStrategy",
                 "2026-10-12",
                 10000.0,
                 15L,
@@ -564,7 +564,7 @@ class BacktestResourceTest {
                 .contentType(ContentType.JSON)
                 .body("""
                         {
-                          "strategyName": "OraclePulseLockStrategy",
+                          "strategyName": "AlmachMakerStrategy",
                           "symbol": "BTCUSDT",
                           "startDate": "2026-08-01",
                           "endDate": "2026-08-01",
@@ -581,7 +581,7 @@ class BacktestResourceTest {
                 .contentType(ContentType.JSON)
                 .body("""
                         {
-                          "strategyName": "OraclePulseLockStrategy",
+                          "strategyName": "AlmachMakerStrategy",
                           "symbol": "BTCUSDT",
                           "startDate": "2026-08-01",
                           "endDate": "2026-08-01",

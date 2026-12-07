@@ -449,25 +449,56 @@ class CoreTradingEngineTest {
         assertThat(engine.getTwapOpenPrice()).isCloseTo(42_071.12, within(1e-9));
         assertThat(lastForwarded[0]).isEqualTo(newerClockMs);
 
-        // replayActiveCandleTargetPriceIfPresent must roll strategy across prior activeCandleEndMs == boundaryTsMs
-        cz.polymarket.bot.strategy.UtterParameciumStrategy utter = new cz.polymarket.bot.strategy.UtterParameciumStrategy(
-                cz.polymarket.bot.strategy.UtterParameciumStrategyConfig.defaultModelV1());
-        CoreTradingEngine replayEngine = new CoreTradingEngine(book, List.of(), utter, "BTCUSDT", 1_000.0);
+        // replayActiveCandleTargetPriceIfPresent must deliver deliveryTsMs > boundaryTsMs across consecutive candles
+        long[] replayDelivery = new long[2];
+        double[] replayPrice = new double[1];
+        String[] replaySource = new String[1];
+        TradingStrategy replaySpy = new TradingStrategy() {
+            @Override
+            public String getName() {
+                return "ReplaySpyStrategy";
+            }
+
+            @Override
+            public void init(StrategyContext context) {}
+
+            @Override
+            public void onExecutionReport(ExecutionReport report) {}
+
+            @Override
+            public void onPolymarketCryptoTwap60s(long timestampMs, String symbol, String source,
+                                                   double twap60s, int sampleCount, long windowEndMs) {
+                replayDelivery[0] = timestampMs;
+                replayDelivery[1] = windowEndMs;
+                replayPrice[0] = twap60s;
+                replaySource[0] = source;
+            }
+        };
+        CoreTradingEngine replayEngine = new CoreTradingEngine(book, List.of(), replaySpy, "BTCUSDT", 1_000.0);
         long prevStartSec = candleStartSec - 900L;
         replayEngine.beginCandleCycle(prevStartSec, candleStartSec, 42_000.0, "UP-0", "DOWN-0", true);
         replayEngine.replayActiveCandleTargetPriceIfPresent();
-        assertThat(utter.getTargetPriceCents()).isEqualTo(4_200_000L);
+        assertThat(replayPrice[0]).isCloseTo(42_000.0, within(1e-9));
+        assertThat(replayDelivery[0]).isGreaterThan(prevStartSec * 1_000L);
+        assertThat(replayDelivery[1]).isEqualTo(prevStartSec * 1_000L);
+        assertThat(replaySource[0]).isEqualTo("restored-state");
 
         replayEngine.beginCandleCycle(candleStartSec, candleEndSec, 42_070.66, "UP-1", "DOWN-1", true);
         replayEngine.replayActiveCandleTargetPriceIfPresent();
-        assertThat(utter.getTargetPriceCents()).isEqualTo(4_207_066L);
+        assertThat(replayPrice[0]).isCloseTo(42_070.66, within(1e-9));
+        assertThat(replayDelivery[0]).isGreaterThan(candleStartSec * 1_000L);
+        assertThat(replayDelivery[1]).isEqualTo(candleStartSec * 1_000L);
+        assertThat(replaySource[0]).isEqualTo("restored-state");
 
-        // applyAuthoritativeTargetPrice with nowMs == boundaryTsMs must also roll past prior activeCandleEndMs == boundaryTsMs
+        // applyAuthoritativeTargetPrice with nowMs == boundaryTsMs must also deliver deliveryTsMs > boundaryTsMs
         long nextStartSec = candleEndSec;
         long nextEndSec = nextStartSec + 900L;
         long nextBoundaryMs = nextStartSec * 1_000L;
         replayEngine.beginCandleCycle(nextStartSec, nextEndSec, 0.0, "UP-2", "DOWN-2", true);
         assertThat(replayEngine.applyAuthoritativeTargetPrice(nextStartSec, 42_155.88, nextBoundaryMs)).isTrue();
-        assertThat(utter.getTargetPriceCents()).isEqualTo(4_215_588L);
+        assertThat(replayPrice[0]).isCloseTo(42_155.88, within(1e-9));
+        assertThat(replayDelivery[0]).isGreaterThan(nextBoundaryMs);
+        assertThat(replayDelivery[1]).isEqualTo(nextBoundaryMs);
+        assertThat(replaySource[0]).isEqualTo("gamma-api");
     }
 }

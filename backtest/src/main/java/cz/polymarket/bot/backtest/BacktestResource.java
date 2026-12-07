@@ -91,7 +91,7 @@ public class BacktestResource {
             BacktestJobManager jobManager,
             StrategyParameterService strategyParameterService,
             CollectorParquetDatasetService datasetService,
-            @ConfigProperty(name = "polymarket.backtest.strategy", defaultValue = "OraclePulseLockStrategy")
+            @ConfigProperty(name = "polymarket.backtest.strategy", defaultValue = "AlmachMakerStrategy")
             String defaultStrategy,
             @ConfigProperty(name = "polymarket.backtest.from", defaultValue = "2026-10-12")
             String defaultStartDate,
@@ -149,7 +149,7 @@ public class BacktestResource {
         this.datasetService = datasetService;
         this.defaultStrategy = (defaultStrategy != null && !defaultStrategy.isBlank())
                 ? defaultStrategy.trim()
-                : "OraclePulseLockStrategy";
+                : "AlmachMakerStrategy";
         this.defaultStartDate = (defaultStartDate != null && !defaultStartDate.isBlank())
                 ? defaultStartDate.trim()
                 : "2026-10-12";
@@ -700,7 +700,7 @@ public class BacktestResource {
             String status,
             @Schema(description = "Human-readable run label")
             String label,
-            @Schema(description = "Trading strategy to evaluate", examples = "OraclePulseLockStrategy")
+            @Schema(description = "Trading strategy to evaluate", examples = "AlmachMakerStrategy")
             String strategyName,
             @Schema(description = "Cryptocurrency symbol evaluated", examples = "BTCUSDT")
             String symbol,

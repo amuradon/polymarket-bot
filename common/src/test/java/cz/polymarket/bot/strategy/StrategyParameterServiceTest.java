@@ -19,15 +19,7 @@ class StrategyParameterServiceTest {
     @BeforeEach
     void setUp() {
         List<TradingStrategy> allStrategies = List.of(
-                new OraclePulseLockStrategy(OraclePulseLockStrategyConfig.defaults()),
-                new PricingModelStrategy(PricingModelStrategyConfig.defaults()),
-                new RoundMainstreamStrategy(RoundMainstreamStrategyConfig.defaultModelV1()),
-                new UtterParameciumStrategy(UtterParameciumStrategyConfig.defaultModelV1()),
-                new UtterParameciumStrategyV0(UtterParameciumStrategyV0.Config.defaultConfig()),
-                new UtterParameciumStrategyV1(UtterParameciumStrategyV1.Config.defaultConfig()),
-                new UtterParameciumStrategyV2(UtterParameciumStrategyV2.Config.defaultConfig()),
-                new UtterParameciumStrategyV3(UtterParameciumStrategyV3.Config.defaultConfig()),
-                new UtterParameciumStrategyV4(UtterParameciumStrategyV4.Config.defaultConfig())
+                new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults())
         );
         Map<String, TradingStrategy> map = new java.util.LinkedHashMap<>();
         for (TradingStrategy s : allStrategies) {
@@ -37,10 +29,10 @@ class StrategyParameterServiceTest {
     }
 
     @Test
-    @DisplayName("Should introspect all 9 registered strategies with parameters and curated key parameters")
-    void shouldIntrospectAllNineStrategies() {
+    @DisplayName("Should introspect registered strategy with parameters and curated key parameters")
+    void shouldIntrospectRegisteredStrategy() {
         List<StrategyMetadata> list = service.listStrategies();
-        assertThat(list).hasSize(9);
+        assertThat(list).hasSize(1);
 
         for (StrategyMetadata meta : list) {
             assertThat(meta.parameters()).isNotEmpty();
@@ -48,62 +40,37 @@ class StrategyParameterServiceTest {
                     .isGreaterThanOrEqualTo(5);
         }
 
-        StrategyMetadata oracleMeta = service.getStrategyMetadata("OraclePulseLockStrategy");
-        assertThat(oracleMeta.parameters())
+        StrategyMetadata almachMeta = service.getStrategyMetadata("AlmachMakerStrategy");
+        assertThat(almachMeta.parameters())
                 .anySatisfy(p -> {
                     assertThat(p.name()).isEqualTo("timeframeCode");
-                    assertThat(p.defaultValue()).isEqualTo("15m");
-                });
-
-        StrategyMetadata pricingMeta = service.getStrategyMetadata("PricingModelStrategy");
-        assertThat(pricingMeta.parameters())
-                .anySatisfy(p -> {
-                    assertThat(p.name()).isEqualTo("timeframeLabel");
                     assertThat(p.defaultValue()).isEqualTo("15m");
                 });
     }
 
     @Test
-    @DisplayName("Should instantiate custom-configured strategies across both 15m and 5m timeframes")
-    void shouldInstantiateConfiguredStrategiesAcrossTimeframes() {
-        ConfiguredStrategy oracle = service.instantiateStrategy("OraclePulseLockStrategy", Map.of(
-                "minTauMs", 3000,
-                "maxRiskPerMarketUsd", 500,
+    @DisplayName("Should instantiate custom-configured strategy across both 15m and 5m timeframes")
+    void shouldInstantiateConfiguredStrategyAcrossTimeframes() {
+        ConfiguredStrategy almach = service.instantiateStrategy("AlmachMakerStrategy", Map.of(
+                "minTauMs", 4000,
+                "entryEdgeMargin", 0.025,
+                "compoundProfits", true,
                 "timeframeCode", "15m"
         ));
-        assertThat(oracle.strategy()).isInstanceOf(OraclePulseLockStrategy.class);
-        assertThat(((OraclePulseLockStrategy) oracle.strategy()).getConfig().minTauMs()).isEqualTo(3000L);
-        assertThat(((OraclePulseLockStrategy) oracle.strategy()).getConfig().maxRiskPerMarketUsd()).isEqualTo(500.0);
-        assertThat(oracle.appliedOverrides())
-                .containsEntry("minTauMs", 3000L)
-                .containsEntry("maxRiskPerMarketUsd", 500.0)
+        assertThat(almach.strategy()).isInstanceOf(AlmachMakerStrategy.class);
+        assertThat(((AlmachMakerStrategy) almach.strategy()).getConfig().minTauMs()).isEqualTo(4000L);
+        assertThat(((AlmachMakerStrategy) almach.strategy()).getConfig().entryEdgeMargin()).isEqualTo(0.025);
+        assertThat(((AlmachMakerStrategy) almach.strategy()).getConfig().compoundProfits()).isTrue();
+        assertThat(almach.appliedOverrides())
+                .containsEntry("minTauMs", 4000L)
+                .containsEntry("entryEdgeMargin", 0.025)
+                .containsEntry("compoundProfits", true)
                 .doesNotContainKey("timeframeCode");
 
-        ConfiguredStrategy v4 = service.instantiateStrategy("UtterParameciumStrategyV4", Map.of(
-                "allowDirectionFlip", true,
-                "minEdgeMc", 35
-        ));
-        assertThat(v4.strategy()).isInstanceOf(UtterParameciumStrategyV4.class);
-        assertThat(((UtterParameciumStrategyV4) v4.strategy()).getConfig().allowDirectionFlip()).isTrue();
-        assertThat(((UtterParameciumStrategyV4) v4.strategy()).getConfig().minEdgeMc()).isEqualTo(35);
-
-        ConfiguredStrategy pricing = service.instantiateStrategy("PricingModelStrategy", Map.of(
-                "minNetEdgeMc", 55
-        ));
-        assertThat(((PricingModelStrategy) pricing.strategy()).getConfig().minNetEdgeMc()).isEqualTo(55);
-
-        ConfiguredStrategy round = service.instantiateStrategy("RoundMainstreamStrategy", Map.of(
-                "minEffectiveSweepShares", 2500
-        ));
-        assertThat(((RoundMainstreamStrategy) round.strategy()).getConfig().minEffectiveSweepShares()).isEqualTo(2500);
-
-        // Verify all 9 strategies instantiate cleanly for 5m, including RoundMainstream maxTauMs auto-adaptation (< 300s)
-        for (StrategyMetadata meta : service.listStrategies()) {
-            ConfiguredStrategy fiveMin = service.instantiateStrategy(meta.name(), Timeframe.FIVE_MINUTES, Map.of());
-            assertThat(fiveMin.strategy().getTimeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
-        }
-        ConfiguredStrategy round5m = service.instantiateStrategy("RoundMainstreamStrategy", Timeframe.FIVE_MINUTES, Map.of());
-        assertThat(((RoundMainstreamStrategy) round5m.strategy()).getConfig().maxTauMs()).isLessThan(300_000L);
+        // Verify strategy instantiates cleanly for 5m with maxTauMs auto-adaptation (< 300s)
+        ConfiguredStrategy almach5m = service.instantiateStrategy("AlmachMakerStrategy", Timeframe.FIVE_MINUTES, Map.of());
+        assertThat(almach5m.strategy().getTimeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
+        assertThat(((AlmachMakerStrategy) almach5m.strategy()).getConfig().maxTauMs()).isLessThan(300_000L);
     }
 
     @Test
@@ -121,22 +88,22 @@ class StrategyParameterServiceTest {
     @Test
     @DisplayName("Should fail fast on unknown strategy parameter or violated config invariant")
     void shouldFailFastOnInvalidParameterOrInvariant() {
-        assertThatThrownBy(() -> service.instantiateStrategy("OraclePulseLockStrategy", Map.of("nonExistentParam", 42)))
+        assertThatThrownBy(() -> service.instantiateStrategy("AlmachMakerStrategy", Map.of("nonExistentParam", 42)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Unknown strategy parameter");
 
-        assertThatThrownBy(() -> service.instantiateStrategy("OraclePulseLockStrategy", Map.of("minTauMs", "not-a-number")))
+        assertThatThrownBy(() -> service.instantiateStrategy("AlmachMakerStrategy", Map.of("minTauMs", "not-a-number")))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("expects a long integer");
 
-        // Violates minTauMs >= 500 invariant in OraclePulseLockStrategyConfig
-        assertThatThrownBy(() -> service.instantiateStrategy("OraclePulseLockStrategy", Map.of("minTauMs", 100)))
+        // Violates minTauMs >= 1000 invariant in AlmachMakerStrategyConfig
+        assertThatThrownBy(() -> service.instantiateStrategy("AlmachMakerStrategy", Map.of("minTauMs", 100)))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Tau window");
+                .hasMessageContaining("Invalid tau window");
 
         // Explicit 5m maxTauMs >= 300s must still fail fast
         assertThatThrownBy(() -> service.instantiateStrategy(
-                "RoundMainstreamStrategy", Timeframe.FIVE_MINUTES, Map.of("maxTauMs", 450_000L)))
+                "AlmachMakerStrategy", Timeframe.FIVE_MINUTES, Map.of("maxTauMs", 450_000L)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Invalid tau window");
     }
