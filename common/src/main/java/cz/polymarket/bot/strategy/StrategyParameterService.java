@@ -36,6 +36,10 @@ public class StrategyParameterService {
                     "minTauMs", "maxTauMs", "pre60MaxUnpairedShares", "maxUnpairedSharesPerSide",
                     "freshClipEquityFraction", "clipEquityFraction", "maxPre60EntryPrice",
                     "entryEdgeMargin", "maxEscapePairCostSum", "minLockInEdge"
+            ),
+            "ParameciumMakerStrategy", Set.of(
+                    "minTauMs", "maxTauMs", "lotShares", "ladderLevels", "maxNetImbalanceShares",
+                    "baseEdgeMargin", "keepEdgeMargin", "minQuotePrice", "maxQuotePrice"
             )
     );
 

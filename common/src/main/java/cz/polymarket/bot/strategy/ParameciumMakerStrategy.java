@@ -1,0 +1,1268 @@
+package cz.polymarket.bot.strategy;
+
+import cz.polymarket.bot.domain.OrderBookQuote;
+import cz.polymarket.bot.domain.Timeframe;
+import cz.polymarket.bot.engine.OpenOrder;
+import cz.polymarket.bot.indicators.FastSpotMicroListener;
+import cz.polymarket.bot.indicators.SpotVolatilityIndicatorListener;
+import io.quarkus.logging.Log;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+
+import java.math.BigDecimal;
+import java.util.List;
+
+/**
+ * Iteration 1 MVP reconstruction of the {@code Utter-Paramecium} ({@code 0x44832d…54c6}) two-sided
+ * {@code BUY}-only {@code GTC_POST_ONLY} binary market-making strategy for 5-minute crypto Up/Down markets.
+ * <p>
+ * Core MVP mechanics:
+ * <ol>
+ *   <li><b>Existing Indicator Reuse</b>: Consumes low-latency direct-USD spot from {@link FastSpotMicroListener}
+ *       (de-biased against PolyBolt Chainlink {@code price_crypto} via a slow relative-basis EMA) and continuous
+ *       cross-candle 1-second realized volatility from {@link SpotVolatilityIndicatorListener}.</li>
+ *   <li><b>60-Second Chainlink TWAP Binary Fair Value</b>: Evaluates {@code P_fair(UP)} against the candle's
+ *       opening 60s TWAP strike {@code K} using effective TWAP variance {@code max(1, tau - 40)s} for {@code tau >= 60s},
+ *       and progressively locks in observed Chainlink {@code price_crypto} ticks inside {@code [tEnd - 60s, t]}
+ *       with analytic remaining variance {@code sigma_1s^2 * tau^3 / 10_800} for {@code tau < 60s}.</li>
+ *   <li><b>Two-Sided {@code BUY}-Only 1-Cent Post-Only Ladder</b>: Simultaneously quotes {@code OrderType.GTC_POST_ONLY}
+ *       {@code BUY} ladders on both {@code UP} and {@code DOWN} without ever submitting {@code SELL} or Taker orders,
+ *       holding 100% of acquired shares until {@code Expiry Settlement}.</li>
+ *   <li><b>Queue-Preserving Hysteresis &amp; Hard {@code 150}-Share Net Imbalance Cap</b>: Retains resting orders
+ *       while fair-value edge stays above {@code keepEdgeMargin} to preserve FIFO queue priority and avoid CLOB API
+ *       churn, serializes in-flight cancellations per ladder slot, and halts/clamps overweight-side quoting whenever
+ *       {@code Q_side - Q_opposite >= maxNetImbalanceShares} while leaving paired volume uncapped.</li>
+ * </ol>
+ */
+@ApplicationScoped
+public class ParameciumMakerStrategy
+        implements TradingStrategy,
+                FastSpotMicroListener,
+                SpotVolatilityIndicatorListener {
+
+    private static final int MIN_CLOB_SHARES = 5;
+    private static final int MAX_LADDER_SLOTS = 4;
+    private static final int MAX_CENT = 99;
+    private static final int MAX_CACHED_SHARES = 1_024;
+    private static final long TWAP_WINDOW_MS = 60_000L;
+    private static final long MAX_TARGET_OFFSET_MS = 10_000L;
+    private static final long BASIS_MATCH_MAX_LAG_MS = 5_000L;
+    private static final long PROACTIVE_CEX_EVAL_INTERVAL_MS = 100L;
+    private static final long CANCEL_WATCHDOG_MS = 15_000L;
+    private static final double BASIS_EMA_ALPHA = 0.12;
+    private static final double PROACTIVE_CEX_MOVE_SIGMA_MULT = 0.35;
+
+    private static final int FM_RING_CAP = 4_096;
+    private static final int FM_RING_MASK = FM_RING_CAP - 1;
+    private static final int PB_RING_CAP = 256;
+    private static final int PB_RING_MASK = PB_RING_CAP - 1;
+
+    private static final BigDecimal[] CENT_PRICE_CACHE = new BigDecimal[MAX_CENT + 1];
+    private static final BigDecimal[] SHARE_SIZE_CACHE = new BigDecimal[MAX_CACHED_SHARES + 1];
+
+    static {
+        for (int c = 0; c <= MAX_CENT; c++) {
+            CENT_PRICE_CACHE[c] = BigDecimal.valueOf(c, 2);
+        }
+        for (int s = 0; s <= MAX_CACHED_SHARES; s++) {
+            SHARE_SIZE_CACHE[s] = BigDecimal.valueOf(s);
+        }
+    }
+
+    private final ParameciumMakerStrategyConfig config;
+    private final long candleDurationMs;
+    private final long minTauMs;
+    private final long maxTauMs;
+    private final long maxQuoteAgeMs;
+    private final long requoteCooldownMs;
+    private final int minQuotePriceCent;
+    private final int maxQuotePriceCent;
+    private final double baseEdgeMargin;
+    private final double keepEdgeMargin;
+    private final int maxBidOffsetCents;
+    private final int lotShares;
+    private final int ladderLevels;
+    private final int ladderStepCents;
+    private final int maxNetImbalanceShares;
+    private final double minSigma1sRatio;
+    private final double sigmaFloorTwapUsd;
+    private final String defaultMarketId;
+    private final String upToken;
+    private final String downToken;
+
+    private final long[] fmRingTs = new long[FM_RING_CAP];
+    private final double[] fmRingPx = new double[FM_RING_CAP];
+    private int fmRingHead = 0;
+    private int fmRingLen = 0;
+
+    private final long[] pbRingSrcMs = new long[PB_RING_CAP];
+    private final double[] pbRingPx = new double[PB_RING_CAP];
+    private long pbTotalSeq = 0L;
+
+    private final String[] restingUpIds = new String[MAX_LADDER_SLOTS];
+    private final int[] restingUpCents = new int[MAX_LADDER_SLOTS];
+    private final int[] restingUpShares = new int[MAX_LADDER_SLOTS];
+    private final boolean[] cancelPendingUp = new boolean[MAX_LADDER_SLOTS];
+    private final long[] cancelReqUpMs = new long[MAX_LADDER_SLOTS];
+    private long lastSubmitUpMs = -60_000L;
+
+    private final String[] restingDownIds = new String[MAX_LADDER_SLOTS];
+    private final int[] restingDownCents = new int[MAX_LADDER_SLOTS];
+    private final int[] restingDownShares = new int[MAX_LADDER_SLOTS];
+    private final boolean[] cancelPendingDown = new boolean[MAX_LADDER_SLOTS];
+    private final long[] cancelReqDownMs = new long[MAX_LADDER_SLOTS];
+    private long lastSubmitDownMs = -60_000L;
+
+    private final int[] desiredUpCents = new int[MAX_LADDER_SLOTS];
+    private final boolean[] upRungMatched = new boolean[MAX_LADDER_SLOTS];
+    private final int[] desiredDownCents = new int[MAX_LADDER_SLOTS];
+    private final boolean[] downRungMatched = new boolean[MAX_LADDER_SLOTS];
+    private final boolean[] slotPassHandledScratch = new boolean[MAX_LADDER_SLOTS];
+    private final OrderCommand[] batchSubmitScratch = new OrderCommand[MAX_LADDER_SLOTS * 2];
+
+    private StrategyContext context;
+
+    private long activeCandleStartMs = 0L;
+    private long activeCandleEndMs = 0L;
+    private double targetTwapOpenUsd = 0.0;
+    private long bestTargetOffsetMs = Long.MAX_VALUE;
+    private boolean authoritativeTargetLocked = false;
+    private long nextCandleStartMs = 0L;
+    private double nextCandleTargetUsd = 0.0;
+
+    private long lastFastSpotMs = 0L;
+    private double lastFastSpotUsd = Double.NaN;
+    private long lastProactiveEvalMs = 0L;
+    private double lastProactiveEvalSpotUsd = Double.NaN;
+
+    private double relBasisEma = 0.0;
+    private boolean hasBasisSample = false;
+    private long lastPbReceiptMs = 0L;
+    private long lastPbSourceMs = 0L;
+    private double lastPbPriceUsd = Double.NaN;
+    private double latestSigma1sUsd = Double.NaN;
+
+    private long lastQuoteTsMs = 0L;
+    private double lastBestBidUp = Double.NaN;
+    private double lastBestAskUp = Double.NaN;
+    private double lastBestBidDown = Double.NaN;
+    private double lastBestAskDown = Double.NaN;
+    private double lastModelProbUp = Double.NaN;
+
+    private boolean evaluatingQuotes = false;
+    private boolean shutdownRequested = false;
+    private long orderSequence = 0L;
+
+    /**
+     * Constructs a {@link ParameciumMakerStrategy} with the supplied configuration bean.
+     *
+     * @param config strategy configuration
+     */
+    @Inject
+    public ParameciumMakerStrategy(ParameciumMakerStrategyConfig config) {
+        ParameciumMakerStrategyConfig unwrapped = ParameciumMakerStrategyConfig.unwrap(config);
+        this.config = unwrapped;
+        this.candleDurationMs = unwrapped.timeframe().getDurationSeconds() * 1_000L;
+        this.minTauMs = unwrapped.minTauMs();
+        this.maxTauMs = unwrapped.maxTauMs();
+        this.maxQuoteAgeMs = unwrapped.maxQuoteAgeMs();
+        this.requoteCooldownMs = unwrapped.requoteCooldownMs();
+        this.minQuotePriceCent = Math.clamp((int) Math.round(unwrapped.minQuotePrice() * 100.0), 1, MAX_CENT);
+        this.maxQuotePriceCent = Math.clamp((int) Math.round(unwrapped.maxQuotePrice() * 100.0), this.minQuotePriceCent, MAX_CENT);
+        this.baseEdgeMargin = unwrapped.baseEdgeMargin();
+        this.keepEdgeMargin = unwrapped.keepEdgeMargin();
+        this.maxBidOffsetCents = unwrapped.maxBidOffsetCents();
+        this.lotShares = unwrapped.lotShares();
+        this.ladderLevels = unwrapped.ladderLevels();
+        this.ladderStepCents = unwrapped.ladderStepCents();
+        this.maxNetImbalanceShares = unwrapped.maxNetImbalanceShares();
+        this.minSigma1sRatio = unwrapped.minSigma1sBps() * 1e-4;
+        this.sigmaFloorTwapUsd = unwrapped.sigmaFloorTwapUsd();
+        this.defaultMarketId = unwrapped.defaultMarketId();
+        this.upToken = unwrapped.upToken();
+        this.downToken = unwrapped.downToken();
+        reset();
+    }
+
+    @Override
+    public String getName() {
+        return "ParameciumMakerStrategy";
+    }
+
+    @Override
+    public Timeframe getTimeframe() {
+        return config.timeframe();
+    }
+
+    /**
+     * Returns the immutable configuration governing this strategy instance.
+     *
+     * @return {@link ParameciumMakerStrategyConfig}
+     */
+    public ParameciumMakerStrategyConfig getConfig() {
+        return config;
+    }
+
+    @Override
+    public TradingStrategy createInstance() {
+        return new ParameciumMakerStrategy(config);
+    }
+
+    @Override
+    public boolean usesIndicatorListener(Class<?> listenerType) {
+        return listenerType == FastSpotMicroListener.class
+                || listenerType == SpotVolatilityIndicatorListener.class;
+    }
+
+    @Override
+    public void init(StrategyContext context) {
+        if (context == null) {
+            throw new IllegalArgumentException("context cannot be null");
+        }
+        this.context = context;
+        if (Log.isInfoEnabled()) {
+            Log.infof("Initialized %s (tf=%s, tau=[%d..%d ms], price=[%.2f..%.2f], edge=%.3f/%.3f, ladder=%dx%dc @ %d sh, maxNetImb=%d sh)",
+                    getName(),
+                    config.timeframe().getCode(),
+                    minTauMs,
+                    maxTauMs,
+                    config.minQuotePrice(),
+                    config.maxQuotePrice(),
+                    baseEdgeMargin,
+                    keepEdgeMargin,
+                    ladderLevels,
+                    ladderStepCents,
+                    lotShares,
+                    maxNetImbalanceShares);
+        }
+    }
+
+    @Override
+    public void reset() {
+        shutdownRequested = false;
+        evaluatingQuotes = false;
+        fmRingHead = 0;
+        fmRingLen = 0;
+        pbTotalSeq = 0L;
+        activeCandleStartMs = 0L;
+        activeCandleEndMs = 0L;
+        targetTwapOpenUsd = 0.0;
+        bestTargetOffsetMs = Long.MAX_VALUE;
+        authoritativeTargetLocked = false;
+        nextCandleStartMs = 0L;
+        nextCandleTargetUsd = 0.0;
+        lastFastSpotMs = 0L;
+        lastFastSpotUsd = Double.NaN;
+        lastProactiveEvalMs = 0L;
+        lastProactiveEvalSpotUsd = Double.NaN;
+        relBasisEma = 0.0;
+        hasBasisSample = false;
+        lastPbReceiptMs = 0L;
+        lastPbSourceMs = 0L;
+        lastPbPriceUsd = Double.NaN;
+        latestSigma1sUsd = Double.NaN;
+        lastQuoteTsMs = 0L;
+        lastBestBidUp = Double.NaN;
+        lastBestAskUp = Double.NaN;
+        lastBestBidDown = Double.NaN;
+        lastBestAskDown = Double.NaN;
+        lastModelProbUp = Double.NaN;
+        lastSubmitUpMs = -60_000L;
+        lastSubmitDownMs = -60_000L;
+        clearAllLocalSlots();
+    }
+
+    @Override
+    public double getLastModelProbabilityUp() {
+        return lastModelProbUp;
+    }
+
+    @Override
+    public void onSpotVolatility(
+            long timestampMs,
+            String symbol,
+            double sigma1sUsd,
+            double rollingRangeUsd,
+            double rollingWhipsawUsd) {
+        if (Double.isFinite(sigma1sUsd) && sigma1sUsd > 0.0) {
+            this.latestSigma1sUsd = sigma1sUsd;
+        }
+    }
+
+    @Override
+    public void onFastSpotMicro(
+            long timestampMs,
+            String symbol,
+            double fastDirectUsd,
+            double signedOfi1s,
+            double syncMove500Usd) {
+        if (!Double.isFinite(fastDirectUsd) || fastDirectUsd <= 0.0 || timestampMs <= 0L) {
+            return;
+        }
+        if ((lastFastSpotMs > 0L && timestampMs < lastFastSpotMs)
+                || (activeCandleStartMs > 0L && timestampMs < activeCandleStartMs)) {
+            return;
+        }
+        ensureActiveCandle(timestampMs);
+        lastFastSpotMs = timestampMs;
+        lastFastSpotUsd = fastDirectUsd;
+        recordFastSpotSample(timestampMs, fastDirectUsd);
+
+        updateFairValueModel(timestampMs);
+
+        long bookTsMs = latestBookTimestampMs();
+        if (bookTsMs > 0L && (timestampMs - bookTsMs) <= maxQuoteAgeMs) {
+            double sig1s = effectiveSig1sUsd(fastDirectUsd);
+            boolean moved = Double.isNaN(lastProactiveEvalSpotUsd)
+                    || Math.abs(fastDirectUsd - lastProactiveEvalSpotUsd) >= PROACTIVE_CEX_MOVE_SIGMA_MULT * sig1s
+                    || (timestampMs - lastProactiveEvalMs) >= PROACTIVE_CEX_EVAL_INTERVAL_MS;
+            if (moved) {
+                lastProactiveEvalMs = timestampMs;
+                lastProactiveEvalSpotUsd = fastDirectUsd;
+                evaluateQuotes(timestampMs);
+                return;
+            }
+        }
+        cancelRiskViolatingRestingSlots(timestampMs);
+    }
+
+    @Override
+    public void onPolymarketCryptoPrice(
+            long timestampMs,
+            String symbol,
+            String source,
+            double price,
+            long priceTimestampMs) {
+        if (!Double.isFinite(price) || price <= 0.0 || timestampMs <= 0L) {
+            return;
+        }
+        if ((lastPbReceiptMs > 0L && timestampMs < lastPbReceiptMs)
+                || (activeCandleStartMs > 0L && timestampMs < activeCandleStartMs)) {
+            return;
+        }
+        ensureActiveCandle(timestampMs);
+        lastPbReceiptMs = timestampMs;
+
+        long srcMs = priceTimestampMs > 0L ? priceTimestampMs : (timestampMs - 1_200L);
+        if (srcMs >= lastPbSourceMs) {
+            lastPbPriceUsd = price;
+            double matchedFast = lookupFastSpotWithinWindow(srcMs + 50L, BASIS_MATCH_MAX_LAG_MS);
+            if (!Double.isNaN(matchedFast) && matchedFast > 0.0) {
+                double rawRelBasis = (price - matchedFast) / matchedFast;
+                if (Math.abs(rawRelBasis) < 0.02) {
+                    if (!hasBasisSample) {
+                        relBasisEma = rawRelBasis;
+                        hasBasisSample = true;
+                    } else {
+                        relBasisEma += BASIS_EMA_ALPHA * (rawRelBasis - relBasisEma);
+                    }
+                }
+            }
+        }
+        if (srcMs > lastPbSourceMs) {
+            lastPbSourceMs = srcMs;
+            pbTotalSeq++;
+            int slot = (int) (pbTotalSeq & PB_RING_MASK);
+            pbRingSrcMs[slot] = srcMs;
+            pbRingPx[slot] = price;
+        }
+        updateFairValueModel(timestampMs);
+        cancelRiskViolatingRestingSlots(timestampMs);
+    }
+
+    @Override
+    public void onPolymarketCryptoTwap60s(
+            long timestampMs,
+            String symbol,
+            String source,
+            double twapPrice,
+            int windowSeconds,
+            long twapTimestampMs) {
+        if (!Double.isFinite(twapPrice) || twapPrice <= 0.0 || timestampMs <= 0L) {
+            return;
+        }
+        long srcMs = twapTimestampMs > 0L ? twapTimestampMs : timestampMs;
+        if (activeCandleStartMs > 0L && srcMs < activeCandleStartMs) {
+            return;
+        }
+        boolean isAuthoritative = "gamma-api".equals(source);
+        boolean isSyntheticTarget = isAuthoritative || "restored-state".equals(source);
+        if (!isSyntheticTarget && activeCandleStartMs > 0L && srcMs == activeCandleEndMs) {
+            nextCandleStartMs = activeCandleEndMs;
+            nextCandleTargetUsd = twapPrice;
+        }
+        long effectiveCandleTs = (isSyntheticTarget && activeCandleEndMs > 0L && srcMs >= activeCandleEndMs)
+                ? Math.max(timestampMs, srcMs + 1L)
+                : timestampMs;
+        ensureActiveCandle(effectiveCandleTs);
+
+        long offsetMs = srcMs - activeCandleStartMs;
+        if (offsetMs >= 0L && offsetMs <= MAX_TARGET_OFFSET_MS
+                && (isAuthoritative || (!authoritativeTargetLocked && offsetMs <= bestTargetOffsetMs))) {
+            targetTwapOpenUsd = twapPrice;
+            bestTargetOffsetMs = offsetMs;
+            if (isAuthoritative) {
+                authoritativeTargetLocked = true;
+            }
+        }
+        updateFairValueModel(timestampMs);
+    }
+
+    @Override
+    public void onOrderBookQuote(OrderBookQuote quote) {
+        if (quote == null) {
+            return;
+        }
+        long nowMs = quote.timestampMs();
+        if (nowMs <= 0L || (activeCandleStartMs > 0L && nowMs < activeCandleStartMs)) {
+            return;
+        }
+        ensureActiveCandle(nowMs);
+        lastQuoteTsMs = nowMs;
+        lastBestBidUp = quote.bestBidUp();
+        lastBestAskUp = quote.bestAskUp();
+        lastBestBidDown = quote.bestBidDown();
+        lastBestAskDown = quote.bestAskDown();
+
+        updateFairValueModel(nowMs);
+        evaluateQuotes(nowMs);
+    }
+
+    @Override
+    public void onExecutionReport(ExecutionReport report) {
+        if (report == null) {
+            return;
+        }
+        String cid = report.clientOrderId();
+        String status = report.status();
+        long reportTs = report.timestampMs();
+
+        boolean isPartialFill = "PARTIALLY_FILLED".equalsIgnoreCase(status);
+        boolean isFilled = "FILLED".equalsIgnoreCase(status);
+        boolean isFill = isPartialFill || isFilled;
+        boolean isCancelled = "CANCELLED".equalsIgnoreCase(status) || "CANCELED".equalsIgnoreCase(status);
+        boolean isTerminal = isFilled
+                || isCancelled
+                || "REJECTED".equalsIgnoreCase(status)
+                || "EXPIRED".equalsIgnoreCase(status);
+        int execShares = (isFill && report.executedSize() != null)
+                ? (int) Math.round(report.executedSize().doubleValue())
+                : 0;
+
+        boolean matched = updateSlotOnReport(
+                cid, status, reportTs, isPartialFill, isTerminal, execShares,
+                restingUpIds, restingUpCents, restingUpShares, cancelPendingUp, cancelReqUpMs);
+        if (!matched) {
+            updateSlotOnReport(
+                    cid, status, reportTs, isPartialFill, isTerminal, execShares,
+                    restingDownIds, restingDownCents, restingDownShares, cancelPendingDown, cancelReqDownMs);
+        }
+
+        if ((isFill || isCancelled)
+                && !evaluatingQuotes
+                && !shutdownRequested
+                && reportTs > 0L
+                && lastQuoteTsMs > 0L) {
+            evaluateQuotes(reportTs);
+        }
+    }
+
+    @Override
+    public void onCandleResolution(TradeDirection actualOutcome) {
+        clearAllLocalSlots();
+    }
+
+    @Override
+    public void onShutdownRequested() {
+        shutdownRequested = true;
+        if (context != null) {
+            long nowMs = Math.max(lastQuoteTsMs, lastFastSpotMs);
+            cancelAllSideSlots(true, nowMs);
+            cancelAllSideSlots(false, nowMs);
+        }
+    }
+
+    @Override
+    public void onShutdownCancelled() {
+        shutdownRequested = false;
+    }
+
+    @Override
+    public boolean isSafeToRestart() {
+        if (context == null) {
+            return true;
+        }
+        return context.getOpenOrderCount() == 0
+                && context.getOpenShares(TradeDirection.UP) <= 1e-6
+                && context.getOpenShares(TradeDirection.DOWN) <= 1e-6;
+    }
+
+    private static boolean updateSlotOnReport(
+            String cid,
+            String status,
+            long reportTs,
+            boolean isPartialFill,
+            boolean isTerminal,
+            int execShares,
+            String[] ids,
+            int[] cents,
+            int[] shares,
+            boolean[] cancelPending,
+            long[] cancelReqMs) {
+        for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
+            if (cid.equals(ids[s])) {
+                if (isTerminal) {
+                    ids[s] = "";
+                    cents[s] = 0;
+                    shares[s] = 0;
+                    cancelPending[s] = false;
+                    cancelReqMs[s] = 0L;
+                } else if (isPartialFill && execShares > 0) {
+                    shares[s] = Math.max(0, shares[s] - execShares);
+                } else if ("CANCEL_REJECTED".equalsIgnoreCase(status)) {
+                    cancelPending[s] = false;
+                    cancelReqMs[s] = reportTs;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Ensures the active candle window advances monotonically with {@code timestampMs}, preventing backward
+     * rollover on pre-candle seed snapshots and keeping exact closing-boundary ticks ({@code timestampMs == activeCandleEndMs})
+     * inside the finishing candle so end-of-candle model probability evaluation remains intact.
+     *
+     * @param timestampMs event timestamp in epoch milliseconds
+     */
+    private void ensureActiveCandle(long timestampMs) {
+        if (timestampMs <= 0L) {
+            return;
+        }
+        if (activeCandleStartMs > 0L && timestampMs >= activeCandleStartMs && timestampMs <= activeCandleEndMs) {
+            return;
+        }
+        long candleStartMs = (timestampMs / candleDurationMs) * candleDurationMs;
+        if (activeCandleStartMs > 0L && candleStartMs < activeCandleStartMs) {
+            return;
+        }
+        if (candleStartMs != activeCandleStartMs) {
+            activeCandleStartMs = candleStartMs;
+            activeCandleEndMs = candleStartMs + candleDurationMs;
+            if (nextCandleStartMs == candleStartMs && nextCandleTargetUsd > 0.0) {
+                targetTwapOpenUsd = nextCandleTargetUsd;
+                bestTargetOffsetMs = 0L;
+            } else {
+                targetTwapOpenUsd = 0.0;
+                bestTargetOffsetMs = Long.MAX_VALUE;
+            }
+            authoritativeTargetLocked = false;
+            nextCandleStartMs = 0L;
+            nextCandleTargetUsd = 0.0;
+            lastModelProbUp = Double.NaN;
+            lastQuoteTsMs = 0L;
+            lastBestBidUp = Double.NaN;
+            lastBestAskUp = Double.NaN;
+            lastBestBidDown = Double.NaN;
+            lastBestAskDown = Double.NaN;
+            clearAllLocalSlots();
+        }
+    }
+
+    /**
+     * Updates {@code lastModelProbUp} using the 60-second Chainlink TWAP Gaussian binary fair-value model
+     * against the candle's opening 60s TWAP strike {@code targetTwapOpenUsd}.
+     *
+     * @param nowMs current timestamp in epoch milliseconds
+     */
+    private void updateFairValueModel(long nowMs) {
+        if (activeCandleEndMs <= 0L || targetTwapOpenUsd <= 0.0 || nowMs <= 0L) {
+            lastModelProbUp = Double.NaN;
+            return;
+        }
+        double sHat;
+        if (!Double.isNaN(lastFastSpotUsd) && lastFastSpotUsd > 0.0) {
+            sHat = lastFastSpotUsd * (1.0 + relBasisEma);
+        } else if (!Double.isNaN(lastPbPriceUsd) && lastPbPriceUsd > 0.0) {
+            sHat = lastPbPriceUsd;
+        } else {
+            lastModelProbUp = Double.NaN;
+            return;
+        }
+
+        double sig1s = effectiveSig1sUsd(sHat);
+        double tauSec = Math.max(0.1, (activeCandleEndMs - nowMs) * 0.001);
+
+        double z;
+        if (tauSec >= 60.0) {
+            double tauEff = Math.max(1.0, tauSec - 40.0);
+            double denom = Math.max(1e-6, sig1s * Math.sqrt(tauEff));
+            z = (sHat - targetTwapOpenUsd) / denom;
+        } else {
+            long twapStartMs = activeCandleEndMs - TWAP_WINDOW_MS;
+            double obsSum = 0.0;
+            int obsCount = 0;
+            long minSeq = Math.max(1L, pbTotalSeq - PB_RING_CAP + 1L);
+            for (long seq = pbTotalSeq; seq >= minSeq; seq--) {
+                int slot = (int) (seq & PB_RING_MASK);
+                long srcMs = pbRingSrcMs[slot];
+                if (srcMs < twapStartMs) {
+                    break;
+                }
+                if (srcMs <= activeCandleEndMs) {
+                    obsSum += pbRingPx[slot];
+                    obsCount++;
+                }
+            }
+
+            double elapsedSec = Math.clamp(60.0 - tauSec, 0.0, 60.0);
+            double projectedTwap = obsCount > 0
+                    ? ((elapsedSec * (obsSum / obsCount)) + (tauSec * sHat)) / 60.0
+                    : sHat;
+            double remVar = (sig1s * sig1s * tauSec * tauSec * tauSec) / 10_800.0;
+            double floorStd = Math.max(0.05, sigmaFloorTwapUsd * (tauSec / 60.0));
+            double remStd = Math.sqrt(remVar + floorStd * floorStd);
+            z = (projectedTwap - targetTwapOpenUsd) / remStd;
+        }
+        lastModelProbUp = Math.clamp(normCdf(z), 0.001, 0.999);
+    }
+
+    /**
+     * Defensively cancels any resting orders that violate the end-of-candle cutoff, net directional imbalance cap,
+     * minimum fair-value edge cushion ({@code keepEdgeMargin}), or known opposite-side ask — even when the CLOB
+     * orderbook quote age exceeds {@code maxQuoteAgeMs}.
+     *
+     * @param nowMs current timestamp in epoch milliseconds
+     */
+    private void cancelRiskViolatingRestingSlots(long nowMs) {
+        if (context == null || activeCandleEndMs <= 0L || !hasAnyLocalRestingOrder()) {
+            return;
+        }
+        if (!evaluatingQuotes) {
+            reconcileLocalSlotsWithEngine(nowMs);
+            if (!hasAnyLocalRestingOrder()) {
+                return;
+            }
+        }
+        if (shutdownRequested || (activeCandleEndMs - nowMs) < minTauMs) {
+            cancelAllSideSlots(true, nowMs);
+            cancelAllSideSlots(false, nowMs);
+            return;
+        }
+        double openUp = context.getOpenShares(TradeDirection.UP);
+        double openDown = context.getOpenShares(TradeDirection.DOWN);
+        int upMaxAddShares = computeMaxAdditionalSideShares(openUp, openDown);
+        int downMaxAddShares = computeMaxAdditionalSideShares(openDown, openUp);
+
+        double pUp = lastModelProbUp;
+        double pDown = Double.isFinite(pUp) ? (1.0 - pUp) : Double.NaN;
+
+        cancelSideRiskViolations(true, nowMs, pUp, lastBestAskUp, upMaxAddShares);
+        cancelSideRiskViolations(false, nowMs, pDown, lastBestAskDown, downMaxAddShares);
+    }
+
+    private void cancelSideRiskViolations(
+            boolean isUp,
+            long nowMs,
+            double pFairSide,
+            double bestAskSide,
+            int maxAddShares) {
+        String[] ids = isUp ? restingUpIds : restingDownIds;
+        int[] cents = isUp ? restingUpCents : restingDownCents;
+        int[] shares = isUp ? restingUpShares : restingDownShares;
+        boolean[] cancelPending = isUp ? cancelPendingUp : cancelPendingDown;
+
+        boolean hasFair = Double.isFinite(pFairSide);
+        boolean hasAsk = Double.isFinite(bestAskSide) && bestAskSide > 0.01;
+        int strictBelowAskCent = hasAsk ? strictBelowAskCent(bestAskSide) : MAX_CENT;
+
+        int keptShares = 0;
+        for (int s = 0; s < ladderLevels; s++) {
+            if (ids[s].isEmpty()) {
+                continue;
+            }
+            if (cancelPending[s]) {
+                keptShares += shares[s];
+                continue;
+            }
+            int slotCent = cents[s];
+            boolean capExceeded = maxAddShares < MIN_CLOB_SHARES || (keptShares + shares[s]) > maxAddShares;
+            boolean edgeLost = hasFair && (pFairSide - (slotCent * 0.01)) < keepEdgeMargin;
+            boolean crossedKnownAsk = hasAsk && slotCent > strictBelowAskCent;
+            if (capExceeded || edgeLost || crossedKnownAsk) {
+                cancelSlot(isUp, s, nowMs);
+            }
+            keptShares += shares[s];
+        }
+    }
+
+    private boolean hasAnyLocalRestingOrder() {
+        for (int s = 0; s < ladderLevels; s++) {
+            if (!restingUpIds[s].isEmpty() || !restingDownIds[s].isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Evaluates two-sided {@code BUY}-only {@code GTC_POST_ONLY} ladders on {@code UP} and {@code DOWN},
+     * cancelling risk-violating slots unconditionally while gating new order submissions on fresh CLOB quotes.
+     *
+     * @param nowMs current timestamp in epoch milliseconds
+     */
+    private void evaluateQuotes(long nowMs) {
+        if (context == null || evaluatingQuotes) {
+            return;
+        }
+        evaluatingQuotes = true;
+        try {
+            reconcileLocalSlotsWithEngine(nowMs);
+
+            if (shutdownRequested) {
+                cancelAllSideSlots(true, nowMs);
+                cancelAllSideSlots(false, nowMs);
+                return;
+            }
+            if (activeCandleEndMs <= 0L) {
+                return;
+            }
+            long tauMs = activeCandleEndMs - nowMs;
+            if (tauMs < minTauMs) {
+                cancelAllSideSlots(true, nowMs);
+                cancelAllSideSlots(false, nowMs);
+                return;
+            }
+            if (targetTwapOpenUsd <= 0.0 || !Double.isFinite(lastModelProbUp)) {
+                cancelRiskViolatingRestingSlots(nowMs);
+                return;
+            }
+
+            long bookTsMs = latestBookTimestampMs();
+            boolean bookFresh = bookTsMs > 0L
+                    && (nowMs - bookTsMs) <= maxQuoteAgeMs
+                    && Double.isFinite(lastBestBidUp) && Double.isFinite(lastBestAskUp)
+                    && Double.isFinite(lastBestBidDown) && Double.isFinite(lastBestAskDown);
+            if (tauMs > maxTauMs || !bookFresh) {
+                cancelRiskViolatingRestingSlots(nowMs);
+                return;
+            }
+
+            double pUp = lastModelProbUp;
+            double pDown = 1.0 - pUp;
+            double openUp = context.getOpenShares(TradeDirection.UP);
+            double openDown = context.getOpenShares(TradeDirection.DOWN);
+
+            int upMaxAddShares = computeMaxAdditionalSideShares(openUp, openDown);
+            int downMaxAddShares = computeMaxAdditionalSideShares(openDown, openUp);
+
+            int upRungs = buildDesiredLadderCents(pUp, lastBestBidUp, lastBestAskUp, upMaxAddShares, desiredUpCents);
+            int downRungs = buildDesiredLadderCents(pDown, lastBestBidDown, lastBestAskDown, downMaxAddShares, desiredDownCents);
+
+            reconcileExistingSideSlots(true, nowMs, pUp, lastBestBidUp, lastBestAskUp, upMaxAddShares, upRungs, desiredUpCents, upRungMatched);
+            reconcileExistingSideSlots(false, nowMs, pDown, lastBestBidDown, lastBestAskDown, downMaxAddShares, downRungs, desiredDownCents, downRungMatched);
+
+            double remainingFreeUsd = context.getAccountBalanceUsd();
+            int cmdCount = 0;
+            cmdCount = appendNewSideOrders(
+                    true, nowMs, upMaxAddShares, upRungs, desiredUpCents, upRungMatched, remainingFreeUsd, cmdCount);
+            double upBatchUsd = sumBatchUsd(cmdCount, 0);
+            remainingFreeUsd = Math.max(0.0, remainingFreeUsd - upBatchUsd);
+
+            cmdCount = appendNewSideOrders(
+                    false, nowMs, downMaxAddShares, downRungs, desiredDownCents, downRungMatched, remainingFreeUsd, cmdCount);
+
+            dispatchPreparedBatch(cmdCount);
+        } finally {
+            evaluatingQuotes = false;
+        }
+    }
+
+    /**
+     * Computes the maximum additional shares allowed on a side before reaching {@code maxNetImbalanceShares}.
+     *
+     * @param openSame currently held shares on this side
+     * @param openOpp  currently held shares on the opposite side
+     * @return remaining net directional share headroom ({@code 0} if below minimum CLOB lot size)
+     */
+    private int computeMaxAdditionalSideShares(double openSame, double openOpp) {
+        double netOpenImb = openSame - openOpp;
+        if (netOpenImb >= maxNetImbalanceShares - 0.5) {
+            return 0;
+        }
+        int headroom = (int) Math.floor(maxNetImbalanceShares - netOpenImb + 1e-6);
+        return headroom >= MIN_CLOB_SHARES ? headroom : 0;
+    }
+
+    /**
+     * Computes desired passive {@code BUY} ladder prices in integer cents for one side.
+     *
+     * @param pFairSide    model fair probability for this side
+     * @param bestBidSide  current CLOB best bid for this side
+     * @param bestAskSide  current CLOB best ask for this side
+     * @param maxAddShares remaining net directional share headroom on this side
+     * @param outCents     destination buffer receiving desired rung prices in descending order
+     * @return number of valid ladder rungs populated into {@code outCents}
+     */
+    private int buildDesiredLadderCents(
+            double pFairSide,
+            double bestBidSide,
+            double bestAskSide,
+            int maxAddShares,
+            int[] outCents) {
+        for (int i = 0; i < MAX_LADDER_SLOTS; i++) {
+            outCents[i] = 0;
+        }
+        if (maxAddShares < MIN_CLOB_SHARES || bestAskSide <= 0.01 || bestBidSide <= 0.0) {
+            return 0;
+        }
+        int strictBelowAskCent = strictBelowAskCent(bestAskSide);
+        int fairBidCent = (int) Math.floor((pFairSide - baseEdgeMargin) * 100.0 + 1e-9);
+        int topCent = Math.min(strictBelowAskCent, Math.min(maxQuotePriceCent, fairBidCent));
+        int bestBidCent = (int) Math.floor(bestBidSide * 100.0 + 1e-6);
+        int minAllowedCent = Math.max(minQuotePriceCent, bestBidCent - maxBidOffsetCents);
+        if (topCent < minAllowedCent) {
+            return 0;
+        }
+
+        int count = 0;
+        for (int r = 0; r < ladderLevels; r++) {
+            int c = topCent - r * ladderStepCents;
+            if (c < minAllowedCent) {
+                break;
+            }
+            outCents[count++] = c;
+        }
+        return count;
+    }
+
+    /**
+     * Reconciles existing resting slots on one side against desired ladder rungs in two deterministic passes
+     * (pass 1: risk/range cancellations and exact rung matches; pass 2: roll-up or {@code ±1c} hysteresis matches).
+     */
+    private void reconcileExistingSideSlots(
+            boolean isUp,
+            long nowMs,
+            double pFairSide,
+            double bestBidSide,
+            double bestAskSide,
+            int maxAddShares,
+            int rungCount,
+            int[] targetCents,
+            boolean[] rungMatched) {
+        for (int i = 0; i < MAX_LADDER_SLOTS; i++) {
+            rungMatched[i] = false;
+            slotPassHandledScratch[i] = false;
+        }
+        String[] ids = isUp ? restingUpIds : restingDownIds;
+        int[] cents = isUp ? restingUpCents : restingDownCents;
+        int[] shares = isUp ? restingUpShares : restingDownShares;
+        boolean[] cancelPending = isUp ? cancelPendingUp : cancelPendingDown;
+        long lastSubmitMs = isUp ? lastSubmitUpMs : lastSubmitDownMs;
+
+        int strictBelowAskCent = strictBelowAskCent(bestAskSide);
+        int bestBidCent = (int) Math.floor(bestBidSide * 100.0 + 1e-6);
+        int minAllowedCent = Math.max(minQuotePriceCent, bestBidCent - maxBidOffsetCents);
+        boolean cooldownReady = (nowMs - lastSubmitMs) >= requoteCooldownMs;
+
+        int keptShares = 0;
+        for (int s = 0; s < ladderLevels; s++) {
+            if (ids[s].isEmpty()) {
+                slotPassHandledScratch[s] = true;
+                continue;
+            }
+            if (cancelPending[s]) {
+                keptShares += shares[s];
+                slotPassHandledScratch[s] = true;
+                continue;
+            }
+
+            int slotCent = cents[s];
+            double slotPx = slotCent * 0.01;
+            boolean capExceeded = maxAddShares < MIN_CLOB_SHARES || (keptShares + shares[s]) > maxAddShares;
+            boolean crossedOrNoRungs = rungCount == 0 || slotCent > strictBelowAskCent;
+            boolean edgeLost = (pFairSide - slotPx) < keepEdgeMargin;
+            boolean tooDeep = slotCent < (minAllowedCent - 1);
+            boolean aboveDesiredTop = rungCount > 0 && slotCent > targetCents[0] + 1;
+
+            if (capExceeded || crossedOrNoRungs || edgeLost || tooDeep || aboveDesiredTop) {
+                cancelSlot(isUp, s, nowMs);
+                keptShares += shares[s];
+                slotPassHandledScratch[s] = true;
+                continue;
+            }
+
+            int exactRung = -1;
+            for (int r = 0; r < rungCount; r++) {
+                if (!rungMatched[r] && targetCents[r] == slotCent) {
+                    exactRung = r;
+                    break;
+                }
+            }
+            if (exactRung >= 0) {
+                rungMatched[exactRung] = true;
+                keptShares += shares[s];
+                slotPassHandledScratch[s] = true;
+            } else {
+                keptShares += shares[s];
+            }
+        }
+
+        for (int s = 0; s < ladderLevels; s++) {
+            if (slotPassHandledScratch[s]) {
+                continue;
+            }
+            int slotCent = cents[s];
+            if (rungCount > 0 && (targetCents[0] - slotCent) >= 2 && cooldownReady) {
+                cancelSlot(isUp, s, nowMs);
+            } else {
+                for (int r = 0; r < rungCount; r++) {
+                    if (!rungMatched[r] && Math.abs(targetCents[r] - slotCent) <= 1) {
+                        rungMatched[r] = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Populates {@code batchSubmitScratch} with {@code GTC_POST_ONLY} {@code BUY} orders for unmatched ladder rungs.
+     */
+    private int appendNewSideOrders(
+            boolean isUp,
+            long nowMs,
+            int maxAddShares,
+            int rungCount,
+            int[] targetCents,
+            boolean[] rungMatched,
+            double availableUsd,
+            int cmdCount) {
+        if (rungCount <= 0 || maxAddShares < MIN_CLOB_SHARES || availableUsd <= 0.0) {
+            return cmdCount;
+        }
+        String[] ids = isUp ? restingUpIds : restingDownIds;
+        int[] cents = isUp ? restingUpCents : restingDownCents;
+        int[] shares = isUp ? restingUpShares : restingDownShares;
+        boolean[] cancelPending = isUp ? cancelPendingUp : cancelPendingDown;
+        long[] cancelReqMs = isUp ? cancelReqUpMs : cancelReqDownMs;
+        long lastSubmitMs = isUp ? lastSubmitUpMs : lastSubmitDownMs;
+
+        int occupiedShares = 0;
+        int highestKeptCent = 0;
+        for (int s = 0; s < ladderLevels; s++) {
+            if (!ids[s].isEmpty()) {
+                occupiedShares += shares[s];
+                if (!cancelPending[s] && cents[s] > highestKeptCent) {
+                    highestKeptCent = cents[s];
+                }
+            }
+        }
+
+        int remShareHeadroom = maxAddShares - occupiedShares;
+        if (remShareHeadroom < MIN_CLOB_SHARES) {
+            return cmdCount;
+        }
+
+        boolean cooldownReady = (nowMs - lastSubmitMs) >= requoteCooldownMs;
+        double remUsd = availableUsd;
+
+        for (int r = 0; r < rungCount; r++) {
+            if (rungMatched[r]) {
+                continue;
+            }
+            if (remShareHeadroom < MIN_CLOB_SHARES) {
+                break;
+            }
+            int priceCent = targetCents[r];
+            if (highestKeptCent > 0 && priceCent > highestKeptCent && !cooldownReady) {
+                continue;
+            }
+            int freeSlot = findFreeSlot(ids);
+            if (freeSlot < 0) {
+                break;
+            }
+            double unitPx = priceCent * 0.01;
+            int affordable = (int) Math.floor((remUsd + 1e-6) / unitPx);
+            int orderSh = Math.min(lotShares, Math.min(remShareHeadroom, affordable));
+            if (orderSh < MIN_CLOB_SHARES) {
+                continue;
+            }
+
+            String cid = "pm5-" + (isUp ? "u-" : "d-") + (++orderSequence);
+            ids[freeSlot] = cid;
+            cents[freeSlot] = priceCent;
+            shares[freeSlot] = orderSh;
+            cancelPending[freeSlot] = false;
+            cancelReqMs[freeSlot] = 0L;
+            if (isUp) {
+                lastSubmitUpMs = nowMs;
+            } else {
+                lastSubmitDownMs = nowMs;
+            }
+
+            BigDecimal priceBd = CENT_PRICE_CACHE[priceCent];
+            BigDecimal sizeBd = orderSh <= MAX_CACHED_SHARES ? SHARE_SIZE_CACHE[orderSh] : BigDecimal.valueOf(orderSh);
+            batchSubmitScratch[cmdCount++] = new OrderCommand(
+                    cid,
+                    defaultMarketId,
+                    isUp ? upToken : downToken,
+                    config.timeframe(),
+                    "BUY",
+                    priceBd,
+                    sizeBd,
+                    OrderType.GTC_POST_ONLY
+            );
+
+            remShareHeadroom -= orderSh;
+            remUsd = Math.max(0.0, remUsd - (orderSh * unitPx));
+        }
+        return cmdCount;
+    }
+
+    private int findFreeSlot(String[] ids) {
+        for (int s = 0; s < ladderLevels; s++) {
+            if (ids[s].isEmpty()) {
+                return s;
+            }
+        }
+        return -1;
+    }
+
+    private void cancelSlot(boolean isUp, int slotIdx, long nowMs) {
+        String[] ids = isUp ? restingUpIds : restingDownIds;
+        boolean[] cancelPending = isUp ? cancelPendingUp : cancelPendingDown;
+        long[] cancelReqMs = isUp ? cancelReqUpMs : cancelReqDownMs;
+        if (!ids[slotIdx].isEmpty() && !cancelPending[slotIdx]) {
+            cancelPending[slotIdx] = true;
+            cancelReqMs[slotIdx] = nowMs;
+            context.getExecutionRouter().cancelOrder(ids[slotIdx]);
+        }
+    }
+
+    private void cancelAllSideSlots(boolean isUp, long nowMs) {
+        for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
+            cancelSlot(isUp, s, nowMs);
+        }
+    }
+
+    /**
+     * Synchronizes local slot tracking arrays against {@link StrategyContext#getOpenOrders()} whenever counts diverge
+     * or an in-flight cancel exceeds {@code CANCEL_WATCHDOG_MS}.
+     */
+    private void reconcileLocalSlotsWithEngine(long nowMs) {
+        int engineOpenCount = context.getOpenOrderCount();
+        if (engineOpenCount == 0) {
+            clearAllLocalSlots();
+            return;
+        }
+        int localCount = 0;
+        boolean watchdogExpired = false;
+        for (int s = 0; s < ladderLevels; s++) {
+            if (!restingUpIds[s].isEmpty()) {
+                localCount++;
+                if (cancelPendingUp[s] && cancelReqUpMs[s] > 0L && (nowMs - cancelReqUpMs[s]) > CANCEL_WATCHDOG_MS) {
+                    watchdogExpired = true;
+                }
+            }
+            if (!restingDownIds[s].isEmpty()) {
+                localCount++;
+                if (cancelPendingDown[s] && cancelReqDownMs[s] > 0L && (nowMs - cancelReqDownMs[s]) > CANCEL_WATCHDOG_MS) {
+                    watchdogExpired = true;
+                }
+            }
+        }
+        if (localCount == engineOpenCount && !watchdogExpired) {
+            return;
+        }
+        List<OpenOrder> openOrders = context.getOpenOrders();
+        syncSideWithEngineOrders(openOrders, restingUpIds, restingUpCents, restingUpShares, cancelPendingUp, cancelReqUpMs);
+        syncSideWithEngineOrders(openOrders, restingDownIds, restingDownCents, restingDownShares, cancelPendingDown, cancelReqDownMs);
+    }
+
+    private void syncSideWithEngineOrders(
+            List<OpenOrder> openOrders,
+            String[] ids,
+            int[] cents,
+            int[] shares,
+            boolean[] cancelPending,
+            long[] cancelReqMs) {
+        for (int s = 0; s < ladderLevels; s++) {
+            String cid = ids[s];
+            if (cid.isEmpty()) {
+                continue;
+            }
+            boolean found = false;
+            for (int i = 0, n = openOrders.size(); i < n; i++) {
+                OpenOrder o = openOrders.get(i);
+                if (cid.equals(o.clientOrderId())) {
+                    found = true;
+                    shares[s] = Math.max(0, (int) Math.round(o.remainingShares()));
+                    break;
+                }
+            }
+            if (!found) {
+                ids[s] = "";
+                cents[s] = 0;
+                shares[s] = 0;
+                cancelPending[s] = false;
+                cancelReqMs[s] = 0L;
+            }
+        }
+    }
+
+    private void clearAllLocalSlots() {
+        for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
+            restingUpIds[s] = "";
+            restingUpCents[s] = 0;
+            restingUpShares[s] = 0;
+            cancelPendingUp[s] = false;
+            cancelReqUpMs[s] = 0L;
+
+            restingDownIds[s] = "";
+            restingDownCents[s] = 0;
+            restingDownShares[s] = 0;
+            cancelPendingDown[s] = false;
+            cancelReqDownMs[s] = 0L;
+        }
+    }
+
+    private double sumBatchUsd(int endExclusive, int startInclusive) {
+        double sum = 0.0;
+        for (int i = startInclusive; i < endExclusive; i++) {
+            OrderCommand cmd = batchSubmitScratch[i];
+            if (cmd != null) {
+                sum += cmd.size().doubleValue() * cmd.price().doubleValue();
+            }
+        }
+        return sum;
+    }
+
+    private void dispatchPreparedBatch(int cmdCount) {
+        if (cmdCount <= 0) {
+            return;
+        }
+        OrderCommand c0 = batchSubmitScratch[0];
+        batchSubmitScratch[0] = null;
+        if (cmdCount == 1) {
+            context.getExecutionRouter().submitOrder(c0);
+            return;
+        }
+        OrderCommand c1 = batchSubmitScratch[1];
+        batchSubmitScratch[1] = null;
+        if (cmdCount == 2) {
+            context.getExecutionRouter().submitOrders(List.of(c0, c1));
+            return;
+        }
+        OrderCommand c2 = batchSubmitScratch[2];
+        batchSubmitScratch[2] = null;
+        if (cmdCount == 3) {
+            context.getExecutionRouter().submitOrders(List.of(c0, c1, c2));
+            return;
+        }
+        OrderCommand c3 = batchSubmitScratch[3];
+        batchSubmitScratch[3] = null;
+        if (cmdCount == 4) {
+            context.getExecutionRouter().submitOrders(List.of(c0, c1, c2, c3));
+            return;
+        }
+        OrderCommand c4 = batchSubmitScratch[4];
+        batchSubmitScratch[4] = null;
+        if (cmdCount == 5) {
+            context.getExecutionRouter().submitOrders(List.of(c0, c1, c2, c3, c4));
+            return;
+        }
+        OrderCommand c5 = batchSubmitScratch[5];
+        batchSubmitScratch[5] = null;
+        if (cmdCount == 6) {
+            context.getExecutionRouter().submitOrders(List.of(c0, c1, c2, c3, c4, c5));
+            return;
+        }
+        OrderCommand c6 = batchSubmitScratch[6];
+        batchSubmitScratch[6] = null;
+        if (cmdCount == 7) {
+            context.getExecutionRouter().submitOrders(List.of(c0, c1, c2, c3, c4, c5, c6));
+            return;
+        }
+        OrderCommand c7 = batchSubmitScratch[7];
+        batchSubmitScratch[7] = null;
+        context.getExecutionRouter().submitOrders(List.of(c0, c1, c2, c3, c4, c5, c6, c7));
+    }
+
+    private long latestBookTimestampMs() {
+        long best = lastQuoteTsMs;
+        if (context != null) {
+            long upSrv = context.getLastBookServerTimestampMs(TradeDirection.UP);
+            long dnSrv = context.getLastBookServerTimestampMs(TradeDirection.DOWN);
+            if (upSrv > best) {
+                best = upSrv;
+            }
+            if (dnSrv > best) {
+                best = dnSrv;
+            }
+        }
+        return best;
+    }
+
+    private double effectiveSig1sUsd(double refSpotUsd) {
+        double floorUsd = Math.max(1e-4, refSpotUsd * minSigma1sRatio);
+        return (!Double.isNaN(latestSigma1sUsd) && latestSigma1sUsd > floorUsd) ? latestSigma1sUsd : floorUsd;
+    }
+
+    private void recordFastSpotSample(long tsMs, double priceUsd) {
+        if (fmRingLen > 0) {
+            int lastIdx = (fmRingHead + fmRingLen - 1) & FM_RING_MASK;
+            if (fmRingTs[lastIdx] == tsMs) {
+                fmRingPx[lastIdx] = priceUsd;
+                return;
+            }
+        }
+        if (fmRingLen == FM_RING_CAP) {
+            fmRingHead = (fmRingHead + 1) & FM_RING_MASK;
+            fmRingLen--;
+        }
+        int tail = (fmRingHead + fmRingLen) & FM_RING_MASK;
+        fmRingTs[tail] = tsMs;
+        fmRingPx[tail] = priceUsd;
+        fmRingLen++;
+    }
+
+    /**
+     * Looks up the latest recorded fast direct-USD spot price at or before {@code targetTsMs} within {@code maxLagMs}.
+     */
+    private double lookupFastSpotWithinWindow(long targetTsMs, long maxLagMs) {
+        if (fmRingLen == 0) {
+            return Double.NaN;
+        }
+        for (int k = fmRingLen - 1; k >= 0; k--) {
+            int idx = (fmRingHead + k) & FM_RING_MASK;
+            long ts = fmRingTs[idx];
+            if (ts <= targetTsMs) {
+                return (targetTsMs - ts) <= maxLagMs ? fmRingPx[idx] : Double.NaN;
+            }
+        }
+        return Double.NaN;
+    }
+
+    private static int strictBelowAskCent(double bestAsk) {
+        return Math.min(MAX_CENT, (int) Math.ceil(bestAsk * 100.0 - 1e-6) - 1);
+    }
+
+    /**
+     * Fast allocation-free standard normal CDF {@code Phi(z)} (Abramowitz &amp; Stegun 7.1.26, error {@code < 1.5e-7}).
+     */
+    private static double normCdf(double z) {
+        if (z <= -8.0) {
+            return 0.0;
+        }
+        if (z >= 8.0) {
+            return 1.0;
+        }
+        double x = Math.abs(z) * 0.7071067811865475; // |z| / sqrt(2)
+        double t = 1.0 / (1.0 + 0.3275911 * x);
+        double poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+        double erf = 1.0 - poly * Math.exp(-x * x);
+        return z >= 0.0 ? 0.5 * (1.0 + erf) : 0.5 * (1.0 - erf);
+    }
+}

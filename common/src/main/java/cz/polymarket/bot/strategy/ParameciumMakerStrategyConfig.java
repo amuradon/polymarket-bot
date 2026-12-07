@@ -1,0 +1,349 @@
+package cz.polymarket.bot.strategy;
+
+import cz.polymarket.bot.domain.Timeframe;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
+
+/**
+ * Immutable configuration bean for {@link ParameciumMakerStrategy} (Iteration 1 MVP baseline).
+ * <p>
+ * Models the core parameters of a two-sided {@code BUY}-only {@code GTC_POST_ONLY} binary market maker
+ * with a 1-cent order ladder, 60-second Chainlink TWAP fair-value pricing, queue-preserving hysteresis,
+ * and a hard net directional inventory imbalance ceiling ({@code |Q_Up - Q_Down| <= maxNetImbalanceShares}).
+ */
+@ApplicationScoped
+public class ParameciumMakerStrategyConfig {
+
+    private static final int MIN_CLOB_SHARES = 5;
+    private static final int MAX_LADDER_LEVELS = 4;
+
+    private final Timeframe timeframe;
+    private final long minTauMs;
+    private final long maxTauMs;
+    private final long maxQuoteAgeMs;
+    private final long requoteCooldownMs;
+    private final double minQuotePrice;
+    private final double maxQuotePrice;
+    private final double baseEdgeMargin;
+    private final double keepEdgeMargin;
+    private final int maxBidOffsetCents;
+    private final int lotShares;
+    private final int ladderLevels;
+    private final int ladderStepCents;
+    private final int maxNetImbalanceShares;
+    private final double minSigma1sBps;
+    private final double sigmaFloorTwapUsd;
+    private final String defaultMarketId;
+    private final String upToken;
+    private final String downToken;
+
+    /**
+     * Constructs a {@link ParameciumMakerStrategyConfig} with MicroProfile properties and fail-fast validation.
+     *
+     * @param timeframeCode         candle timeframe code (default {@code "5m"})
+     * @param minTauMs              minimum remaining candle time in ms before cancelling resting quotes (default {@code 5000})
+     * @param maxTauMs              maximum remaining candle time in ms to begin quoting after target lock (default {@code 298000})
+     * @param maxQuoteAgeMs         maximum acceptable CLOB quote age in ms (default {@code 5000})
+     * @param requoteCooldownMs     minimum interval between upward ladder repricings per side in ms (default {@code 500})
+     * @param minQuotePrice         minimum passive quote price in {@code [0.01, 0.99]} (default {@code 0.02})
+     * @param maxQuotePrice         maximum passive quote price in {@code [0.01, 0.99]} (default {@code 0.98})
+     * @param baseEdgeMargin        required fair-value cushion {@code P_fair - bid} for desired top rung (default {@code 0.015})
+     * @param keepEdgeMargin        minimum fair-value cushion {@code P_fair - restingBid} to retain queue priority (default {@code 0.005})
+     * @param maxBidOffsetCents     maximum allowed distance below current {@code bestBid} in cents (default {@code 6})
+     * @param lotShares             order size per ladder level in whole shares, {@code >= 5} (default {@code 25})
+     * @param ladderLevels          number of resting ladder rungs per side in {@code [1, 4]} (default {@code 2})
+     * @param ladderStepCents       price spacing between consecutive ladder rungs in cents (default {@code 1})
+     * @param maxNetImbalanceShares hard cap on net directional exposure {@code |Q_Up - Q_Down|} in shares (default {@code 150})
+     * @param minSigma1sBps         floor on 1-second spot volatility in basis points (default {@code 0.65})
+     * @param sigmaFloorTwapUsd     residual basis/oracle uncertainty floor inside final 60s TWAP window in USD (default {@code 0.50})
+     * @param defaultMarketId       logical fallback market identifier (default {@code "pm-updown"})
+     * @param upToken               logical UP outcome token identifier (default {@code "UP"})
+     * @param downToken             logical DOWN outcome token identifier (default {@code "DOWN"})
+     */
+    @Inject
+    public ParameciumMakerStrategyConfig(
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.timeframe", defaultValue = "5m")
+            String timeframeCode,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.min-tau-ms", defaultValue = "5000")
+            long minTauMs,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-tau-ms", defaultValue = "298000")
+            long maxTauMs,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-quote-age-ms", defaultValue = "5000")
+            long maxQuoteAgeMs,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.requote-cooldown-ms", defaultValue = "500")
+            long requoteCooldownMs,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.min-quote-price", defaultValue = "0.02")
+            double minQuotePrice,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-quote-price", defaultValue = "0.98")
+            double maxQuotePrice,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.base-edge-margin", defaultValue = "0.015")
+            double baseEdgeMargin,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.keep-edge-margin", defaultValue = "0.005")
+            double keepEdgeMargin,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-bid-offset-cents", defaultValue = "6")
+            int maxBidOffsetCents,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.lot-shares", defaultValue = "25")
+            int lotShares,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.ladder-levels", defaultValue = "2")
+            int ladderLevels,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.ladder-step-cents", defaultValue = "1")
+            int ladderStepCents,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-net-imbalance-shares", defaultValue = "150")
+            int maxNetImbalanceShares,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.min-sigma-1s-bps", defaultValue = "0.65")
+            double minSigma1sBps,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.sigma-floor-twap-usd", defaultValue = "0.50")
+            double sigmaFloorTwapUsd,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.default-market-id", defaultValue = "pm-updown")
+            String defaultMarketId,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.up-token", defaultValue = "UP")
+            String upToken,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.down-token", defaultValue = "DOWN")
+            String downToken) {
+        Timeframe tf = Timeframe.fromCode(timeframeCode);
+        long candleDurationMs = tf.getDurationSeconds() * 1_000L;
+
+        if (minTauMs < 1_000L || minTauMs >= candleDurationMs) {
+            throw new IllegalArgumentException("minTauMs must be in [1000, " + (candleDurationMs - 1L) + "], got " + minTauMs);
+        }
+        if (maxTauMs <= minTauMs || maxTauMs > candleDurationMs) {
+            throw new IllegalArgumentException("maxTauMs must be in (" + minTauMs + ", " + candleDurationMs + "], got " + maxTauMs);
+        }
+        if (maxQuoteAgeMs < 250L || maxQuoteAgeMs > 60_000L) {
+            throw new IllegalArgumentException("maxQuoteAgeMs must be in [250, 60000], got " + maxQuoteAgeMs);
+        }
+        if (requoteCooldownMs < 0L || requoteCooldownMs > 30_000L) {
+            throw new IllegalArgumentException("requoteCooldownMs must be in [0, 30000], got " + requoteCooldownMs);
+        }
+        if (!Double.isFinite(minQuotePrice) || minQuotePrice < 0.01 || minQuotePrice > 0.90) {
+            throw new IllegalArgumentException("minQuotePrice must be in [0.01, 0.90], got " + minQuotePrice);
+        }
+        if (!Double.isFinite(maxQuotePrice) || maxQuotePrice <= minQuotePrice || maxQuotePrice > 0.99) {
+            throw new IllegalArgumentException("maxQuotePrice must be in (" + minQuotePrice + ", 0.99], got " + maxQuotePrice);
+        }
+        if (!Double.isFinite(baseEdgeMargin) || baseEdgeMargin < 0.002 || baseEdgeMargin > 0.25) {
+            throw new IllegalArgumentException("baseEdgeMargin must be in [0.002, 0.25], got " + baseEdgeMargin);
+        }
+        if (!Double.isFinite(keepEdgeMargin) || keepEdgeMargin < -0.05 || keepEdgeMargin >= baseEdgeMargin) {
+            throw new IllegalArgumentException("keepEdgeMargin must be in [-0.05, baseEdgeMargin), got " + keepEdgeMargin);
+        }
+        if (maxBidOffsetCents < 1 || maxBidOffsetCents > 50) {
+            throw new IllegalArgumentException("maxBidOffsetCents must be in [1, 50], got " + maxBidOffsetCents);
+        }
+        if (lotShares < MIN_CLOB_SHARES || lotShares > 1_000) {
+            throw new IllegalArgumentException("lotShares must be in [5, 1000], got " + lotShares);
+        }
+        if (ladderLevels < 1 || ladderLevels > MAX_LADDER_LEVELS) {
+            throw new IllegalArgumentException("ladderLevels must be in [1, " + MAX_LADDER_LEVELS + "], got " + ladderLevels);
+        }
+        if (ladderStepCents < 1 || ladderStepCents > 10) {
+            throw new IllegalArgumentException("ladderStepCents must be in [1, 10], got " + ladderStepCents);
+        }
+        if (maxNetImbalanceShares < lotShares || maxNetImbalanceShares > 5_000) {
+            throw new IllegalArgumentException(
+                    "maxNetImbalanceShares must be in [" + lotShares + ", 5000], got " + maxNetImbalanceShares);
+        }
+        if (!Double.isFinite(minSigma1sBps) || minSigma1sBps <= 0.0 || minSigma1sBps > 20.0) {
+            throw new IllegalArgumentException("minSigma1sBps must be in (0.0, 20.0], got " + minSigma1sBps);
+        }
+        if (!Double.isFinite(sigmaFloorTwapUsd) || sigmaFloorTwapUsd < 0.05 || sigmaFloorTwapUsd > 50.0) {
+            throw new IllegalArgumentException("sigmaFloorTwapUsd must be in [0.05, 50.0], got " + sigmaFloorTwapUsd);
+        }
+        if (defaultMarketId == null || defaultMarketId.isBlank()) {
+            throw new IllegalArgumentException("defaultMarketId cannot be null or blank");
+        }
+        if (upToken == null || upToken.isBlank()) {
+            throw new IllegalArgumentException("upToken cannot be null or blank");
+        }
+        if (downToken == null || downToken.isBlank() || upToken.trim().equalsIgnoreCase(downToken.trim())) {
+            throw new IllegalArgumentException("downToken must be non-blank and distinct from upToken");
+        }
+
+        this.timeframe = tf;
+        this.minTauMs = minTauMs;
+        this.maxTauMs = maxTauMs;
+        this.maxQuoteAgeMs = maxQuoteAgeMs;
+        this.requoteCooldownMs = requoteCooldownMs;
+        this.minQuotePrice = minQuotePrice;
+        this.maxQuotePrice = maxQuotePrice;
+        this.baseEdgeMargin = baseEdgeMargin;
+        this.keepEdgeMargin = keepEdgeMargin;
+        this.maxBidOffsetCents = maxBidOffsetCents;
+        this.lotShares = lotShares;
+        this.ladderLevels = ladderLevels;
+        this.ladderStepCents = ladderStepCents;
+        this.maxNetImbalanceShares = maxNetImbalanceShares;
+        this.minSigma1sBps = minSigma1sBps;
+        this.sigmaFloorTwapUsd = sigmaFloorTwapUsd;
+        this.defaultMarketId = defaultMarketId.trim();
+        this.upToken = upToken.trim();
+        this.downToken = downToken.trim();
+    }
+
+    /**
+     * Returns a default {@link ParameciumMakerStrategyConfig} instance calibrated to the Phase 4 MVP baseline.
+     *
+     * @return default configuration
+     */
+    public static ParameciumMakerStrategyConfig defaults() {
+        return new ParameciumMakerStrategyConfig(
+                "5m",
+                5_000L,
+                298_000L,
+                5_000L,
+                500L,
+                0.02,
+                0.98,
+                0.015,
+                0.005,
+                6,
+                25,
+                2,
+                1,
+                150,
+                0.65,
+                0.50,
+                "pm-updown",
+                "UP",
+                "DOWN"
+        );
+    }
+
+    /**
+     * Unwraps any Quarkus CDI client proxy into a plain immutable {@link ParameciumMakerStrategyConfig}
+     * instance so hot-path field reads incur zero proxy indirection.
+     *
+     * @param config potentially proxied configuration bean
+     * @return plain immutable configuration
+     */
+    public static ParameciumMakerStrategyConfig unwrap(ParameciumMakerStrategyConfig config) {
+        if (config == null) {
+            throw new IllegalArgumentException("config cannot be null");
+        }
+        if (config.getClass() == ParameciumMakerStrategyConfig.class) {
+            return config;
+        }
+        return new ParameciumMakerStrategyConfig(
+                config.timeframe().getCode(),
+                config.minTauMs(),
+                config.maxTauMs(),
+                config.maxQuoteAgeMs(),
+                config.requoteCooldownMs(),
+                config.minQuotePrice(),
+                config.maxQuotePrice(),
+                config.baseEdgeMargin(),
+                config.keepEdgeMargin(),
+                config.maxBidOffsetCents(),
+                config.lotShares(),
+                config.ladderLevels(),
+                config.ladderStepCents(),
+                config.maxNetImbalanceShares(),
+                config.minSigma1sBps(),
+                config.sigmaFloorTwapUsd(),
+                config.defaultMarketId(),
+                config.upToken(),
+                config.downToken()
+        );
+    }
+
+    /** Returns the configured market candle timeframe. */
+    public Timeframe timeframe() {
+        return timeframe;
+    }
+
+    /** Returns the configured timeframe code string (e.g. {@code "5m"}). */
+    public String timeframeCode() {
+        return timeframe.getCode();
+    }
+
+    /** Returns the minimum remaining candle time in ms before resting quotes are cancelled. */
+    public long minTauMs() {
+        return minTauMs;
+    }
+
+    /** Returns the maximum remaining candle time in ms to begin quoting. */
+    public long maxTauMs() {
+        return maxTauMs;
+    }
+
+    /** Returns the maximum acceptable orderbook quote age in ms. */
+    public long maxQuoteAgeMs() {
+        return maxQuoteAgeMs;
+    }
+
+    /** Returns the minimum cooldown in ms between upward ladder repricings on a side. */
+    public long requoteCooldownMs() {
+        return requoteCooldownMs;
+    }
+
+    /** Returns the minimum passive quote price. */
+    public double minQuotePrice() {
+        return minQuotePrice;
+    }
+
+    /** Returns the maximum passive quote price. */
+    public double maxQuotePrice() {
+        return maxQuotePrice;
+    }
+
+    /** Returns the required fair-value edge cushion {@code P_fair - bid} for desired top rung. */
+    public double baseEdgeMargin() {
+        return baseEdgeMargin;
+    }
+
+    /** Returns the minimum fair-value cushion {@code P_fair - restingBid} to retain queue priority. */
+    public double keepEdgeMargin() {
+        return keepEdgeMargin;
+    }
+
+    /** Returns the maximum allowed distance below current {@code bestBid} in cents. */
+    public int maxBidOffsetCents() {
+        return maxBidOffsetCents;
+    }
+
+    /** Returns the target order size per ladder rung in whole shares. */
+    public int lotShares() {
+        return lotShares;
+    }
+
+    /** Returns the number of resting ladder levels per side. */
+    public int ladderLevels() {
+        return ladderLevels;
+    }
+
+    /** Returns the price spacing between consecutive ladder levels in cents. */
+    public int ladderStepCents() {
+        return ladderStepCents;
+    }
+
+    /** Returns the hard cap on net directional imbalance {@code |Q_Up - Q_Down|} in shares. */
+    public int maxNetImbalanceShares() {
+        return maxNetImbalanceShares;
+    }
+
+    /** Returns the 1-second realized volatility floor in basis points. */
+    public double minSigma1sBps() {
+        return minSigma1sBps;
+    }
+
+    /** Returns the residual basis uncertainty floor inside the final 60s TWAP window in USD. */
+    public double sigmaFloorTwapUsd() {
+        return sigmaFloorTwapUsd;
+    }
+
+    /** Returns the fallback logical market ID. */
+    public String defaultMarketId() {
+        return defaultMarketId;
+    }
+
+    /** Returns the logical UP token identifier. */
+    public String upToken() {
+        return upToken;
+    }
+
+    /** Returns the logical DOWN token identifier. */
+    public String downToken() {
+        return downToken;
+    }
+}
