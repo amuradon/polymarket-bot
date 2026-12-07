@@ -13,10 +13,10 @@ import java.math.BigDecimal;
 import java.util.List;
 
 /**
- * Iteration 1 MVP reconstruction of the {@code Utter-Paramecium} ({@code 0x44832d…54c6}) two-sided
- * {@code BUY}-only {@code GTC_POST_ONLY} binary market-making strategy for 5-minute crypto Up/Down markets.
+ * Reconstruction of the {@code Utter-Paramecium} ({@code 0x44832d…54c6}) two-sided {@code BUY}-only
+ * {@code GTC_POST_ONLY} binary market-making strategy for 5-minute crypto Up/Down markets.
  * <p>
- * Core MVP mechanics:
+ * Core mechanics:
  * <ol>
  *   <li><b>Existing Indicator Reuse</b>: Consumes low-latency direct-USD spot from {@link FastSpotMicroListener}
  *       (de-biased against PolyBolt Chainlink {@code price_crypto} via a slow relative-basis EMA) and continuous
@@ -25,13 +25,16 @@ import java.util.List;
  *       opening 60s TWAP strike {@code K} using effective TWAP variance {@code max(1, tau - 40)s} for {@code tau >= 60s},
  *       and progressively locks in observed Chainlink {@code price_crypto} ticks inside {@code [tEnd - 60s, t]}
  *       with analytic remaining variance {@code sigma_1s^2 * tau^3 / 10_800} for {@code tau < 60s}.</li>
- *   <li><b>Two-Sided {@code BUY}-Only 1-Cent Post-Only Ladder</b>: Simultaneously quotes {@code OrderType.GTC_POST_ONLY}
- *       {@code BUY} ladders on both {@code UP} and {@code DOWN} without ever submitting {@code SELL} or Taker orders,
- *       holding 100% of acquired shares until {@code Expiry Settlement}.</li>
- *   <li><b>Queue-Preserving Hysteresis &amp; Hard {@code 150}-Share Net Imbalance Cap</b>: Retains resting orders
- *       while fair-value edge stays above {@code keepEdgeMargin} to preserve FIFO queue priority and avoid CLOB API
- *       churn, serializes in-flight cancellations per ladder slot, and halts/clamps overweight-side quoting whenever
- *       {@code Q_side - Q_opposite >= maxNetImbalanceShares} while leaving paired volume uncapped.</li>
+ *   <li><b>Gamma-Adaptive {@code best_bid} Anchoring &amp; Fair-Value Cushion</b>: Scales both entry and keep
+ *       fair-value margins by binary Gamma {@code 4 * P_fair * (1 - P_fair)} and anchors passive ladders
+ *       {@code round(bboGammaOffsetCents * 4 * P_fair * (1 - P_fair))} cents below {@code best_bid} (quoting at
+ *       {@code best_bid} in low-Gamma wings and deeper in high-Gamma ATM), stepping {@code +1c} above {@code best_bid}
+ *       only on a fresh favorable 2-second fast-spot impulse.</li>
+ *   <li><b>Two-Sided {@code BUY}-Only 1-Cent Post-Only Ladder, Hysteresis &amp; {@code 150}-Share Net Imbalance Cap</b>:
+ *       Simultaneously quotes {@code OrderType.GTC_POST_ONLY} {@code BUY} ladders on both {@code UP} and {@code DOWN}
+ *       with zero {@code SELL} or Taker orders (100% held to {@code Expiry Settlement}), preserves FIFO queue priority
+ *       under hysteresis, serializes in-flight cancellations per slot, and caps net directional imbalance at
+ *       {@code maxNetImbalanceShares} while leaving paired volume uncapped.</li>
  * </ol>
  */
 @ApplicationScoped
@@ -47,6 +50,9 @@ public class ParameciumMakerStrategy
     private static final long TWAP_WINDOW_MS = 60_000L;
     private static final long MAX_TARGET_OFFSET_MS = 10_000L;
     private static final long BASIS_MATCH_MAX_LAG_MS = 5_000L;
+    private static final long IMPULSE_LOOKBACK_MS = 2_000L;
+    private static final long IMPULSE_MAX_LAG_MS = 3_000L;
+    private static final long IMPULSE_MAX_STALE_MS = 2_500L;
     private static final long PROACTIVE_CEX_EVAL_INTERVAL_MS = 100L;
     private static final long CANCEL_WATCHDOG_MS = 15_000L;
     private static final double BASIS_EMA_ALPHA = 0.12;
@@ -79,6 +85,9 @@ public class ParameciumMakerStrategy
     private final int maxQuotePriceCent;
     private final double baseEdgeMargin;
     private final double keepEdgeMargin;
+    private final double gammaEdgeMargin;
+    private final double bboGammaOffsetCents;
+    private final double impulseStepSigmaMult;
     private final int maxBidOffsetCents;
     private final int lotShares;
     private final int ladderLevels;
@@ -171,6 +180,9 @@ public class ParameciumMakerStrategy
         this.maxQuotePriceCent = Math.clamp((int) Math.round(unwrapped.maxQuotePrice() * 100.0), this.minQuotePriceCent, MAX_CENT);
         this.baseEdgeMargin = unwrapped.baseEdgeMargin();
         this.keepEdgeMargin = unwrapped.keepEdgeMargin();
+        this.gammaEdgeMargin = unwrapped.gammaEdgeMargin();
+        this.bboGammaOffsetCents = unwrapped.bboGammaOffsetCents();
+        this.impulseStepSigmaMult = unwrapped.impulseStepSigmaMult();
         this.maxBidOffsetCents = unwrapped.maxBidOffsetCents();
         this.lotShares = unwrapped.lotShares();
         this.ladderLevels = unwrapped.ladderLevels();
@@ -221,7 +233,7 @@ public class ParameciumMakerStrategy
         }
         this.context = context;
         if (Log.isInfoEnabled()) {
-            Log.infof("Initialized %s (tf=%s, tau=[%d..%d ms], price=[%.2f..%.2f], edge=%.3f/%.3f, ladder=%dx%dc @ %d sh, maxNetImb=%d sh)",
+            Log.infof("Initialized %s (tf=%s, tau=[%d..%d ms], price=[%.2f..%.2f], edge=%.3f/%.3f+gamma=%.3f, bboGammaOff=%.2fc, impSig=%.2f, ladder=%dx%dc @ %d sh, maxNetImb=%d sh)",
                     getName(),
                     config.timeframe().getCode(),
                     minTauMs,
@@ -230,6 +242,9 @@ public class ParameciumMakerStrategy
                     config.maxQuotePrice(),
                     baseEdgeMargin,
                     keepEdgeMargin,
+                    gammaEdgeMargin,
+                    bboGammaOffsetCents,
+                    impulseStepSigmaMult,
                     ladderLevels,
                     ladderStepCents,
                     lotShares,
@@ -674,6 +689,7 @@ public class ParameciumMakerStrategy
         boolean[] cancelPending = isUp ? cancelPendingUp : cancelPendingDown;
 
         boolean hasFair = Double.isFinite(pFairSide);
+        double effectiveKeepEdge = hasFair ? effectiveKeepEdgeMargin(pFairSide) : keepEdgeMargin;
         boolean hasAsk = Double.isFinite(bestAskSide) && bestAskSide > 0.01;
         int strictBelowAskCent = hasAsk ? strictBelowAskCent(bestAskSide) : MAX_CENT;
 
@@ -688,7 +704,7 @@ public class ParameciumMakerStrategy
             }
             int slotCent = cents[s];
             boolean capExceeded = maxAddShares < MIN_CLOB_SHARES || (keptShares + shares[s]) > maxAddShares;
-            boolean edgeLost = hasFair && (pFairSide - (slotCent * 0.01)) < keepEdgeMargin;
+            boolean edgeLost = hasFair && (pFairSide - (slotCent * 0.01)) < effectiveKeepEdge;
             boolean crossedKnownAsk = hasAsk && slotCent > strictBelowAskCent;
             if (capExceeded || edgeLost || crossedKnownAsk) {
                 cancelSlot(isUp, s, nowMs);
@@ -757,8 +773,16 @@ public class ParameciumMakerStrategy
             int upMaxAddShares = computeMaxAdditionalSideShares(openUp, openDown);
             int downMaxAddShares = computeMaxAdditionalSideShares(openDown, openUp);
 
-            int upRungs = buildDesiredLadderCents(pUp, lastBestBidUp, lastBestAskUp, upMaxAddShares, desiredUpCents);
-            int downRungs = buildDesiredLadderCents(pDown, lastBestBidDown, lastBestAskDown, downMaxAddShares, desiredDownCents);
+            double refSpotUsd = (!Double.isNaN(lastFastSpotUsd) && lastFastSpotUsd > 0.0)
+                    ? lastFastSpotUsd
+                    : targetTwapOpenUsd;
+            double impulseThreshUsd = impulseStepSigmaMult * effectiveSig1sUsd(refSpotUsd);
+            double impulse2sUsd = computeFastSpotImpulse2sUsd(nowMs);
+            boolean upFavorableImpulse = impulse2sUsd >= impulseThreshUsd;
+            boolean downFavorableImpulse = (-impulse2sUsd) >= impulseThreshUsd;
+
+            int upRungs = buildDesiredLadderCents(pUp, lastBestBidUp, lastBestAskUp, upMaxAddShares, upFavorableImpulse, desiredUpCents);
+            int downRungs = buildDesiredLadderCents(pDown, lastBestBidDown, lastBestAskDown, downMaxAddShares, downFavorableImpulse, desiredDownCents);
 
             reconcileExistingSideSlots(true, nowMs, pUp, lastBestBidUp, lastBestAskUp, upMaxAddShares, upRungs, desiredUpCents, upRungMatched);
             reconcileExistingSideSlots(false, nowMs, pDown, lastBestBidDown, lastBestAskDown, downMaxAddShares, downRungs, desiredDownCents, downRungMatched);
@@ -796,13 +820,15 @@ public class ParameciumMakerStrategy
     }
 
     /**
-     * Computes desired passive {@code BUY} ladder prices in integer cents for one side.
+     * Computes desired passive {@code BUY} ladder prices in integer cents for one side using Gamma-adaptive
+     * fair-value margin and {@code best_bid} anchoring with conditional favorable fast-spot impulse BBO step-up.
      *
-     * @param pFairSide    model fair probability for this side
-     * @param bestBidSide  current CLOB best bid for this side
-     * @param bestAskSide  current CLOB best ask for this side
-     * @param maxAddShares remaining net directional share headroom on this side
-     * @param outCents     destination buffer receiving desired rung prices in descending order
+     * @param pFairSide        model fair probability for this side
+     * @param bestBidSide      current CLOB best bid for this side
+     * @param bestAskSide      current CLOB best ask for this side
+     * @param maxAddShares     remaining net directional share headroom on this side
+     * @param favorableImpulse {@code true} when fast direct-USD spot exhibits a fresh favorable 2s impulse for this side
+     * @param outCents         destination buffer receiving desired rung prices in descending order
      * @return number of valid ladder rungs populated into {@code outCents}
      */
     private int buildDesiredLadderCents(
@@ -810,6 +836,7 @@ public class ParameciumMakerStrategy
             double bestBidSide,
             double bestAskSide,
             int maxAddShares,
+            boolean favorableImpulse,
             int[] outCents) {
         for (int i = 0; i < MAX_LADDER_SLOTS; i++) {
             outCents[i] = 0;
@@ -818,9 +845,18 @@ public class ParameciumMakerStrategy
             return 0;
         }
         int strictBelowAskCent = strictBelowAskCent(bestAskSide);
-        int fairBidCent = (int) Math.floor((pFairSide - baseEdgeMargin) * 100.0 + 1e-9);
-        int topCent = Math.min(strictBelowAskCent, Math.min(maxQuotePriceCent, fairBidCent));
+        int fairBidCent = (int) Math.floor((pFairSide - effectiveBaseEdgeMargin(pFairSide)) * 100.0 + 1e-9);
         int bestBidCent = (int) Math.floor(bestBidSide * 100.0 + 1e-6);
+        int bboCapCent;
+        if (favorableImpulse) {
+            bboCapCent = bestBidCent + 1;
+        } else {
+            int gammaOffsetCent = (int) Math.round(bboGammaOffsetCents * binaryGammaFactor(pFairSide));
+            bboCapCent = bestBidCent >= minQuotePriceCent
+                    ? Math.max(minQuotePriceCent, bestBidCent - gammaOffsetCent)
+                    : bestBidCent;
+        }
+        int topCent = Math.min(strictBelowAskCent, Math.min(maxQuotePriceCent, Math.min(fairBidCent, bboCapCent)));
         int minAllowedCent = Math.max(minQuotePriceCent, bestBidCent - maxBidOffsetCents);
         if (topCent < minAllowedCent) {
             return 0;
@@ -839,7 +875,7 @@ public class ParameciumMakerStrategy
 
     /**
      * Reconciles existing resting slots on one side against desired ladder rungs in two deterministic passes
-     * (pass 1: risk/range cancellations and exact rung matches; pass 2: roll-up or {@code ±1c} hysteresis matches).
+     * (pass 1: risk/range cancellations and exact rung matches; pass 2: roll-up or hysteresis FIFO retention).
      */
     private void reconcileExistingSideSlots(
             boolean isUp,
@@ -864,6 +900,7 @@ public class ParameciumMakerStrategy
         int strictBelowAskCent = strictBelowAskCent(bestAskSide);
         int bestBidCent = (int) Math.floor(bestBidSide * 100.0 + 1e-6);
         int minAllowedCent = Math.max(minQuotePriceCent, bestBidCent - maxBidOffsetCents);
+        double effectiveKeepEdge = effectiveKeepEdgeMargin(pFairSide);
         boolean cooldownReady = (nowMs - lastSubmitMs) >= requoteCooldownMs;
 
         int keptShares = 0;
@@ -881,12 +918,11 @@ public class ParameciumMakerStrategy
             int slotCent = cents[s];
             double slotPx = slotCent * 0.01;
             boolean capExceeded = maxAddShares < MIN_CLOB_SHARES || (keptShares + shares[s]) > maxAddShares;
-            boolean crossedOrNoRungs = rungCount == 0 || slotCent > strictBelowAskCent;
-            boolean edgeLost = (pFairSide - slotPx) < keepEdgeMargin;
+            boolean crossedOrAboveMax = slotCent > strictBelowAskCent || slotCent > maxQuotePriceCent;
+            boolean edgeLost = (pFairSide - slotPx) < effectiveKeepEdge;
             boolean tooDeep = slotCent < (minAllowedCent - 1);
-            boolean aboveDesiredTop = rungCount > 0 && slotCent > targetCents[0] + 1;
 
-            if (capExceeded || crossedOrNoRungs || edgeLost || tooDeep || aboveDesiredTop) {
+            if (capExceeded || crossedOrAboveMax || edgeLost || tooDeep) {
                 cancelSlot(isUp, s, nowMs);
                 keptShares += shares[s];
                 slotPassHandledScratch[s] = true;
@@ -918,7 +954,7 @@ public class ParameciumMakerStrategy
                 cancelSlot(isUp, s, nowMs);
             } else {
                 for (int r = 0; r < rungCount; r++) {
-                    if (!rungMatched[r] && Math.abs(targetCents[r] - slotCent) <= 1) {
+                    if (!rungMatched[r] && (Math.abs(targetCents[r] - slotCent) <= 1 || slotCent > targetCents[r])) {
                         rungMatched[r] = true;
                         break;
                     }
@@ -1226,6 +1262,43 @@ public class ParameciumMakerStrategy
         fmRingTs[tail] = tsMs;
         fmRingPx[tail] = priceUsd;
         fmRingLen++;
+    }
+
+    private double effectiveBaseEdgeMargin(double pFairSide) {
+        return baseEdgeMargin + gammaEdgeMargin * binaryGammaFactor(pFairSide);
+    }
+
+    private double effectiveKeepEdgeMargin(double pFairSide) {
+        return keepEdgeMargin + gammaEdgeMargin * binaryGammaFactor(pFairSide);
+    }
+
+    private static double binaryGammaFactor(double pFairSide) {
+        return Math.clamp(4.0 * pFairSide * (1.0 - pFairSide), 0.0, 1.0);
+    }
+
+    /**
+     * Computes the signed 2-second fast direct-USD spot move {@code S(now) - S(now - 2s)} without allocations.
+     */
+    private double computeFastSpotImpulse2sUsd(long nowMs) {
+        if (fmRingLen == 0 || Double.isNaN(lastFastSpotUsd) || (nowMs - lastFastSpotMs) > IMPULSE_MAX_STALE_MS) {
+            return 0.0;
+        }
+        long targetTs = nowMs - IMPULSE_LOOKBACK_MS;
+        double fallbackRecentPx = Double.NaN;
+        for (int k = fmRingLen - 1; k >= 0; k--) {
+            int idx = (fmRingHead + k) & FM_RING_MASK;
+            long ts = fmRingTs[idx];
+            if (ts <= targetTs) {
+                if ((targetTs - ts) <= IMPULSE_MAX_LAG_MS) {
+                    return lastFastSpotUsd - fmRingPx[idx];
+                }
+                break;
+            }
+            if ((nowMs - ts) >= 200L) {
+                fallbackRecentPx = fmRingPx[idx];
+            }
+        }
+        return !Double.isNaN(fallbackRecentPx) ? (lastFastSpotUsd - fallbackRecentPx) : 0.0;
     }
 
     /**

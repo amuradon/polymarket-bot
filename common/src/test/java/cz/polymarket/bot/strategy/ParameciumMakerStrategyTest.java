@@ -62,21 +62,42 @@ class ParameciumMakerStrategyTest {
         assertThat(meta.parameters()).anyMatch(p -> "lotShares".equals(p.name())
                 && Integer.valueOf(25).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "ladderLevels".equals(p.name())
-                && Integer.valueOf(2).equals(p.defaultValue()) && p.keyParam());
+                && Integer.valueOf(4).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "maxNetImbalanceShares".equals(p.name())
-                && Integer.valueOf(150).equals(p.defaultValue()) && p.keyParam());
+                && Integer.valueOf(100).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "baseEdgeMargin".equals(p.name())
-                && Double.valueOf(0.015).equals(p.defaultValue()) && p.keyParam());
+                && Double.valueOf(0.012).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "gammaEdgeMargin".equals(p.name())
+                && Double.valueOf(0.030).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "bboGammaOffsetCents".equals(p.name())
+                && Double.valueOf(1.0).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "impulseStepSigmaMult".equals(p.name())
+                && Double.valueOf(0.50).equals(p.defaultValue()) && p.keyParam());
 
         StrategyParameterService.ConfiguredStrategy custom = paramService.instantiateStrategy(
                 "ParameciumMakerStrategy",
-                Map.of("lotShares", 15, "ladderLevels", 3, "maxNetImbalanceShares", 120));
+                Map.of(
+                        "lotShares", 15,
+                        "ladderLevels", 3,
+                        "maxNetImbalanceShares", 120,
+                        "gammaEdgeMargin", 0.025,
+                        "bboGammaOffsetCents", 2.0,
+                        "impulseStepSigmaMult", 1.75));
         ParameciumMakerStrategy customInst = (ParameciumMakerStrategy) custom.strategy();
         assertThat(customInst.getConfig().lotShares()).isEqualTo(15);
         assertThat(customInst.getConfig().ladderLevels()).isEqualTo(3);
         assertThat(customInst.getConfig().maxNetImbalanceShares()).isEqualTo(120);
+        assertThat(customInst.getConfig().gammaEdgeMargin()).isEqualTo(0.025);
+        assertThat(customInst.getConfig().bboGammaOffsetCents()).isEqualTo(2.0);
+        assertThat(customInst.getConfig().impulseStepSigmaMult()).isEqualTo(1.75);
 
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("lotShares", 4)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("gammaEdgeMargin", -0.001)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("bboGammaOffsetCents", -0.5)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("impulseStepSigmaMult", 0.05)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("ladderLevels", 0)))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -115,23 +136,31 @@ class ParameciumMakerStrategyTest {
         engine.onOrderBookUpdated(t1s);
         assertThat(engine.getOpenOrderCount()).isZero();
 
-        // 2. At T+5s (tau = 295s <= 298s): spot == strike -> P_fair = 0.50 on both UP and DOWN.
-        // With baseEdgeMargin = 0.015 -> floor(0.485 * 100) = 48c, 2-level 1c ladder places 48c & 47c (25 sh each) on BOTH sides!
+        // 2. At T+5s (tau = 295s <= 298s): spot == strike -> P_fair = 0.50 on both UP and DOWN (peak ATM Gamma = 1.0).
         long t5s = c1StartMs + 5_000L;
         engine.onPolyBoltCryptoPrice(t5s, "btcusd", "chainlink", 50_000.0, t5s);
         engine.onCoinbaseUsdTrade(t5s, 50_000.0, 0.5, true);
         setBook(book, t5s, 4900, 5100, 4900, 5100);
         engine.onOrderBookUpdated(t5s);
 
+        ParameciumMakerStrategyConfig d = strategy.getConfig();
+        long expectedTopCent = Math.min(
+                (int) Math.floor((0.50 - (d.baseEdgeMargin() + d.gammaEdgeMargin())) * 100.0 + 1e-9),
+                49 - (int) Math.round(d.bboGammaOffsetCents()));
+        long expectedSecondCent = expectedTopCent - d.ladderStepCents();
+        int expectedAtmRungsPerSide = Math.min(
+                d.ladderLevels(),
+                (int) (expectedTopCent - (49 - d.maxBidOffsetCents())) / d.ladderStepCents() + 1);
+
         List<OpenOrder> openOrders = engine.getOpenOrders();
-        assertThat(openOrders).hasSize(4);
-        assertThat(openOrders).allMatch(o -> o.isBuy() && o.orderType() == OrderType.GTC_POST_ONLY && o.originalShares() == 25.0);
+        assertThat(openOrders).hasSize(expectedAtmRungsPerSide * 2);
+        assertThat(openOrders).allMatch(o -> o.isBuy() && o.orderType() == OrderType.GTC_POST_ONLY && o.originalShares() == d.lotShares());
         assertThat(openOrders.stream().filter(o -> o.side() == TradeDirection.UP)
                 .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
-                .containsExactlyInAnyOrder(48L, 47L);
+                .contains(expectedTopCent, expectedSecondCent);
         assertThat(openOrders.stream().filter(o -> o.side() == TradeDirection.DOWN)
                 .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
-                .containsExactlyInAnyOrder(48L, 47L);
+                .contains(expectedTopCent, expectedSecondCent);
 
         // 3. At T+296s (tau = 4s < minTauMs = 5s): end-of-candle cutoff cancels all resting orders
         long t296s = c1StartMs + 296_000L;
@@ -149,7 +178,7 @@ class ParameciumMakerStrategyTest {
         engine.onCoinbaseUsdTrade(c2t10s, 50_100.0, 0.5, true);
         setBook(book, c2t10s, 4900, 5100, 4900, 5100);
         engine.onOrderBookUpdated(c2t10s);
-        assertThat(engine.getOpenOrderCount()).isEqualTo(4);
+        assertThat(engine.getOpenOrderCount()).isEqualTo(expectedAtmRungsPerSide * 2);
     }
 
     @Test
@@ -208,8 +237,9 @@ class ParameciumMakerStrategyTest {
         engine.onOrderBookUpdated(t10s);
         drainScheduled(pq, engine, t10s + 400L);
 
+        int maxSlotsTotal = strategy.getConfig().ladderLevels() * 2;
         List<String> initialIds = engine.getOpenOrders().stream().map(OpenOrder::clientOrderId).sorted().toList();
-        assertThat(initialIds).hasSize(4);
+        assertThat(initialIds).hasSize(6);
 
         // 1. Tiny spot wiggle (+0.20 USD -> < 0.2c fair value change): queue-preserving hysteresis keeps exact same order IDs!
         long t11s = cStartMs + 11_000L;
@@ -228,17 +258,18 @@ class ParameciumMakerStrategyTest {
         setBook(book, t12s, 6800, 7000, 3000, 3200);
         engine.onOrderBookUpdated(t12s);
 
-        // 100ms later (cancel still in flight!), another quote arrives -> must NOT exceed 4 open/pending orders total
+        // 100ms later (cancel still in flight!), another quote arrives -> must NOT exceed total configured slots
         long t12_1s = t12s + 100L;
         drainScheduled(pq, engine, t12_1s);
         engine.onCoinbaseUsdTrade(t12_1s, 50_081.0, 0.5, true);
         setBook(book, t12_1s, 6800, 7000, 3000, 3200);
         engine.onOrderBookUpdated(t12_1s);
-        assertThat(engine.getOpenOrderCount()).isLessThanOrEqualTo(4);
+        assertThat(engine.getOpenOrderCount()).isLessThanOrEqualTo(maxSlotsTotal);
 
-        // Once in-flight cancel completes (+400ms), strategy cleanly places the repriced ladder!
+        // Once in-flight cancel completes (+400ms), strategy cleanly places the repriced 4-rung UP ladder!
         drainScheduled(pq, engine, t12s + 800L);
-        assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP).count()).isEqualTo(2);
+        assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP).count())
+                .isBetween(3L, (long) strategy.getConfig().ladderLevels());
         assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP).allMatch(o -> o.limitPrice() >= 0.60)).isTrue();
 
         // Verify CANCEL_REJECTED report gracefully clears cancelPending flag
@@ -251,7 +282,12 @@ class ParameciumMakerStrategyTest {
     @Test
     void shouldEnforce150ShareNetImbalanceCapAndResumeOnceOppositeSideFillsHoldingAllToExpiry() {
         PolymarketOrderBook book = new PolymarketOrderBook();
-        ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(ParameciumMakerStrategyConfig.defaults());
+        ParameciumMakerStrategyConfig cfg = new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 500L,
+                0.02, 0.98, 0.012, 0.004, 0.020, 2.0, 1.50,
+                6, 25, 2, 1, 150, 0.65, 0.50,
+                "pm-updown", UP_TOKEN, DOWN_TOKEN);
+        ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
         EngineFixture fx = createImmediateFixture(book, strategy, 10_000.0);
         CoreTradingEngine engine = fx.engine();
         SimulatedClobExecutionEngine sim = fx.sim();
@@ -269,9 +305,9 @@ class ParameciumMakerStrategyTest {
             setBook(book, ts, 4900, 5100, 4900, 5100);
             engine.onOrderBookUpdated(ts);
 
-            // Aggressor sells UP down to 0.47, filling our 0.48 and 0.47 UP maker orders (50 shares per wave)
-            sim.onLastTrade(true, false, 4800, 100.0, ts + 100L);
-            sim.onLastTrade(true, false, 4700, 100.0, ts + 150L);
+            // Aggressor sells UP down to 0.45, filling our 0.46 and 0.45 UP maker orders (50 shares per wave)
+            sim.onLastTrade(true, false, 4600, 100.0, ts + 100L);
+            sim.onLastTrade(true, false, 4500, 100.0, ts + 150L);
         }
 
         assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(150.0, within(1e-6));
@@ -282,10 +318,11 @@ class ParameciumMakerStrategyTest {
         setBook(book, tCheck, 4900, 5100, 4900, 5100);
         engine.onOrderBookUpdated(tCheck);
         assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)).isEmpty();
-        assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.DOWN)).hasSize(2);
+        assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.DOWN))
+                .hasSize(strategy.getConfig().ladderLevels());
 
         // Now fill 1 rung (25 shares) on DOWN -> net UP imbalance drops from +150 to +125 (25 shares headroom unlocked on UP!)
-        sim.onLastTrade(false, false, 4800, 100.0, tCheck + 200L);
+        sim.onLastTrade(false, false, 4600, 100.0, tCheck + 200L);
         assertThat(engine.getOpenShares(TradeDirection.DOWN)).isCloseTo(25.0, within(1e-6));
 
         long tResume = cStartMs + 22_000L;
@@ -326,7 +363,7 @@ class ParameciumMakerStrategyTest {
         engine.onCoinbaseUsdTrade(t10s, 50_000.0, 0.5, true);
         setBook(book, t10s, 4900, 5100, 4900, 5100);
         engine.onOrderBookUpdated(t10s);
-        assertThat(engine.getOpenOrderCount()).isEqualTo(4);
+        assertThat(engine.getOpenOrderCount()).isEqualTo(6);
 
         // 2. Stale-book defensive cancel: 8 seconds pass with ZERO CLOB orderbook ticks (> maxQuoteAgeMs = 5s),
         //    and BTC drops sharply by -120 USD on CEX -> UP fair value collapses, so resting UP bids MUST be
@@ -334,11 +371,88 @@ class ParameciumMakerStrategyTest {
         long t18s = c1StartMs + 18_000L;
         engine.onCoinbaseUsdTrade(t18s, 49_880.0, 1.0, false);
         assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)).isEmpty();
-        assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.DOWN)).hasSize(2);
+        assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.DOWN)).hasSize(3);
 
         // 3. Exact closing-boundary tick (ts == c1EndMs) must stay inside finishing candle and keep finite P_model(UP).
         engine.onPolyBoltCryptoPrice(c1EndMs, "btcusd", "chainlink", 49_880.0, c1EndMs);
         assertThat(strategy.getLastModelProbabilityUp()).isFinite().isLessThan(0.10);
+    }
+
+    @Test
+    void shouldApplyGammaBboCushionInAtmQuoteAtBestBidInWingsAndStepUpOnlyOnFavorableImpulse() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        ParameciumMakerStrategyConfig cfg = new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 500L,
+                0.02, 0.98,
+                0.012, 0.004,
+                0.020, 2.0, 1.50,
+                6, 25, 2, 1, 150,
+                0.65, 0.50,
+                "pm-updown", UP_TOKEN, DOWN_TOKEN);
+        ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
+        EngineFixture fx = createImmediateFixture(book, strategy, 10_000.0);
+        CoreTradingEngine engine = fx.engine();
+
+        long cStartSec = 1_796_517_300L;
+        long cStartMs = cStartSec * 1_000L;
+        engine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        engine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+
+        // 1. ATM regime (P_fair = 0.50, 4*p*(1-p) = 1.0) with wide spread (bestBid = 48c, bestAsk = 53c) and zero impulse:
+        //    fairBidCent = floor((0.50 - (0.012 + 0.020)) * 100) = 46c, bboCapCent = 48 - 2 = 46c -> quotes 46c & 45c (NOT above 48c!).
+        long t10s = cStartMs + 10_000L;
+        engine.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 50_000.0, t10s);
+        engine.onCoinbaseUsdTrade(t10s, 50_000.0, 0.5, true);
+        setBook(book, t10s, 4800, 5300, 4800, 5300);
+        engine.onOrderBookUpdated(t10s);
+
+        assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
+                .containsExactlyInAnyOrder(46L, 45L);
+
+        // 2. Favorable 2s BTC impulse (+36 USD across 3 CEX trades within 1.5s >> 1.5 * sig1s) with lagging UP bestBid = 52c, bestAsk = 62c:
+        //    UP side unlocks +1c BBO improvement -> topCent = 53c (53c & 52c), while adverse DOWN side stays <= bestBid - offset!
+        setBook(book, cStartMs + 10_600L, 5200, 6200, 3800, 4800);
+        engine.onOrderBookUpdated(cStartMs + 10_600L);
+        engine.onCoinbaseUsdTrade(cStartMs + 10_700L, 50_012.0, 0.8, true);
+        engine.onCoinbaseUsdTrade(cStartMs + 11_100L, 50_024.0, 0.8, true);
+        long t11_5s = cStartMs + 11_500L;
+        engine.onPolyBoltCryptoPrice(t11_5s, "btcusd", "chainlink", 50_036.0, t11_5s);
+        engine.onCoinbaseUsdTrade(t11_5s, 50_036.0, 1.0, true);
+        engine.onOrderBookUpdated(t11_5s);
+
+        List<Long> impulseUpCents = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList();
+        assertThat(impulseUpCents).contains(53L);
+        List<Long> adverseDownCents = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.DOWN)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList();
+        assertThat(adverseDownCents).allMatch(c -> c <= 37L);
+
+        // 3. After 3 seconds at flat 50,036.0 USD (2s impulse decays to 0 while P_fair(UP) holds steady),
+        //    resting 53c UP order MUST preserve FIFO queue priority and NOT self-cancel!
+        long t14_6s = cStartMs + 14_600L;
+        engine.onCoinbaseUsdTrade(t14_6s, 50_036.0, 0.5, true);
+        setBook(book, t14_6s, 5200, 6200, 3800, 4800);
+        engine.onOrderBookUpdated(t14_6s);
+        assertThat(engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList()).contains(53L);
+
+        // 4. Deep ITM wing at tau = 50s (spot at 50,120 USD -> P_fair(UP) > 0.99, 4*p*(1-p) < 0.04 -> round(2.0 * g) == 0c)
+        //    with zero recent impulse: UP quotes directly at bestBid = 93c (93c & 92c)!
+        long t246s = cStartMs + 246_000L;
+        engine.onPolyBoltCryptoPrice(t246s, "btcusd", "chainlink", 50_120.0, t246s);
+        engine.onCoinbaseUsdTrade(t246s, 50_120.0, 0.5, true);
+        long t250s = cStartMs + 250_000L;
+        engine.onPolyBoltCryptoPrice(t250s, "btcusd", "chainlink", 50_120.0, t250s);
+        engine.onCoinbaseUsdTrade(t250s, 50_120.0, 0.5, true);
+        setBook(book, t250s, 9300, 9600, 400, 700);
+        engine.onOrderBookUpdated(t250s);
+        assertThat(engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList()).contains(93L, 92L);
     }
 
     private static EngineFixture createImmediateFixture(

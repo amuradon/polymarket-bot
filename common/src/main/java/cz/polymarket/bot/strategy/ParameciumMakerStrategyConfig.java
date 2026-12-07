@@ -6,11 +6,12 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
- * Immutable configuration bean for {@link ParameciumMakerStrategy} (Iteration 1 MVP baseline).
+ * Immutable configuration bean for {@link ParameciumMakerStrategy}.
  * <p>
- * Models the core parameters of a two-sided {@code BUY}-only {@code GTC_POST_ONLY} binary market maker
- * with a 1-cent order ladder, 60-second Chainlink TWAP fair-value pricing, queue-preserving hysteresis,
- * and a hard net directional inventory imbalance ceiling ({@code |Q_Up - Q_Down| <= maxNetImbalanceShares}).
+ * Models a two-sided {@code BUY}-only {@code GTC_POST_ONLY} binary market maker with a 1-cent order ladder,
+ * 60-second Chainlink TWAP fair-value pricing, Gamma-adaptive {@code best_bid} anchoring and fair-value edge cushion,
+ * conditional fast-spot impulse BBO improvement, queue-preserving hysteresis, and a hard net directional inventory
+ * imbalance ceiling ({@code |Q_Up - Q_Down| <= maxNetImbalanceShares}).
  */
 @ApplicationScoped
 public class ParameciumMakerStrategyConfig {
@@ -27,6 +28,9 @@ public class ParameciumMakerStrategyConfig {
     private final double maxQuotePrice;
     private final double baseEdgeMargin;
     private final double keepEdgeMargin;
+    private final double gammaEdgeMargin;
+    private final double bboGammaOffsetCents;
+    private final double impulseStepSigmaMult;
     private final int maxBidOffsetCents;
     private final int lotShares;
     private final int ladderLevels;
@@ -45,16 +49,19 @@ public class ParameciumMakerStrategyConfig {
      * @param minTauMs              minimum remaining candle time in ms before cancelling resting quotes (default {@code 5000})
      * @param maxTauMs              maximum remaining candle time in ms to begin quoting after target lock (default {@code 298000})
      * @param maxQuoteAgeMs         maximum acceptable CLOB quote age in ms (default {@code 5000})
-     * @param requoteCooldownMs     minimum interval between upward ladder repricings per side in ms (default {@code 500})
-     * @param minQuotePrice         minimum passive quote price in {@code [0.01, 0.99]} (default {@code 0.02})
-     * @param maxQuotePrice         maximum passive quote price in {@code [0.01, 0.99]} (default {@code 0.98})
-     * @param baseEdgeMargin        required fair-value cushion {@code P_fair - bid} for desired top rung (default {@code 0.015})
-     * @param keepEdgeMargin        minimum fair-value cushion {@code P_fair - restingBid} to retain queue priority (default {@code 0.005})
+     * @param requoteCooldownMs     minimum interval between upward ladder repricings per side in ms (default {@code 200})
+     * @param minQuotePrice         minimum passive quote price in {@code [0.01, 0.90]} (default {@code 0.02})
+     * @param maxQuotePrice         maximum passive quote price in {@code (minQuotePrice, 0.99]} (default {@code 0.98})
+     * @param baseEdgeMargin        wing/baseline fair-value cushion {@code P_fair - bid} when binary Gamma is zero (default {@code 0.012})
+     * @param keepEdgeMargin        wing/baseline fair-value cushion {@code P_fair - restingBid} to retain queue priority (default {@code 0.004})
+     * @param gammaEdgeMargin       additional fair-value cushion added at peak ATM binary Gamma {@code 4*p*(1-p) = 1} (default {@code 0.030})
+     * @param bboGammaOffsetCents   passive depth offset below {@code bestBid} in cents at peak ATM binary Gamma (default {@code 1.0})
+     * @param impulseStepSigmaMult  2-second favorable fast-spot move in multiples of {@code sigma_1s} allowing {@code +1c} BBO step-up (default {@code 0.50})
      * @param maxBidOffsetCents     maximum allowed distance below current {@code bestBid} in cents (default {@code 6})
      * @param lotShares             order size per ladder level in whole shares, {@code >= 5} (default {@code 25})
-     * @param ladderLevels          number of resting ladder rungs per side in {@code [1, 4]} (default {@code 2})
+     * @param ladderLevels          number of resting ladder rungs per side in {@code [1, 4]} (default {@code 4})
      * @param ladderStepCents       price spacing between consecutive ladder rungs in cents (default {@code 1})
-     * @param maxNetImbalanceShares hard cap on net directional exposure {@code |Q_Up - Q_Down|} in shares (default {@code 150})
+     * @param maxNetImbalanceShares hard cap on net directional exposure {@code |Q_Up - Q_Down|} in shares (default {@code 100})
      * @param minSigma1sBps         floor on 1-second spot volatility in basis points (default {@code 0.65})
      * @param sigmaFloorTwapUsd     residual basis/oracle uncertainty floor inside final 60s TWAP window in USD (default {@code 0.50})
      * @param defaultMarketId       logical fallback market identifier (default {@code "pm-updown"})
@@ -71,25 +78,31 @@ public class ParameciumMakerStrategyConfig {
             long maxTauMs,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-quote-age-ms", defaultValue = "5000")
             long maxQuoteAgeMs,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.requote-cooldown-ms", defaultValue = "500")
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.requote-cooldown-ms", defaultValue = "200")
             long requoteCooldownMs,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.min-quote-price", defaultValue = "0.02")
             double minQuotePrice,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-quote-price", defaultValue = "0.98")
             double maxQuotePrice,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.base-edge-margin", defaultValue = "0.015")
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.base-edge-margin", defaultValue = "0.012")
             double baseEdgeMargin,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.keep-edge-margin", defaultValue = "0.005")
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.keep-edge-margin", defaultValue = "0.004")
             double keepEdgeMargin,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.gamma-edge-margin", defaultValue = "0.030")
+            double gammaEdgeMargin,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.bbo-gamma-offset-cents", defaultValue = "1.0")
+            double bboGammaOffsetCents,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.impulse-step-sigma-mult", defaultValue = "0.50")
+            double impulseStepSigmaMult,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-bid-offset-cents", defaultValue = "6")
             int maxBidOffsetCents,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.lot-shares", defaultValue = "25")
             int lotShares,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.ladder-levels", defaultValue = "2")
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.ladder-levels", defaultValue = "4")
             int ladderLevels,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.ladder-step-cents", defaultValue = "1")
             int ladderStepCents,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-net-imbalance-shares", defaultValue = "150")
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-net-imbalance-shares", defaultValue = "100")
             int maxNetImbalanceShares,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.min-sigma-1s-bps", defaultValue = "0.65")
             double minSigma1sBps,
@@ -122,11 +135,20 @@ public class ParameciumMakerStrategyConfig {
         if (!Double.isFinite(maxQuotePrice) || maxQuotePrice <= minQuotePrice || maxQuotePrice > 0.99) {
             throw new IllegalArgumentException("maxQuotePrice must be in (" + minQuotePrice + ", 0.99], got " + maxQuotePrice);
         }
-        if (!Double.isFinite(baseEdgeMargin) || baseEdgeMargin < 0.002 || baseEdgeMargin > 0.25) {
-            throw new IllegalArgumentException("baseEdgeMargin must be in [0.002, 0.25], got " + baseEdgeMargin);
+        if (!Double.isFinite(baseEdgeMargin) || baseEdgeMargin < 0.001 || baseEdgeMargin > 0.25) {
+            throw new IllegalArgumentException("baseEdgeMargin must be in [0.001, 0.25], got " + baseEdgeMargin);
         }
         if (!Double.isFinite(keepEdgeMargin) || keepEdgeMargin < -0.05 || keepEdgeMargin >= baseEdgeMargin) {
             throw new IllegalArgumentException("keepEdgeMargin must be in [-0.05, baseEdgeMargin), got " + keepEdgeMargin);
+        }
+        if (!Double.isFinite(gammaEdgeMargin) || gammaEdgeMargin < 0.0 || gammaEdgeMargin > 0.25) {
+            throw new IllegalArgumentException("gammaEdgeMargin must be in [0.0, 0.25], got " + gammaEdgeMargin);
+        }
+        if (!Double.isFinite(bboGammaOffsetCents) || bboGammaOffsetCents < 0.0 || bboGammaOffsetCents > 10.0) {
+            throw new IllegalArgumentException("bboGammaOffsetCents must be in [0.0, 10.0], got " + bboGammaOffsetCents);
+        }
+        if (!Double.isFinite(impulseStepSigmaMult) || impulseStepSigmaMult < 0.1 || impulseStepSigmaMult > 100.0) {
+            throw new IllegalArgumentException("impulseStepSigmaMult must be in [0.1, 100.0], got " + impulseStepSigmaMult);
         }
         if (maxBidOffsetCents < 1 || maxBidOffsetCents > 50) {
             throw new IllegalArgumentException("maxBidOffsetCents must be in [1, 50], got " + maxBidOffsetCents);
@@ -169,6 +191,9 @@ public class ParameciumMakerStrategyConfig {
         this.maxQuotePrice = maxQuotePrice;
         this.baseEdgeMargin = baseEdgeMargin;
         this.keepEdgeMargin = keepEdgeMargin;
+        this.gammaEdgeMargin = gammaEdgeMargin;
+        this.bboGammaOffsetCents = bboGammaOffsetCents;
+        this.impulseStepSigmaMult = impulseStepSigmaMult;
         this.maxBidOffsetCents = maxBidOffsetCents;
         this.lotShares = lotShares;
         this.ladderLevels = ladderLevels;
@@ -182,7 +207,7 @@ public class ParameciumMakerStrategyConfig {
     }
 
     /**
-     * Returns a default {@link ParameciumMakerStrategyConfig} instance calibrated to the Phase 4 MVP baseline.
+     * Returns a default {@link ParameciumMakerStrategyConfig} instance.
      *
      * @return default configuration
      */
@@ -192,16 +217,19 @@ public class ParameciumMakerStrategyConfig {
                 5_000L,
                 298_000L,
                 5_000L,
-                500L,
+                200L,
                 0.02,
                 0.98,
-                0.015,
-                0.005,
+                0.012,
+                0.004,
+                0.030,
+                1.0,
+                0.50,
                 6,
                 25,
-                2,
+                4,
                 1,
-                150,
+                100,
                 0.65,
                 0.50,
                 "pm-updown",
@@ -234,6 +262,9 @@ public class ParameciumMakerStrategyConfig {
                 config.maxQuotePrice(),
                 config.baseEdgeMargin(),
                 config.keepEdgeMargin(),
+                config.gammaEdgeMargin(),
+                config.bboGammaOffsetCents(),
+                config.impulseStepSigmaMult(),
                 config.maxBidOffsetCents(),
                 config.lotShares(),
                 config.ladderLevels(),
@@ -287,14 +318,29 @@ public class ParameciumMakerStrategyConfig {
         return maxQuotePrice;
     }
 
-    /** Returns the required fair-value edge cushion {@code P_fair - bid} for desired top rung. */
+    /** Returns the baseline/wing fair-value edge cushion {@code P_fair - bid} when binary Gamma is zero. */
     public double baseEdgeMargin() {
         return baseEdgeMargin;
     }
 
-    /** Returns the minimum fair-value cushion {@code P_fair - restingBid} to retain queue priority. */
+    /** Returns the baseline/wing minimum fair-value cushion {@code P_fair - restingBid} to retain queue priority. */
     public double keepEdgeMargin() {
         return keepEdgeMargin;
+    }
+
+    /** Returns the additional fair-value edge cushion added at peak ATM binary Gamma {@code 4*p*(1-p) = 1}. */
+    public double gammaEdgeMargin() {
+        return gammaEdgeMargin;
+    }
+
+    /** Returns the passive depth offset below {@code bestBid} in cents at peak ATM binary Gamma. */
+    public double bboGammaOffsetCents() {
+        return bboGammaOffsetCents;
+    }
+
+    /** Returns the 2-second favorable fast-spot impulse threshold in multiples of {@code sigma_1s} for {@code +1c} BBO step-up. */
+    public double impulseStepSigmaMult() {
+        return impulseStepSigmaMult;
     }
 
     /** Returns the maximum allowed distance below current {@code bestBid} in cents. */

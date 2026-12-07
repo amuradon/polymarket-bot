@@ -39,7 +39,8 @@ public class StrategyParameterService {
             ),
             "ParameciumMakerStrategy", Set.of(
                     "minTauMs", "maxTauMs", "lotShares", "ladderLevels", "maxNetImbalanceShares",
-                    "baseEdgeMargin", "keepEdgeMargin", "minQuotePrice", "maxQuotePrice"
+                    "baseEdgeMargin", "keepEdgeMargin", "gammaEdgeMargin", "bboGammaOffsetCents",
+                    "impulseStepSigmaMult", "minQuotePrice", "maxQuotePrice"
             )
     );
 
