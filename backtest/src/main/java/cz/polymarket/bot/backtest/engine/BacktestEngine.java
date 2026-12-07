@@ -8,6 +8,7 @@ import cz.polymarket.bot.backtest.data.ExchangeDelays;
 import cz.polymarket.bot.backtest.data.MarketEquityPoint;
 import cz.polymarket.bot.backtest.service.BacktestHistoryRepository;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService;
+import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.DailyOrderLatencyData;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.DateBounds;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.DatasetValidationResult;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.GammaMarketPrices;
@@ -19,7 +20,13 @@ import cz.polymarket.bot.calculator.PerformanceMetrics;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.domain.TradeRecord;
+import cz.polymarket.bot.engine.ClobLatencyMode;
+import cz.polymarket.bot.engine.ClobLatencyModel;
+import cz.polymarket.bot.engine.ClobLatencyModelConfig;
 import cz.polymarket.bot.engine.CoreTradingEngine;
+import cz.polymarket.bot.engine.HeuristicClobLatencyModel;
+import cz.polymarket.bot.engine.HeuristicLatencyPreset;
+import cz.polymarket.bot.engine.ReplayClobLatencyModel;
 import cz.polymarket.bot.engine.SimulatedClobExecutionEngine;
 import cz.polymarket.bot.engine.SimulatedClobExecutionEngine.HistoricalMakerFillMode;
 import org.eclipse.microprofile.config.ConfigProvider;
@@ -427,6 +434,16 @@ public class BacktestEngine {
             throw new IllegalArgumentException("makerFeeRate must be finite");
         }
 
+        ClobLatencyMode resolvedClobLatencyMode = ClobLatencyMode.parseOrDefault(
+                request.clobLatencyMode(), resolveConfiguredClobLatencyMode());
+        HeuristicLatencyPreset resolvedClobLatencyPreset = HeuristicLatencyPreset.parseOrDefault(
+                request.clobLatencyPreset(), resolveConfiguredClobLatencyPreset());
+        ClobLatencyModelConfig latencyModelConfig = ClobLatencyModelConfig.resolve(
+                resolvedClobLatencyMode, resolvedClobLatencyPreset, request.clobLatencyParams());
+        Map<String, Object> effectiveClobLatencyParams = latencyModelConfig.mode() == ClobLatencyMode.STATIC
+                ? Map.of()
+                : latencyModelConfig.toHeuristicParamsMap();
+
         ExchangeDelays effectiveDelays = new ExchangeDelays(
                 request.binanceDelayMs() != null ? request.binanceDelayMs() : defaultExchangeDelays.binanceDelayMs(),
                 request.krakenDelayMs() != null ? request.krakenDelayMs() : defaultExchangeDelays.krakenDelayMs(),
@@ -516,6 +533,9 @@ public class BacktestEngine {
                 resolvedTakerClobLatencyMs,
                 resolvedMakerClobLatencyMs,
                 resolvedUserWsLatencyMs,
+                latencyModelConfig.mode().name(),
+                latencyModelConfig.preset().name(),
+                effectiveClobLatencyParams,
                 resolvedMakerFeeRate,
                 effectiveDelays.binanceDelayMs(),
                 effectiveDelays.krakenDelayMs(),
@@ -539,10 +559,11 @@ public class BacktestEngine {
                                 + resolvedStartDate + " .. " + resolvedEndDate + ")");
 
         if (Log.isInfoEnabled()) {
-            Log.infof("Starting continuous backtest: runId=%s, merging=%s, overwriteExisting=%s, label=%s, strategy=%s, timeframe=%s, symbol=%s, startDate=%s, endDate=%s, initialCapital=%.2f, networkLatencyMs=%d, takerClobLatencyMs=%d, makerClobLatencyMs=%d, userWsLatencyMs=%d, delaysMs=[binance=%d, kraken=%d, coinbase=%d]",
+            Log.infof("Starting continuous backtest: runId=%s, merging=%s, overwriteExisting=%s, label=%s, strategy=%s, timeframe=%s, symbol=%s, startDate=%s, endDate=%s, initialCapital=%.2f, networkLatencyMs=%d, takerClobLatencyMs=%d, makerClobLatencyMs=%d, userWsLatencyMs=%d, clobLatencyMode=%s, clobLatencyPreset=%s, delaysMs=[binance=%d, kraken=%d, coinbase=%d]",
                     targetRunId, merging, overwriteExisting, resolvedLabel, activeStrategy.getName(), timeframe.getCode(), sym,
                     resolvedStartDate, resolvedEndDate, capital, resolvedNetworkLatencyMs, resolvedTakerClobLatencyMs, resolvedMakerClobLatencyMs,
-                    resolvedUserWsLatencyMs, effectiveDelays.binanceDelayMs(), effectiveDelays.krakenDelayMs(), effectiveDelays.coinbaseDelayMs());
+                    resolvedUserWsLatencyMs, latencyModelConfig.mode(), latencyModelConfig.preset(),
+                    effectiveDelays.binanceDelayMs(), effectiveDelays.krakenDelayMs(), effectiveDelays.coinbaseDelayMs());
         }
 
         List<CollectorMarketMetadata> markets = datasetService.discoverMarkets(sym, timeframe, resolvedStartDate, resolvedEndDate);
@@ -672,6 +693,21 @@ public class BacktestEngine {
         );
         executionEngine.setHistoricalMakerFillMode(defaultHistoricalMakerFillMode);
         executionEngine.setMaxTakerClobLatencyMs(effectiveMaxTakerClobLatencyMs);
+
+        ReplayClobLatencyModel replayLatencyModel = null;
+        ClobLatencyModel activeClobLatencyModel = null;
+        if (latencyModelConfig.mode() == ClobLatencyMode.HEURISTIC_ONLY) {
+            activeClobLatencyModel = new HeuristicClobLatencyModel(latencyModelConfig);
+        } else if (latencyModelConfig.mode() == ClobLatencyMode.REPLAY_WITH_HEURISTIC_FALLBACK) {
+            HeuristicClobLatencyModel fallbackHeuristic = new HeuristicClobLatencyModel(latencyModelConfig);
+            replayLatencyModel = new ReplayClobLatencyModel(fallbackHeuristic, resolvedNetworkLatencyMs);
+            activeClobLatencyModel = replayLatencyModel;
+        }
+        if (activeClobLatencyModel != null) {
+            executionEngine.setClobLatencyModel(activeClobLatencyModel);
+            executionEngine.setSyntheticProbeSink((ts, rtt, wsLag) ->
+                    coreEngine.recordClobLatencySample(ts, rtt, wsLag, true));
+        }
         coreEngine.setExecutionGateway(executionEngine);
 
         List<TradeRecord> currentMarketTrades = new ArrayList<>(8);
@@ -691,6 +727,7 @@ public class BacktestEngine {
 
         Map<String, BacktestEvent[]> polyBoltDayCache = new HashMap<>(4);
         long simulatedUpToMs = -1L;
+        int replayCoveredDays = 0;
 
         try (ChronologicalEventStreamer streamer = new ChronologicalEventStreamer(datasetService.getDuckDbSessionManager())) {
             executionEngine.bind(streamer::scheduleActionAt, coreEngine::onExecutionReport);
@@ -721,6 +758,26 @@ public class BacktestEngine {
                         polyBoltDayCache, sym, dateStr, dayStreamStartMs - BOUNDARY_MARGIN_MS, lastDayMarketEndMs + BOUNDARY_MARGIN_MS);
                 Map<Long, GammaMarketPrices> dailyGammaMetadata =
                         datasetService.loadDailyGammaMetadata(sym, timeframe, dateStr);
+
+                DailyOrderLatencyData dayOrderLatency = DailyOrderLatencyData.EMPTY;
+                int[] dayProbeCursor = new int[]{0};
+                if (replayLatencyModel != null && !dateStr.isBlank()) {
+                    dayOrderLatency = datasetService.loadDailyOrderLatencyWindow(
+                            dateStr, timeframe, dayStreamStartMs, lastDayMarketEndMs);
+                    replayLatencyModel.loadDaySamples(
+                            dayOrderLatency.tsMs(),
+                            dayOrderLatency.catCodes(),
+                            dayOrderLatency.srcCodes(),
+                            dayOrderLatency.totalRttMs(),
+                            dayOrderLatency.wsExtraLagMs());
+                    if (!dayOrderLatency.isEmpty()) {
+                        replayCoveredDays++;
+                        if (Log.isInfoEnabled()) {
+                            Log.infof("Loaded %d recorded order_latency sample(s) for %s (%s) replay",
+                                    dayOrderLatency.size(), dateStr, timeframe.getCode());
+                        }
+                    }
+                }
 
                 if (needsSpot && !dateStr.isBlank()) {
                     streamer.openDailySpotStream(
@@ -762,7 +819,8 @@ public class BacktestEngine {
                         simulatedUpToMs = tStartMs - PRE_RUN_WARMUP_MS;
                     }
                     if (simulatedUpToMs < tStartMs) {
-                        playWarmupSlice(streamer, coreEngine, polyBoltWindowEvents, simulatedUpToMs, tStartMs);
+                        playWarmupSlice(streamer, coreEngine, polyBoltWindowEvents,
+                                dayOrderLatency, dayProbeCursor, simulatedUpToMs, tStartMs);
                         simulatedUpToMs = tStartMs;
                     }
 
@@ -773,6 +831,7 @@ public class BacktestEngine {
 
                     currentMarketTrades.clear();
                     coreEngine.setWarmupMode(false);
+                    executionEngine.setActiveCandleEndMs(tEndMs);
 
                     boolean windowedClob = clobLookbackMs > 0L && clobLookbackMs < (tEndMs - tStartMs);
                     long quoteStartMs = windowedClob
@@ -780,6 +839,8 @@ public class BacktestEngine {
                             : 0L;
 
                     streamer.loadCandleEvents(market, polyBoltWindowEvents, clobLookbackMs);
+                    scheduleRecordedProbesForSlice(
+                            streamer, coreEngine, dayOrderLatency, dayProbeCursor, tStartMs, tEndMs);
 
                     double brierDiffSq = 0.0;
                     boolean evaluated = false;
@@ -943,6 +1004,9 @@ public class BacktestEngine {
                 resolvedTakerClobLatencyMs,
                 resolvedMakerClobLatencyMs,
                 resolvedUserWsLatencyMs,
+                latencyModelConfig.mode().name(),
+                latencyModelConfig.preset().name(),
+                effectiveClobLatencyParams,
                 resolvedMakerFeeRate,
                 effectiveDelays.binanceDelayMs(),
                 effectiveDelays.krakenDelayMs(),
@@ -986,9 +1050,10 @@ public class BacktestEngine {
 
         historyRepository.saveRun(result);
         if (Log.isInfoEnabled()) {
-            Log.infof("Completed backtest runId=%s for strategy=%s on %s: totalMarkets=%d, evaluatedMarkets=%d, totalTrades=%d, netPnl=%.2f, winRate=%.2f%%, durationMs=%d",
+            Log.infof("Completed backtest runId=%s for strategy=%s on %s: totalMarkets=%d, evaluatedMarkets=%d, totalTrades=%d, netPnl=%.2f, winRate=%.2f%%, clobLatencyMode=%s, replayCoveredDays=%d/%d, clobBreakerTrips=%d, durationMs=%d",
                     targetRunId, activeStrategy.getName(), sym, markets.size(), evaluatedCount, trades.size(),
-                    metrics.totalNetPnl(), metrics.winRatePct(), durationMs);
+                    metrics.totalNetPnl(), metrics.winRatePct(), latencyModelConfig.mode(),
+                    replayCoveredDays, completedDays, coreEngine.getClobCongestionTripCount(), durationMs);
         }
         return result;
     }
@@ -1024,14 +1089,18 @@ public class BacktestEngine {
             ChronologicalEventStreamer streamer,
             CoreTradingEngine coreEngine,
             BacktestEvent[] polyBoltWindowEvents,
+            DailyOrderLatencyData dayOrderLatency,
+            int[] dayProbeCursor,
             long sliceStartMs,
             long sliceEndMs) {
         coreEngine.setWarmupMode(true);
         streamer.loadWarmupSlice(polyBoltWindowEvents, sliceStartMs, sliceEndMs);
+        scheduleRecordedProbesForSlice(streamer, coreEngine, dayOrderLatency, dayProbeCursor, sliceStartMs, sliceEndMs);
         while (streamer.hasNext()) {
             BacktestEvent event = streamer.next();
             long evTs = event.timestampMs();
             switch (event) {
+                case BacktestEvent.ScheduledEngineActionEvent e -> e.action().run();
                 case BacktestEvent.ExchangeSpotTradeEvent e -> dispatchSpotTrade(coreEngine, e);
                 case BacktestEvent.PolymarketCryptoPriceEvent e -> coreEngine.onPolyBoltCryptoPrice(
                         evTs, e.symbol(), e.source(), e.price(), e.priceTimestampMs());
@@ -1042,6 +1111,68 @@ public class BacktestEngine {
             }
         }
         streamer.clearCandleSlice();
+    }
+
+    private static void scheduleRecordedProbesForSlice(
+            ChronologicalEventStreamer streamer,
+            CoreTradingEngine coreEngine,
+            DailyOrderLatencyData dayLatency,
+            int[] cursorRef,
+            long sliceStartMs,
+            long sliceEndMs) {
+        if (dayLatency == null || dayLatency.isEmpty()) {
+            return;
+        }
+        long[] tsArr = dayLatency.tsMs();
+        byte[] catArr = dayLatency.catCodes();
+        byte[] srcArr = dayLatency.srcCodes();
+        int[] rttArr = dayLatency.totalRttMs();
+        int[] wsArr = dayLatency.wsExtraLagMs();
+        int n = tsArr.length;
+        int idx = cursorRef[0];
+        while (idx < n && tsArr[idx] < sliceStartMs) {
+            idx++;
+        }
+        while (idx < n && tsArr[idx] <= sliceEndMs) {
+            byte cat = catArr[idx];
+            if (srcArr[idx] == ReplayClobLatencyModel.SRC_PROBE
+                    && (cat == ReplayClobLatencyModel.CAT_MAKER_PLACE || cat == ReplayClobLatencyModel.CAT_MAKER_CANCEL)) {
+                final long httpCompleteTs = Math.min(sliceEndMs, tsArr[idx] + rttArr[idx]);
+                final long rtt = rttArr[idx];
+                final long wsExtra = wsArr[idx];
+                streamer.scheduleActionAt(httpCompleteTs, () ->
+                        coreEngine.recordClobLatencySample(httpCompleteTs, rtt, -1L, true));
+                if (wsExtra >= 0L) {
+                    final long wsCompleteTs = Math.min(sliceEndMs, tsArr[idx] + rttArr[idx] + wsExtra);
+                    streamer.scheduleActionAt(wsCompleteTs, () ->
+                            coreEngine.recordClobLatencySample(wsCompleteTs, -1L, wsExtra, true));
+                }
+            }
+            idx++;
+        }
+        cursorRef[0] = idx;
+    }
+
+    private static ClobLatencyMode resolveConfiguredClobLatencyMode() {
+        try {
+            return ConfigProvider.getConfig()
+                    .getOptionalValue("polymarket.backtest.clob-latency-mode", String.class)
+                    .map(v -> ClobLatencyMode.parseOrDefault(v, ClobLatencyMode.STATIC))
+                    .orElse(ClobLatencyMode.STATIC);
+        } catch (Throwable ignored) {
+            return ClobLatencyMode.STATIC;
+        }
+    }
+
+    private static HeuristicLatencyPreset resolveConfiguredClobLatencyPreset() {
+        try {
+            return ConfigProvider.getConfig()
+                    .getOptionalValue("polymarket.backtest.clob-latency-preset", String.class)
+                    .map(v -> HeuristicLatencyPreset.parseOrDefault(v, HeuristicLatencyPreset.EMPIRICAL))
+                    .orElse(HeuristicLatencyPreset.EMPIRICAL);
+        } catch (Throwable ignored) {
+            return HeuristicLatencyPreset.EMPIRICAL;
+        }
     }
 
     private static void dispatchSpotTrade(CoreTradingEngine coreEngine, BacktestEvent.ExchangeSpotTradeEvent e) {

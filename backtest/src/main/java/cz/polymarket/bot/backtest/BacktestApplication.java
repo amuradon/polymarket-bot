@@ -45,6 +45,8 @@ public class BacktestApplication implements QuarkusApplication {
     private final long maxTakerClobLatencyMs;
     private final long makerClobLatencyMs;
     private final long userWsLatencyMs;
+    private final Optional<String> clobLatencyMode;
+    private final Optional<String> clobLatencyPreset;
     private final double makerFeeRate;
     private final boolean forceNewRun;
     private final Optional<String> label;
@@ -65,6 +67,8 @@ public class BacktestApplication implements QuarkusApplication {
      * @param maxTakerClobLatencyMs optional upper ceiling in ms for dynamic congestion-correlated taker CLOB latency (default {@code 0})
      * @param makerClobLatencyMs    outbound Polymarket CLOB maker placement &amp; cancel latency in ms (default {@code 10})
      * @param userWsLatencyMs       additional inbound {@code /ws/user} fill push latency in ms (default {@code 0})
+     * @param clobLatencyMode       optional CLOB latency simulation mode override
+     * @param clobLatencyPreset     optional heuristic CLOB latency preset override
      * @param makerFeeRate          simulated maker fee rate (default {@code 0.0})
      * @param forceNewRun            {@code true} to execute a fresh isolated run bypassing {@code configHash} run merging (default {@code true})
      * @param label                  optional human-readable label stored with the persisted run
@@ -96,6 +100,10 @@ public class BacktestApplication implements QuarkusApplication {
             long makerClobLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.user-ws-latency-ms", defaultValue = "0")
             long userWsLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.clob-latency-mode")
+            Optional<String> clobLatencyMode,
+            @ConfigProperty(name = "polymarket.backtest.clob-latency-preset")
+            Optional<String> clobLatencyPreset,
             @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
             double makerFeeRate,
             @ConfigProperty(name = "polymarket.backtest.force-new-run", defaultValue = "true")
@@ -119,6 +127,8 @@ public class BacktestApplication implements QuarkusApplication {
         this.maxTakerClobLatencyMs = maxTakerClobLatencyMs;
         this.makerClobLatencyMs = makerClobLatencyMs;
         this.userWsLatencyMs = userWsLatencyMs;
+        this.clobLatencyMode = clobLatencyMode != null ? clobLatencyMode : Optional.empty();
+        this.clobLatencyPreset = clobLatencyPreset != null ? clobLatencyPreset : Optional.empty();
         this.makerFeeRate = makerFeeRate;
         this.forceNewRun = forceNewRun;
         this.label = label != null ? label : Optional.empty();
@@ -182,6 +192,9 @@ public class BacktestApplication implements QuarkusApplication {
                     maxTakerClobLatencyMs,
                     makerClobLatencyMs,
                     userWsLatencyMs,
+                    clobLatencyMode.filter(s -> !s.isBlank()).map(String::trim).orElse(null),
+                    clobLatencyPreset.filter(s -> !s.isBlank()).map(String::trim).orElse(null),
+                    null,
                     makerFeeRate,
                     null,
                     null,

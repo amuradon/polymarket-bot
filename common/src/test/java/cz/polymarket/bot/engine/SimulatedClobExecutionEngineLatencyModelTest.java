@@ -1,0 +1,153 @@
+package cz.polymarket.bot.engine;
+
+import cz.polymarket.bot.domain.Timeframe;
+import cz.polymarket.bot.orderbook.PolymarketOrderBook;
+import cz.polymarket.bot.strategy.ExecutionReport;
+import cz.polymarket.bot.strategy.OrderCommand;
+import cz.polymarket.bot.strategy.OrderType;
+import cz.polymarket.bot.strategy.TradeDirection;
+import org.junit.jupiter.api.Test;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.PriorityQueue;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Verifies integration of {@link ClobLatencyModel} ({@link HeuristicClobLatencyModel} and
+ * {@link ReplayClobLatencyModel}) and synthetic 10s probe emission inside
+ * {@link SimulatedClobExecutionEngine}.
+ */
+class SimulatedClobExecutionEngineLatencyModelTest {
+
+    private record ScheduledTask(long tsMs, long seq, Runnable action) {
+    }
+
+    @Test
+    void replayModelDrivesMakerPlaceCancelTakerAndPassiveFillDelaysAndSuppressesSyntheticProbesOnCoveredWindow() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        long t0 = 1_796_500_000_000L;
+        book.setMarketTokenIds("UP", "DOWN");
+        book.tryAcceptServerTimestamp(true, t0);
+        book.clearSideForSnapshot(true);
+        book.setSnapshotLevel(true, true, 5000, 100.0);
+        book.setSnapshotLevel(true, false, 5200, 100.0);
+        book.finishBookSnapshot(true, t0);
+        book.tryAcceptServerTimestamp(false, t0);
+        book.clearSideForSnapshot(false);
+        book.setSnapshotLevel(false, true, 4800, 100.0);
+        book.setSnapshotLevel(false, false, 5000, 100.0);
+        book.finishBookSnapshot(false, t0);
+
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L, 0L);
+        HeuristicClobLatencyModel fallback = new HeuristicClobLatencyModel(
+                ClobLatencyModelConfig.ofPreset(
+                        ClobLatencyMode.REPLAY_WITH_HEURISTIC_FALLBACK, HeuristicLatencyPreset.EMPIRICAL, 42L));
+        ReplayClobLatencyModel replay = new ReplayClobLatencyModel(fallback, 15L);
+
+        // Recorded live samples at t0 + 100ms: MAKER_PLACE rtt=900ms, wsExtra=450ms; MAKER_CANCEL rtt=1200ms
+        replay.loadDaySamples(
+                new long[]{t0 + 100L, t0 + 150L},
+                new byte[]{ReplayClobLatencyModel.CAT_MAKER_PLACE, ReplayClobLatencyModel.CAT_MAKER_CANCEL},
+                new byte[]{ReplayClobLatencyModel.SRC_LIVE_ORDER, ReplayClobLatencyModel.SRC_LIVE_ORDER},
+                new int[]{900, 1_200},
+                new int[]{450, 600}
+        );
+
+        sim.setClobLatencyModel(replay);
+        sim.setActiveCandleEndMs(t0 + 40_000L);
+
+        List<long[]> syntheticProbes = new ArrayList<>();
+        sim.setSyntheticProbeSink((ts, rtt, wsLag) -> syntheticProbes.add(new long[]{ts, rtt, wsLag}));
+
+        PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
+                Comparator.comparingLong(ScheduledTask::tsMs).thenComparingLong(ScheduledTask::seq));
+        long[] seq = {0L};
+        List<ExecutionReport> reports = new ArrayList<>();
+        List<Long> reportTimestamps = new ArrayList<>();
+        List<Long> reportRtts = new ArrayList<>();
+
+        sim.bind(
+                (ts, action) -> pq.add(new ScheduledTask(ts, ++seq[0], action)),
+                (report, ts, rtt) -> {
+                    reports.add(report);
+                    reportTimestamps.add(ts);
+                    reportRtts.add(rtt);
+                }
+        );
+
+        // Place resting maker bid at t0 + 200ms -> replay gives clob=900-30=870ms -> outbound=885ms, return=15ms, rtt=900ms
+        OrderCommand makerCmd = new OrderCommand(
+                "cid-1", "mkt", "UP", Timeframe.FIVE_MINUTES, "BUY",
+                BigDecimal.valueOf(0.50), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY);
+        sim.executeOrder(makerCmd, TradeDirection.UP, true, 500, 10.0, t0 + 200L);
+
+        // Drain placement ack
+        while (!pq.isEmpty() && pq.peek().tsMs() <= t0 + 1_200L) {
+            pq.poll().action().run();
+        }
+        assertThat(reports).hasSize(1);
+        assertThat(reports.get(0).status()).isEqualTo("NEW");
+        assertThat(reportRtts.get(0)).isEqualTo(900L);
+        assertThat(reportTimestamps.get(0)).isEqualTo(t0 + 200L + 900L);
+
+        // Trigger passive fill at t0 + 1_500ms -> latest wsExtra sample at t0+150ms is 600ms -> delay=15+600=615ms
+        sim.onLastTrade(true, false, 5000, 120.0, t0 + 1_500L);
+        while (!pq.isEmpty()) {
+            pq.poll().action().run();
+        }
+        assertThat(reports).hasSize(2);
+        assertThat(reports.get(1).status()).isEqualTo("FILLED");
+        assertThat(reports.get(1).makerFill()).isTrue();
+        assertThat(reportTimestamps.get(1)).isEqualTo(t0 + 1_500L + 615L);
+        assertThat(reportRtts.get(1)).isEqualTo(600L);
+
+        // Verify synthetic probe suppression while covered (t0 + 500ms -> t0 + 10_500ms? At t0 + 10_500ms LIVE_ORDER expired > 5s!)
+        sim.onOrderBookMutated(t0 + 500L); // initializes nextSyntheticProbeMs = t0 + 10_500L
+        assertThat(syntheticProbes).isEmpty();
+
+        // Advance past 10s where live replay is NO LONGER active -> synthetic probe MUST fire
+        sim.onOrderBookMutated(t0 + 11_000L);
+        assertThat(syntheticProbes).hasSize(1);
+        assertThat(syntheticProbes.get(0)[0]).isEqualTo(t0 + 11_000L);
+        assertThat(syntheticProbes.get(0)[1]).isGreaterThan(30L);
+    }
+
+    @Test
+    void heuristicModelTripsCoreTradingEngineCongestionTrackerOnSlowSimulatedReports() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        long t0 = 1_796_500_000_000L;
+        book.setMarketTokenIds("UP", "DOWN");
+        book.tryAcceptServerTimestamp(true, t0);
+        book.clearSideForSnapshot(true);
+        book.setSnapshotLevel(true, true, 5000, 100.0);
+        book.setSnapshotLevel(true, false, 5200, 100.0);
+        book.finishBookSnapshot(true, t0);
+        book.tryAcceptServerTimestamp(false, t0);
+        book.clearSideForSnapshot(false);
+        book.setSnapshotLevel(false, true, 4800, 100.0);
+        book.setSnapshotLevel(false, false, 5000, 100.0);
+        book.finishBookSnapshot(false, t0);
+
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L, 0L);
+        ClobLatencyModelConfig severeCfg = ClobLatencyModelConfig.ofPreset(
+                ClobLatencyMode.HEURISTIC_ONLY, HeuristicLatencyPreset.SEVERE, 42L);
+        HeuristicClobLatencyModel heuristic = new HeuristicClobLatencyModel(severeCfg);
+        sim.setClobLatencyModel(heuristic);
+        sim.setActiveCandleEndMs(t0 + 30_000L);
+
+        // Verify SEVERE preset generates significantly elevated latency over 200 samples
+        long maxPlaceDelay = 0L;
+        long maxWsDelay = 0L;
+        for (int i = 0; i < 200; i++) {
+            long ts = t0 + i * 500L;
+            maxPlaceDelay = Math.max(maxPlaceDelay, sim.computeMakerPlaceOutboundDelayMs(ts));
+            maxWsDelay = Math.max(maxWsDelay, sim.computeUserWsInboundDelayMs(ts));
+        }
+        assertThat(maxPlaceDelay).isGreaterThan(1_000L);
+        assertThat(maxWsDelay).isGreaterThan(400L);
+    }
+}

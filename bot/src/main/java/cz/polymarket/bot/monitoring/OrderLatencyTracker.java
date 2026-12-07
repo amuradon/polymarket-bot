@@ -48,6 +48,25 @@ public class OrderLatencyTracker {
     /** Retention window in ms for probe order IDs so trailing WS events are never routed to strategies. */
     private static final long PROBE_ORDER_ID_TTL_MS = 120_000L;
 
+    /**
+     * Zero-delay callback notified immediately upon HTTP completion or {@code /ws/user} confirmation
+     * so live {@link cz.polymarket.bot.engine.ClobCongestionTracker} instances trip without waiting
+     * for the 2-second WS grace sweep.
+     */
+    @FunctionalInterface
+    public interface FastLatencyListener {
+        /**
+         * Invoked when an order or probe latency observation is available.
+         *
+         * @param timeframe    active timeframe code (e.g. {@code "5m"}, {@code "15m"})
+         * @param timestampMs  observation timestamp in epoch ms UTC
+         * @param rttMs        HTTP round-trip latency in ms ({@code < 0} when WS-only update)
+         * @param wsExtraLagMs {@code /ws/user} extra lag beyond HTTP RTT in ms ({@code < 0} if unavailable)
+         * @param isProbe      {@code true} for periodic canary probes, {@code false} for real strategy orders
+         */
+        void onFastLatency(String timeframe, long timestampMs, long rttMs, long wsExtraLagMs, boolean isProbe);
+    }
+
     private static final class PendingTiming {
         final String mapKey;
         final OrderLatencyCategory category;
@@ -102,6 +121,7 @@ public class OrderLatencyTracker {
     private final Object samplesLock = new Object();
     private final Deque<OrderLatencySample> todaySamples = new ArrayDeque<>(4_096);
     private LocalDate currentUtcDate;
+    private volatile FastLatencyListener fastLatencyListener;
 
     /**
      * Constructs the tracker with daily Zstd persistence.
@@ -140,6 +160,16 @@ public class OrderLatencyTracker {
                 }
             }
         }
+    }
+
+    /**
+     * Registers a zero-delay listener receiving CLOB latency observations immediately on HTTP completion
+     * or {@code /ws/user} confirmation (before the 2-second persistence grace window).
+     *
+     * @param listener fast latency listener, or {@code null} to clear
+     */
+    public void setFastLatencyListener(FastLatencyListener listener) {
+        this.fastLatencyListener = listener;
     }
 
     /**
@@ -236,6 +266,12 @@ public class OrderLatencyTracker {
             return;
         }
         OrderLatencySample finalized = null;
+        boolean emitFast = false;
+        String fastTimeframe = "";
+        long fastTsMs = 0L;
+        long fastRttMs = -1L;
+        long fastWsExtraMs = -1L;
+        boolean fastIsProbe = false;
         synchronized (pending) {
             if (pending.finalized) {
                 return;
@@ -245,9 +281,22 @@ public class OrderLatencyTracker {
             pending.httpCompletedAtMs = clock.millis();
             pending.success = success;
             pending.outcome = outcome != null ? outcome : "";
+            if (shouldNotifyFastListener(pending.category, pending.source)) {
+                emitFast = true;
+                fastTimeframe = pending.timeframe;
+                fastTsMs = pending.httpCompletedAtMs;
+                fastRttMs = Math.max(0L, Math.round((pending.t2Ns - pending.t0Ns) * 1e-6));
+                fastWsExtraMs = pending.wsAckNs >= 0L
+                        ? Math.max(0L, Math.round((pending.wsAckNs - pending.t2Ns) * 1e-6))
+                        : -1L;
+                fastIsProbe = pending.source == OrderLatencySource.PROBE;
+            }
             if (!pending.expectWsAck || !success || pending.wsAckNs >= 0L) {
                 finalized = finalizeLocked(pending);
             }
+        }
+        if (emitFast) {
+            notifyFastListener(fastTimeframe, fastTsMs, fastRttMs, fastWsExtraMs, fastIsProbe);
         }
         if (finalized != null) {
             inFlight.remove(key, pending);
@@ -273,6 +322,11 @@ public class OrderLatencyTracker {
             return;
         }
         OrderLatencySample finalized = null;
+        boolean emitFastWs = false;
+        String fastTimeframe = "";
+        long fastTsMs = 0L;
+        long fastWsExtraMs = -1L;
+        boolean fastIsProbe = false;
         synchronized (pending) {
             if (pending.finalized) {
                 return;
@@ -281,8 +335,18 @@ public class OrderLatencyTracker {
                 pending.wsAckNs = Math.max(pending.t1Ns, recvNs);
             }
             if (pending.httpDone) {
+                if (shouldNotifyFastListener(pending.category, pending.source)) {
+                    emitFastWs = true;
+                    fastTimeframe = pending.timeframe;
+                    fastTsMs = clock.millis();
+                    fastWsExtraMs = Math.max(0L, Math.round((pending.wsAckNs - pending.t2Ns) * 1e-6));
+                    fastIsProbe = pending.source == OrderLatencySource.PROBE;
+                }
                 finalized = finalizeLocked(pending);
             }
+        }
+        if (emitFastWs) {
+            notifyFastListener(fastTimeframe, fastTsMs, -1L, fastWsExtraMs, fastIsProbe);
         }
         if (finalized != null) {
             inFlight.remove(pending.mapKey, pending);
@@ -302,6 +366,25 @@ public class OrderLatencyTracker {
         }
     }
 
+    private static boolean shouldNotifyFastListener(OrderLatencyCategory category, OrderLatencySource source) {
+        if (category == OrderLatencyCategory.MAKER_PLACE || category == OrderLatencyCategory.MAKER_CANCEL) {
+            return true;
+        }
+        return category == OrderLatencyCategory.TAKER_ORDER && source == OrderLatencySource.LIVE_ORDER;
+    }
+
+    private void notifyFastListener(
+            String timeframe,
+            long timestampMs,
+            long rttMs,
+            long wsExtraLagMs,
+            boolean isProbe) {
+        FastLatencyListener listener = this.fastLatencyListener;
+        if (listener != null) {
+            listener.onFastLatency(timeframe, timestampMs, rttMs, wsExtraLagMs, isProbe);
+        }
+    }
+
     /**
      * Periodically finalizes pending requests whose 2-second {@code /ws/user} grace window has expired
      * and evicts expired probe order ID markers.
@@ -318,6 +401,10 @@ public class OrderLatencyTracker {
         for (Map.Entry<String, PendingTiming> entry : inFlight.entrySet()) {
             PendingTiming pending = entry.getValue();
             OrderLatencySample finalized = null;
+            boolean emitTimeoutFast = false;
+            String fastTimeframe = "";
+            long fastRttMs = -1L;
+            boolean fastIsProbe = false;
             synchronized (pending) {
                 if (pending.finalized) {
                     inFlight.remove(entry.getKey(), pending);
@@ -329,8 +416,17 @@ public class OrderLatencyTracker {
                     pending.t2Ns = Math.max(pending.t1Ns, nowNs);
                     pending.success = false;
                     pending.outcome = "TIMEOUT";
+                    if (shouldNotifyFastListener(pending.category, pending.source)) {
+                        emitTimeoutFast = true;
+                        fastTimeframe = pending.timeframe;
+                        fastRttMs = Math.max(15_000L, Math.round((pending.t2Ns - pending.t0Ns) * 1e-6));
+                        fastIsProbe = pending.source == OrderLatencySource.PROBE;
+                    }
                     finalized = finalizeLocked(pending);
                 }
+            }
+            if (emitTimeoutFast) {
+                notifyFastListener(fastTimeframe, nowMs, fastRttMs, -1L, fastIsProbe);
             }
             if (finalized != null) {
                 inFlight.remove(entry.getKey(), pending);

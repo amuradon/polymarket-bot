@@ -151,4 +151,31 @@ class ClobLatencyProbeServiceTest {
         probeService.shutdownCleanup();
         storage.close();
     }
+
+    @Test
+    void shouldSkipTakerFokProbeDuringFinal20SecondsOfCandleEvenWhenBboIsHigh() {
+        PolymarketClobRestClient restClient = mock(PolymarketClobRestClient.class);
+        StrategyTradingEngine engine = mock(StrategyTradingEngine.class);
+        DailyOrderLatencyStorageManager storage =
+                new DailyOrderLatencyStorageManager(tempDir.toString(), new ObjectMapper());
+        OrderLatencyTracker tracker = new OrderLatencyTracker(storage);
+
+        PolymarketCredentials creds = new PolymarketCredentials(
+                TEST_SIGNER_KEY, "api-key-1", "pass-1", "c2VjcmV0", TEST_MAKER_ADDR, TEST_MAKER_ADDR, TEST_SIGNER_ADDR, "");
+        PolymarketEip712Signer signer = new PolymarketEip712Signer(TEST_SIGNER_KEY);
+
+        when(engine.getCredentials()).thenReturn(creds);
+        when(engine.getEip712Signer()).thenReturn(signer);
+        when(engine.getActiveProbeTargets()).thenReturn(List.of(
+                new ProbeTargetSnapshot("5m", "10001", "10002", 0.50, 0.52, 0.48, 0.50, 12_000L, 10L)
+        ));
+
+        ClobLatencyProbeService probeService = new ClobLatencyProbeService(
+                restClient, engine, tracker, true, "10s", 0.15);
+
+        probeService.runTakerFokProbe("5m");
+        verify(restClient, never()).submitProbeOrderAsync(any());
+        probeService.shutdownCleanup();
+        storage.close();
+    }
 }

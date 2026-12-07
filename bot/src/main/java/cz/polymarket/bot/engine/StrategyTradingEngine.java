@@ -153,7 +153,16 @@ public class StrategyTradingEngine {
     private final Map<Timeframe, TimeframeMarketContext> timeframeContexts = new EnumMap<>(Timeframe.class);
     private final Map<String, ManagedStrategyInstance> instances = new LinkedHashMap<>();
 
+    private record ClobLatencyFeedback(
+            String timeframe,
+            long timestampMs,
+            long rttMs,
+            long wsExtraLagMs,
+            boolean isProbe) {
+    }
+
     private final ConcurrentLinkedQueue<CompletedExecution> executionReportQueue = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<ClobLatencyFeedback> clobLatencyFeedbackQueue = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<Runnable> paperTimerTaskQueue = new ConcurrentLinkedQueue<>();
     private final LiveOrderExecutionManager liveOrderExecutionManager;
 
@@ -325,6 +334,7 @@ public class StrategyTradingEngine {
         this.binanceConnector.setDisconnectListener(this::onStreamUnexpectedDisconnect);
         this.krakenConnector.setDisconnectListener(this::onStreamUnexpectedDisconnect);
         this.coinbaseConnector.setDisconnectListener(this::onStreamUnexpectedDisconnect);
+        this.latencyTracker.setFastLatencyListener(this::onFastClobLatencyObserved);
     }
 
     // -------------------------------------------------------------------------
@@ -1229,6 +1239,7 @@ public class StrategyTradingEngine {
         krakenConnector.stop();
         coinbaseConnector.stop();
         executionReportQueue.clear();
+        clobLatencyFeedbackQueue.clear();
         paperTimerTaskQueue.clear();
         liveOrderExecutionManager.clearAllMappings();
 
@@ -1337,6 +1348,12 @@ public class StrategyTradingEngine {
                 }
             }
 
+            ClobLatencyFeedback latencyFb;
+            while ((latencyFb = clobLatencyFeedbackQueue.poll()) != null) {
+                didWork = true;
+                deliverClobLatencyFeedbackLockedSafe(latencyFb);
+            }
+
             CompletedExecution completed;
             while ((completed = executionReportQueue.poll()) != null) {
                 didWork = true;
@@ -1391,6 +1408,7 @@ public class StrategyTradingEngine {
             ReconnectingWebSocketStream.spinWaitBeforePark(() -> !workersRunning.get()
                     || !paperTimerTaskQueue.isEmpty()
                     || !executionReportQueue.isEmpty()
+                    || !clobLatencyFeedbackQueue.isEmpty()
                     || clobWsClient.hasQueuedMarketFrames()
                     || polyBoltClient.hasQueuedFrames()
                     || binanceConnector.hasQueuedFrames()
@@ -1400,6 +1418,7 @@ public class StrategyTradingEngine {
             if (!workersRunning.get()
                     || !paperTimerTaskQueue.isEmpty()
                     || !executionReportQueue.isEmpty()
+                    || !clobLatencyFeedbackQueue.isEmpty()
                     || clobWsClient.hasQueuedMarketFrames()
                     || polyBoltClient.hasQueuedFrames()
                     || binanceConnector.hasQueuedFrames()
@@ -1418,6 +1437,7 @@ public class StrategyTradingEngine {
             if (!workersRunning.get()
                     || !paperTimerTaskQueue.isEmpty()
                     || !executionReportQueue.isEmpty()
+                    || !clobLatencyFeedbackQueue.isEmpty()
                     || hasStagedBookEval()) {
                 continue;
             }
@@ -3392,6 +3412,42 @@ public class StrategyTradingEngine {
         }
     }
 
+    private void onFastClobLatencyObserved(
+            String timeframe,
+            long timestampMs,
+            long rttMs,
+            long wsExtraLagMs,
+            boolean isProbe) {
+        ClobLatencyFeedback feedback = new ClobLatencyFeedback(timeframe, timestampMs, rttMs, wsExtraLagMs, isProbe);
+        Thread stratWorker = this.marketStrategyThread;
+        if (workersRunning.get() && stratWorker != null && Thread.currentThread() != stratWorker) {
+            clobLatencyFeedbackQueue.offer(feedback);
+            LockSupport.unpark(stratWorker);
+        } else {
+            deliverClobLatencyFeedbackLockedSafe(feedback);
+        }
+    }
+
+    private void deliverClobLatencyFeedbackLockedSafe(ClobLatencyFeedback feedback) {
+        synchronized (strategyLock) {
+            String fbTf = feedback.timeframe();
+            boolean hasTfFilter = fbTf != null && !fbTf.isBlank();
+            for (ManagedStrategyInstance inst : instances.values()) {
+                if (inst.config.mode() != StrategyMode.LIVE) {
+                    continue;
+                }
+                if (hasTfFilter && !fbTf.equalsIgnoreCase(inst.config.timeframe().getCode())) {
+                    continue;
+                }
+                inst.coreEngine.recordClobLatencySample(
+                        feedback.timestampMs(),
+                        feedback.rttMs(),
+                        feedback.wsExtraLagMs(),
+                        feedback.isProbe());
+            }
+        }
+    }
+
     private void deliverExecutionToInstanceLockedSafe(CompletedExecution completed) {
         synchronized (strategyLock) {
             ManagedStrategyInstance inst = instances.get(completed.instanceId());
@@ -3439,6 +3495,9 @@ public class StrategyTradingEngine {
                 inst.coreEngine.getOrdersFilled(),
                 inst.coreEngine.getOrdersRejected(),
                 inst.coreEngine.getLastOrderRttMs(),
+                inst.coreEngine.isClobCongestionTripped(),
+                inst.coreEngine.getClobEmaRttMs(),
+                inst.coreEngine.getClobCongestionTripCount(),
                 inst.reconciliationWarning,
                 inst.lastError
         );

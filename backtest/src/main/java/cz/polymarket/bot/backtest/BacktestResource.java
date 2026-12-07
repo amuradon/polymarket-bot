@@ -9,6 +9,9 @@ import cz.polymarket.bot.strategy.StrategyMetadata;
 import cz.polymarket.bot.backtest.service.BacktestJobManager;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService;
 import cz.polymarket.bot.domain.Timeframe;
+import cz.polymarket.bot.engine.ClobLatencyMode;
+import cz.polymarket.bot.engine.ClobLatencyModelConfig;
+import cz.polymarket.bot.engine.HeuristicLatencyPreset;
 import cz.polymarket.bot.strategy.StrategyParameterService;
 import cz.polymarket.bot.strategy.StrategyParameterService.ConfiguredStrategy;
 import cz.polymarket.bot.calculator.PerformanceMetrics;
@@ -35,6 +38,7 @@ import org.eclipse.microprofile.openapi.annotations.tags.Tag;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -57,6 +61,8 @@ public class BacktestResource {
     private final long defaultTakerClobLatencyMs;
     private final long defaultMakerClobLatencyMs;
     private final long defaultUserWsLatencyMs;
+    private final ClobLatencyMode defaultClobLatencyMode;
+    private final HeuristicLatencyPreset defaultClobLatencyPreset;
     private final double defaultMakerFeeRate;
     private final ExchangeDelays defaultExchangeDelays;
 
@@ -73,6 +79,8 @@ public class BacktestResource {
      * @param defaultTakerClobLatencyMs default outbound Polymarket CLOB taker matching latency in milliseconds
      * @param defaultMakerClobLatencyMs default outbound Polymarket CLOB maker placement &amp; cancel latency in milliseconds
      * @param defaultUserWsLatencyMs    default additional inbound {@code /ws/user} fill push latency in milliseconds
+     * @param defaultClobLatencyMode    default CLOB latency simulation mode ({@code REPLAY_WITH_HEURISTIC_FALLBACK}, {@code HEURISTIC_ONLY}, or {@code STATIC})
+     * @param defaultClobLatencyPreset  default heuristic CLOB latency preset ({@code EMPIRICAL}, {@code PESSIMISTIC}, {@code SEVERE}, or {@code CUSTOM})
      * @param defaultMakerFeeRate       default maker fee rate
      * @param binanceDelayMs             default simulated Binance one-way feed delay in milliseconds
      * @param krakenDelayMs              default simulated Kraken one-way feed delay in milliseconds
@@ -97,6 +105,10 @@ public class BacktestResource {
             long defaultMakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.user-ws-latency-ms", defaultValue = "0")
             long defaultUserWsLatencyMs,
+            @ConfigProperty(name = "polymarket.backtest.clob-latency-mode", defaultValue = "REPLAY_WITH_HEURISTIC_FALLBACK")
+            String defaultClobLatencyMode,
+            @ConfigProperty(name = "polymarket.backtest.clob-latency-preset", defaultValue = "EMPIRICAL")
+            String defaultClobLatencyPreset,
             @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
             double defaultMakerFeeRate,
             @ConfigProperty(name = "backtest.binance.delay-ms", defaultValue = "100")
@@ -146,6 +158,10 @@ public class BacktestResource {
         this.defaultTakerClobLatencyMs = defaultTakerClobLatencyMs;
         this.defaultMakerClobLatencyMs = defaultMakerClobLatencyMs;
         this.defaultUserWsLatencyMs = defaultUserWsLatencyMs;
+        this.defaultClobLatencyMode = ClobLatencyMode.parseOrDefault(
+                defaultClobLatencyMode, ClobLatencyMode.REPLAY_WITH_HEURISTIC_FALLBACK);
+        this.defaultClobLatencyPreset = HeuristicLatencyPreset.parseOrDefault(
+                defaultClobLatencyPreset, HeuristicLatencyPreset.EMPIRICAL);
         this.defaultMakerFeeRate = defaultMakerFeeRate;
         this.defaultExchangeDelays = new ExchangeDelays(binanceDelayMs, krakenDelayMs, coinbaseDelayMs);
     }
@@ -196,6 +212,27 @@ public class BacktestResource {
         List<StrategyMetadata> strategies = strategyParameterService.listStrategies();
         List<DatasetSymbolSummary> datasets = datasetService.discoverAvailableDatasets();
         List<String> timeframes = List.of(Timeframe.FIFTEEN_MINUTES.getCode(), Timeframe.FIVE_MINUTES.getCode());
+        List<String> clobLatencyModes = List.of(
+                ClobLatencyMode.REPLAY_WITH_HEURISTIC_FALLBACK.name(),
+                ClobLatencyMode.HEURISTIC_ONLY.name(),
+                ClobLatencyMode.STATIC.name()
+        );
+        List<String> clobLatencyPresets = List.of(
+                HeuristicLatencyPreset.EMPIRICAL.name(),
+                HeuristicLatencyPreset.PESSIMISTIC.name(),
+                HeuristicLatencyPreset.SEVERE.name(),
+                HeuristicLatencyPreset.CUSTOM.name()
+        );
+        Map<String, Map<String, Object>> clobLatencyPresetDefaults = new LinkedHashMap<>();
+        for (HeuristicLatencyPreset preset : List.of(
+                HeuristicLatencyPreset.EMPIRICAL,
+                HeuristicLatencyPreset.PESSIMISTIC,
+                HeuristicLatencyPreset.SEVERE)) {
+            clobLatencyPresetDefaults.put(
+                    preset.name(),
+                    ClobLatencyModelConfig.ofPreset(ClobLatencyMode.HEURISTIC_ONLY, preset, ClobLatencyModelConfig.DEFAULT_SEED)
+                            .toHeuristicParamsMap());
+        }
         return new BacktestMetadataResponse(
                 defaultStrategy,
                 "BTCUSDT",
@@ -205,6 +242,11 @@ public class BacktestResource {
                 defaultTakerClobLatencyMs,
                 defaultMakerClobLatencyMs,
                 defaultUserWsLatencyMs,
+                defaultClobLatencyMode.name(),
+                defaultClobLatencyPreset.name(),
+                clobLatencyModes,
+                clobLatencyPresets,
+                clobLatencyPresetDefaults,
                 defaultMakerFeeRate,
                 defaultExchangeDelays,
                 timeframes,
@@ -370,6 +412,17 @@ public class BacktestResource {
                     .entity(Map.of("error", "userWsLatencyMs must be non-negative"))
                     .build();
         }
+        ClobLatencyModelConfig resolvedLatencyModel;
+        try {
+            ClobLatencyMode reqMode = ClobLatencyMode.parseOrDefault(request.clobLatencyMode(), defaultClobLatencyMode);
+            HeuristicLatencyPreset reqPreset = HeuristicLatencyPreset.parseOrDefault(
+                    request.clobLatencyPreset(), defaultClobLatencyPreset);
+            resolvedLatencyModel = ClobLatencyModelConfig.resolve(reqMode, reqPreset, request.clobLatencyParams());
+        } catch (IllegalArgumentException e) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(Map.of("error", e.getMessage()))
+                    .build();
+        }
         if (request.makerFeeRate() != null && !Double.isFinite(request.makerFeeRate())) {
             return Response.status(Response.Status.BAD_REQUEST)
                     .entity(Map.of("error", "makerFeeRate must be finite"))
@@ -421,6 +474,11 @@ public class BacktestResource {
                 request.maxTakerClobLatencyMs(),
                 request.makerClobLatencyMs(),
                 request.userWsLatencyMs(),
+                resolvedLatencyModel.mode().name(),
+                resolvedLatencyModel.preset().name(),
+                resolvedLatencyModel.mode() == ClobLatencyMode.STATIC
+                        ? Map.of()
+                        : resolvedLatencyModel.toHeuristicParamsMap(),
                 request.makerFeeRate(),
                 request.binanceDelayMs(),
                 request.krakenDelayMs(),
@@ -617,6 +675,11 @@ public class BacktestResource {
             long defaultTakerClobLatencyMs,
             long defaultMakerClobLatencyMs,
             long defaultUserWsLatencyMs,
+            String defaultClobLatencyMode,
+            String defaultClobLatencyPreset,
+            List<String> clobLatencyModes,
+            List<String> clobLatencyPresets,
+            Map<String, Map<String, Object>> clobLatencyPresetDefaults,
             double defaultMakerFeeRate,
             ExchangeDelays defaultExchangeDelays,
             List<String> timeframes,

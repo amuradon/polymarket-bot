@@ -240,6 +240,45 @@ public interface StrategyContext {
     }
 
     /**
+     * Evaluates whether the shared CLOB Congestion Circuit Breaker is currently tripped at {@code nowMs}
+     * according to the supplied thresholds (shared identically across {@code LIVE}, {@code PAPER},
+     * and {@code BACKTEST}).
+     *
+     * @param nowMs        current evaluation timestamp in epoch milliseconds UTC
+     * @param tripRttMs    single-sample HTTP RTT threshold in ms ({@code <= 0} disables RTT trip)
+     * @param tripWsLagMs  single-sample {@code /ws/user} extra lag threshold in ms ({@code <= 0} disables WS lag trip)
+     * @param recoverRttMs maximum healthy RTT in ms required to recover after cooldown
+     * @param cooldownMs   minimum circuit-breaker hold duration in ms
+     * @return {@code true} when CLOB congestion protection is active
+     */
+    default boolean isClobCongested(
+            long nowMs,
+            long tripRttMs,
+            long tripWsLagMs,
+            long recoverRttMs,
+            long cooldownMs) {
+        return false;
+    }
+
+    /**
+     * Returns the most recently observed CLOB order/probe round-trip latency in milliseconds ({@code 0} if none).
+     *
+     * @return latest CLOB RTT in milliseconds
+     */
+    default long getLastClobOrderRttMs() {
+        return 0L;
+    }
+
+    /**
+     * Returns the current exponential moving average of observed CLOB RTT in milliseconds ({@code 0.0} if none).
+     *
+     * @return EMA of CLOB RTT in milliseconds
+     */
+    default double getClobEmaRttMs() {
+        return 0.0;
+    }
+
+    /**
      * Requests an asynchronous refresh of the account collateral balance from Polymarket in live trading
      * (no-op in paper trading and backtesting).
      */

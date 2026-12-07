@@ -24,10 +24,13 @@ import java.util.Map;
  * @param paperMetrics           aggregated paper trading performance metrics (or null in {@code LIVE}/{@code OFF})
  * @param ordersSubmitted        cumulative submitted order count
  * @param ordersFilled           cumulative filled order count
- * @param ordersRejected         cumulative rejected order count
- * @param lastOrderRttMs         most recent order round-trip latency in ms
- * @param reconciliationWarning  startup CLOB reconciliation alert message (empty when clean)
- * @param lastError              most recent isolated strategy execution error (empty when clean)
+ * @param ordersRejected           cumulative rejected order count
+ * @param lastOrderRttMs           most recent order round-trip latency in ms
+ * @param clobCongested            {@code true} if the shared CLOB Congestion Circuit Breaker is currently tripped
+ * @param clobEmaRttMs             exponential moving average CLOB RTT in ms
+ * @param clobCongestionTripCount  cumulative number of CLOB Congestion Circuit Breaker trips
+ * @param reconciliationWarning    startup CLOB reconciliation alert message (empty when clean)
+ * @param lastError                most recent isolated strategy execution error (empty when clean)
  */
 public record StrategyInstanceStatusDto(
         StrategyInstanceConfig config,
@@ -44,6 +47,9 @@ public record StrategyInstanceStatusDto(
         long ordersFilled,
         long ordersRejected,
         long lastOrderRttMs,
+        boolean clobCongested,
+        double clobEmaRttMs,
+        long clobCongestionTripCount,
         String reconciliationWarning,
         String lastError
 ) {

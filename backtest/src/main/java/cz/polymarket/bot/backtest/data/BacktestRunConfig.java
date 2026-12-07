@@ -29,6 +29,9 @@ import java.util.TreeMap;
  * @param takerClobLatencyMs  outbound Polymarket CLOB taker matching latency in milliseconds
  * @param makerClobLatencyMs  outbound Polymarket CLOB maker placement &amp; cancellation latency in milliseconds
  * @param userWsLatencyMs     additional inbound {@code /ws/user} push latency for passive fills in milliseconds
+ * @param clobLatencyMode     active CLOB latency model mode ({@code "STATIC"}, {@code "HEURISTIC_ONLY"}, or {@code "REPLAY_WITH_HEURISTIC_FALLBACK"})
+ * @param clobLatencyPreset   active heuristic latency preset ({@code "EMPIRICAL"}, {@code "PESSIMISTIC"}, {@code "SEVERE"}, or {@code "CUSTOM"})
+ * @param clobLatencyParams   resolved heuristic latency parameter map (empty in {@code STATIC} mode)
  * @param makerFeeRate        simulated maker fee rate (negative values model maker rebates)
  * @param binanceDelayMs      simulated Binance one-way feed delay in milliseconds
  * @param krakenDelayMs       simulated Kraken one-way feed delay in milliseconds
@@ -47,6 +50,9 @@ public record BacktestRunConfig(
         long takerClobLatencyMs,
         long makerClobLatencyMs,
         long userWsLatencyMs,
+        String clobLatencyMode,
+        String clobLatencyPreset,
+        Map<String, Object> clobLatencyParams,
         double makerFeeRate,
         long binanceDelayMs,
         long krakenDelayMs,
@@ -75,6 +81,9 @@ public record BacktestRunConfig(
                 takerClobLatencyMs,
                 makerClobLatencyMs,
                 userWsLatencyMs,
+                clobLatencyMode,
+                clobLatencyPreset,
+                clobLatencyParams,
                 makerFeeRate,
                 binanceDelayMs,
                 krakenDelayMs,
@@ -96,6 +105,9 @@ public record BacktestRunConfig(
      * @param takerClobLatencyMs outbound CLOB taker matching latency in milliseconds
      * @param makerClobLatencyMs outbound CLOB maker placement &amp; cancellation latency in milliseconds
      * @param userWsLatencyMs    additional inbound {@code /ws/user} push latency for passive fills in milliseconds
+     * @param clobLatencyMode    active CLOB latency model mode
+     * @param clobLatencyPreset  active heuristic latency preset
+     * @param clobLatencyParams  resolved heuristic latency parameters map
      * @param makerFeeRate       simulated maker fee rate
      * @param binanceDelayMs     simulated Binance one-way feed delay in milliseconds
      * @param krakenDelayMs      simulated Kraken one-way feed delay in milliseconds
@@ -111,6 +123,9 @@ public record BacktestRunConfig(
             long takerClobLatencyMs,
             long makerClobLatencyMs,
             long userWsLatencyMs,
+            String clobLatencyMode,
+            String clobLatencyPreset,
+            Map<String, Object> clobLatencyParams,
             double makerFeeRate,
             long binanceDelayMs,
             long krakenDelayMs,
@@ -124,6 +139,23 @@ public record BacktestRunConfig(
                 }
             }
         }
+        String normMode = (clobLatencyMode != null && !clobLatencyMode.isBlank())
+                ? clobLatencyMode.trim().toUpperCase(Locale.ROOT)
+                : "STATIC";
+        boolean isStaticMode = "STATIC".equals(normMode);
+        String normPreset = isStaticMode
+                ? "NONE"
+                : ((clobLatencyPreset != null && !clobLatencyPreset.isBlank())
+                        ? clobLatencyPreset.trim().toUpperCase(Locale.ROOT)
+                        : "EMPIRICAL");
+        Map<String, Object> normalizedLatencyParams = new TreeMap<>();
+        if (!isStaticMode && clobLatencyParams != null) {
+            for (Map.Entry<String, Object> entry : clobLatencyParams.entrySet()) {
+                if (entry.getKey() != null) {
+                    normalizedLatencyParams.put(entry.getKey(), normalizeValue(entry.getValue()));
+                }
+            }
+        }
 
         Map<String, Object> canonicalPayload = new LinkedHashMap<>();
         canonicalPayload.put("strategyName", strategyName != null ? strategyName.trim() : "");
@@ -133,6 +165,9 @@ public record BacktestRunConfig(
         canonicalPayload.put("takerClobLatencyMs", takerClobLatencyMs);
         canonicalPayload.put("makerClobLatencyMs", makerClobLatencyMs);
         canonicalPayload.put("userWsLatencyMs", userWsLatencyMs);
+        canonicalPayload.put("clobLatencyMode", normMode);
+        canonicalPayload.put("clobLatencyPreset", normPreset);
+        canonicalPayload.put("clobLatencyParams", normalizedLatencyParams);
         canonicalPayload.put("makerFeeRate", canonicalDouble(makerFeeRate));
         canonicalPayload.put("binanceDelayMs", binanceDelayMs);
         canonicalPayload.put("krakenDelayMs", krakenDelayMs);

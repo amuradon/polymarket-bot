@@ -3,6 +3,7 @@ package cz.polymarket.bot.backtest.service;
 import cz.polymarket.bot.backtest.data.CollectorMarketMetadata;
 import cz.polymarket.bot.backtest.data.DatasetSymbolSummary;
 import cz.polymarket.bot.domain.Timeframe;
+import cz.polymarket.bot.engine.ReplayClobLatencyModel;
 import cz.polymarket.bot.strategy.TradeDirection;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -21,6 +22,7 @@ import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -294,6 +296,162 @@ public class CollectorParquetDatasetService {
         String pair = extractBaseAsset(symbol) + "USD";
         return collectorRootDir.resolve("coinbase").resolve("spot").resolve(pair)
                 .resolve("trades").resolve(pair + "-trades-" + dateStr + ".parquet");
+    }
+
+    /**
+     * Resolves the daily Polymarket CLOB order latency Parquet file for the given UTC date
+     * (e.g. {@code <collectorDir>/latency/order_latency_2026-12-06.parquet}).
+     *
+     * @param dateStr UTC date string ({@code yyyy-MM-dd})
+     * @return Parquet file path
+     */
+    public Path getOrderLatencyFile(String dateStr) {
+        return collectorRootDir.resolve("latency").resolve("order_latency_" + dateStr + ".parquet");
+    }
+
+    /**
+     * Primitive-array carrier for chronologically sorted daily {@code order_latency} samples
+     * consumed by {@link ReplayClobLatencyModel} and historical probe scheduling in {@code BacktestEngine}.
+     */
+    public record DailyOrderLatencyData(
+            long[] tsMs,
+            byte[] catCodes,
+            byte[] srcCodes,
+            int[] totalRttMs,
+            int[] wsExtraLagMs) {
+
+        /** Shared empty instance returned on dates lacking recorded {@code order_latency} archives. */
+        public static final DailyOrderLatencyData EMPTY = new DailyOrderLatencyData(
+                new long[0], new byte[0], new byte[0], new int[0], new int[0]);
+
+        /** Returns {@code true} when zero latency samples are present. */
+        public boolean isEmpty() {
+            return tsMs == null || tsMs.length == 0;
+        }
+
+        /** Returns the number of loaded samples. */
+        public int size() {
+            return tsMs == null ? 0 : tsMs.length;
+        }
+    }
+
+    /**
+     * Loads recorded Polymarket CLOB {@code order_latency} samples covering {@code [minTsMs, maxTsMs]}
+     * across {@code prevDateStr} (when {@code minTsMs} precedes UTC midnight) and {@code dateStr} for
+     * the specified {@link Timeframe}, sorted chronologically by submission timestamp {@code timestampMs}.
+     * Returns {@link DailyOrderLatencyData#EMPTY} when no latency Parquet archive exists for the window.
+     *
+     * @param dateStr   primary UTC date string ({@code yyyy-MM-dd})
+     * @param timeframe evaluated candle timeframe
+     * @param minTsMs   inclusive minimum timestamp in epoch ms UTC
+     * @param maxTsMs   inclusive maximum timestamp in epoch ms UTC
+     * @return sorted primitive-array latency window (or {@link DailyOrderLatencyData#EMPTY})
+     */
+    public DailyOrderLatencyData loadDailyOrderLatencyWindow(
+            String dateStr,
+            Timeframe timeframe,
+            long minTsMs,
+            long maxTsMs) {
+        if (dateStr == null || dateStr.isBlank() || timeframe == null) {
+            return DailyOrderLatencyData.EMPTY;
+        }
+        LocalDate curDate = LocalDate.parse(dateStr.trim());
+        long dayStartMs = curDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
+        List<Path> filesToRead = new ArrayList<>(2);
+        if (minTsMs < dayStartMs) {
+            Path prevFile = getOrderLatencyFile(curDate.minusDays(1).toString());
+            if (Files.isRegularFile(prevFile)) {
+                filesToRead.add(prevFile);
+            }
+        }
+        Path curFile = getOrderLatencyFile(curDate.toString());
+        if (Files.isRegularFile(curFile)) {
+            filesToRead.add(curFile);
+        }
+        if (filesToRead.isEmpty()) {
+            return DailyOrderLatencyData.EMPTY;
+        }
+
+        StringBuilder pathArraySql = new StringBuilder("[");
+        for (int i = 0; i < filesToRead.size(); i++) {
+            if (i > 0) {
+                pathArraySql.append(", ");
+            }
+            String norm = filesToRead.get(i).toAbsolutePath().toString().replace('\\', '/').replace("'", "''");
+            pathArraySql.append('\'').append(norm).append('\'');
+        }
+        pathArraySql.append(']');
+
+        String tfLower = timeframe.getCode().toLowerCase(Locale.ROOT);
+        String sql = "SELECT CAST(timestampMs AS BIGINT) AS ts_ms, "
+                + "category, source, "
+                + "CAST(ROUND(GREATEST(0.0, COALESCE(totalRttMs, 0.0))) AS INTEGER) AS total_rtt_ms, "
+                + "CASE WHEN wsAckMs IS NOT NULL THEN CAST(ROUND(GREATEST(0.0, wsAckMs - COALESCE(totalRttMs, 0.0))) AS INTEGER) ELSE -1 END AS ws_extra_lag_ms "
+                + "FROM read_parquet(" + pathArraySql + ") "
+                + "WHERE CAST(timestampMs AS BIGINT) >= " + minTsMs
+                + " AND CAST(timestampMs AS BIGINT) <= " + maxTsMs
+                + " AND category IN ('MAKER_PLACE', 'MAKER_CANCEL', 'TAKER_ORDER') "
+                + " AND (timeframe IS NULL OR timeframe = '' OR LOWER(timeframe) = '" + tfLower + "') "
+                + "ORDER BY ts_ms ASC";
+
+        int cap = 4_096;
+        long[] tsArr = new long[cap];
+        byte[] catArr = new byte[cap];
+        byte[] srcArr = new byte[cap];
+        int[] rttArr = new int[cap];
+        int[] wsArr = new int[cap];
+        int count = 0;
+
+        try (Connection conn = duckDbSessionManager.openSession();
+             Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(sql)) {
+            while (rs.next()) {
+                String catStr = rs.getString(2);
+                byte catCode;
+                if ("MAKER_PLACE".equalsIgnoreCase(catStr)) {
+                    catCode = ReplayClobLatencyModel.CAT_MAKER_PLACE;
+                } else if ("MAKER_CANCEL".equalsIgnoreCase(catStr)) {
+                    catCode = ReplayClobLatencyModel.CAT_MAKER_CANCEL;
+                } else if ("TAKER_ORDER".equalsIgnoreCase(catStr)) {
+                    catCode = ReplayClobLatencyModel.CAT_TAKER_ORDER;
+                } else {
+                    continue;
+                }
+                String srcStr = rs.getString(3);
+                byte srcCode = "LIVE_ORDER".equalsIgnoreCase(srcStr)
+                        ? ReplayClobLatencyModel.SRC_LIVE_ORDER
+                        : ReplayClobLatencyModel.SRC_PROBE;
+
+                if (count == cap) {
+                    cap <<= 1;
+                    tsArr = Arrays.copyOf(tsArr, cap);
+                    catArr = Arrays.copyOf(catArr, cap);
+                    srcArr = Arrays.copyOf(srcArr, cap);
+                    rttArr = Arrays.copyOf(rttArr, cap);
+                    wsArr = Arrays.copyOf(wsArr, cap);
+                }
+                tsArr[count] = rs.getLong(1);
+                catArr[count] = catCode;
+                srcArr[count] = srcCode;
+                rttArr[count] = Math.max(0, rs.getInt(4));
+                wsArr[count] = rs.getInt(5);
+                count++;
+            }
+        } catch (SQLException e) {
+            Log.warnf("Failed loading order_latency Parquet window for %s (%s): %s",
+                    dateStr, timeframe.getCode(), e.getMessage());
+            return DailyOrderLatencyData.EMPTY;
+        }
+
+        if (count == 0) {
+            return DailyOrderLatencyData.EMPTY;
+        }
+        return new DailyOrderLatencyData(
+                Arrays.copyOf(tsArr, count),
+                Arrays.copyOf(catArr, count),
+                Arrays.copyOf(srcArr, count),
+                Arrays.copyOf(rttArr, count),
+                Arrays.copyOf(wsArr, count));
     }
 
     /**

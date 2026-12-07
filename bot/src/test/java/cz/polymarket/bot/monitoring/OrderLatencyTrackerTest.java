@@ -237,4 +237,51 @@ class OrderLatencyTrackerTest {
         assertThat(only15m.timeframeSummary().get("5m").get("MAKER_PLACE").count()).isEqualTo(1);
         storage.close();
     }
+
+    @Test
+    void shouldNotifyFastLatencyListenerImmediatelyWithoutWaitingForWsGraceAndSkipProbeTaker() {
+        long baseMs = LocalDate.of(2026, 12, 6).atTime(10, 0, 0).toInstant(ZoneOffset.UTC).toEpochMilli();
+        MutableClock clock = new MutableClock(baseMs);
+        DailyOrderLatencyStorageManager storage = new DailyOrderLatencyStorageManager(tempDir.toString(), new ObjectMapper());
+        OrderLatencyTracker tracker = new OrderLatencyTracker(storage, clock);
+
+        record FastEvent(String tf, long tsMs, long rttMs, long wsExtraMs, boolean isProbe) {
+        }
+        java.util.List<FastEvent> events = new java.util.ArrayList<>();
+        tracker.setFastLatencyListener((tf, ts, rtt, wsExtra, isProbe) ->
+                events.add(new FastEvent(tf, ts, rtt, wsExtra, isProbe)));
+
+        // 1. Maker probe HTTP completes -> MUST notify immediately before 2s WS grace expires!
+        long t0 = 5_000_000_000L;
+        tracker.registerInFlight("0xprobe1", OrderLatencyCategory.MAKER_PLACE, OrderLatencySource.PROBE,
+                "", "5m", 35_000L, 12L, t0, t0 + 1_000_000L, true);
+        tracker.onHttpCompleted("0xprobe1", OrderLatencyCategory.MAKER_PLACE, t0 + 1_200_000_000L, true, "OK");
+        assertThat(events).hasSize(1);
+        assertThat(events.get(0).tf()).isEqualTo("5m");
+        assertThat(events.get(0).rttMs()).isEqualTo(1_200L);
+        assertThat(events.get(0).wsExtraMs()).isEqualTo(-1L);
+        assertThat(events.get(0).isProbe()).isTrue();
+
+        // 2. Subsequent /ws/user confirmation arrives 750ms later -> notifies WS-only delta (-1L rttMs, 750L wsExtraMs)
+        tracker.onUserWsEvent("0xprobe1", "PLACEMENT", t0 + 1_950_000_000L);
+        assertThat(events).hasSize(2);
+        assertThat(events.get(1).rttMs()).isEqualTo(-1L);
+        assertThat(events.get(1).wsExtraMs()).isEqualTo(750L);
+
+        // 3. TAKER_ORDER PROBE (FOK speed bump) MUST NOT notify fast listener (prevents false EMA trips)
+        tracker.registerInFlight("0xfokprobe", OrderLatencyCategory.TAKER_ORDER, OrderLatencySource.PROBE,
+                "", "5m", 35_000L, 12L, t0, t0 + 1_000_000L, false);
+        tracker.onHttpCompleted("0xfokprobe", OrderLatencyCategory.TAKER_ORDER, t0 + 500_000_000L, true, "FOK_MISS");
+        assertThat(events).hasSize(2);
+
+        // 4. TAKER_ORDER LIVE_ORDER DOES notify fast listener
+        tracker.registerInFlight("0xlivetaker", OrderLatencyCategory.TAKER_ORDER, OrderLatencySource.LIVE_ORDER,
+                "inst-1", "5m", 35_000L, 12L, t0, t0 + 1_000_000L, false);
+        tracker.onHttpCompleted("0xlivetaker", OrderLatencyCategory.TAKER_ORDER, t0 + 950_000_000L, true, "OK");
+        assertThat(events).hasSize(3);
+        assertThat(events.get(2).rttMs()).isEqualTo(950L);
+        assertThat(events.get(2).isProbe()).isFalse();
+
+        storage.close();
+    }
 }

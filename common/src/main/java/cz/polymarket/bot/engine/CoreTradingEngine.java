@@ -247,6 +247,7 @@ public class CoreTradingEngine implements
     private boolean openOrdersSnapshotDirty = false;
     private final PolymarketOrderBook.OwnDepthLookup liveOwnUpDepthLookup = this::sumLiveOwnRestingSharesOnUpBook;
     private final List<TradeRecord> completedTradesHistory = new ArrayList<>();
+    private final ClobCongestionTracker clobCongestionTracker = new ClobCongestionTracker();
 
     // Diagnostics counters updated lazily or on rare order/stale events
     private long staleQuotesSkipped = 0L;
@@ -578,6 +579,7 @@ public class CoreTradingEngine implements
         invalidateLatestDispatchedQuote();
         if (resetIndicators) {
             this.orderBook.clear();
+            this.clobCongestionTracker.reset();
             for (int i = 0, n = indicators.size(); i < n; i++) {
                 indicators.get(i).reset();
             }
@@ -1831,6 +1833,14 @@ public class CoreTradingEngine implements
             if (rttMs > this.maxOrderRttMs) {
                 this.maxOrderRttMs = rttMs;
             }
+            if (executionGateway == null || executionGateway.isSimulated()) {
+                long sampleTs = reportTimestampMs > 0L ? reportTimestampMs : currentClockMs;
+                if (report.makerFill()) {
+                    clobCongestionTracker.recordSample(sampleTs, -1L, rttMs, false);
+                } else {
+                    clobCongestionTracker.recordSample(sampleTs, rttMs, -1L, false);
+                }
+            }
         }
 
         String status = report.status();
@@ -2209,6 +2219,54 @@ public class CoreTradingEngine implements
     /** Returns maximum observed order round-trip latency in milliseconds. */
     public long getMaxOrderRttMs() {
         return maxOrderRttMs;
+    }
+
+    /**
+     * Records a CLOB latency observation from a live order, {@code /ws/user} ack, or periodic {@code 10 s}
+     * health probe (either real or backtest-replayed/synthetic) into the shared {@link ClobCongestionTracker}.
+     *
+     * @param timestampMs  observation timestamp in epoch milliseconds UTC
+     * @param rttMs        HTTP round-trip latency in milliseconds ({@code < 0} if unavailable)
+     * @param wsExtraLagMs {@code /ws/user} extra lag in milliseconds ({@code < 0} if unavailable)
+     * @param isProbe      {@code true} for periodic health probes, {@code false} for real strategy orders
+     */
+    public void recordClobLatencySample(long timestampMs, long rttMs, long wsExtraLagMs, boolean isProbe) {
+        clobCongestionTracker.recordSample(timestampMs, rttMs, wsExtraLagMs, isProbe);
+    }
+
+    @Override
+    public boolean isClobCongested(
+            long nowMs,
+            long tripRttMs,
+            long tripWsLagMs,
+            long recoverRttMs,
+            long cooldownMs) {
+        return clobCongestionTracker.evaluateAndUpdate(nowMs, tripRttMs, tripWsLagMs, recoverRttMs, cooldownMs);
+    }
+
+    @Override
+    public long getLastClobOrderRttMs() {
+        return clobCongestionTracker.getLastObservedRttMs();
+    }
+
+    @Override
+    public double getClobEmaRttMs() {
+        return clobCongestionTracker.getEmaRttMs();
+    }
+
+    /** Returns {@code true} if the CLOB Congestion Circuit Breaker is currently latched in the tripped state. */
+    public boolean isClobCongestionTripped() {
+        return clobCongestionTracker.isTripped();
+    }
+
+    /** Returns the cumulative number of CLOB Congestion Circuit Breaker trip transitions in this engine session. */
+    public long getClobCongestionTripCount() {
+        return clobCongestionTracker.getTripCount();
+    }
+
+    /** Returns the most recently observed {@code /ws/user} extra lag in milliseconds ({@code 0} if none). */
+    public long getLastClobObservedWsLagMs() {
+        return clobCongestionTracker.getLastObservedWsLagMs();
     }
 
     /** Returns {@code true} if there is currently any active in-flight or resting order. */

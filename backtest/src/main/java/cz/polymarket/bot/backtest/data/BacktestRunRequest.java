@@ -20,6 +20,9 @@ import java.util.Map;
  * @param maxTakerClobLatencyMs optional upper ceiling in ms for dynamic congestion-correlated taker CLOB latency ({@code 0} or {@code <= takerClobLatencyMs} keeps fixed base delay)
  * @param makerClobLatencyMs    optional outbound CLOB maker placement &amp; cancellation latency in ms (default {@code 10})
  * @param userWsLatencyMs       optional additional inbound {@code /ws/user} fill push latency in ms (default {@code 0})
+ * @param clobLatencyMode       optional CLOB latency simulation mode ({@code "REPLAY_WITH_HEURISTIC_FALLBACK"}, {@code "HEURISTIC_ONLY"}, or {@code "STATIC"})
+ * @param clobLatencyPreset     optional heuristic latency preset ({@code "EMPIRICAL"}, {@code "PESSIMISTIC"}, {@code "SEVERE"}, or {@code "CUSTOM"})
+ * @param clobLatencyParams     optional custom heuristic latency parameter overrides
  * @param makerFeeRate          optional maker fee rate (default {@code 0.0}; negative values model maker rebates)
  * @param binanceDelayMs         optional simulated Binance one-way feed delay in ms
  * @param krakenDelayMs          optional simulated Kraken one-way feed delay in ms
@@ -68,6 +71,15 @@ public record BacktestRunRequest(
 
         @Schema(description = "Optional additional inbound /ws/user server-side push latency for passive maker fills in milliseconds (default 0)", examples = "120")
         Long userWsLatencyMs,
+
+        @Schema(description = "Optional CLOB latency simulation mode (REPLAY_WITH_HEURISTIC_FALLBACK, HEURISTIC_ONLY, STATIC)", examples = "REPLAY_WITH_HEURISTIC_FALLBACK")
+        String clobLatencyMode,
+
+        @Schema(description = "Optional heuristic CLOB latency preset (EMPIRICAL, PESSIMISTIC, SEVERE, CUSTOM)", examples = "EMPIRICAL")
+        String clobLatencyPreset,
+
+        @Schema(description = "Optional custom heuristic CLOB latency parameters (seed, congestionProbability, stayCongestedProb, etc.)")
+        Map<String, Object> clobLatencyParams,
 
         @Schema(description = "Optional maker fee rate (default 0.0; negative values model maker rebates)", examples = "0.0")
         Double makerFeeRate,

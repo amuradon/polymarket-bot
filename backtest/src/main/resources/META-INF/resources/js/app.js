@@ -10,9 +10,9 @@ import {
     fetchStatus,
     renameRun,
     submitBacktest
-} from "./api.js";
-import { BacktestChartsController, SERIES_PALETTE } from "./charts.js";
-import { RunnerModalController } from "./runner-modal.js";
+} from "./api.js?v=20261207";
+import { BacktestChartsController, SERIES_PALETTE } from "./charts.js?v=20261207";
+import { RunnerModalController } from "./runner-modal.js?v=20261207";
 
 const state = {
     runs: [],
@@ -542,6 +542,11 @@ function renderRunsList() {
                 takerClobLatencyMs: cfg.takerClobLatencyMs,
                 makerClobLatencyMs: cfg.makerClobLatencyMs,
                 userWsLatencyMs: cfg.userWsLatencyMs,
+                clobLatencyMode: cfg.clobLatencyMode || "STATIC",
+                clobLatencyPreset: cfg.clobLatencyPreset || "EMPIRICAL",
+                clobLatencyParams: cfg.clobLatencyParams && Object.keys(cfg.clobLatencyParams).length > 0
+                    ? cfg.clobLatencyParams
+                    : null,
                 makerFeeRate: cfg.makerFeeRate,
                 binanceDelayMs: cfg.binanceDelayMs,
                 krakenDelayMs: cfg.krakenDelayMs,

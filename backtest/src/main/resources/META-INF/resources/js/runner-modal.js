@@ -1,4 +1,4 @@
-import { submitBacktest } from "./api.js";
+import { submitBacktest } from "./api.js?v=20261207";
 
 export class RunnerModalController {
     constructor(onSubmitted) {
@@ -29,6 +29,19 @@ export class RunnerModalController {
         this.takerClobLatencyInput = document.getElementById("run-taker-clob-latency");
         this.makerClobLatencyInput = document.getElementById("run-maker-clob-latency");
         this.userWsLatencyInput = document.getElementById("run-user-ws-latency");
+        this.clobLatencyModeSelect = document.getElementById("run-clob-latency-mode");
+        this.clobLatencyPresetSelect = document.getElementById("run-clob-latency-preset");
+        this.clobLatencyPresetField = document.getElementById("clob-latency-preset-field");
+        this.heuristicParamsDetails = document.getElementById("heuristic-params-details");
+        this.hlSeedInput = document.getElementById("run-hl-seed");
+        this.hlCongProbInput = document.getElementById("run-hl-cong-prob");
+        this.hlStayProbInput = document.getElementById("run-hl-stay-prob");
+        this.hlCalmMakerInput = document.getElementById("run-hl-calm-maker");
+        this.hlCongMakerInput = document.getElementById("run-hl-cong-maker");
+        this.hlMaxMakerInput = document.getElementById("run-hl-max-maker");
+        this.hlCongWsInput = document.getElementById("run-hl-cong-ws");
+        this.hlMaxWsInput = document.getElementById("run-hl-max-ws");
+        this.hlTakerScaleInput = document.getElementById("run-hl-taker-scale");
         this.makerFeeRateInput = document.getElementById("run-maker-fee-rate");
         this.binanceDelayInput = document.getElementById("run-binance-delay");
         this.krakenDelayInput = document.getElementById("run-kraken-delay");
@@ -68,6 +81,32 @@ export class RunnerModalController {
         this.forceNewCheckbox.addEventListener("change", () => {
             this.syncMergeOptionsEnabled();
         });
+
+        this.clobLatencyModeSelect.addEventListener("change", () => {
+            this.syncLatencyModelUi();
+        });
+
+        this.clobLatencyPresetSelect.addEventListener("change", () => {
+            const preset = this.clobLatencyPresetSelect.value;
+            if (preset !== "CUSTOM") {
+                this.applyHeuristicPresetValues(preset);
+            } else {
+                this.heuristicParamsDetails.open = true;
+            }
+            this.syncLatencyModelUi();
+        });
+
+        for (const el of [
+            this.hlCongProbInput, this.hlStayProbInput, this.hlCalmMakerInput,
+            this.hlCongMakerInput, this.hlMaxMakerInput, this.hlCongWsInput,
+            this.hlMaxWsInput, this.hlTakerScaleInput
+        ]) {
+            el.addEventListener("input", () => {
+                if (this.clobLatencyPresetSelect.value !== "CUSTOM") {
+                    this.clobLatencyPresetSelect.value = "CUSTOM";
+                }
+            });
+        }
 
         document.getElementById("btn-reset-strategy-params").addEventListener("click", () => {
             this.resetParamsToStrategyDefaults(this.strategySelect.value);
@@ -148,6 +187,11 @@ export class RunnerModalController {
         this.takerClobLatencyInput.value = String(this.metadata.defaultTakerClobLatencyMs ?? 190);
         this.makerClobLatencyInput.value = String(this.metadata.defaultMakerClobLatencyMs ?? 10);
         this.userWsLatencyInput.value = String(this.metadata.defaultUserWsLatencyMs ?? 0);
+        this.clobLatencyModeSelect.value = this.metadata.defaultClobLatencyMode || "REPLAY_WITH_HEURISTIC_FALLBACK";
+        this.clobLatencyPresetSelect.value = this.metadata.defaultClobLatencyPreset || "EMPIRICAL";
+        this.applyHeuristicPresetValues(this.clobLatencyPresetSelect.value);
+        this.heuristicParamsDetails.open = false;
+        this.syncLatencyModelUi();
         this.makerFeeRateInput.value = String(this.metadata.defaultMakerFeeRate ?? 0.0);
         const delays = this.metadata.defaultExchangeDelays || {};
         this.binanceDelayInput.value = String(delays.binanceDelayMs ?? 100);
@@ -208,6 +252,15 @@ export class RunnerModalController {
         this.takerClobLatencyInput.value = String(cfg.takerClobLatencyMs ?? 190);
         this.makerClobLatencyInput.value = String(cfg.makerClobLatencyMs ?? 10);
         this.userWsLatencyInput.value = String(cfg.userWsLatencyMs ?? 0);
+        this.clobLatencyModeSelect.value = cfg.clobLatencyMode || "STATIC";
+        this.clobLatencyPresetSelect.value = cfg.clobLatencyPreset || "EMPIRICAL";
+        if (cfg.clobLatencyParams && Object.keys(cfg.clobLatencyParams).length > 0) {
+            this.setHeuristicParamInputs(cfg.clobLatencyParams);
+        } else {
+            this.applyHeuristicPresetValues(this.clobLatencyPresetSelect.value);
+        }
+        this.heuristicParamsDetails.open = this.clobLatencyPresetSelect.value === "CUSTOM";
+        this.syncLatencyModelUi();
         this.makerFeeRateInput.value = String(cfg.makerFeeRate ?? 0.0);
         this.binanceDelayInput.value = String(cfg.binanceDelayMs ?? 100);
         this.krakenDelayInput.value = String(cfg.krakenDelayMs ?? 50);
@@ -262,6 +315,60 @@ export class RunnerModalController {
             this.overwriteDaysCheckbox.checked = false;
         }
         this.overwriteDaysCheckbox.disabled = forceNew;
+    }
+
+    syncLatencyModelUi() {
+        const isStatic = this.clobLatencyModeSelect.value === "STATIC";
+        this.clobLatencyPresetField.classList.toggle("hidden", isStatic);
+        this.heuristicParamsDetails.classList.toggle("hidden", isStatic);
+    }
+
+    applyHeuristicPresetValues(presetName) {
+        const defaultsMap = this.metadata?.clobLatencyPresetDefaults || {};
+        const vals = defaultsMap[presetName] || defaultsMap.EMPIRICAL || {
+            seed: 42,
+            congestionProbability: 0.30,
+            stayCongestedProb: 0.55,
+            calmMakerMedianMs: 100,
+            congestedMakerMedianMs: 550,
+            maxCongestedMakerMs: 3500,
+            congestedUserWsMedianMs: 220,
+            maxCongestedUserWsMs: 2000,
+            takerCongestionScale: 1.0
+        };
+        this.setHeuristicParamInputs(vals);
+    }
+
+    setHeuristicParamInputs(vals) {
+        this.hlSeedInput.value = String(vals.seed ?? 42);
+        this.hlCongProbInput.value = String(vals.congestionProbability ?? 0.30);
+        this.hlStayProbInput.value = String(vals.stayCongestedProb ?? 0.55);
+        this.hlCalmMakerInput.value = String(vals.calmMakerMedianMs ?? 100);
+        this.hlCongMakerInput.value = String(vals.congestedMakerMedianMs ?? 550);
+        this.hlMaxMakerInput.value = String(vals.maxCongestedMakerMs ?? 3500);
+        this.hlCongWsInput.value = String(vals.congestedUserWsMedianMs ?? 220);
+        this.hlMaxWsInput.value = String(vals.maxCongestedUserWsMs ?? 2000);
+        this.hlTakerScaleInput.value = String(vals.takerCongestionScale ?? 1.0);
+    }
+
+    collectHeuristicParamsPayload() {
+        if (this.clobLatencyModeSelect.value === "STATIC") {
+            return null;
+        }
+        if (this.clobLatencyPresetSelect.value !== "CUSTOM") {
+            return { seed: Number(this.hlSeedInput.value) };
+        }
+        return {
+            seed: Number(this.hlSeedInput.value),
+            congestionProbability: Number(this.hlCongProbInput.value),
+            stayCongestedProb: Number(this.hlStayProbInput.value),
+            calmMakerMedianMs: Number(this.hlCalmMakerInput.value),
+            congestedMakerMedianMs: Number(this.hlCongMakerInput.value),
+            maxCongestedMakerMs: Number(this.hlMaxMakerInput.value),
+            congestedUserWsMedianMs: Number(this.hlCongWsInput.value),
+            maxCongestedUserWsMs: Number(this.hlMaxWsInput.value),
+            takerCongestionScale: Number(this.hlTakerScaleInput.value)
+        };
     }
 
     applyTimeframeChange(newTimeframe) {
@@ -500,6 +607,9 @@ export class RunnerModalController {
             takerClobLatencyMs: Number(this.takerClobLatencyInput.value),
             makerClobLatencyMs: Number(this.makerClobLatencyInput.value),
             userWsLatencyMs: Number(this.userWsLatencyInput.value),
+            clobLatencyMode: this.clobLatencyModeSelect.value,
+            clobLatencyPreset: this.clobLatencyPresetSelect.value,
+            clobLatencyParams: this.collectHeuristicParamsPayload(),
             makerFeeRate: Number(this.makerFeeRateInput.value),
             binanceDelayMs: Number(this.binanceDelayInput.value),
             krakenDelayMs: Number(this.krakenDelayInput.value),

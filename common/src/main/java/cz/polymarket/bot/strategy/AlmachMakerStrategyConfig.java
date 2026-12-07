@@ -90,6 +90,10 @@ public class AlmachMakerStrategyConfig {
     private final int lockInFlipMode;
     private final double lockInFlipMinZ;
     private final double preQuoteClipScale;
+    private final long clobCongestionTripRttMs;
+    private final long clobCongestionTripWsLagMs;
+    private final long clobCongestionRecoverRttMs;
+    private final long clobCongestionCooldownMs;
     private final String defaultMarketId;
     private final String upToken;
     private final String downToken;
@@ -160,6 +164,10 @@ public class AlmachMakerStrategyConfig {
      * @param lockInFlipMode                 Lock-In reversal/rescue mode in {@code [0, 2]} ({@code 0 = HOLD_TO_SETTLEMENT}, {@code 1 = RESCUE_CLOSE_ONLY}, {@code 2 = RESCUE_AND_FLIP}; default {@code 2})
      * @param lockInFlipMinZ                 minimum opposite-side {@code |z_TWAP|} in {@code (0.0, 5.0]} required to trigger Lock-In reversal/rescue (default {@code 0.90})
      * @param preQuoteClipScale              clip and risk scale factor in {@code (0.0, 2.0]} applied during the pre-60s FIFO pre-quoting window (default {@code 1.0})
+     * @param clobCongestionTripRttMs        single-sample CLOB HTTP RTT threshold in ms ({@code 0} disables, or {@code [100, 30000]}) tripping the congestion circuit breaker (default {@code 650})
+     * @param clobCongestionTripWsLagMs      single-sample {@code /ws/user} extra lag threshold in ms ({@code 0} disables, or {@code [100, 30000]}) tripping the congestion circuit breaker (default {@code 600})
+     * @param clobCongestionRecoverRttMs     maximum healthy RTT in ms in {@code [50, 10000]} required to clear the congestion breaker after cooldown (default {@code 300})
+     * @param clobCongestionCooldownMs       minimum congestion circuit-breaker cooldown duration in ms in {@code [1000, 300000]} (default {@code 15000})
      * @param defaultMarketId                logical market identifier (default {@code "pm-btc-15m"})
      * @param upToken                        logical UP token identifier (default {@code "BTC-UP"})
      * @param downToken                      logical DOWN token identifier (default {@code "BTC-DOWN"})
@@ -292,6 +300,14 @@ public class AlmachMakerStrategyConfig {
             double lockInFlipMinZ,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.pre-quote-clip-scale", defaultValue = "1.0")
             double preQuoteClipScale,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.clob-congestion-trip-rtt-ms", defaultValue = "650")
+            long clobCongestionTripRttMs,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.clob-congestion-trip-ws-lag-ms", defaultValue = "600")
+            long clobCongestionTripWsLagMs,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.clob-congestion-recover-rtt-ms", defaultValue = "300")
+            long clobCongestionRecoverRttMs,
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.clob-congestion-cooldown-ms", defaultValue = "15000")
+            long clobCongestionCooldownMs,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.default-market-id", defaultValue = "pm-btc-15m")
             String defaultMarketId,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.up-token", defaultValue = "BTC-UP")
@@ -503,6 +519,24 @@ public class AlmachMakerStrategyConfig {
             throw new IllegalArgumentException(
                     "preQuoteClipScale must be in (0.0, 2.0], got " + preQuoteClipScale);
         }
+        if (clobCongestionTripRttMs != 0L && (clobCongestionTripRttMs < 100L || clobCongestionTripRttMs > 30_000L)) {
+            throw new IllegalArgumentException(
+                    "clobCongestionTripRttMs must be 0 or in [100, 30000], got " + clobCongestionTripRttMs);
+        }
+        if (clobCongestionTripWsLagMs != 0L && (clobCongestionTripWsLagMs < 100L || clobCongestionTripWsLagMs > 30_000L)) {
+            throw new IllegalArgumentException(
+                    "clobCongestionTripWsLagMs must be 0 or in [100, 30000], got " + clobCongestionTripWsLagMs);
+        }
+        if (clobCongestionRecoverRttMs < 50L || clobCongestionRecoverRttMs > 10_000L
+                || (clobCongestionTripRttMs > 0L && clobCongestionRecoverRttMs >= clobCongestionTripRttMs)) {
+            throw new IllegalArgumentException(
+                    "clobCongestionRecoverRttMs must be in [50, 10000] and < clobCongestionTripRttMs when enabled, got "
+                            + clobCongestionRecoverRttMs);
+        }
+        if (clobCongestionCooldownMs < 1_000L || clobCongestionCooldownMs > 300_000L) {
+            throw new IllegalArgumentException(
+                    "clobCongestionCooldownMs must be in [1000, 300000], got " + clobCongestionCooldownMs);
+        }
 
         this.timeframe = tf;
         this.minTauMs = minTauMs;
@@ -567,6 +601,10 @@ public class AlmachMakerStrategyConfig {
         this.lockInFlipMode = lockInFlipMode;
         this.lockInFlipMinZ = lockInFlipMinZ;
         this.preQuoteClipScale = preQuoteClipScale;
+        this.clobCongestionTripRttMs = clobCongestionTripRttMs;
+        this.clobCongestionTripWsLagMs = clobCongestionTripWsLagMs;
+        this.clobCongestionRecoverRttMs = clobCongestionRecoverRttMs;
+        this.clobCongestionCooldownMs = clobCongestionCooldownMs;
         this.defaultMarketId = (defaultMarketId != null && !defaultMarketId.isBlank()) ? defaultMarketId.trim() : "pm-btc-15m";
         this.upToken = (upToken != null && !upToken.isBlank()) ? upToken.trim() : "BTC-UP";
         this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "BTC-DOWN";
@@ -638,6 +676,10 @@ public class AlmachMakerStrategyConfig {
                 2,
                 0.90,
                 1.0,
+                650L,
+                600L,
+                300L,
+                15_000L,
                 "pm-btc-15m",
                 "BTC-UP",
                 "BTC-DOWN"
@@ -715,6 +757,10 @@ public class AlmachMakerStrategyConfig {
                         config.lockInFlipMode(),
                         config.lockInFlipMinZ(),
                         config.preQuoteClipScale(),
+                        config.clobCongestionTripRttMs(),
+                        config.clobCongestionTripWsLagMs(),
+                        config.clobCongestionRecoverRttMs(),
+                        config.clobCongestionCooldownMs(),
                         config.defaultMarketId(),
                         config.upToken(),
                         config.downToken()
@@ -849,6 +895,14 @@ public class AlmachMakerStrategyConfig {
     public double lockInFlipMinZ() { return lockInFlipMinZ; }
     /** Returns the clip and risk scale factor in {@code (0.0, 2.0]} applied during the pre-60s FIFO pre-quoting window. */
     public double preQuoteClipScale() { return preQuoteClipScale; }
+    /** Returns the CLOB HTTP RTT threshold in ms tripping the congestion circuit breaker ({@code 0} disables). */
+    public long clobCongestionTripRttMs() { return clobCongestionTripRttMs; }
+    /** Returns the {@code /ws/user} extra lag threshold in ms tripping the congestion circuit breaker ({@code 0} disables). */
+    public long clobCongestionTripWsLagMs() { return clobCongestionTripWsLagMs; }
+    /** Returns the healthy RTT recovery ceiling in ms required to clear the congestion circuit breaker. */
+    public long clobCongestionRecoverRttMs() { return clobCongestionRecoverRttMs; }
+    /** Returns the minimum cooldown duration in ms for the CLOB congestion circuit breaker. */
+    public long clobCongestionCooldownMs() { return clobCongestionCooldownMs; }
     /** Returns the default logical market identifier. */
     public String defaultMarketId() { return defaultMarketId; }
     /** Returns the logical UP outcome token identifier. */

@@ -196,6 +196,11 @@ public class AlmachMakerStrategy
     private final int lockInFlipMode;
     private final double lockInFlipMinZ;
     private final double preQuoteClipScale;
+    private final long clobCongestionTripRttMs;
+    private final long clobCongestionTripWsLagMs;
+    private final long clobCongestionRecoverRttMs;
+    private final long clobCongestionCooldownMs;
+    private final boolean useClobCongestionBreaker;
 
     private final long[] fmRingTs = new long[FM_RING_CAP];
     private final double[] fmRingPx = new double[FM_RING_CAP];
@@ -379,6 +384,11 @@ public class AlmachMakerStrategy
         this.lockInFlipMode = unwrapped.lockInFlipMode();
         this.lockInFlipMinZ = unwrapped.lockInFlipMinZ();
         this.preQuoteClipScale = unwrapped.preQuoteClipScale();
+        this.clobCongestionTripRttMs = unwrapped.clobCongestionTripRttMs();
+        this.clobCongestionTripWsLagMs = unwrapped.clobCongestionTripWsLagMs();
+        this.clobCongestionRecoverRttMs = unwrapped.clobCongestionRecoverRttMs();
+        this.clobCongestionCooldownMs = unwrapped.clobCongestionCooldownMs();
+        this.useClobCongestionBreaker = this.clobCongestionTripRttMs > 0L || this.clobCongestionTripWsLagMs > 0L;
         reset();
     }
 
@@ -911,7 +921,17 @@ public class AlmachMakerStrategy
         }
 
         boolean wasTakerTerminal = matchedSlot && terminal;
-        if ((isFill || isCanceled || wasTakerTerminal)
+        boolean wakeOnCongestedNew = "NEW".equalsIgnoreCase(status)
+                && useClobCongestionBreaker
+                && context != null
+                && reportTs > 0L
+                && context.isClobCongested(
+                        reportTs,
+                        clobCongestionTripRttMs,
+                        clobCongestionTripWsLagMs,
+                        clobCongestionRecoverRttMs,
+                        clobCongestionCooldownMs);
+        if ((isFill || isCanceled || wasTakerTerminal || wakeOnCongestedNew)
                 && !evaluatingQuotes
                 && !shutdownRequested
                 && reportTs > 0L
@@ -979,6 +999,13 @@ public class AlmachMakerStrategy
             boolean isLockInOrPreQuote = isFinalLockIn || isPreQuoteLockIn;
             boolean isPreLock = !isLockInOrPreQuote && tauMs <= PRE_LOCK_WINDOW_MS;
             boolean allowFreshUnpaired = tauMs >= effFreshCutoffMs;
+            boolean clobCongested = useClobCongestionBreaker
+                    && context.isClobCongested(
+                            nowMs,
+                            clobCongestionTripRttMs,
+                            clobCongestionTripWsLagMs,
+                            clobCongestionRecoverRttMs,
+                            clobCongestionCooldownMs);
 
             double sHatRef = !Double.isNaN(lastSHatUsd)
                     ? lastSHatUsd
@@ -1053,7 +1080,7 @@ public class AlmachMakerStrategy
 
             if (roundedAbsDeltaQ < config.baseClipShares()) {
                 // 1_FRESH_ENTRY (flat or < 5 sh partial-fill dust stub — never ping-pong dust into losing side!)
-                if (allowFreshUnpaired && (isLockInOrPreQuote || config.pre60MaxUnpairedShares() > 0)) {
+                if (!clobCongested && allowFreshUnpaired && (isLockInOrPreQuote || config.pre60MaxUnpairedShares() > 0)) {
                     boolean upStrongLock = isFinalLockIn && (lastZTwap >= 1.10 || lastBankedSigma >= 0.80);
                     boolean upRegimeOk = isFinalLockIn
                             ? (calmSync || upStrongLock)
@@ -1120,9 +1147,12 @@ public class AlmachMakerStrategy
                         && (floorToCentMc(lastBestBidDown) - arbDownMc) <= 10;
 
                 // Sunk-cost-free High-Conviction Reversal onto DOWN strictly inside final 60s TWAP Lock-In
-                boolean upHeldBankedWeak = lockInFlipMode != FLIP_MODE_RESCUE_CLOSE_ONLY
+                int effectiveFlipMode = (clobCongested && lockInFlipMode == FLIP_MODE_RESCUE_AND_FLIP)
+                        ? FLIP_MODE_RESCUE_CLOSE_ONLY
+                        : lockInFlipMode;
+                boolean upHeldBankedWeak = effectiveFlipMode != FLIP_MODE_RESCUE_CLOSE_ONLY
                         || lastBankedSigma < FLIP_RESCUE_MAX_HELD_BANKED_SIGMA;
-                boolean canFlipToDown = lockInFlipMode != FLIP_MODE_HOLD
+                boolean canFlipToDown = effectiveFlipMode != FLIP_MODE_HOLD
                         && isFinalLockIn
                         && !arbNearTouchDown
                         && allowFreshUnpaired
@@ -1138,7 +1168,7 @@ public class AlmachMakerStrategy
                     if (flipDownMc > 0) {
                         int flipCapSh = Math.min(config.maxClipShares(), config.maxUnpairedSharesPerSide());
                         int totalFlipSh;
-                        if (lockInFlipMode == FLIP_MODE_RESCUE_CLOSE_ONLY) {
+                        if (effectiveFlipMode == FLIP_MODE_RESCUE_CLOSE_ONLY) {
                             totalFlipSh = Math.min(flipCapSh, roundedAbsDeltaQ);
                         } else {
                             int addClip = computeClipShares(
@@ -1179,7 +1209,8 @@ public class AlmachMakerStrategy
                 boolean upMomentumOk = !upToxicCascade
                         && (upStrongLock || (lastSignedOfi1s >= 0.05 && upOfi5sOk && imp1500Sigma >= -0.15));
                 boolean upCooldownOk = hasAnyRestingSlot(true) || (nowMs - lastUpFillMs) >= sameSideCooldownMs;
-                if (allowFreshUnpaired
+                if (!clobCongested
+                        && allowFreshUnpaired
                         && upShieldClear
                         && upRegimeOk
                         && upCooldownOk
@@ -1219,9 +1250,12 @@ public class AlmachMakerStrategy
                 boolean arbNearTouchUp = arbUpMc > 0
                         && (floorToCentMc(lastBestBidUp) - arbUpMc) <= 10;
 
-                boolean downHeldBankedWeak = lockInFlipMode != FLIP_MODE_RESCUE_CLOSE_ONLY
+                int effectiveFlipMode = (clobCongested && lockInFlipMode == FLIP_MODE_RESCUE_AND_FLIP)
+                        ? FLIP_MODE_RESCUE_CLOSE_ONLY
+                        : lockInFlipMode;
+                boolean downHeldBankedWeak = effectiveFlipMode != FLIP_MODE_RESCUE_CLOSE_ONLY
                         || (-lastBankedSigma) < FLIP_RESCUE_MAX_HELD_BANKED_SIGMA;
-                boolean canFlipToUp = lockInFlipMode != FLIP_MODE_HOLD
+                boolean canFlipToUp = effectiveFlipMode != FLIP_MODE_HOLD
                         && isFinalLockIn
                         && !arbNearTouchUp
                         && allowFreshUnpaired
@@ -1237,7 +1271,7 @@ public class AlmachMakerStrategy
                     if (flipUpMc > 0) {
                         int flipCapSh = Math.min(config.maxClipShares(), config.maxUnpairedSharesPerSide());
                         int totalFlipSh;
-                        if (lockInFlipMode == FLIP_MODE_RESCUE_CLOSE_ONLY) {
+                        if (effectiveFlipMode == FLIP_MODE_RESCUE_CLOSE_ONLY) {
                             totalFlipSh = Math.min(flipCapSh, roundedAbsDeltaQ);
                         } else {
                             int addClip = computeClipShares(
@@ -1278,7 +1312,8 @@ public class AlmachMakerStrategy
                 boolean downMomentumOk = !downToxicCascade
                         && (downStrongLock || (lastSignedOfi1s <= -0.05 && downOfi5sOk && imp1500Sigma <= 0.15));
                 boolean downCooldownOk = hasAnyRestingSlot(false) || (nowMs - lastDownFillMs) >= sameSideCooldownMs;
-                if (allowFreshUnpaired
+                if (!clobCongested
+                        && allowFreshUnpaired
                         && downShieldClear
                         && downRegimeOk
                         && downCooldownOk
@@ -1398,7 +1433,8 @@ public class AlmachMakerStrategy
                     downExtraMargin
             );
 
-            if (enableTakerLockIn
+            if (!clobCongested
+                    && enableTakerLockIn
                     && inFlightTakerId.isEmpty()
                     && isFinalLockIn
                     && allowFreshUnpaired

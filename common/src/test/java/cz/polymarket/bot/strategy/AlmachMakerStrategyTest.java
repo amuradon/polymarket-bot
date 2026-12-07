@@ -2278,6 +2278,116 @@ class AlmachMakerStrategyTest {
         return new EngineFixture(engine, sim);
     }
 
+    @Test
+    void clobCongestionCircuitBreakerBlocksFreshAndAddQuotesCancelsUnpairedAndAllowsPairingUntilRecovered() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        AlmachMakerStrategy strategy = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        EngineFixture fx = createFixture(book, strategy, 10_000.0);
+        CoreTradingEngine engine = fx.engine();
+
+        // Candle [900_000 .. 1_800_000] (15m); lock-in starts at 1_740_000
+        long candleStart = 900_000L;
+        long t0 = 1_760_000L; // tau = 40s (inside final 60s Lock-In)
+        engine.onPolyBoltCryptoTwap60s(candleStart, "btcusd", "chainlink", 90_000.0, 60, candleStart);
+        for (long ts = t0 - 60_000L; ts <= t0; ts += 1_000L) {
+            engine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_020.0, ts - 50L);
+        }
+        engine.onPolyBoltCryptoTwap60s(t0, "btcusd", "chainlink", 90_020.0, 60, t0 - 1_200L);
+        setBook(book, t0, 7500, 7800, 2200, 2500);
+
+        // 1. Healthy CLOB -> strategy places fresh Lock-In bid on UP
+        engine.recordClobLatencySample(t0 - 1_000L, 120L, 20L, true);
+        engine.onOrderBookUpdated(t0);
+        assertThat(engine.getOpenOrders()).isNotEmpty();
+        assertThat(engine.getOpenOrders()).anyMatch(o -> o.side() == TradeDirection.UP);
+
+        // 2. Sudden CLOB congestion spike (1,200ms RTT >= 650ms trip threshold) -> immediately cancels resting unpaired bid!
+        long tCong = t0 + 1_000L;
+        engine.recordClobLatencySample(tCong, 1_200L, 50L, true);
+        setBook(book, tCong, 7600, 7900, 2100, 2400);
+        engine.onOrderBookUpdated(tCong);
+        assertThat(engine.isClobCongestionTripped()).isTrue();
+        assertThat(engine.getOpenOrders()).isEmpty();
+
+        // 3. During cooldown (tCong + 5s), fresh entries remain blocked even when signal is strong
+        long tMid = tCong + 5_000L;
+        setBook(book, tMid, 7500, 7800, 2200, 2500);
+        engine.onOrderBookUpdated(tMid);
+        assertThat(engine.getOpenOrders()).isEmpty();
+
+        // 4. After cooldown (15s) + 2 consecutive healthy samples (<= 300ms), breaker clears and fresh Lock-In resumes!
+        long tRec1 = tCong + 15_500L;
+        engine.recordClobLatencySample(tRec1, 130L, 15L, true);
+        long tRec2 = tCong + 16_000L;
+        engine.recordClobLatencySample(tRec2, 110L, 10L, true);
+        setBook(book, tRec2, 7600, 7900, 2100, 2400);
+        engine.onOrderBookUpdated(tRec2);
+        assertThat(engine.isClobCongestionTripped()).isFalse();
+        assertThat(engine.getOpenOrders()).isNotEmpty();
+    }
+
+    @Test
+    void clobCongestionCircuitBreakerKeepsProfitMergePairingActiveForHeldInventory() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        AlmachMakerStrategy strategy = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        EngineFixture fx = createFixture(book, strategy, 10_000.0);
+        CoreTradingEngine engine = fx.engine();
+
+        long candleStart = 900_000L;
+        long t0 = 1_760_000L; // tau = 40s
+        engine.onPolyBoltCryptoTwap60s(candleStart, "btcusd", "chainlink", 90_000.0, 60, candleStart);
+        for (long ts = t0 - 60_000L; ts <= t0; ts += 1_000L) {
+            engine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_020.0, ts - 50L);
+        }
+        engine.onPolyBoltCryptoTwap60s(t0, "btcusd", "chainlink", 90_020.0, 60, t0 - 1_200L);
+        setBook(book, t0, 7500, 7800, 2200, 2500);
+        engine.onOrderBookUpdated(t0);
+
+        // Fill the resting UP bid so we hold UP inventory at ~0.76
+        fx.sim().onLastTrade(true, false, 7500, 500.0, t0 + 200L);
+        assertThat(engine.getOpenShares(TradeDirection.UP)).isGreaterThanOrEqualTo(5.0);
+
+        // Trip CLOB congestion breaker AND move spot back closer to target so DOWN fair value (~0.30)
+        // makes DOWN Profit-Merge (vwapUp ~0.76 + 0.20 = 0.96 <= 0.99, edge ~0.10 >= 0.005) attractive!
+        long tCong = t0 + 1_000L;
+        engine.onPolyBoltCryptoPrice(tCong, "btcusd", "chainlink", 89_985.0, tCong - 50L);
+        engine.onPolyBoltCryptoTwap60s(tCong, "btcusd", "chainlink", 90_001.5, 60, tCong - 1_200L);
+        engine.recordClobLatencySample(tCong, 1_500L, 900L, true);
+        setBook(book, tCong, 7700, 8000, 1900, 2200);
+        engine.onOrderBookUpdated(tCong);
+
+        // Must NOT place same-side UP add bid, MUST keep/place DOWN pairing bid!
+        assertThat(engine.isClobCongestionTripped()).isTrue();
+        assertThat(engine.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.UP);
+        assertThat(engine.getOpenOrders()).anyMatch(o -> o.side() == TradeDirection.DOWN);
+    }
+
+    @Test
+    void clobCongestionConfigParametersAreValidatedAndExposed() {
+        AlmachMakerStrategy base = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        StrategyParameterService svc = new StrategyParameterService(
+                new StrategyRegistry(Map.of(base.getName(), base)));
+
+        var meta = svc.getStrategyMetadata("AlmachMakerStrategy");
+        assertThat(meta.parameters()).anyMatch(p -> "clobCongestionTripRttMs".equals(p.name()));
+        assertThat(meta.parameters()).anyMatch(p -> "clobCongestionTripWsLagMs".equals(p.name()));
+        assertThat(meta.parameters()).anyMatch(p -> "clobCongestionRecoverRttMs".equals(p.name()));
+        assertThat(meta.parameters()).anyMatch(p -> "clobCongestionCooldownMs".equals(p.name()));
+
+        // Valid disabling via 0
+        AlmachMakerStrategy disabled = (AlmachMakerStrategy) svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of("clobCongestionTripRttMs", 0L, "clobCongestionTripWsLagMs", 0L)).strategy();
+        assertThat(disabled.getConfig().clobCongestionTripRttMs()).isZero();
+        assertThat(disabled.getConfig().clobCongestionTripWsLagMs()).isZero();
+
+        // Invalid recover >= trip fails fast
+        assertThatThrownBy(() -> svc.instantiateStrategy(
+                "AlmachMakerStrategy",
+                Map.of("clobCongestionTripRttMs", 500L, "clobCongestionRecoverRttMs", 500L)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static void setBook(
             PolymarketOrderBook book,
             long tsMs,

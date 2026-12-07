@@ -320,6 +320,66 @@
                 </div>
                 <div class="form-grid-2 mt-8">
                     <div class="form-field">
+                        <label for="run-clob-latency-mode">CLOB Latency Model</label>
+                        <select id="run-clob-latency-mode" class="select">
+                            <option value="REPLAY_WITH_HEURISTIC_FALLBACK">Replay (order_latency) + Heuristic fallback</option>
+                            <option value="HEURISTIC_ONLY">Heuristic Only (bez replaye)</option>
+                            <option value="STATIC">Static Scalar (legacy)</option>
+                        </select>
+                    </div>
+                    <div class="form-field" id="clob-latency-preset-field">
+                        <label for="run-clob-latency-preset">Heuristic Preset</label>
+                        <select id="run-clob-latency-preset" class="select">
+                            <option value="EMPIRICAL">EMPIRICAL (realistická kalibrace)</option>
+                            <option value="PESSIMISTIC">PESSIMISTIC (1.5× pesimistický)</option>
+                            <option value="SEVERE">SEVERE (2.2× zátěžová bouře)</option>
+                            <option value="CUSTOM">CUSTOM (vlastní parametry)</option>
+                        </select>
+                    </div>
+                </div>
+                <details id="heuristic-params-details" class="raw-details mt-8">
+                    <summary>Parametry heuristického modelu CLOB a /ws/user</summary>
+                    <div class="form-grid-3 mt-8">
+                        <div class="form-field">
+                            <label for="run-hl-seed">Seed</label>
+                            <input type="number" id="run-hl-seed" class="input" step="1" value="42">
+                        </div>
+                        <div class="form-field">
+                            <label for="run-hl-cong-prob">Congestion prob (0–0.95)</label>
+                            <input type="number" id="run-hl-cong-prob" class="input" step="0.05" min="0" max="0.95" value="0.30">
+                        </div>
+                        <div class="form-field">
+                            <label for="run-hl-stay-prob">Stay congested prob</label>
+                            <input type="number" id="run-hl-stay-prob" class="input" step="0.05" min="0" max="0.98" value="0.55">
+                        </div>
+                        <div class="form-field">
+                            <label for="run-hl-calm-maker">Calm maker median (ms)</label>
+                            <input type="number" id="run-hl-calm-maker" class="input" step="10" min="0" value="100">
+                        </div>
+                        <div class="form-field">
+                            <label for="run-hl-cong-maker">Congested maker median (ms)</label>
+                            <input type="number" id="run-hl-cong-maker" class="input" step="50" min="0" value="550">
+                        </div>
+                        <div class="form-field">
+                            <label for="run-hl-max-maker">Max congested maker (ms)</label>
+                            <input type="number" id="run-hl-max-maker" class="input" step="100" min="0" value="3500">
+                        </div>
+                        <div class="form-field">
+                            <label for="run-hl-cong-ws">Congested /ws/user median (ms)</label>
+                            <input type="number" id="run-hl-cong-ws" class="input" step="25" min="0" value="220">
+                        </div>
+                        <div class="form-field">
+                            <label for="run-hl-max-ws">Max /ws/user lag (ms)</label>
+                            <input type="number" id="run-hl-max-ws" class="input" step="100" min="0" value="2000">
+                        </div>
+                        <div class="form-field">
+                            <label for="run-hl-taker-scale">Taker congestion scale</label>
+                            <input type="number" id="run-hl-taker-scale" class="input" step="0.1" min="0" max="5" value="1.0">
+                        </div>
+                    </div>
+                </details>
+                <div class="form-grid-2 mt-8">
+                    <div class="form-field">
                         <label for="run-maker-clob-latency">Maker CLOB latency (ms)</label>
                         <input type="number" id="run-maker-clob-latency" class="input" step="5" min="0" value="10" required>
                     </div>
@@ -403,6 +463,6 @@
 </dialog>
 
 <script src="/vendor/echarts.min.js"></script>
-<script type="module" src="/js/app.js"></script>
+<script type="module" src="/js/app.js?v=20261207"></script>
 </body>
 </html>

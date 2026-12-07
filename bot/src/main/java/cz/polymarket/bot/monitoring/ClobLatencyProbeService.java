@@ -48,6 +48,7 @@ public class ClobLatencyProbeService {
     private static final long MAKER_DELAY_MS = 300L;
     private static final long TAKER_DELAY_MS = 1_500L;
     private static final long TARGET_SLOT_STAGGER_MS = 2_500L;
+    private static final long MIN_TAKER_FOK_PROBE_TAU_MS = 20_000L;
 
     private final PolymarketClobRestClient clobRestClient;
     private final StrategyTradingEngine tradingEngine;
@@ -354,6 +355,9 @@ public class ClobLatencyProbeService {
         }
         ProbeTargetSnapshot target = findActiveTarget(timeframe);
         if (target == null) {
+            return;
+        }
+        if (target.tauMs() >= 0L && target.tauMs() < MIN_TAKER_FOK_PROBE_TAU_MS) {
             return;
         }
         String tokenId = selectSafeAskToken(target);

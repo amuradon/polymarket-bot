@@ -420,7 +420,7 @@ class BacktestLoggingTest {
     private static BacktestRunRequest runRequest(String strategyName, String symbol) {
         return new BacktestRunRequest(
                 null, strategyName, symbol, null, "2026-08-01", "2026-08-01",
-                false, 10000.0, 15L, 190L, null, 10L, 0L, 0.0, null, null, null, null, false, false
+                false, 10000.0, 15L, 190L, null, 10L, 0L, null, null, null, 0.0, null, null, null, null, false, false
         );
     }
 

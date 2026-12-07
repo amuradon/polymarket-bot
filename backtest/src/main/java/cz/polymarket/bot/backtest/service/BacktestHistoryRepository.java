@@ -141,6 +141,13 @@ public class BacktestHistoryRepository implements AutoCloseable {
 
         String paramsJson = serializeMap(cfg != null ? cfg.strategyParams() : Map.of());
         String overridesJson = serializeMap(cfg != null ? cfg.strategyOverrides() : Map.of());
+        String clobLatencyMode = (cfg != null && cfg.clobLatencyMode() != null && !cfg.clobLatencyMode().isBlank())
+                ? cfg.clobLatencyMode().trim().toUpperCase(Locale.ROOT)
+                : "STATIC";
+        String clobLatencyPreset = (cfg != null && cfg.clobLatencyPreset() != null && !cfg.clobLatencyPreset().isBlank())
+                ? cfg.clobLatencyPreset().trim().toUpperCase(Locale.ROOT)
+                : "EMPIRICAL";
+        String clobLatencyParamsJson = serializeMap(cfg != null ? cfg.clobLatencyParams() : Map.of());
         String configHash = cfg != null ? cfg.configHash() : "";
 
         dbLock.lock();
@@ -152,7 +159,8 @@ public class BacktestHistoryRepository implements AutoCloseable {
                 String insertRunSql = """
                         INSERT INTO backtest_runs (
                             run_id, label, strategy_name, symbol, timeframe, start_date, end_date,
-                            initial_capital, network_latency_ms, taker_clob_latency_ms, maker_clob_latency_ms, user_ws_latency_ms, maker_fee_rate,
+                            initial_capital, network_latency_ms, taker_clob_latency_ms, maker_clob_latency_ms, user_ws_latency_ms,
+                            clob_latency_mode, clob_latency_preset, clob_latency_params_json, maker_fee_rate,
                             binance_delay_ms, kraken_delay_ms, coinbase_delay_ms,
                             strategy_params_json, strategy_overrides_json,
                             total_markets, total_trades, winning_trades, losing_trades,
@@ -160,7 +168,7 @@ public class BacktestHistoryRepository implements AutoCloseable {
                             profit_factor, max_drawdown_usd, max_drawdown_pct, expected_value_per_trade,
                             sharpe_ratio, sortino_ratio, brier_score, final_balance,
                             execution_time_utc, duration_ms, config_hash
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """;
                 String resolvedTimeframe = resolveTimeframeCode(
                         cfg != null ? cfg.timeframe() : null,
@@ -178,33 +186,36 @@ public class BacktestHistoryRepository implements AutoCloseable {
                     ps.setLong(10, cfg != null ? cfg.takerClobLatencyMs() : 190L);
                     ps.setLong(11, cfg != null ? cfg.makerClobLatencyMs() : 10L);
                     ps.setLong(12, cfg != null ? cfg.userWsLatencyMs() : 0L);
-                    ps.setDouble(13, cfg != null ? cfg.makerFeeRate() : 0.0);
-                    ps.setLong(14, cfg != null ? cfg.binanceDelayMs() : 100L);
-                    ps.setLong(15, cfg != null ? cfg.krakenDelayMs() : 50L);
-                    ps.setLong(16, cfg != null ? cfg.coinbaseDelayMs() : 50L);
-                    ps.setString(17, paramsJson);
-                    ps.setString(18, overridesJson);
-                    ps.setInt(19, result.totalMarkets());
-                    ps.setInt(20, m.totalTrades());
-                    ps.setInt(21, m.winningTrades());
-                    ps.setInt(22, m.losingTrades());
-                    ps.setDouble(23, m.winRatePct());
-                    ps.setDouble(24, m.totalNetPnl());
-                    ps.setDouble(25, m.totalFees());
-                    ps.setDouble(26, m.grossPnl());
-                    ps.setDouble(27, m.grossProfit());
-                    ps.setDouble(28, m.grossLoss());
-                    ps.setDouble(29, m.profitFactor());
-                    ps.setDouble(30, m.maxDrawdownUsd());
-                    ps.setDouble(31, m.maxDrawdownPct());
-                    ps.setDouble(32, m.expectedValuePerTrade());
-                    ps.setDouble(33, m.sharpeRatio());
-                    ps.setDouble(34, m.sortinoRatio());
-                    ps.setDouble(35, m.brierScore());
-                    ps.setDouble(36, m.finalBalance());
-                    ps.setString(37, result.executionTimeUtc().toString());
-                    ps.setLong(38, result.durationMs());
-                    ps.setString(39, configHash);
+                    ps.setString(13, clobLatencyMode);
+                    ps.setString(14, clobLatencyPreset);
+                    ps.setString(15, clobLatencyParamsJson);
+                    ps.setDouble(16, cfg != null ? cfg.makerFeeRate() : 0.0);
+                    ps.setLong(17, cfg != null ? cfg.binanceDelayMs() : 100L);
+                    ps.setLong(18, cfg != null ? cfg.krakenDelayMs() : 50L);
+                    ps.setLong(19, cfg != null ? cfg.coinbaseDelayMs() : 50L);
+                    ps.setString(20, paramsJson);
+                    ps.setString(21, overridesJson);
+                    ps.setInt(22, result.totalMarkets());
+                    ps.setInt(23, m.totalTrades());
+                    ps.setInt(24, m.winningTrades());
+                    ps.setInt(25, m.losingTrades());
+                    ps.setDouble(26, m.winRatePct());
+                    ps.setDouble(27, m.totalNetPnl());
+                    ps.setDouble(28, m.totalFees());
+                    ps.setDouble(29, m.grossPnl());
+                    ps.setDouble(30, m.grossProfit());
+                    ps.setDouble(31, m.grossLoss());
+                    ps.setDouble(32, m.profitFactor());
+                    ps.setDouble(33, m.maxDrawdownUsd());
+                    ps.setDouble(34, m.maxDrawdownPct());
+                    ps.setDouble(35, m.expectedValuePerTrade());
+                    ps.setDouble(36, m.sharpeRatio());
+                    ps.setDouble(37, m.sortinoRatio());
+                    ps.setDouble(38, m.brierScore());
+                    ps.setDouble(39, m.finalBalance());
+                    ps.setString(40, result.executionTimeUtc().toString());
+                    ps.setLong(41, result.durationMs());
+                    ps.setString(42, configHash);
                     ps.executeUpdate();
                 }
 
@@ -254,6 +265,9 @@ public class BacktestHistoryRepository implements AutoCloseable {
                        COALESCE(taker_clob_latency_ms, 190) AS taker_clob_latency_ms,
                        COALESCE(maker_clob_latency_ms, 10) AS maker_clob_latency_ms,
                        COALESCE(user_ws_latency_ms, 0) AS user_ws_latency_ms,
+                       COALESCE(clob_latency_mode, 'STATIC') AS clob_latency_mode,
+                       COALESCE(clob_latency_preset, 'EMPIRICAL') AS clob_latency_preset,
+                       COALESCE(clob_latency_params_json, '{}') AS clob_latency_params_json,
                        COALESCE(maker_fee_rate, 0.0) AS maker_fee_rate,
                        binance_delay_ms, kraken_delay_ms, coinbase_delay_ms,
                        strategy_overrides_json, total_markets, total_trades, winning_trades, losing_trades,
@@ -320,6 +334,9 @@ public class BacktestHistoryRepository implements AutoCloseable {
                        COALESCE(taker_clob_latency_ms, 190) AS taker_clob_latency_ms,
                        COALESCE(maker_clob_latency_ms, 10) AS maker_clob_latency_ms,
                        COALESCE(user_ws_latency_ms, 0) AS user_ws_latency_ms,
+                       COALESCE(clob_latency_mode, 'STATIC') AS clob_latency_mode,
+                       COALESCE(clob_latency_preset, 'EMPIRICAL') AS clob_latency_preset,
+                       COALESCE(clob_latency_params_json, '{}') AS clob_latency_params_json,
                        COALESCE(maker_fee_rate, 0.0) AS maker_fee_rate,
                        binance_delay_ms, kraken_delay_ms, coinbase_delay_ms,
                        strategy_params_json, strategy_overrides_json,
@@ -369,6 +386,9 @@ public class BacktestHistoryRepository implements AutoCloseable {
                        COALESCE(taker_clob_latency_ms, 190) AS taker_clob_latency_ms,
                        COALESCE(maker_clob_latency_ms, 10) AS maker_clob_latency_ms,
                        COALESCE(user_ws_latency_ms, 0) AS user_ws_latency_ms,
+                       COALESCE(clob_latency_mode, 'STATIC') AS clob_latency_mode,
+                       COALESCE(clob_latency_preset, 'EMPIRICAL') AS clob_latency_preset,
+                       COALESCE(clob_latency_params_json, '{}') AS clob_latency_params_json,
                        COALESCE(maker_fee_rate, 0.0) AS maker_fee_rate,
                        binance_delay_ms, kraken_delay_ms, coinbase_delay_ms,
                        strategy_overrides_json, total_markets, total_trades, winning_trades, losing_trades,
@@ -688,6 +708,9 @@ public class BacktestHistoryRepository implements AutoCloseable {
                     latestConfig.takerClobLatencyMs(),
                     latestConfig.makerClobLatencyMs(),
                     latestConfig.userWsLatencyMs(),
+                    latestConfig.clobLatencyMode(),
+                    latestConfig.clobLatencyPreset(),
+                    latestConfig.clobLatencyParams(),
                     latestConfig.makerFeeRate(),
                     latestConfig.binanceDelayMs(),
                     latestConfig.krakenDelayMs(),
@@ -1212,6 +1235,7 @@ public class BacktestHistoryRepository implements AutoCloseable {
         boolean migratedLegacyLatencyFactor = false;
         boolean migratedLatencySplitColumns = false;
         boolean migratedUserWsColumn = false;
+        boolean migratedLatencyModelColumns = false;
         boolean migratedTimeframeColumn = false;
         try (Statement stmt = conn.createStatement()) {
             stmt.execute("""
@@ -1228,6 +1252,9 @@ public class BacktestHistoryRepository implements AutoCloseable {
                         taker_clob_latency_ms BIGINT NOT NULL DEFAULT 190,
                         maker_clob_latency_ms BIGINT NOT NULL DEFAULT 10,
                         user_ws_latency_ms BIGINT NOT NULL DEFAULT 0,
+                        clob_latency_mode VARCHAR NOT NULL DEFAULT 'STATIC',
+                        clob_latency_preset VARCHAR NOT NULL DEFAULT 'EMPIRICAL',
+                        clob_latency_params_json VARCHAR NOT NULL DEFAULT '{}',
                         maker_fee_rate DOUBLE NOT NULL DEFAULT 0.0,
                         binance_delay_ms BIGINT NOT NULL,
                         kraken_delay_ms BIGINT NOT NULL,
@@ -1283,6 +1310,13 @@ public class BacktestHistoryRepository implements AutoCloseable {
             migratedUserWsColumn = !columnExists(stmt, "backtest_runs", "user_ws_latency_ms");
             stmt.execute("ALTER TABLE backtest_runs ADD COLUMN IF NOT EXISTS user_ws_latency_ms BIGINT DEFAULT 0");
             stmt.execute("UPDATE backtest_runs SET user_ws_latency_ms = 0 WHERE user_ws_latency_ms IS NULL");
+            migratedLatencyModelColumns = !columnExists(stmt, "backtest_runs", "clob_latency_mode");
+            stmt.execute("ALTER TABLE backtest_runs ADD COLUMN IF NOT EXISTS clob_latency_mode VARCHAR DEFAULT 'STATIC'");
+            stmt.execute("ALTER TABLE backtest_runs ADD COLUMN IF NOT EXISTS clob_latency_preset VARCHAR DEFAULT 'EMPIRICAL'");
+            stmt.execute("ALTER TABLE backtest_runs ADD COLUMN IF NOT EXISTS clob_latency_params_json VARCHAR DEFAULT '{}'");
+            stmt.execute("UPDATE backtest_runs SET clob_latency_mode = 'STATIC' WHERE clob_latency_mode IS NULL OR clob_latency_mode = ''");
+            stmt.execute("UPDATE backtest_runs SET clob_latency_preset = 'EMPIRICAL' WHERE clob_latency_preset IS NULL OR clob_latency_preset = ''");
+            stmt.execute("UPDATE backtest_runs SET clob_latency_params_json = '{}' WHERE clob_latency_params_json IS NULL OR clob_latency_params_json = ''");
             stmt.execute("ALTER TABLE backtest_runs ADD COLUMN IF NOT EXISTS maker_fee_rate DOUBLE DEFAULT 0.0");
             stmt.execute("UPDATE backtest_runs SET maker_fee_rate = 0.0 WHERE maker_fee_rate IS NULL");
             migratedTimeframeColumn = !columnExists(stmt, "backtest_runs", "timeframe");
@@ -1334,7 +1368,7 @@ public class BacktestHistoryRepository implements AutoCloseable {
             stmt.execute("DROP INDEX IF EXISTS idx_bt_trades_run");
             stmt.execute("DROP INDEX IF EXISTS idx_bt_runs_config_hash");
         }
-        backfillMissingConfigHashes(conn, migratedLegacyLatencyFactor || migratedLatencySplitColumns || migratedUserWsColumn);
+        backfillMissingConfigHashes(conn, migratedLegacyLatencyFactor || migratedLatencySplitColumns || migratedUserWsColumn || migratedLatencyModelColumns);
         backfillMissingTimeframes(conn, migratedTimeframeColumn);
     }
 
@@ -1379,6 +1413,9 @@ public class BacktestHistoryRepository implements AutoCloseable {
                        COALESCE(taker_clob_latency_ms, 190),
                        COALESCE(maker_clob_latency_ms, 10),
                        COALESCE(user_ws_latency_ms, 0),
+                       COALESCE(clob_latency_mode, 'STATIC'),
+                       COALESCE(clob_latency_preset, 'EMPIRICAL'),
+                       COALESCE(clob_latency_params_json, '{}'),
                        COALESCE(maker_fee_rate, 0.0),
                        binance_delay_ms, kraken_delay_ms, coinbase_delay_ms, strategy_params_json
                 FROM backtest_runs
@@ -1387,7 +1424,8 @@ public class BacktestHistoryRepository implements AutoCloseable {
              ResultSet rs = stmt.executeQuery(selectSql)) {
             while (rs.next()) {
                 String runId = rs.getString(1);
-                Map<String, Object> params = deserializeMap(rs.getString(13));
+                Map<String, Object> clobLatencyParams = deserializeMap(rs.getString(11));
+                Map<String, Object> params = deserializeMap(rs.getString(16));
                 String hash = BacktestRunConfig.computeConfigHash(
                         rs.getString(2),
                         rs.getString(3),
@@ -1396,10 +1434,13 @@ public class BacktestHistoryRepository implements AutoCloseable {
                         rs.getLong(6),
                         rs.getLong(7),
                         rs.getLong(8),
-                        rs.getDouble(9),
-                        rs.getLong(10),
-                        rs.getLong(11),
-                        rs.getLong(12),
+                        rs.getString(9),
+                        rs.getString(10),
+                        clobLatencyParams,
+                        rs.getDouble(12),
+                        rs.getLong(13),
+                        rs.getLong(14),
+                        rs.getLong(15),
                         params
                 );
                 updates.add(Map.entry(runId, hash));
@@ -1721,6 +1762,18 @@ public class BacktestHistoryRepository implements AutoCloseable {
         addDiffRow(rows, "ENGINE", "takerClobLatencyMs", details, d -> d.config().takerClobLatencyMs());
         addDiffRow(rows, "ENGINE", "makerClobLatencyMs", details, d -> d.config().makerClobLatencyMs());
         addDiffRow(rows, "ENGINE", "userWsLatencyMs", details, d -> d.config().userWsLatencyMs());
+        addDiffRow(rows, "ENGINE", "clobLatencyMode", details, d -> d.config().clobLatencyMode());
+        addDiffRow(rows, "ENGINE", "clobLatencyPreset", details, d -> d.config().clobLatencyPreset());
+        Set<String> latencyParamKeys = new LinkedHashSet<>();
+        for (RunDetailDto detail : details) {
+            if (detail.config().clobLatencyParams() != null) {
+                latencyParamKeys.addAll(detail.config().clobLatencyParams().keySet());
+            }
+        }
+        for (String key : latencyParamKeys) {
+            addDiffRow(rows, "ENGINE", "clobLatency." + key, details, d ->
+                    d.config().clobLatencyParams() != null ? d.config().clobLatencyParams().get(key) : null);
+        }
         addDiffRow(rows, "ENGINE", "makerFeeRate", details, d -> d.config().makerFeeRate());
         addDiffRow(rows, "ENGINE", "binanceDelayMs", details, d -> d.config().binanceDelayMs());
         addDiffRow(rows, "ENGINE", "krakenDelayMs", details, d -> d.config().krakenDelayMs());
@@ -1781,6 +1834,9 @@ public class BacktestHistoryRepository implements AutoCloseable {
                        COALESCE(taker_clob_latency_ms, 190) AS taker_clob_latency_ms,
                        COALESCE(maker_clob_latency_ms, 10) AS maker_clob_latency_ms,
                        COALESCE(user_ws_latency_ms, 0) AS user_ws_latency_ms,
+                       COALESCE(clob_latency_mode, 'STATIC') AS clob_latency_mode,
+                       COALESCE(clob_latency_preset, 'EMPIRICAL') AS clob_latency_preset,
+                       COALESCE(clob_latency_params_json, '{}') AS clob_latency_params_json,
                        COALESCE(maker_fee_rate, 0.0) AS maker_fee_rate,
                        binance_delay_ms, kraken_delay_ms, coinbase_delay_ms,
                        strategy_params_json, strategy_overrides_json,
@@ -1846,6 +1902,9 @@ public class BacktestHistoryRepository implements AutoCloseable {
                 rs.getLong("taker_clob_latency_ms"),
                 rs.getLong("maker_clob_latency_ms"),
                 rs.getLong("user_ws_latency_ms"),
+                rs.getString("clob_latency_mode"),
+                rs.getString("clob_latency_preset"),
+                deserializeMap(rs.getString("clob_latency_params_json")),
                 rs.getDouble("maker_fee_rate"),
                 rs.getLong("binance_delay_ms"),
                 rs.getLong("kraken_delay_ms"),
@@ -1873,6 +1932,9 @@ public class BacktestHistoryRepository implements AutoCloseable {
                 summary.takerClobLatencyMs(),
                 summary.makerClobLatencyMs(),
                 summary.userWsLatencyMs(),
+                summary.clobLatencyMode(),
+                summary.clobLatencyPreset(),
+                summary.clobLatencyParams(),
                 summary.makerFeeRate(),
                 summary.binanceDelayMs(),
                 summary.krakenDelayMs(),
@@ -1990,6 +2052,9 @@ public class BacktestHistoryRepository implements AutoCloseable {
             long takerClobLatencyMs,
             long makerClobLatencyMs,
             long userWsLatencyMs,
+            String clobLatencyMode,
+            String clobLatencyPreset,
+            Map<String, Object> clobLatencyParams,
             double makerFeeRate,
             long binanceDelayMs,
             long krakenDelayMs,

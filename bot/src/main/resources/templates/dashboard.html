@@ -804,6 +804,9 @@
                         <td data-label="Orders (S/F/R)">
                             {inst.ordersSubmitted} / {inst.ordersFilled} / {inst.ordersRejected}
                             <div style="font-size: 11px; color: var(--text-secondary);">RTT: {inst.lastOrderRttMs} ms</div>
+                            {#if inst.clobCongested}
+                                <span class="badge badge-stopping" style="margin-top:2px;">CLOB CONGESTED</span>
+                            {/if}
                         </td>
                         <td data-label="Actions">
                             <div class="actions-cell">
@@ -1528,6 +1531,11 @@
             var isSel = id === selectedInstanceId;
             var warnHtml = inst.reconciliationWarning ? '<div class="warn-line">⚠ ' + escapeHtml(inst.reconciliationWarning) + '</div>' : '';
             var errHtml = inst.lastError ? '<div class="err-line">✖ ' + escapeHtml(inst.lastError) + '</div>' : '';
+            var congHtml = inst.clobCongested
+                ? '<div><span class="badge badge-stopping" style="margin-top:2px;">CLOB CONGESTED (EMA ' + fmtNum(inst.clobEmaRttMs || 0, 0) + 'ms)</span></div>'
+                : ((inst.clobCongestionTripCount || 0) > 0
+                    ? '<div style="font-size:10px;color:var(--text-secondary);">CB trips: ' + inst.clobCongestionTripCount + ' (EMA ' + fmtNum(inst.clobEmaRttMs || 0, 0) + 'ms)</div>'
+                    : '');
             tbodyHtml += '<tr class="' + (isSel ? 'selected-row' : '') + '" data-instance-id="' + escapeHtml(id) + '">'
                 + '<td data-label="Instance"><strong>' + escapeHtml(cfg.label) + '</strong><div style="font-size:11px;color:var(--text-secondary);">' + escapeHtml(id) + '</div>' + warnHtml + errHtml + '</td>'
                 + '<td data-label="Strategy & TF"><div>' + escapeHtml(cfg.strategyName) + '</div><span class="badge badge-blue">' + escapeHtml(cfg.timeframe) + '</span></td>'
@@ -1539,7 +1547,7 @@
                 + '<td data-label="State"><span class="badge ' + stateBadgeClass(inst.runtimeState) + '">' + escapeHtml(inst.runtimeState) + '</span></td>'
                 + '<td data-label="Cash / Equity"><div>$' + fmtNum(inst.cashBalanceUsd, 2) + ' / $' + fmtNum(inst.realizedEquityUsd, 2) + '</div><div style="font-size:11px;color:var(--text-secondary);">Reserved: $' + fmtNum(inst.reservedBuyUsd, 2) + '</div></td>'
                 + '<td data-label="Positions / Orders">' + (inst.openPositions || []).length + ' pos / ' + (inst.openOrders || []).length + ' ord</td>'
-                + '<td data-label="Orders (S/F/R)">' + inst.ordersSubmitted + ' / ' + inst.ordersFilled + ' / ' + inst.ordersRejected + '<div style="font-size:11px;color:var(--text-secondary);">RTT: ' + inst.lastOrderRttMs + ' ms</div></td>'
+                + '<td data-label="Orders (S/F/R)">' + inst.ordersSubmitted + ' / ' + inst.ordersFilled + ' / ' + inst.ordersRejected + '<div style="font-size:11px;color:var(--text-secondary);">RTT: ' + inst.lastOrderRttMs + ' ms</div>' + congHtml + '</td>'
                 + '<td data-label="Actions"><div class="actions-cell">'
                 + '<button type="button" class="btn btn-sm" onclick="selectInstance(\'' + escapeHtml(id) + '\')">Inspect</button>'
                 + '<button type="button" class="btn btn-sm" onclick="openEditStrategyDialog(\'' + escapeHtml(id) + '\')">Edit</button>'

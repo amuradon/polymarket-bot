@@ -85,7 +85,7 @@ class BacktestApplicationTest {
                 100L,
                 42,
                 new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "15m", "2026-10-12", todayUtc,
-                        10000.0, 15L, 190L, 10L, 0L, 0.0, 100L, 50L, 50L, Map.of(), Map.of()),
+                        10000.0, 15L, 190L, 10L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 100L, 50L, 50L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(10000.0),
                 List.of(),
                 List.of(),
@@ -109,6 +109,8 @@ class BacktestApplicationTest {
                 0L,
                 10L,
                 0L,
+                Optional.empty(),
+                Optional.empty(),
                 0.0,
                 true,
                 Optional.empty()
@@ -148,7 +150,7 @@ class BacktestApplicationTest {
                 80L,
                 10,
                 new BacktestRunConfig("UtterParameciumStrategy", "BTCUSDT", "15m", "2026-10-15", "2026-10-20",
-                        25000.0, 12L, 226L, 25L, 120L, -0.01, 100L, 50L, 50L, Map.of(), Map.of()),
+                        25000.0, 12L, 226L, 25L, 120L, "HEURISTIC_ONLY", "PESSIMISTIC", Map.of(), -0.01, 100L, 50L, 50L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(25000.0),
                 List.of(),
                 List.of(),
@@ -172,6 +174,8 @@ class BacktestApplicationTest {
                 3000L,
                 25L,
                 120L,
+                Optional.of("HEURISTIC_ONLY"),
+                Optional.of("PESSIMISTIC"),
                 -0.01,
                 false,
                 Optional.of("  Iter 1 Test  ")
@@ -193,6 +197,8 @@ class BacktestApplicationTest {
         assertThat(req.maxTakerClobLatencyMs()).isEqualTo(3000L);
         assertThat(req.makerClobLatencyMs()).isEqualTo(25L);
         assertThat(req.userWsLatencyMs()).isEqualTo(120L);
+        assertThat(req.clobLatencyMode()).isEqualTo("HEURISTIC_ONLY");
+        assertThat(req.clobLatencyPreset()).isEqualTo("PESSIMISTIC");
         assertThat(req.makerFeeRate()).isEqualTo(-0.01);
         assertThat(req.forceNewRun()).isFalse();
     }
@@ -218,6 +224,8 @@ class BacktestApplicationTest {
                 0L,
                 10L,
                 0L,
+                Optional.empty(),
+                Optional.empty(),
                 0.0,
                 true,
                 Optional.empty()

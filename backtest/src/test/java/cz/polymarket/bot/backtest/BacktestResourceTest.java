@@ -510,7 +510,7 @@ class BacktestResourceTest {
     void shouldReturnNullTotalMarketsWithoutNpeForQueuedJob() {
         BacktestJob queuedJob = new BacktestJob(new BacktestRunRequest(
                 null, "OraclePulseLockStrategy", "BTCUSDT", "15m", "2026-10-12", "2026-11-21",
-                false, 10000.0, 15L, 190L, null, 10L, 0L, 0.0, 100L, 50L, 50L, Map.of(), false, false
+                false, 10000.0, 15L, 190L, null, 10L, 0L, null, null, null, 0.0, 100L, 50L, 50L, Map.of(), false, false
         ));
 
         BacktestJobManager mockJobManager = Mockito.mock(BacktestJobManager.class);
@@ -528,6 +528,8 @@ class BacktestResourceTest {
                 190L,
                 10L,
                 0L,
+                "REPLAY_WITH_HEURISTIC_FALLBACK",
+                "EMPIRICAL",
                 0.0,
                 100L,
                 50L,
@@ -553,5 +555,44 @@ class BacktestResourceTest {
             assertThat(entity.durationMs()).isNull();
             assertThat(entity.metrics()).isNull();
         }
+    }
+
+    @Test
+    @DisplayName("POST /api/backtest/run should reject invalid clobLatencyMode or clobLatencyPreset with HTTP 400")
+    void shouldRejectInvalidClobLatencyModeOrPreset() {
+        given()
+                .contentType(ContentType.JSON)
+                .body("""
+                        {
+                          "strategyName": "OraclePulseLockStrategy",
+                          "symbol": "BTCUSDT",
+                          "startDate": "2026-08-01",
+                          "endDate": "2026-08-01",
+                          "clobLatencyMode": "BOGUS_MODE"
+                        }
+                        """)
+                .when()
+                .post("/api/backtest/run")
+                .then()
+                .statusCode(400)
+                .body("error", containsString("Unsupported ClobLatencyMode"));
+
+        given()
+                .contentType(ContentType.JSON)
+                .body("""
+                        {
+                          "strategyName": "OraclePulseLockStrategy",
+                          "symbol": "BTCUSDT",
+                          "startDate": "2026-08-01",
+                          "endDate": "2026-08-01",
+                          "clobLatencyMode": "HEURISTIC_ONLY",
+                          "clobLatencyPreset": "BOGUS_PRESET"
+                        }
+                        """)
+                .when()
+                .post("/api/backtest/run")
+                .then()
+                .statusCode(400)
+                .body("error", containsString("Unsupported HeuristicLatencyPreset"));
     }
 }
