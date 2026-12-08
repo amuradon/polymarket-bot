@@ -10,8 +10,8 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
  * <p>
  * Models a two-sided {@code BUY}-only {@code GTC_POST_ONLY} binary market maker with a 1-cent order ladder,
  * 60-second Chainlink TWAP fair-value pricing, Gamma-adaptive {@code best_bid} anchoring and fair-value edge cushion,
- * conditional fast-spot impulse BBO improvement, queue-preserving hysteresis, and a hard net directional inventory
- * imbalance ceiling ({@code |Q_Up - Q_Down| <= maxNetImbalanceShares}).
+ * conditional fast-spot impulse BBO improvement, asymmetric inventory price skew, queue-preserving hysteresis,
+ * and a hard net directional inventory imbalance ceiling ({@code |Q_Up - Q_Down| <= maxNetImbalanceShares}).
  */
 @ApplicationScoped
 public class ParameciumMakerStrategyConfig {
@@ -31,6 +31,9 @@ public class ParameciumMakerStrategyConfig {
     private final double gammaEdgeMargin;
     private final double bboGammaOffsetCents;
     private final double impulseStepSigmaMult;
+    private final double overweightEdgeSkew;
+    private final double underweightEdgeSkew;
+    private final double inventoryBboSkewCents;
     private final int maxBidOffsetCents;
     private final int lotShares;
     private final int ladderLevels;
@@ -57,6 +60,9 @@ public class ParameciumMakerStrategyConfig {
      * @param gammaEdgeMargin       additional fair-value cushion added at peak ATM binary Gamma {@code 4*p*(1-p) = 1} (default {@code 0.030})
      * @param bboGammaOffsetCents   passive depth offset below {@code bestBid} in cents at peak ATM binary Gamma (default {@code 1.0})
      * @param impulseStepSigmaMult  2-second favorable fast-spot move in multiples of {@code sigma_1s} allowing {@code +1c} BBO step-up (default {@code 0.50})
+     * @param overweightEdgeSkew    extra fair-value margin added at full overweight net imbalance {@code u = +1.0} (default {@code 0.075})
+     * @param underweightEdgeSkew   fair-value margin reduction applied at full underweight net imbalance {@code u = -1.0} (default {@code 0.030})
+     * @param inventoryBboSkewCents linear {@code bestBid} offset shift in cents at full net imbalance {@code |u| = 1.0} (default {@code 0.0})
      * @param maxBidOffsetCents     maximum allowed distance below current {@code bestBid} in cents (default {@code 6})
      * @param lotShares             order size per ladder level in whole shares, {@code >= 5} (default {@code 25})
      * @param ladderLevels          number of resting ladder rungs per side in {@code [1, 4]} (default {@code 4})
@@ -94,6 +100,12 @@ public class ParameciumMakerStrategyConfig {
             double bboGammaOffsetCents,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.impulse-step-sigma-mult", defaultValue = "0.50")
             double impulseStepSigmaMult,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.overweight-edge-skew", defaultValue = "0.075")
+            double overweightEdgeSkew,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.underweight-edge-skew", defaultValue = "0.030")
+            double underweightEdgeSkew,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.inventory-bbo-skew-cents", defaultValue = "0.0")
+            double inventoryBboSkewCents,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-bid-offset-cents", defaultValue = "6")
             int maxBidOffsetCents,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.lot-shares", defaultValue = "25")
@@ -150,6 +162,15 @@ public class ParameciumMakerStrategyConfig {
         if (!Double.isFinite(impulseStepSigmaMult) || impulseStepSigmaMult < 0.1 || impulseStepSigmaMult > 100.0) {
             throw new IllegalArgumentException("impulseStepSigmaMult must be in [0.1, 100.0], got " + impulseStepSigmaMult);
         }
+        if (!Double.isFinite(overweightEdgeSkew) || overweightEdgeSkew < 0.0 || overweightEdgeSkew > 0.20) {
+            throw new IllegalArgumentException("overweightEdgeSkew must be in [0.0, 0.20], got " + overweightEdgeSkew);
+        }
+        if (!Double.isFinite(underweightEdgeSkew) || underweightEdgeSkew < 0.0 || underweightEdgeSkew > 0.20) {
+            throw new IllegalArgumentException("underweightEdgeSkew must be in [0.0, 0.20], got " + underweightEdgeSkew);
+        }
+        if (!Double.isFinite(inventoryBboSkewCents) || inventoryBboSkewCents < 0.0 || inventoryBboSkewCents > 6.0) {
+            throw new IllegalArgumentException("inventoryBboSkewCents must be in [0.0, 6.0], got " + inventoryBboSkewCents);
+        }
         if (maxBidOffsetCents < 1 || maxBidOffsetCents > 50) {
             throw new IllegalArgumentException("maxBidOffsetCents must be in [1, 50], got " + maxBidOffsetCents);
         }
@@ -194,6 +215,9 @@ public class ParameciumMakerStrategyConfig {
         this.gammaEdgeMargin = gammaEdgeMargin;
         this.bboGammaOffsetCents = bboGammaOffsetCents;
         this.impulseStepSigmaMult = impulseStepSigmaMult;
+        this.overweightEdgeSkew = overweightEdgeSkew;
+        this.underweightEdgeSkew = underweightEdgeSkew;
+        this.inventoryBboSkewCents = inventoryBboSkewCents;
         this.maxBidOffsetCents = maxBidOffsetCents;
         this.lotShares = lotShares;
         this.ladderLevels = ladderLevels;
@@ -225,6 +249,9 @@ public class ParameciumMakerStrategyConfig {
                 0.030,
                 1.0,
                 0.50,
+                0.075,
+                0.030,
+                0.0,
                 6,
                 25,
                 4,
@@ -265,6 +292,9 @@ public class ParameciumMakerStrategyConfig {
                 config.gammaEdgeMargin(),
                 config.bboGammaOffsetCents(),
                 config.impulseStepSigmaMult(),
+                config.overweightEdgeSkew(),
+                config.underweightEdgeSkew(),
+                config.inventoryBboSkewCents(),
                 config.maxBidOffsetCents(),
                 config.lotShares(),
                 config.ladderLevels(),
@@ -341,6 +371,21 @@ public class ParameciumMakerStrategyConfig {
     /** Returns the 2-second favorable fast-spot impulse threshold in multiples of {@code sigma_1s} for {@code +1c} BBO step-up. */
     public double impulseStepSigmaMult() {
         return impulseStepSigmaMult;
+    }
+
+    /** Returns the extra fair-value margin added at full overweight net imbalance {@code u = +1.0}. */
+    public double overweightEdgeSkew() {
+        return overweightEdgeSkew;
+    }
+
+    /** Returns the fair-value margin reduction applied at full underweight net imbalance {@code u = -1.0}. */
+    public double underweightEdgeSkew() {
+        return underweightEdgeSkew;
+    }
+
+    /** Returns the linear {@code bestBid} offset shift in cents at full net imbalance {@code |u| = 1.0}. */
+    public double inventoryBboSkewCents() {
+        return inventoryBboSkewCents;
     }
 
     /** Returns the maximum allowed distance below current {@code bestBid} in cents. */

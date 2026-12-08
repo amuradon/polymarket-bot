@@ -30,7 +30,12 @@ import java.util.List;
  *       {@code round(bboGammaOffsetCents * 4 * P_fair * (1 - P_fair))} cents below {@code best_bid} (quoting at
  *       {@code best_bid} in low-Gamma wings and deeper in high-Gamma ATM), stepping {@code +1c} above {@code best_bid}
  *       only on a fresh favorable 2-second fast-spot impulse.</li>
- *   <li><b>Two-Sided {@code BUY}-Only 1-Cent Post-Only Ladder, Hysteresis &amp; {@code 150}-Share Net Imbalance Cap</b>:
+ *   <li><b>Asymmetric Inventory Price Skew</b>: Shifts both fair-value margins and {@code best_bid} anchoring offsets
+ *       linearly with normalized net directional imbalance {@code u_side = clamp((Q_same - Q_opp) / maxNetImbalanceShares, -1, +1)}
+ *       — demanding deeper edge and passive BBO offset on the overweight side ({@code u_side > 0}) while relaxing
+ *       required edge (floored at {@code 0.0}) and stepping closer to or inside the spread on the underweight pairing
+ *       side ({@code u_side < 0}).</li>
+ *   <li><b>Two-Sided {@code BUY}-Only 1-Cent Post-Only Ladder, Hysteresis &amp; Net Directional Imbalance Cap</b>:
  *       Simultaneously quotes {@code OrderType.GTC_POST_ONLY} {@code BUY} ladders on both {@code UP} and {@code DOWN}
  *       with zero {@code SELL} or Taker orders (100% held to {@code Expiry Settlement}), preserves FIFO queue priority
  *       under hysteresis, serializes in-flight cancellations per slot, and caps net directional imbalance at
@@ -88,6 +93,11 @@ public class ParameciumMakerStrategy
     private final double gammaEdgeMargin;
     private final double bboGammaOffsetCents;
     private final double impulseStepSigmaMult;
+    private final double overweightEdgeSkew;
+    private final double underweightEdgeSkew;
+    private final double inventoryBboSkewCents;
+    private final double hysteresisBand;
+    private final double invMaxNetImbalance;
     private final int maxBidOffsetCents;
     private final int lotShares;
     private final int ladderLevels;
@@ -183,6 +193,11 @@ public class ParameciumMakerStrategy
         this.gammaEdgeMargin = unwrapped.gammaEdgeMargin();
         this.bboGammaOffsetCents = unwrapped.bboGammaOffsetCents();
         this.impulseStepSigmaMult = unwrapped.impulseStepSigmaMult();
+        this.overweightEdgeSkew = unwrapped.overweightEdgeSkew();
+        this.underweightEdgeSkew = unwrapped.underweightEdgeSkew();
+        this.inventoryBboSkewCents = unwrapped.inventoryBboSkewCents();
+        this.hysteresisBand = unwrapped.baseEdgeMargin() - unwrapped.keepEdgeMargin();
+        this.invMaxNetImbalance = 1.0 / unwrapped.maxNetImbalanceShares();
         this.maxBidOffsetCents = unwrapped.maxBidOffsetCents();
         this.lotShares = unwrapped.lotShares();
         this.ladderLevels = unwrapped.ladderLevels();
@@ -233,7 +248,7 @@ public class ParameciumMakerStrategy
         }
         this.context = context;
         if (Log.isInfoEnabled()) {
-            Log.infof("Initialized %s (tf=%s, tau=[%d..%d ms], price=[%.2f..%.2f], edge=%.3f/%.3f+gamma=%.3f, bboGammaOff=%.2fc, impSig=%.2f, ladder=%dx%dc @ %d sh, maxNetImb=%d sh)",
+            Log.infof("Initialized %s (tf=%s, tau=[%d..%d ms], price=[%.2f..%.2f], edge=%.3f/%.3f+gamma=%.3f, bboGammaOff=%.2fc, impSig=%.2f, invSkew=+%.3f/-%.3f/%.2fc, ladder=%dx%dc @ %d sh, maxNetImb=%d sh)",
                     getName(),
                     config.timeframe().getCode(),
                     minTauMs,
@@ -245,6 +260,9 @@ public class ParameciumMakerStrategy
                     gammaEdgeMargin,
                     bboGammaOffsetCents,
                     impulseStepSigmaMult,
+                    overweightEdgeSkew,
+                    underweightEdgeSkew,
+                    inventoryBboSkewCents,
                     ladderLevels,
                     ladderStepCents,
                     lotShares,
@@ -669,18 +687,21 @@ public class ParameciumMakerStrategy
         double openDown = context.getOpenShares(TradeDirection.DOWN);
         int upMaxAddShares = computeMaxAdditionalSideShares(openUp, openDown);
         int downMaxAddShares = computeMaxAdditionalSideShares(openDown, openUp);
+        double uUp = computeSideImbalanceRatio(openUp, openDown);
+        double uDown = -uUp;
 
         double pUp = lastModelProbUp;
         double pDown = Double.isFinite(pUp) ? (1.0 - pUp) : Double.NaN;
 
-        cancelSideRiskViolations(true, nowMs, pUp, lastBestAskUp, upMaxAddShares);
-        cancelSideRiskViolations(false, nowMs, pDown, lastBestAskDown, downMaxAddShares);
+        cancelSideRiskViolations(true, nowMs, pUp, uUp, lastBestAskUp, upMaxAddShares);
+        cancelSideRiskViolations(false, nowMs, pDown, uDown, lastBestAskDown, downMaxAddShares);
     }
 
     private void cancelSideRiskViolations(
             boolean isUp,
             long nowMs,
             double pFairSide,
+            double uSide,
             double bestAskSide,
             int maxAddShares) {
         String[] ids = isUp ? restingUpIds : restingDownIds;
@@ -689,7 +710,7 @@ public class ParameciumMakerStrategy
         boolean[] cancelPending = isUp ? cancelPendingUp : cancelPendingDown;
 
         boolean hasFair = Double.isFinite(pFairSide);
-        double effectiveKeepEdge = hasFair ? effectiveKeepEdgeMargin(pFairSide) : keepEdgeMargin;
+        double effectiveKeepEdge = hasFair ? effectiveKeepEdgeMargin(pFairSide, uSide) : keepEdgeMargin;
         boolean hasAsk = Double.isFinite(bestAskSide) && bestAskSide > 0.01;
         int strictBelowAskCent = hasAsk ? strictBelowAskCent(bestAskSide) : MAX_CENT;
 
@@ -772,6 +793,8 @@ public class ParameciumMakerStrategy
 
             int upMaxAddShares = computeMaxAdditionalSideShares(openUp, openDown);
             int downMaxAddShares = computeMaxAdditionalSideShares(openDown, openUp);
+            double uUp = computeSideImbalanceRatio(openUp, openDown);
+            double uDown = -uUp;
 
             double refSpotUsd = (!Double.isNaN(lastFastSpotUsd) && lastFastSpotUsd > 0.0)
                     ? lastFastSpotUsd
@@ -781,11 +804,11 @@ public class ParameciumMakerStrategy
             boolean upFavorableImpulse = impulse2sUsd >= impulseThreshUsd;
             boolean downFavorableImpulse = (-impulse2sUsd) >= impulseThreshUsd;
 
-            int upRungs = buildDesiredLadderCents(pUp, lastBestBidUp, lastBestAskUp, upMaxAddShares, upFavorableImpulse, desiredUpCents);
-            int downRungs = buildDesiredLadderCents(pDown, lastBestBidDown, lastBestAskDown, downMaxAddShares, downFavorableImpulse, desiredDownCents);
+            int upRungs = buildDesiredLadderCents(pUp, uUp, lastBestBidUp, lastBestAskUp, upMaxAddShares, upFavorableImpulse, desiredUpCents);
+            int downRungs = buildDesiredLadderCents(pDown, uDown, lastBestBidDown, lastBestAskDown, downMaxAddShares, downFavorableImpulse, desiredDownCents);
 
-            reconcileExistingSideSlots(true, nowMs, pUp, lastBestBidUp, lastBestAskUp, upMaxAddShares, upRungs, desiredUpCents, upRungMatched);
-            reconcileExistingSideSlots(false, nowMs, pDown, lastBestBidDown, lastBestAskDown, downMaxAddShares, downRungs, desiredDownCents, downRungMatched);
+            reconcileExistingSideSlots(true, nowMs, pUp, uUp, lastBestBidUp, lastBestAskUp, upMaxAddShares, upRungs, desiredUpCents, upRungMatched);
+            reconcileExistingSideSlots(false, nowMs, pDown, uDown, lastBestBidDown, lastBestAskDown, downMaxAddShares, downRungs, desiredDownCents, downRungMatched);
 
             double remainingFreeUsd = context.getAccountBalanceUsd();
             int cmdCount = 0;
@@ -820,10 +843,23 @@ public class ParameciumMakerStrategy
     }
 
     /**
+     * Computes normalized net directional imbalance ratio {@code u_side = clamp((openSame - openOpp) / maxNetImbalanceShares, -1, +1)}.
+     *
+     * @param openSame currently held shares on this side
+     * @param openOpp  currently held shares on the opposite side
+     * @return clamped imbalance ratio in {@code [-1.0, +1.0]}
+     */
+    private double computeSideImbalanceRatio(double openSame, double openOpp) {
+        return Math.clamp((openSame - openOpp) * invMaxNetImbalance, -1.0, 1.0);
+    }
+
+    /**
      * Computes desired passive {@code BUY} ladder prices in integer cents for one side using Gamma-adaptive
-     * fair-value margin and {@code best_bid} anchoring with conditional favorable fast-spot impulse BBO step-up.
+     * and inventory-skewed fair-value margin and {@code best_bid} anchoring with conditional favorable fast-spot
+     * impulse BBO step-up.
      *
      * @param pFairSide        model fair probability for this side
+     * @param uSide            normalized net directional imbalance ratio in {@code [-1.0, +1.0]} for this side
      * @param bestBidSide      current CLOB best bid for this side
      * @param bestAskSide      current CLOB best ask for this side
      * @param maxAddShares     remaining net directional share headroom on this side
@@ -833,6 +869,7 @@ public class ParameciumMakerStrategy
      */
     private int buildDesiredLadderCents(
             double pFairSide,
+            double uSide,
             double bestBidSide,
             double bestAskSide,
             int maxAddShares,
@@ -845,16 +882,22 @@ public class ParameciumMakerStrategy
             return 0;
         }
         int strictBelowAskCent = strictBelowAskCent(bestAskSide);
-        int fairBidCent = (int) Math.floor((pFairSide - effectiveBaseEdgeMargin(pFairSide)) * 100.0 + 1e-9);
+        int fairBidCent = (int) Math.floor((pFairSide - effectiveBaseEdgeMargin(pFairSide, uSide)) * 100.0 + 1e-9);
         int bestBidCent = (int) Math.floor(bestBidSide * 100.0 + 1e-6);
+        int passiveOffsetCent = (int) Math.round(
+                bboGammaOffsetCents * binaryGammaFactor(pFairSide) + inventoryBboSkewCents * uSide);
+        int passiveCapCent = bestBidCent >= minQuotePriceCent
+                ? Math.max(minQuotePriceCent, bestBidCent - passiveOffsetCent)
+                : bestBidCent;
         int bboCapCent;
         if (favorableImpulse) {
-            bboCapCent = bestBidCent + 1;
+            int overweightPenaltyCent = uSide > 0.0 ? (int) Math.round(inventoryBboSkewCents * uSide) : 0;
+            int impulseCapCent = bestBidCent >= minQuotePriceCent
+                    ? Math.max(minQuotePriceCent, bestBidCent + 1 - overweightPenaltyCent)
+                    : (bestBidCent + 1);
+            bboCapCent = Math.max(passiveCapCent, impulseCapCent);
         } else {
-            int gammaOffsetCent = (int) Math.round(bboGammaOffsetCents * binaryGammaFactor(pFairSide));
-            bboCapCent = bestBidCent >= minQuotePriceCent
-                    ? Math.max(minQuotePriceCent, bestBidCent - gammaOffsetCent)
-                    : bestBidCent;
+            bboCapCent = passiveCapCent;
         }
         int topCent = Math.min(strictBelowAskCent, Math.min(maxQuotePriceCent, Math.min(fairBidCent, bboCapCent)));
         int minAllowedCent = Math.max(minQuotePriceCent, bestBidCent - maxBidOffsetCents);
@@ -881,6 +924,7 @@ public class ParameciumMakerStrategy
             boolean isUp,
             long nowMs,
             double pFairSide,
+            double uSide,
             double bestBidSide,
             double bestAskSide,
             int maxAddShares,
@@ -900,7 +944,7 @@ public class ParameciumMakerStrategy
         int strictBelowAskCent = strictBelowAskCent(bestAskSide);
         int bestBidCent = (int) Math.floor(bestBidSide * 100.0 + 1e-6);
         int minAllowedCent = Math.max(minQuotePriceCent, bestBidCent - maxBidOffsetCents);
-        double effectiveKeepEdge = effectiveKeepEdgeMargin(pFairSide);
+        double effectiveKeepEdge = effectiveKeepEdgeMargin(pFairSide, uSide);
         boolean cooldownReady = (nowMs - lastSubmitMs) >= requoteCooldownMs;
 
         int keptShares = 0;
@@ -1264,12 +1308,13 @@ public class ParameciumMakerStrategy
         fmRingLen++;
     }
 
-    private double effectiveBaseEdgeMargin(double pFairSide) {
-        return baseEdgeMargin + gammaEdgeMargin * binaryGammaFactor(pFairSide);
+    private double effectiveBaseEdgeMargin(double pFairSide, double uSide) {
+        double invShift = uSide >= 0.0 ? (overweightEdgeSkew * uSide) : (underweightEdgeSkew * uSide);
+        return Math.max(0.0, baseEdgeMargin + gammaEdgeMargin * binaryGammaFactor(pFairSide) + invShift);
     }
 
-    private double effectiveKeepEdgeMargin(double pFairSide) {
-        return keepEdgeMargin + gammaEdgeMargin * binaryGammaFactor(pFairSide);
+    private double effectiveKeepEdgeMargin(double pFairSide, double uSide) {
+        return effectiveBaseEdgeMargin(pFairSide, uSide) - hysteresisBand;
     }
 
     private static double binaryGammaFactor(double pFairSide) {

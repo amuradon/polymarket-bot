@@ -73,6 +73,12 @@ class ParameciumMakerStrategyTest {
                 && Double.valueOf(1.0).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "impulseStepSigmaMult".equals(p.name())
                 && Double.valueOf(0.50).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "overweightEdgeSkew".equals(p.name())
+                && Double.valueOf(0.075).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "underweightEdgeSkew".equals(p.name())
+                && Double.valueOf(0.030).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "inventoryBboSkewCents".equals(p.name())
+                && Double.valueOf(0.0).equals(p.defaultValue()) && p.keyParam());
 
         StrategyParameterService.ConfiguredStrategy custom = paramService.instantiateStrategy(
                 "ParameciumMakerStrategy",
@@ -82,7 +88,10 @@ class ParameciumMakerStrategyTest {
                         "maxNetImbalanceShares", 120,
                         "gammaEdgeMargin", 0.025,
                         "bboGammaOffsetCents", 2.0,
-                        "impulseStepSigmaMult", 1.75));
+                        "impulseStepSigmaMult", 1.75,
+                        "overweightEdgeSkew", 0.030,
+                        "underweightEdgeSkew", 0.020,
+                        "inventoryBboSkewCents", 1.5));
         ParameciumMakerStrategy customInst = (ParameciumMakerStrategy) custom.strategy();
         assertThat(customInst.getConfig().lotShares()).isEqualTo(15);
         assertThat(customInst.getConfig().ladderLevels()).isEqualTo(3);
@@ -90,8 +99,23 @@ class ParameciumMakerStrategyTest {
         assertThat(customInst.getConfig().gammaEdgeMargin()).isEqualTo(0.025);
         assertThat(customInst.getConfig().bboGammaOffsetCents()).isEqualTo(2.0);
         assertThat(customInst.getConfig().impulseStepSigmaMult()).isEqualTo(1.75);
+        assertThat(customInst.getConfig().overweightEdgeSkew()).isEqualTo(0.030);
+        assertThat(customInst.getConfig().underweightEdgeSkew()).isEqualTo(0.020);
+        assertThat(customInst.getConfig().inventoryBboSkewCents()).isEqualTo(1.5);
 
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("lotShares", 4)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("overweightEdgeSkew", -0.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("overweightEdgeSkew", 0.21)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("underweightEdgeSkew", -0.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("underweightEdgeSkew", 0.30)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("inventoryBboSkewCents", -0.1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("inventoryBboSkewCents", 6.1)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("gammaEdgeMargin", -0.001)))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -285,6 +309,7 @@ class ParameciumMakerStrategyTest {
         ParameciumMakerStrategyConfig cfg = new ParameciumMakerStrategyConfig(
                 "5m", 5_000L, 298_000L, 5_000L, 500L,
                 0.02, 0.98, 0.012, 0.004, 0.020, 2.0, 1.50,
+                0.0, 0.0, 0.0,
                 6, 25, 2, 1, 150, 0.65, 0.50,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
@@ -386,6 +411,7 @@ class ParameciumMakerStrategyTest {
                 0.02, 0.98,
                 0.012, 0.004,
                 0.020, 2.0, 1.50,
+                0.0, 0.0, 0.0,
                 6, 25, 2, 1, 150,
                 0.65, 0.50,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
@@ -453,6 +479,98 @@ class ParameciumMakerStrategyTest {
         assertThat(engine.getOpenOrders().stream()
                 .filter(o -> o.side() == TradeDirection.UP)
                 .map(o -> Math.round(o.limitPrice() * 100.0)).toList()).contains(93L, 92L);
+    }
+
+    @Test
+    void shouldWidenOverweightSideAndTightenUnderweightPairingSideUnderAsymmetricInventorySkew() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        ParameciumMakerStrategyConfig cfg = new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 200L,
+                0.02, 0.98,
+                0.012, 0.004,
+                0.030, 1.0, 0.50,
+                0.040, 0.030, 2.0,
+                6, 25, 2, 1, 100,
+                0.65, 0.50,
+                "pm-updown", UP_TOKEN, DOWN_TOKEN);
+        ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
+        EngineFixture fx = createImmediateFixture(book, strategy, 10_000.0);
+        CoreTradingEngine engine = fx.engine();
+        SimulatedClobExecutionEngine sim = fx.sim();
+
+        long cStartSec = 1_796_517_600L; // exact 5m boundary
+        long cStartMs = cStartSec * 1_000L;
+        engine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        engine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+
+        // 1. Balanced inventory (0 / 0, u = 0.0): P_fair = 0.50, bestBid = 48c, bestAsk = 52c.
+        //    effectiveBaseEdge = 0.012 + 0.030 = 0.042 -> fairBidCent = 45c, bboCapCent = 48 - 1 = 47c -> [45c, 44c] on both sides!
+        long t10s = cStartMs + 10_000L;
+        engine.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 50_000.0, t10s);
+        engine.onCoinbaseUsdTrade(t10s, 50_000.0, 0.5, true);
+        setBook(book, t10s, 4800, 5200, 4800, 5200);
+        engine.onOrderBookUpdated(t10s);
+
+        assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList()).containsExactlyInAnyOrder(45L, 44L);
+        assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.DOWN)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList()).containsExactlyInAnyOrder(45L, 44L);
+
+        // 2. Fill 50 UP shares (2 rungs @ 45c & 44c) -> openUp = 50, openDown = 0 (u_Up = +0.50, u_Down = -0.50).
+        sim.onLastTrade(true, false, 4500, 100.0, t10s + 100L);
+        sim.onLastTrade(true, false, 4400, 100.0, t10s + 150L);
+
+        long t11s = cStartMs + 11_000L;
+        engine.onCoinbaseUsdTrade(t11s, 50_000.0, 0.5, true);
+        setBook(book, t11s, 4800, 5200, 4800, 5200);
+        engine.onOrderBookUpdated(t11s);
+        // At u_Up = +0.50: UP effectiveBaseEdge = 0.042 + 0.020 = 0.062 -> fairBidCent = 43c (pushed down 2c from 45c!),
+        // At u_Down = -0.50: DOWN effectiveBaseEdge = 0.042 - 0.015 = 0.027 -> fairBidCent = 47c,
+        //                    DOWN bboOffset = round(1.0 * 1.0 + 2.0 * (-0.50)) = 0c -> bboCapCent = 48c -> DOWN rolls UP to [47c, 46c]!
+        List<Long> skewedUpCents = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList();
+        List<Long> skewedDownCents = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.DOWN)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList();
+        assertThat(skewedUpCents).allMatch(c -> c <= 43L);
+        assertThat(skewedDownCents).contains(47L);
+
+        // 2b. On a favorable upward 2s spot impulse (+30 USD) while UP is overweight (u_Up = +0.50, inventoryBboSkewCents = 2.0),
+        //     overweightPenaltyCent = round(2.0 * 0.50) = 1c suppresses the +1c BBO step-up so UP stays <= bestBid (52c)!
+        long t11_8s = cStartMs + 11_800L;
+        engine.onPolyBoltCryptoPrice(t11_8s, "btcusd", "chainlink", 50_030.0, t11_8s);
+        engine.onCoinbaseUsdTrade(t11_8s, 50_030.0, 1.0, true);
+        setBook(book, t11_8s, 5200, 6200, 3800, 4800);
+        engine.onOrderBookUpdated(t11_8s);
+        assertThat(engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList()).allMatch(c -> c <= 52L);
+
+        // 3. Verify zero self-cancel when effectiveBaseEdge hits the 0.0 floor under extreme underweight skew (u = -1.0 in low-Gamma wing).
+        sim.onLastTrade(true, false, 5200, 100.0, t11_8s + 100L);
+        sim.onLastTrade(true, false, 4200, 100.0, t11_8s + 150L);
+        assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(100.0, within(1e-6));
+
+        long t250s = cStartMs + 250_000L;
+        engine.onPolyBoltCryptoPrice(t250s, "btcusd", "chainlink", 49_880.0, t250s);
+        engine.onCoinbaseUsdTrade(t250s, 49_880.0, 0.5, false);
+        setBook(book, t250s, 400, 700, 9300, 9600);
+        engine.onOrderBookUpdated(t250s);
+        List<String> pairingIds = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.DOWN)
+                .map(OpenOrder::clientOrderId).sorted().toList();
+        assertThat(pairingIds).isNotEmpty();
+
+        // Subsequent stationary tick must retain the exact same pairing order IDs (keepEdge < baseEdge even at 0.0 floor!).
+        long t251s = cStartMs + 251_000L;
+        engine.onCoinbaseUsdTrade(t251s, 49_880.0, 0.5, false);
+        setBook(book, t251s, 400, 700, 9300, 9600);
+        engine.onOrderBookUpdated(t251s);
+        List<String> pairingIdsAfter = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.DOWN)
+                .map(OpenOrder::clientOrderId).sorted().toList();
+        assertThat(pairingIdsAfter).isEqualTo(pairingIds);
     }
 
     private static EngineFixture createImmediateFixture(
