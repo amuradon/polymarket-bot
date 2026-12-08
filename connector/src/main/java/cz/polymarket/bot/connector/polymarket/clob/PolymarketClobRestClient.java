@@ -203,7 +203,7 @@ public class PolymarketClobRestClient {
                                 Log.debugf("CLOB POST /order expected microstructure rejection (HTTP 400): %s", respBody);
                             }
                         } else {
-                            Log.errorf("CLOB POST /order returned HTTP %d: %s", response.statusCode(), respBody);
+                            Log.warnf("CLOB POST /order returned HTTP %d: %s", response.statusCode(), respBody);
                         }
                         return new ClobOrderResponse(
                                 "HTTP " + response.statusCode() + ": " + respBody,

@@ -28,7 +28,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Contract tests for asynchronous latency probes ({@code GET /time}, {@code POST /v1/heartbeats},
  * and {@link PolymarketClobRestClient#submitProbeOrderAsync(ClobOrderEnvelope)}) verifying
- * probe {@code ERROR}-log suppression versus real-order {@code ERROR}-log preservation.
+ * probe {@code ERROR}-log suppression, {@code WARN}-level non-2xx HTTP status logging on real orders,
+ * and {@code ERROR}-log preservation on real-order transport/parse failures.
  */
 class PolymarketClobRestClientAsyncProbeTest {
 
@@ -134,19 +135,29 @@ class PolymarketClobRestClientAsyncProbeTest {
         };
         restLogger.addHandler(handler);
         try {
-            // 1. Probe HTTP 400 FOK miss -> zero SEVERE (ERROR) logs
+            // 1. Probe HTTP 400 FOK miss -> suppressed below WARNING (DEBUG)
             ClobOrderResponse probe400 = client.submitProbeOrderAsync(env).join();
             assertThat(probe400.success()).isFalse();
             assertThat(probe400.status()).isEqualTo("rejected");
             assertThat(probe400.errorMsg()).contains("HTTP 400");
-            assertThat(captured).noneMatch(r -> r.getLevel().intValue() >= Level.SEVERE.intValue());
+            assertThat(captured).noneMatch(r -> r.getLevel().intValue() >= Level.WARNING.intValue());
 
-            // 2. Real order HTTP 400 FOK rejection -> preserves SEVERE (ERROR) log
+            // 2. Real order non-2xx HTTP responses (400 FOK rejection & 500 timeout) -> logs WARNING (unified with POST /orders)
             captured.clear();
             ClobOrderResponse real400 = client.submitOrderAsync(env).join();
             assertThat(real400.success()).isFalse();
-            assertThat(captured).anyMatch(r -> r.getLevel().intValue() >= Level.SEVERE.intValue()
+            assertThat(captured).noneMatch(r -> r.getLevel().intValue() >= Level.SEVERE.intValue());
+            assertThat(captured).anyMatch(r -> r.getLevel().intValue() == Level.WARNING.intValue()
                     && r.getMessage() != null && r.getMessage().contains("HTTP 400"));
+
+            captured.clear();
+            statusCode.set(500);
+            responseBody.set("{\"error\":\"order timed out\"}");
+            ClobOrderResponse real500 = client.submitOrderAsync(env).join();
+            assertThat(real500.success()).isFalse();
+            assertThat(captured).noneMatch(r -> r.getLevel().intValue() >= Level.SEVERE.intValue());
+            assertThat(captured).anyMatch(r -> r.getLevel().intValue() == Level.WARNING.intValue()
+                    && r.getMessage() != null && r.getMessage().contains("HTTP 500"));
 
             // 3. Probe HTTP 429 & 500 -> WARNING (never SEVERE)
             for (int code : List.of(429, 500)) {

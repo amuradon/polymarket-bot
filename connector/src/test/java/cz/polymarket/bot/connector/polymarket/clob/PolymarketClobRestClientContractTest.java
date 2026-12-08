@@ -268,7 +268,7 @@ class PolymarketClobRestClientContractTest {
     }
 
     @Test
-    void shouldNotLogSevereOnExpectedFakLiquidityMissHttp400WhileStillLoggingSevereOnHttp500() throws Exception {
+    void shouldLogDebugOnExpectedMicrostructureHttp400AndWarnOnHttp500() throws Exception {
         List<java.util.logging.LogRecord> captured = new java.util.concurrent.CopyOnWriteArrayList<>();
         java.util.logging.Logger restLogger = java.util.logging.Logger.getLogger(PolymarketClobRestClient.class.getName());
         java.util.logging.Handler handler = new java.util.logging.Handler() {
@@ -312,7 +312,7 @@ class PolymarketClobRestClientContractTest {
             assertThat(fakMissResp.success()).isFalse();
             assertThat(fakMissResp.errorMsg()).contains("no orders found to match with FAK order");
             assertThat(captured)
-                    .noneMatch(r -> r.getLevel().intValue() >= java.util.logging.Level.SEVERE.intValue());
+                    .noneMatch(r -> r.getLevel().intValue() >= java.util.logging.Level.WARNING.intValue());
 
             captured.clear();
             bodyToReturn.set("{\"error\":\"invalid post-only order: order crosses book\"}");
@@ -323,16 +323,18 @@ class PolymarketClobRestClientContractTest {
             assertThat(postOnlyErrResp.success()).isFalse();
             assertThat(postOnlyErrResp.errorMsg()).contains("post-only");
             assertThat(captured)
-                    .noneMatch(r -> r.getLevel().intValue() >= java.util.logging.Level.SEVERE.intValue());
+                    .noneMatch(r -> r.getLevel().intValue() >= java.util.logging.Level.WARNING.intValue());
 
             captured.clear();
             statusToReturn.set(500);
-            bodyToReturn.set("{\"error\":\"upstream matching engine internal error\"}");
+            bodyToReturn.set("{\"error\":\"order timed out\"}");
 
             ClobOrderResponse serverErrResp = client.submitOrder(buyEnvelope);
             assertThat(serverErrResp.success()).isFalse();
             assertThat(captured)
-                    .anyMatch(r -> r.getLevel().intValue() >= java.util.logging.Level.SEVERE.intValue()
+                    .noneMatch(r -> r.getLevel().intValue() >= java.util.logging.Level.SEVERE.intValue());
+            assertThat(captured)
+                    .anyMatch(r -> r.getLevel().intValue() == java.util.logging.Level.WARNING.intValue()
                             && r.getMessage() != null
                             && r.getMessage().contains("HTTP 500"));
         } finally {
