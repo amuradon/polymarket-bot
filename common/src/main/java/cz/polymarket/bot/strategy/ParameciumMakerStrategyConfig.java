@@ -40,6 +40,7 @@ public class ParameciumMakerStrategyConfig {
     private final int ladderStepCents;
     private final int maxNetImbalanceShares;
     private final double minSigma1sBps;
+    private final double twapEffectiveLagSec;
     private final double sigmaFloorTwapUsd;
     private final String defaultMarketId;
     private final String upToken;
@@ -68,8 +69,9 @@ public class ParameciumMakerStrategyConfig {
      * @param ladderLevels          number of resting ladder rungs per side in {@code [1, 4]} (default {@code 4})
      * @param ladderStepCents       price spacing between consecutive ladder rungs in cents (default {@code 1})
      * @param maxNetImbalanceShares hard cap on net directional exposure {@code |Q_Up - Q_Down|} in shares (default {@code 100})
-     * @param minSigma1sBps         floor on 1-second spot volatility in basis points (default {@code 0.65})
-     * @param sigmaFloorTwapUsd     residual basis/oracle uncertainty floor inside final 60s TWAP window in USD (default {@code 0.50})
+     * @param minSigma1sBps         floor on 1-second spot volatility in basis points (default {@code 0.28})
+     * @param twapEffectiveLagSec   effective variance lag subtracted from remaining candle seconds {@code tau} for {@code tau >= 60s} (default {@code 48.0})
+     * @param sigmaFloorTwapUsd     residual basis/oracle uncertainty floor inside final 60s TWAP window in USD (default {@code 0.75})
      * @param defaultMarketId       logical fallback market identifier (default {@code "pm-updown"})
      * @param upToken               logical UP outcome token identifier (default {@code "UP"})
      * @param downToken             logical DOWN outcome token identifier (default {@code "DOWN"})
@@ -116,9 +118,11 @@ public class ParameciumMakerStrategyConfig {
             int ladderStepCents,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-net-imbalance-shares", defaultValue = "100")
             int maxNetImbalanceShares,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.min-sigma-1s-bps", defaultValue = "0.65")
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.min-sigma-1s-bps", defaultValue = "0.28")
             double minSigma1sBps,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.sigma-floor-twap-usd", defaultValue = "0.50")
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.twap-effective-lag-sec", defaultValue = "48.0")
+            double twapEffectiveLagSec,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.sigma-floor-twap-usd", defaultValue = "0.75")
             double sigmaFloorTwapUsd,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.default-market-id", defaultValue = "pm-updown")
             String defaultMarketId,
@@ -190,6 +194,9 @@ public class ParameciumMakerStrategyConfig {
         if (!Double.isFinite(minSigma1sBps) || minSigma1sBps <= 0.0 || minSigma1sBps > 20.0) {
             throw new IllegalArgumentException("minSigma1sBps must be in (0.0, 20.0], got " + minSigma1sBps);
         }
+        if (!Double.isFinite(twapEffectiveLagSec) || twapEffectiveLagSec < 0.0 || twapEffectiveLagSec > 58.0) {
+            throw new IllegalArgumentException("twapEffectiveLagSec must be in [0.0, 58.0], got " + twapEffectiveLagSec);
+        }
         if (!Double.isFinite(sigmaFloorTwapUsd) || sigmaFloorTwapUsd < 0.05 || sigmaFloorTwapUsd > 50.0) {
             throw new IllegalArgumentException("sigmaFloorTwapUsd must be in [0.05, 50.0], got " + sigmaFloorTwapUsd);
         }
@@ -224,6 +231,7 @@ public class ParameciumMakerStrategyConfig {
         this.ladderStepCents = ladderStepCents;
         this.maxNetImbalanceShares = maxNetImbalanceShares;
         this.minSigma1sBps = minSigma1sBps;
+        this.twapEffectiveLagSec = twapEffectiveLagSec;
         this.sigmaFloorTwapUsd = sigmaFloorTwapUsd;
         this.defaultMarketId = defaultMarketId.trim();
         this.upToken = upToken.trim();
@@ -257,8 +265,9 @@ public class ParameciumMakerStrategyConfig {
                 4,
                 1,
                 100,
-                0.65,
-                0.50,
+                0.28,
+                48.0,
+                0.75,
                 "pm-updown",
                 "UP",
                 "DOWN"
@@ -301,6 +310,7 @@ public class ParameciumMakerStrategyConfig {
                 config.ladderStepCents(),
                 config.maxNetImbalanceShares(),
                 config.minSigma1sBps(),
+                config.twapEffectiveLagSec(),
                 config.sigmaFloorTwapUsd(),
                 config.defaultMarketId(),
                 config.upToken(),
@@ -416,6 +426,11 @@ public class ParameciumMakerStrategyConfig {
     /** Returns the 1-second realized volatility floor in basis points. */
     public double minSigma1sBps() {
         return minSigma1sBps;
+    }
+
+    /** Returns the effective variance lag in seconds subtracted from {@code tau} for {@code tau >= 60s}. */
+    public double twapEffectiveLagSec() {
+        return twapEffectiveLagSec;
     }
 
     /** Returns the residual basis uncertainty floor inside the final 60s TWAP window in USD. */

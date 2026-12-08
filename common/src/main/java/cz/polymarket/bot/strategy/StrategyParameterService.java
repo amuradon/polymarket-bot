@@ -41,7 +41,8 @@ public class StrategyParameterService {
                     "minTauMs", "maxTauMs", "lotShares", "ladderLevels", "maxNetImbalanceShares",
                     "baseEdgeMargin", "keepEdgeMargin", "gammaEdgeMargin", "bboGammaOffsetCents",
                     "impulseStepSigmaMult", "overweightEdgeSkew", "underweightEdgeSkew",
-                    "inventoryBboSkewCents", "minQuotePrice", "maxQuotePrice"
+                    "inventoryBboSkewCents", "minSigma1sBps", "twapEffectiveLagSec",
+                    "sigmaFloorTwapUsd", "minQuotePrice", "maxQuotePrice"
             )
     );
 
@@ -538,7 +539,7 @@ public class StrategyParameterService {
         }
         if (lower.contains("sigma") || lower.contains("vol") || lower.contains("range")
                 || lower.contains("whipsaw") || lower.contains("parkinson") || lower.contains("bridge")
-                || lower.contains("basis") || lower.contains("return")) {
+                || lower.contains("basis") || lower.contains("return") || lower.contains("twap")) {
             return "Volatility & Model";
         }
         return "Market & Fees";

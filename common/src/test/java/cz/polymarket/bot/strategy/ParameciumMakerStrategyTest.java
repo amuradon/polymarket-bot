@@ -79,6 +79,12 @@ class ParameciumMakerStrategyTest {
                 && Double.valueOf(0.030).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "inventoryBboSkewCents".equals(p.name())
                 && Double.valueOf(0.0).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "minSigma1sBps".equals(p.name())
+                && Double.valueOf(0.28).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "twapEffectiveLagSec".equals(p.name())
+                && Double.valueOf(48.0).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "sigmaFloorTwapUsd".equals(p.name())
+                && Double.valueOf(0.75).equals(p.defaultValue()) && p.keyParam());
 
         StrategyParameterService.ConfiguredStrategy custom = paramService.instantiateStrategy(
                 "ParameciumMakerStrategy",
@@ -91,7 +97,8 @@ class ParameciumMakerStrategyTest {
                         "impulseStepSigmaMult", 1.75,
                         "overweightEdgeSkew", 0.030,
                         "underweightEdgeSkew", 0.020,
-                        "inventoryBboSkewCents", 1.5));
+                        "inventoryBboSkewCents", 1.5,
+                        "twapEffectiveLagSec", 32.5));
         ParameciumMakerStrategy customInst = (ParameciumMakerStrategy) custom.strategy();
         assertThat(customInst.getConfig().lotShares()).isEqualTo(15);
         assertThat(customInst.getConfig().ladderLevels()).isEqualTo(3);
@@ -102,6 +109,7 @@ class ParameciumMakerStrategyTest {
         assertThat(customInst.getConfig().overweightEdgeSkew()).isEqualTo(0.030);
         assertThat(customInst.getConfig().underweightEdgeSkew()).isEqualTo(0.020);
         assertThat(customInst.getConfig().inventoryBboSkewCents()).isEqualTo(1.5);
+        assertThat(customInst.getConfig().twapEffectiveLagSec()).isEqualTo(32.5);
 
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("lotShares", 4)))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -116,6 +124,18 @@ class ParameciumMakerStrategyTest {
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("inventoryBboSkewCents", -0.1)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("inventoryBboSkewCents", 6.1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("twapEffectiveLagSec", -0.5)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("twapEffectiveLagSec", 58.5)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("minSigma1sBps", 0.0)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("minSigma1sBps", 25.0)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("sigmaFloorTwapUsd", 0.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("sigmaFloorTwapUsd", 55.0)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("gammaEdgeMargin", -0.001)))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -265,9 +285,9 @@ class ParameciumMakerStrategyTest {
         List<String> initialIds = engine.getOpenOrders().stream().map(OpenOrder::clientOrderId).sorted().toList();
         assertThat(initialIds).hasSize(6);
 
-        // 1. Tiny spot wiggle (+0.20 USD -> < 0.2c fair value change): queue-preserving hysteresis keeps exact same order IDs!
+        // 1. Tiny spot wiggle (+0.08 USD -> < 0.2c fair value change): queue-preserving hysteresis keeps exact same order IDs!
         long t11s = cStartMs + 11_000L;
-        engine.onCoinbaseUsdTrade(t11s, 50_000.20, 0.5, true);
+        engine.onCoinbaseUsdTrade(t11s, 50_000.08, 0.5, true);
         setBook(book, t11s, 4900, 5100, 4900, 5100);
         engine.onOrderBookUpdated(t11s);
         drainScheduled(pq, engine, t11s + 50L);
@@ -310,7 +330,7 @@ class ParameciumMakerStrategyTest {
                 "5m", 5_000L, 298_000L, 5_000L, 500L,
                 0.02, 0.98, 0.012, 0.004, 0.020, 2.0, 1.50,
                 0.0, 0.0, 0.0,
-                6, 25, 2, 1, 150, 0.65, 0.50,
+                6, 25, 2, 1, 150, 0.65, 40.0, 0.50,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
         EngineFixture fx = createImmediateFixture(book, strategy, 10_000.0);
@@ -413,7 +433,7 @@ class ParameciumMakerStrategyTest {
                 0.020, 2.0, 1.50,
                 0.0, 0.0, 0.0,
                 6, 25, 2, 1, 150,
-                0.65, 0.50,
+                0.65, 40.0, 0.50,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
         EngineFixture fx = createImmediateFixture(book, strategy, 10_000.0);
@@ -491,7 +511,7 @@ class ParameciumMakerStrategyTest {
                 0.030, 1.0, 0.50,
                 0.040, 0.030, 2.0,
                 6, 25, 2, 1, 100,
-                0.65, 0.50,
+                0.65, 40.0, 0.50,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
         EngineFixture fx = createImmediateFixture(book, strategy, 10_000.0);
@@ -571,6 +591,57 @@ class ParameciumMakerStrategyTest {
                 .filter(o -> o.side() == TradeDirection.DOWN)
                 .map(OpenOrder::clientOrderId).sorted().toList();
         assertThat(pairingIdsAfter).isEqualTo(pairingIds);
+    }
+
+    @Test
+    void shouldSharpenLowVolatilityFairValueAndScaleWithTwapEffectiveLagSec() {
+        long cStartSec = 1_796_517_900L; // exact 5m boundary
+        long cStartMs = cStartSec * 1_000L;
+        long tEvalMs = cStartMs + 140_000L; // tau = 160s
+
+        // Compare high floor (0.65 bps -> $3.25/s at $50k) vs calibrated low-vol floor (0.28 bps -> $1.40/s at $50k)
+        // and wider TWAP lag (20s -> tauEff=140s) vs sharper TWAP lag (45s -> tauEff=115s) when spot is -20 USD below strike.
+        ParameciumMakerStrategy highFloor = new ParameciumMakerStrategy(new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 200L, 0.02, 0.98,
+                0.012, 0.004, 0.030, 1.0, 0.50, 0.075, 0.030, 0.0,
+                6, 25, 2, 1, 100, 0.65, 40.0, 0.50, "pm-updown", UP_TOKEN, DOWN_TOKEN));
+        ParameciumMakerStrategy lowFloorLag40 = new ParameciumMakerStrategy(new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 200L, 0.02, 0.98,
+                0.012, 0.004, 0.030, 1.0, 0.50, 0.075, 0.030, 0.0,
+                6, 25, 2, 1, 100, 0.28, 40.0, 0.50, "pm-updown", UP_TOKEN, DOWN_TOKEN));
+        ParameciumMakerStrategy lowFloorLag20 = new ParameciumMakerStrategy(new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 200L, 0.02, 0.98,
+                0.012, 0.004, 0.030, 1.0, 0.50, 0.075, 0.030, 0.0,
+                6, 25, 2, 1, 100, 0.28, 20.0, 0.50, "pm-updown", UP_TOKEN, DOWN_TOKEN));
+
+        for (ParameciumMakerStrategy s : List.of(highFloor, lowFloorLag40, lowFloorLag20)) {
+            PolymarketOrderBook b = new PolymarketOrderBook();
+            CoreTradingEngine eng = createImmediateFixture(b, s, 10_000.0).engine();
+            eng.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+            eng.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+            s.onSpotVolatility(tEvalMs, "BTCUSDT", 1.50, 12.0, 4.0);
+            s.onPolymarketCryptoPrice(tEvalMs, "btcusd", "chainlink", 49_980.0, tEvalMs);
+            s.onFastSpotMicro(tEvalMs, "BTCUSDT", 49_980.0, 0.0, 0.0);
+            setBook(b, tEvalMs, 1500, 1800, 8200, 8500);
+            eng.onOrderBookUpdated(tEvalMs);
+
+            if (s == lowFloorLag40) {
+                // With calibrated 0.28 bps floor, strategy accurately prices losing UP (< 12c) and quotes winning DOWN near 81-82c!
+                assertThat(eng.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)
+                        .map(o -> Math.round(o.limitPrice() * 100.0)).toList()).allMatch(c -> c <= 12L);
+                assertThat(eng.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.DOWN)
+                        .map(o -> Math.round(o.limitPrice() * 100.0)).toList()).isNotEmpty();
+            }
+        }
+
+        double pHighFloor = highFloor.getLastModelProbabilityUp();
+        double pLowFloorLag20 = lowFloorLag20.getLastModelProbabilityUp();
+        double pLowFloorLag40 = lowFloorLag40.getLastModelProbabilityUp();
+
+        // High 0.65 bps floor compresses P_fair(UP) falsely toward 0.50 (> 0.28), whereas true 1.50 USD/s vol yields < 0.12!
+        assertThat(pHighFloor).isGreaterThan(0.28);
+        assertThat(pLowFloorLag20).isLessThan(0.15).isGreaterThan(pLowFloorLag40);
+        assertThat(pLowFloorLag40).isLessThan(0.12);
     }
 
     private static EngineFixture createImmediateFixture(

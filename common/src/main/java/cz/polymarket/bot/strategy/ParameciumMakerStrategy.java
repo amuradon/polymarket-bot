@@ -22,9 +22,10 @@ import java.util.List;
  *       (de-biased against PolyBolt Chainlink {@code price_crypto} via a slow relative-basis EMA) and continuous
  *       cross-candle 1-second realized volatility from {@link SpotVolatilityIndicatorListener}.</li>
  *   <li><b>60-Second Chainlink TWAP Binary Fair Value</b>: Evaluates {@code P_fair(UP)} against the candle's
- *       opening 60s TWAP strike {@code K} using effective TWAP variance {@code max(1, tau - 40)s} for {@code tau >= 60s},
- *       and progressively locks in observed Chainlink {@code price_crypto} ticks inside {@code [tEnd - 60s, t]}
- *       with analytic remaining variance {@code sigma_1s^2 * tau^3 / 10_800} for {@code tau < 60s}.</li>
+ *       opening 60s TWAP strike {@code K} using calibrated effective TWAP variance {@code max(1, tau - twapEffectiveLagSec)s}
+ *       and realized volatility floor {@code minSigma1sBps} for {@code tau >= 60s}, and progressively locks in observed
+ *       Chainlink {@code price_crypto} ticks inside {@code [tEnd - 60s, t]} with analytic remaining variance
+ *       {@code sigma_1s^2 * tau^3 / 10_800} for {@code tau < 60s}.</li>
  *   <li><b>Gamma-Adaptive {@code best_bid} Anchoring &amp; Fair-Value Cushion</b>: Scales both entry and keep
  *       fair-value margins by binary Gamma {@code 4 * P_fair * (1 - P_fair)} and anchors passive ladders
  *       {@code round(bboGammaOffsetCents * 4 * P_fair * (1 - P_fair))} cents below {@code best_bid} (quoting at
@@ -104,6 +105,7 @@ public class ParameciumMakerStrategy
     private final int ladderStepCents;
     private final int maxNetImbalanceShares;
     private final double minSigma1sRatio;
+    private final double twapEffectiveLagSec;
     private final double sigmaFloorTwapUsd;
     private final String defaultMarketId;
     private final String upToken;
@@ -204,6 +206,7 @@ public class ParameciumMakerStrategy
         this.ladderStepCents = unwrapped.ladderStepCents();
         this.maxNetImbalanceShares = unwrapped.maxNetImbalanceShares();
         this.minSigma1sRatio = unwrapped.minSigma1sBps() * 1e-4;
+        this.twapEffectiveLagSec = unwrapped.twapEffectiveLagSec();
         this.sigmaFloorTwapUsd = unwrapped.sigmaFloorTwapUsd();
         this.defaultMarketId = unwrapped.defaultMarketId();
         this.upToken = unwrapped.upToken();
@@ -248,7 +251,7 @@ public class ParameciumMakerStrategy
         }
         this.context = context;
         if (Log.isInfoEnabled()) {
-            Log.infof("Initialized %s (tf=%s, tau=[%d..%d ms], price=[%.2f..%.2f], edge=%.3f/%.3f+gamma=%.3f, bboGammaOff=%.2fc, impSig=%.2f, invSkew=+%.3f/-%.3f/%.2fc, ladder=%dx%dc @ %d sh, maxNetImb=%d sh)",
+            Log.infof("Initialized %s (tf=%s, tau=[%d..%d ms], price=[%.2f..%.2f], edge=%.3f/%.3f+gamma=%.3f, bboGammaOff=%.2fc, impSig=%.2f, invSkew=+%.3f/-%.3f/%.2fc, minSig=%.2fbps, twapLag=%.1fs, twapFlr=%.2f, ladder=%dx%dc @ %d sh, maxNetImb=%d sh)",
                     getName(),
                     config.timeframe().getCode(),
                     minTauMs,
@@ -263,6 +266,9 @@ public class ParameciumMakerStrategy
                     overweightEdgeSkew,
                     underweightEdgeSkew,
                     inventoryBboSkewCents,
+                    config.minSigma1sBps(),
+                    twapEffectiveLagSec,
+                    sigmaFloorTwapUsd,
                     ladderLevels,
                     ladderStepCents,
                     lotShares,
@@ -629,7 +635,7 @@ public class ParameciumMakerStrategy
 
         double z;
         if (tauSec >= 60.0) {
-            double tauEff = Math.max(1.0, tauSec - 40.0);
+            double tauEff = Math.max(1.0, tauSec - twapEffectiveLagSec);
             double denom = Math.max(1e-6, sig1s * Math.sqrt(tauEff));
             z = (sHat - targetTwapOpenUsd) / denom;
         } else {
