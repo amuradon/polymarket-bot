@@ -4,6 +4,7 @@ import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.engine.CoreTradingEngine;
 import cz.polymarket.bot.engine.OpenOrder;
+import cz.polymarket.bot.engine.OrderExecutionGateway;
 import cz.polymarket.bot.engine.SimulatedClobExecutionEngine;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
@@ -642,6 +643,194 @@ class ParameciumMakerStrategyTest {
         assertThat(pHighFloor).isGreaterThan(0.28);
         assertThat(pLowFloorLag20).isLessThan(0.15).isGreaterThan(pLowFloorLag40);
         assertThat(pLowFloorLag40).isLessThan(0.12);
+    }
+
+    @Test
+    void shouldPreventLiveSelfSteppingOnImpulseReactToPeerEvacuationBehindOwnBidAndRespectCtfAskCeiling() {
+        PolymarketOrderBook liveBook = new PolymarketOrderBook();
+        liveBook.setMarketTokenIds(UP_TOKEN, DOWN_TOKEN);
+        ParameciumMakerStrategyConfig cfg = new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 200L,
+                0.02, 0.98,
+                0.012, 0.004,
+                0.020, 1.0, 0.50,
+                0.075, 0.030, 0.0,
+                6, 10, 2, 1, 40,
+                0.28, 48.0, 0.75,
+                "pm-updown", UP_TOKEN, DOWN_TOKEN);
+        ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
+
+        SpotTwapIndicator twap = new SpotTwapIndicator();
+        FastSpotMicroIndicator fastMicro = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
+        SpotVolatilityIndicator spotVol = new SpotVolatilityIndicator(SpotVolatilityIndicatorConfig.defaults(), fastMicro);
+        CoreTradingEngine liveEngine = new CoreTradingEngine(
+                liveBook, List.of(twap, fastMicro, spotVol), strategy, "BTCUSDT", 2_500.0);
+
+        // Non-simulated LIVE gateway (isSimulated() == false) echoing resting orders onto the public /ws/market book!
+        Map<String, OpenOrder> liveExchangeOrders = new java.util.HashMap<>();
+        boolean[] deferCancelAck = {false};
+        liveEngine.setExecutionGateway(new OrderExecutionGateway() {
+            @Override
+            public void executeOrder(
+                    OrderCommand command, TradeDirection side, boolean isBuy,
+                    int limitPriceMc, double normalizedShares, long submitTs) {
+                liveEngine.onExecutionReport(new ExecutionReport(
+                        command.clientOrderId(), "0x-" + command.clientOrderId(), "NEW",
+                        command.price(), BigDecimal.ZERO, submitTs, "Resting", true), submitTs, 25L);
+                int tick = limitPriceMc * 10;
+                boolean isUp = side == TradeDirection.UP;
+                double cur = liveBook.getRestingDepthAtTick(isUp, isBuy, tick);
+                liveBook.applyTickDelta(isUp, isBuy, tick, cur + normalizedShares, submitTs);
+                liveExchangeOrders.put(command.clientOrderId(), new OpenOrder(
+                        command.clientOrderId(), "0x-" + command.clientOrderId(), side, isBuy,
+                        command.orderType(), limitPriceMc * 1e-3, normalizedShares, 0.0, normalizedShares,
+                        OpenOrder.OrderStatus.OPEN, submitTs));
+            }
+
+            @Override
+            public void cancelOrder(String clientOrderId, String clobOrderId, long timestampMs) {
+                if (deferCancelAck[0] && clientOrderId.contains("-u-")) {
+                    return;
+                }
+                OpenOrder removed = liveExchangeOrders.remove(clientOrderId);
+                if (removed != null) {
+                    int tick = PolymarketOrderBook.priceToTick(removed.limitPrice());
+                    boolean isUp = removed.side() == TradeDirection.UP;
+                    double cur = liveBook.getRestingDepthAtTick(isUp, removed.isBuy(), tick);
+                    liveBook.applyTickDelta(isUp, removed.isBuy(), tick, Math.max(0.0, cur - removed.remainingShares()), timestampMs);
+                }
+                liveEngine.onExecutionReport(new ExecutionReport(
+                        clientOrderId, clobOrderId, "CANCELLED",
+                        BigDecimal.ZERO, BigDecimal.ZERO, timestampMs, "Cancelled", false), timestampMs, 25L);
+            }
+        });
+
+        long cStartSec = 1_796_518_200L; // exact 5m boundary
+        long cStartMs = cStartSec * 1_000L;
+        liveEngine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        liveEngine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+
+        // Seed initial peer-only wide-spread book: UP peer bid 48c (100 sh), UP peer ask 54c (100 sh); DOWN peer bid 46c, DOWN peer ask 52c
+        long t10s = cStartMs + 10_000L;
+        liveBook.applyTickDelta(true, true, 4800, 100.0, t10s);
+        liveBook.applyTickDelta(true, false, 5400, 100.0, t10s);
+        liveBook.applyTickDelta(false, true, 4600, 100.0, t10s);
+        liveBook.applyTickDelta(false, false, 5200, 100.0, t10s);
+        liveEngine.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 50_000.0, t10s);
+        liveEngine.onCoinbaseUsdTrade(t10s, 50_000.0, 0.5, true);
+        liveEngine.onOrderBookUpdated(t10s);
+
+        // 1. Trigger a favorable +36 USD 2s upward CEX impulse across 3 direct-USD trades -> UP steps +1c above peer 48c to 49c (49c & 48c).
+        //    Public /ws/market now reports raw bestBidUp = 0.49 (our own 10 sh order!) and raw bestAskDown = 0.51 (1.00 - 0.49).
+        liveEngine.onCoinbaseUsdTrade(cStartMs + 10_300L, 50_012.0, 0.8, true);
+        liveEngine.onCoinbaseUsdTrade(cStartMs + 10_600L, 50_024.0, 0.8, true);
+        long t10_9s = cStartMs + 10_900L;
+        liveEngine.onPolyBoltCryptoPrice(t10_9s, "btcusd", "chainlink", 50_036.0, t10_9s);
+        liveEngine.onCoinbaseUsdTrade(t10_9s, 50_036.0, 1.0, true);
+        liveEngine.onOrderBookUpdated(t10_9s);
+
+        assertThat(liveEngine.getPeerBestBid(TradeDirection.UP)).isCloseTo(0.48, within(1e-9));
+        assertThat(liveEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList()).contains(49L);
+
+        // 2. 300ms and 600ms later (cooldownReady == true, still inside the 2s favorable impulse, P_fair(UP) > 0.70!),
+        //    strategy MUST still resolve peerBestBidUp == 48c and MUST NOT self-step to 50c -> 51c -> 52c!
+        long t11_2s = cStartMs + 11_200L;
+        liveEngine.onCoinbaseUsdTrade(t11_2s, 50_038.0, 0.8, true);
+        liveEngine.onOrderBookUpdated(t11_2s);
+        long t11_5s = cStartMs + 11_500L;
+        liveEngine.onCoinbaseUsdTrade(t11_5s, 50_040.0, 0.8, true);
+        liveEngine.onOrderBookUpdated(t11_5s);
+
+        List<Long> liveUpCents = liveEngine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList();
+        assertThat(liveUpCents).containsExactlyInAnyOrder(49L, 48L);
+
+        // 3. Peer evacuation behind our solitary 49c top-of-book order where raw BBO AND 1c ask depths are 100% unchanged:
+        //    Move peer UP bid to 46c (outside 1c depth of 49c) and fill our 48c slot so our 2nd UP slot re-anchors below 48c (<= 46c, also outside 1c of 49c).
+        long t11_8s = cStartMs + 11_800L;
+        liveBook.applyTickDelta(false, false, 5200, 0.0, t11_8s); // clear peer's complementary 52c DOWN ask (= 48c UP bid)
+        for (OpenOrder upOrd : liveEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP).toList()) {
+            if (Math.round(upOrd.limitPrice() * 100.0) == 48L) {
+                liveBook.applyTickDelta(true, true, 4800, 0.0, t11_8s);
+                liveBook.applyTickDelta(true, true, 4600, 100.0, t11_8s);
+                liveEngine.onExecutionReport(new ExecutionReport(
+                        upOrd.clientOrderId(), upOrd.clobOrderId(), "FILLED",
+                        BigDecimal.valueOf(0.48), BigDecimal.valueOf(10), t11_8s, "Filled", true), t11_8s, 5L);
+                liveExchangeOrders.remove(upOrd.clientOrderId());
+            }
+        }
+        liveEngine.onOrderBookUpdated(t11_8s);
+        assertThat(liveEngine.getPeerBestBid(TradeDirection.UP)).isCloseTo(0.46, within(1e-9));
+
+        // During a stale-quote gap (t17s > 5s after t11.8s), fill our lower UP slot (< 48c, outside 1c of 49c -> depth1cDown stays 10.0!),
+        // leaving slot 1 empty because book age > maxQuoteAgeMs.
+        long t17s = cStartMs + 17_000L;
+        for (OpenOrder upOrd : liveEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP).toList()) {
+            long cent = Math.round(upOrd.limitPrice() * 100.0);
+            if (cent < 49L) {
+                int tick = PolymarketOrderBook.priceToTick(upOrd.limitPrice());
+                double rem = Math.max(0.0, liveBook.getRestingDepthAtTick(true, true, tick) - 10.0);
+                liveBook.applyTickDelta(true, true, tick, rem, t11_8s);
+                liveEngine.onExecutionReport(new ExecutionReport(
+                        upOrd.clientOrderId(), upOrd.clobOrderId(), "FILLED",
+                        BigDecimal.valueOf(upOrd.limitPrice()), BigDecimal.valueOf(10), t17s, "Filled", true), t17s, 5L);
+                liveExchangeOrders.remove(upOrd.clientOrderId());
+            }
+        }
+        assertThat(liveEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP).count()).isEqualTo(1L);
+
+        // Now at t17.1s, peer evacuates 46c -> 40c. Every field of OrderBookQuote (BBO 0.49/0.54, 0.46/0.51 and 1c depths 100.0, 10.0)
+        // matches latestDispatchedQuote from t11.8s (hasSameExecutableState == true!), so ONLY live peer-bid tracking dispatches and anchors <= 40c!
+        liveBook.applyTickDelta(true, true, 4600, 0.0, t17s + 100L);
+        liveBook.applyTickDelta(true, true, 4000, 100.0, t17s + 100L);
+        liveEngine.onOrderBookUpdated(t17s + 100L);
+
+        assertThat(liveEngine.getPeerBestBid(TradeDirection.UP)).isCloseTo(0.40, within(1e-9));
+        List<Long> afterEvacUpCents = liveEngine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList();
+        assertThat(afterEvacUpCents).hasSize(2).contains(49L).anyMatch(c -> c <= 40L);
+
+        // 4. Verify CTF ask ceiling safety during an in-flight cancel whip-saw:
+        //    Defer UP cancel ACKs (simulating CLOB cancel RTT while our UP 49c bid still rests on Polymarket -> bestAskDown == 0.51),
+        //    move peer DOWN bid up to 50c, and send an acute downward CEX whip-saw to 49,960 USD (wanting DOWN 51c if unfiltered).
+        //    Because raw bestAskDown (0.51) is preserved, strictBelowAskCent caps DOWN strictly at <= 50c (never CTF-crossing UP 49c!).
+        deferCancelAck[0] = true;
+        long t18s = cStartMs + 18_000L;
+        liveBook.applyTickDelta(false, true, 5000, 100.0, t18s);
+        liveEngine.onCoinbaseUsdTrade(t18s + 100L, 49_990.0, 1.0, false);
+        liveEngine.onCoinbaseUsdTrade(t18s + 300L, 49_975.0, 1.0, false);
+        long t18_5s = t18s + 500L;
+        liveEngine.onPolyBoltCryptoPrice(t18_5s, "btcusd", "chainlink", 49_960.0, t18_5s);
+        liveEngine.onCoinbaseUsdTrade(t18_5s, 49_960.0, 1.0, false);
+        liveEngine.onOrderBookUpdated(t18_5s);
+
+        List<Long> whipSawDownCents = liveEngine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.DOWN)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList();
+        assertThat(whipSawDownCents).contains(50L).allMatch(c -> c <= 50L);
+
+        // 5. Verify activeOrders non-empty -> empty transition in LIVE:
+        //    Clear all remaining active orders during a stale-quote gap (t24s > 5s after t18.5s) while a peer steps into
+        //    the exact same top-of-book prices & 1c depths as latestDispatchedQuote (hasSameExecutableState == true!).
+        //    Even with activeOrders empty (trackLivePeerBids == false), livePeerBidUp changed from 0.40 -> 0.49, so quote dispatches!
+        deferCancelAck[0] = false;
+        long t24s = cStartMs + 24_000L;
+        for (OpenOrder openOrd : List.copyOf(liveEngine.getOpenOrders())) {
+            liveExchangeOrders.remove(openOrd.clientOrderId());
+            liveEngine.onExecutionReport(new ExecutionReport(
+                    openOrd.clientOrderId(), openOrd.clobOrderId(), "CANCELLED",
+                    BigDecimal.ZERO, BigDecimal.ZERO, t24s, "Cancelled", false), t24s, 5L);
+        }
+        assertThat(liveEngine.getOpenOrderCount()).isZero();
+
+        // Touch book timestamp at t24.1s without changing any BBO price or 1c depth (peer now owns the 10 sh @ UP 49c and DOWN 50c!)
+        double up49Depth = liveBook.getRestingDepthAtTick(true, true, 4900);
+        liveBook.applyTickDelta(true, true, 4900, up49Depth, t24s + 100L);
+        liveEngine.onOrderBookUpdated(t24s + 100L);
+        assertThat(liveEngine.getOpenOrderCount()).isGreaterThan(0);
     }
 
     private static EngineFixture createImmediateFixture(

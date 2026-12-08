@@ -768,27 +768,12 @@ public class PolymarketOrderBook {
         }
         double invDecayTicks = 1.0 / decayTicks;
 
-        int peerBestUpBid = -1;
-        int curBid = MAX_TICK;
-        while (curBid >= 0) {
-            int tExp = findNextBidFrom(curBid, upBids, upBidMask, upBidsConsumed);
-            int ctComp = findNextAskFrom(MAX_TICK - curBid, downAsks, downAskMask, downAsksConsumed);
-            int tComp = ctComp <= MAX_TICK ? (MAX_TICK - ctComp) : -1;
-            int t = Math.max(tExp, tComp);
-            if (t < 0) {
-                break;
-            }
-            if (getPeerUpDepthAtTick(true, t, ownUpDepthLookup) > EPS) {
-                peerBestUpBid = t;
-                break;
-            }
-            curBid = t - 1;
-        }
+        int peerBestUpBid = findPeerBestUpBidTick(ownUpDepthLookup);
 
         double weightedUpBid = 0.0;
         if (peerBestUpBid >= 0) {
             int minBidTick = Math.max(0, peerBestUpBid - windowTicks);
-            curBid = peerBestUpBid;
+            int curBid = peerBestUpBid;
             while (curBid >= minBidTick) {
                 int tExp = findNextBidFrom(curBid, upBids, upBidMask, upBidsConsumed);
                 int ctComp = findNextAskFrom(MAX_TICK - curBid, downAsks, downAskMask, downAsksConsumed);
@@ -806,27 +791,12 @@ public class PolymarketOrderBook {
             }
         }
 
-        int peerBestUpAsk = MAX_TICK + 1;
-        int curAsk = 0;
-        while (curAsk <= MAX_TICK) {
-            int tExp = findNextAskFrom(curAsk, upAsks, upAskMask, upAsksConsumed);
-            int ctComp = findNextBidFrom(MAX_TICK - curAsk, downBids, downBidMask, downBidsConsumed);
-            int tComp = ctComp >= 0 ? (MAX_TICK - ctComp) : (MAX_TICK + 1);
-            int t = Math.min(tExp, tComp);
-            if (t > MAX_TICK) {
-                break;
-            }
-            if (getPeerUpDepthAtTick(false, t, ownUpDepthLookup) > EPS) {
-                peerBestUpAsk = t;
-                break;
-            }
-            curAsk = t + 1;
-        }
+        int peerBestUpAsk = findPeerBestUpAskTick(ownUpDepthLookup);
 
         double weightedUpAsk = 0.0;
         if (peerBestUpAsk <= MAX_TICK) {
             int maxAskTick = Math.min(MAX_TICK, peerBestUpAsk + windowTicks);
-            curAsk = peerBestUpAsk;
+            int curAsk = peerBestUpAsk;
             while (curAsk <= maxAskTick) {
                 int tExp = findNextAskFrom(curAsk, upAsks, upAskMask, upAsksConsumed);
                 int ctComp = findNextBidFrom(MAX_TICK - curAsk, downBids, downBidMask, downBidsConsumed);
@@ -849,6 +819,71 @@ public class PolymarketOrderBook {
         }
         double obiUp = (weightedUpBid - weightedUpAsk) / (weightedUpBid + weightedUpAsk + priorShares);
         return isUp ? obiUp : -obiUp;
+    }
+
+    /**
+     * Resolves the highest peer-only resting bid price in {@code [0.0, 1.0)} for {@code UP} or {@code DOWN}
+     * with zero heap allocations, scanning active 64-bit tick bitmasks across explicit and binary-complement
+     * levels while subtracting the strategy's own {@code LIVE} resting shares via {@code ownUpDepthLookup}.
+     *
+     * @param isUp             {@code true} for {@code UP} bid, {@code false} for {@code DOWN} bid
+     * @param ownUpDepthLookup optional live own-order depth subtractor ({@code null} in {@code PAPER}/{@code BACKTEST})
+     * @return highest peer resting bid price in {@code (0.0, 1.0)}, or {@code 0.0} when no peer bid exists
+     */
+    public double getPeerBestBid(boolean isUp, OwnDepthLookup ownUpDepthLookup) {
+        if (ownUpDepthLookup == null) {
+            double bid = isUp ? getBestBidUp() : getBestBidDown();
+            return Double.isFinite(bid) && bid > 0.0 ? bid : 0.0;
+        }
+        if (isUp) {
+            int t = findPeerBestUpBidTick(ownUpDepthLookup);
+            if (t < 0) {
+                return 0.0;
+            }
+            return (t == 0 && upBids[0] <= upBidsConsumed[0] + EPS) ? MIN_COMPLEMENT_PRICE : (t * TICK_INV);
+        }
+        int u = findPeerBestUpAskTick(ownUpDepthLookup);
+        if (u > MAX_TICK) {
+            return 0.0;
+        }
+        int d = MAX_TICK - u;
+        return (d == 0 && downBids[0] <= downBidsConsumed[0] + EPS) ? MIN_COMPLEMENT_PRICE : (d * TICK_INV);
+    }
+
+    private int findPeerBestUpBidTick(OwnDepthLookup ownUpDepthLookup) {
+        int curBid = MAX_TICK;
+        while (curBid >= 0) {
+            int tExp = findNextBidFrom(curBid, upBids, upBidMask, upBidsConsumed);
+            int ctComp = findNextAskFrom(MAX_TICK - curBid, downAsks, downAskMask, downAsksConsumed);
+            int tComp = ctComp <= MAX_TICK ? (MAX_TICK - ctComp) : -1;
+            int t = Math.max(tExp, tComp);
+            if (t < 0) {
+                return -1;
+            }
+            if (getPeerUpDepthAtTick(true, t, ownUpDepthLookup) > EPS) {
+                return t;
+            }
+            curBid = t - 1;
+        }
+        return -1;
+    }
+
+    private int findPeerBestUpAskTick(OwnDepthLookup ownUpDepthLookup) {
+        int curAsk = 0;
+        while (curAsk <= MAX_TICK) {
+            int tExp = findNextAskFrom(curAsk, upAsks, upAskMask, upAsksConsumed);
+            int ctComp = findNextBidFrom(MAX_TICK - curAsk, downBids, downBidMask, downBidsConsumed);
+            int tComp = ctComp >= 0 ? (MAX_TICK - ctComp) : (MAX_TICK + 1);
+            int t = Math.min(tExp, tComp);
+            if (t > MAX_TICK) {
+                return MAX_TICK + 1;
+            }
+            if (getPeerUpDepthAtTick(false, t, ownUpDepthLookup) > EPS) {
+                return t;
+            }
+            curAsk = t + 1;
+        }
+        return MAX_TICK + 1;
     }
 
     private double getPeerUpDepthAtTick(boolean isUpBid, int upTick, OwnDepthLookup ownUpDepthLookup) {

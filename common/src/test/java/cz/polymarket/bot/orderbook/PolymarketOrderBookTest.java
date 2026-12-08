@@ -265,4 +265,52 @@ class PolymarketOrderBookTest {
         assertThat(edgeBook.getBestAskUp()).isCloseTo(0.0001, within(1e-9));
         assertThat(edgeBook.consumeMakerCrossedLiquidity(true, 100, 100.0)).isCloseTo(42.0, within(1e-9));
     }
+
+    @Test
+    void shouldResolvePeerBestBidExcludingOwnLiveOrdersAcrossExplicitAndComplementLevels() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        // Peer UP bids at 0.48 (50 sh) and 0.475 sub-cent (30 sh); our own LIVE UP bid alone at 0.49 (10 sh)
+        book.applyTickDelta(true, true, 4750, 30.0, 1_000L);
+        book.applyTickDelta(true, true, 4800, 50.0, 1_000L);
+        book.applyTickDelta(true, true, 4900, 10.0, 1_005L);
+
+        // Peer DOWN bid at 0.46 (80 sh -> mirrored UP ask 0.54); our own LIVE DOWN bid alone at 0.48 (10 sh -> mirrored UP ask 0.52)
+        book.applyTickDelta(false, true, 4600, 80.0, 1_000L);
+        book.applyTickDelta(false, true, 4800, 10.0, 1_005L);
+
+        PolymarketOrderBook.OwnDepthLookup ownLookup = (isUpBid, upTick) -> {
+            if (isUpBid && upTick == 4900) {
+                return 10.0;
+            }
+            if (!isUpBid && upTick == 5200) { // DOWN bid @ 0.48 maps to UP ask @ 0.52 (10_000 - 4800)
+                return 10.0;
+            }
+            return 0.0;
+        };
+
+        // Without lookup (PAPER / BACKTEST), raw BBO is returned
+        assertThat(book.getPeerBestBid(true, null)).isCloseTo(0.49, within(1e-9));
+        assertThat(book.getPeerBestBid(false, null)).isCloseTo(0.48, within(1e-9));
+
+        // With LIVE lookup, own solitary top bids are excluded -> resolves peer 0.48 on UP and peer 0.46 on DOWN
+        assertThat(book.getPeerBestBid(true, ownLookup)).isCloseTo(0.48, within(1e-9));
+        assertThat(book.getPeerBestBid(false, ownLookup)).isCloseTo(0.46, within(1e-9));
+
+        // If peer removes 0.48 on UP, bitmask scan resolves sub-cent peer 0.475 accurately
+        book.applyTickDelta(true, true, 4800, 0.0, 1_010L);
+        assertThat(book.getPeerBestBid(true, ownLookup)).isCloseTo(0.475, within(1e-9));
+
+        // If peer ALSO joins 0.49 alongside our 10 sh (total 15 sh -> 5 peer sh), 0.49 IS a valid peer best bid
+        book.applyTickDelta(true, true, 4900, 15.0, 1_015L);
+        assertThat(book.getPeerBestBid(true, ownLookup)).isCloseTo(0.49, within(1e-9));
+
+        // If all peer bids vanish leaving only our own 10 sh @ 0.49, getPeerBestBid returns 0.0
+        book.applyTickDelta(true, true, 4900, 10.0, 1_020L);
+        book.applyTickDelta(true, true, 4750, 0.0, 1_020L);
+        assertThat(book.getPeerBestBid(true, ownLookup)).isCloseTo(0.0, within(1e-9));
+
+        // Boundary tick MAX_TICK on complementary ask maps to MIN_COMPLEMENT_PRICE (0.0001), matching getBestBidUp()
+        book.applyTickDelta(false, false, PolymarketOrderBook.MAX_TICK, 20.0, 1_025L);
+        assertThat(book.getPeerBestBid(true, ownLookup)).isCloseTo(0.0001, within(1e-9));
+    }
 }

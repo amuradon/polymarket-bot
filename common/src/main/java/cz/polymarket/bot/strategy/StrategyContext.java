@@ -132,6 +132,20 @@ public interface StrategyContext {
     }
 
     /**
+     * Returns the highest peer-only resting bid price in {@code (0.0, 1.0)} for {@code side}, automatically
+     * subtracting the strategy's own resting shares on {@code LIVE} execution gateways so {@code LIVE},
+     * {@code PAPER}, and {@code BACKTEST} observe identical peer-only top-of-book bid prices.
+     * Returns {@code 0.0} when no peer bid liquidity exists on {@code side}, or {@link Double#NaN} when
+     * the context is not backed by an initialized L2 order book.
+     *
+     * @param side outcome direction ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
+     * @return peer best bid price in {@code [0.0, 1.0)}, or {@link Double#NaN} if unbacked
+     */
+    default double getPeerBestBid(TradeDirection side) {
+        return Double.NaN;
+    }
+
+    /**
      * Returns the last accepted Polymarket CLOB exchange server timestamp in ms for {@code side},
      * or {@code -1} when unavailable.
      *

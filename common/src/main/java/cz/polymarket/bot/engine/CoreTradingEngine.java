@@ -230,6 +230,8 @@ public class CoreTradingEngine implements
 
     private OrderBookQuote latestDispatchedQuote = null;
     private long lastDispatchedMutationVersion = -1L;
+    private double lastDispatchedPeerBidUp = Double.NaN;
+    private double lastDispatchedPeerBidDown = Double.NaN;
     private double initialCapitalUsd;
     private double cashBalanceUsd;
     private double realizedEquityUsd;
@@ -519,6 +521,8 @@ public class CoreTradingEngine implements
         if (!warmupMode) {
             // Reset active candle boundary tracking if exiting warm-up into the first evaluated candle
             this.latestDispatchedQuote = null;
+            this.lastDispatchedPeerBidUp = Double.NaN;
+            this.lastDispatchedPeerBidDown = Double.NaN;
         }
     }
 
@@ -780,6 +784,8 @@ public class CoreTradingEngine implements
     public void invalidateLatestDispatchedQuote() {
         this.latestDispatchedQuote = null;
         this.lastDispatchedMutationVersion = -1L;
+        this.lastDispatchedPeerBidUp = Double.NaN;
+        this.lastDispatchedPeerBidDown = Double.NaN;
     }
 
     @Override
@@ -889,6 +895,23 @@ public class CoreTradingEngine implements
             return Math.max(0.0, raw - sumLiveOwnRestingSharesOnUpBook(mappedUpBid, mappedUpTick));
         }
         return raw;
+    }
+
+    @Override
+    public double getPeerBestBid(TradeDirection side) {
+        if (side == null || side == TradeDirection.NO_TRADE) {
+            return 0.0;
+        }
+        if (orderBook.getLastUpdateTimeMs() <= 0L && orderBook.getMutationVersion() == 0L) {
+            return Double.NaN;
+        }
+        PolymarketOrderBook.OwnDepthLookup ownLookup =
+                (executionGateway != null
+                        && !executionGateway.isSimulated()
+                        && !activeOrders.isEmpty())
+                        ? liveOwnUpDepthLookup
+                        : null;
+        return orderBook.getPeerBestBid(side == TradeDirection.UP, ownLookup);
     }
 
     @Override
@@ -1381,18 +1404,7 @@ public class CoreTradingEngine implements
         if (nextQuote == null) {
             return;
         }
-        long currentMutationVersion = orderBook.getMutationVersion();
-        if (activeStrategy.requiresAllBookMutations()) {
-            if (latestDispatchedQuote != null && currentMutationVersion == lastDispatchedMutationVersion) {
-                return;
-            }
-        } else if (nextQuote.hasSameExecutableState(latestDispatchedQuote)) {
-            return;
-        }
-        this.latestDispatchedQuote = nextQuote;
-        this.lastDispatchedMutationVersion = currentMutationVersion;
-        updatePositionPriceObservations(nextQuote);
-        activeStrategy.onOrderBookQuote(nextQuote);
+        dispatchOrderBookQuoteIfChanged(nextQuote);
     }
 
     /**
@@ -1407,16 +1419,37 @@ public class CoreTradingEngine implements
         if (nextQuote == null) {
             return;
         }
+        dispatchOrderBookQuoteIfChanged(nextQuote);
+    }
+
+    private void dispatchOrderBookQuoteIfChanged(OrderBookQuote nextQuote) {
         long currentMutationVersion = orderBook.getMutationVersion();
         if (activeStrategy.requiresAllBookMutations()) {
             if (latestDispatchedQuote != null && currentMutationVersion == lastDispatchedMutationVersion) {
                 return;
             }
-        } else if (nextQuote.hasSameExecutableState(latestDispatchedQuote)) {
+            this.latestDispatchedQuote = nextQuote;
+            this.lastDispatchedMutationVersion = currentMutationVersion;
+            this.lastDispatchedPeerBidUp = Double.NaN;
+            this.lastDispatchedPeerBidDown = Double.NaN;
+            updatePositionPriceObservations(nextQuote);
+            activeStrategy.onOrderBookQuote(nextQuote);
+            return;
+        }
+        boolean trackLivePeerBids = executionGateway != null
+                && !executionGateway.isSimulated()
+                && !activeOrders.isEmpty();
+        double livePeerBidUp = trackLivePeerBids ? orderBook.getPeerBestBid(true, liveOwnUpDepthLookup) : nextQuote.bestBidUp();
+        double livePeerBidDown = trackLivePeerBids ? orderBook.getPeerBestBid(false, liveOwnUpDepthLookup) : nextQuote.bestBidDown();
+        if (nextQuote.hasSameExecutableState(latestDispatchedQuote)
+                && Math.abs(livePeerBidUp - lastDispatchedPeerBidUp) <= 1e-6
+                && Math.abs(livePeerBidDown - lastDispatchedPeerBidDown) <= 1e-6) {
             return;
         }
         this.latestDispatchedQuote = nextQuote;
         this.lastDispatchedMutationVersion = currentMutationVersion;
+        this.lastDispatchedPeerBidUp = livePeerBidUp;
+        this.lastDispatchedPeerBidDown = livePeerBidDown;
         updatePositionPriceObservations(nextQuote);
         activeStrategy.onOrderBookQuote(nextQuote);
     }
@@ -1449,6 +1482,9 @@ public class CoreTradingEngine implements
             return;
         }
         this.latestDispatchedQuote = quote;
+        this.lastDispatchedMutationVersion = orderBook.getMutationVersion();
+        this.lastDispatchedPeerBidUp = quote.bestBidUp();
+        this.lastDispatchedPeerBidDown = quote.bestBidDown();
         updatePositionPriceObservations(quote);
         activeStrategy.onOrderBookQuote(quote);
     }

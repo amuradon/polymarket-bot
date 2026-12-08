@@ -26,11 +26,13 @@ import java.util.List;
  *       and realized volatility floor {@code minSigma1sBps} for {@code tau >= 60s}, and progressively locks in observed
  *       Chainlink {@code price_crypto} ticks inside {@code [tEnd - 60s, t]} with analytic remaining variance
  *       {@code sigma_1s^2 * tau^3 / 10_800} for {@code tau < 60s}.</li>
- *   <li><b>Gamma-Adaptive {@code best_bid} Anchoring &amp; Fair-Value Cushion</b>: Scales both entry and keep
+ *   <li><b>Gamma-Adaptive Peer-Only {@code best_bid} Anchoring &amp; Fair-Value Cushion</b>: Scales both entry and keep
  *       fair-value margins by binary Gamma {@code 4 * P_fair * (1 - P_fair)} and anchors passive ladders
- *       {@code round(bboGammaOffsetCents * 4 * P_fair * (1 - P_fair))} cents below {@code best_bid} (quoting at
- *       {@code best_bid} in low-Gamma wings and deeper in high-Gamma ATM), stepping {@code +1c} above {@code best_bid}
- *       only on a fresh favorable 2-second fast-spot impulse.</li>
+ *       {@code round(bboGammaOffsetCents * 4 * P_fair * (1 - P_fair))} cents below peer-only {@code best_bid}
+ *       (excluding own {@code LIVE} resting quotes via {@link StrategyContext#getPeerBestBid(TradeDirection)} so
+ *       {@code LIVE}, {@code PAPER}, and {@code BACKTEST} share identical BBO anchoring without self-stepping, while
+ *       retaining raw {@code best_ask} for CTF complement {@code POST_ONLY} non-crossing safety), stepping {@code +1c}
+ *       above peer {@code best_bid} only on a fresh favorable 2-second fast-spot impulse.</li>
  *   <li><b>Asymmetric Inventory Price Skew</b>: Shifts both fair-value margins and {@code best_bid} anchoring offsets
  *       linearly with normalized net directional imbalance {@code u_side = clamp((Q_same - Q_opp) / maxNetImbalanceShares, -1, +1)}
  *       — demanding deeper edge and passive BBO offset on the overweight side ({@code u_side > 0}) while relaxing
@@ -810,11 +812,14 @@ public class ParameciumMakerStrategy
             boolean upFavorableImpulse = impulse2sUsd >= impulseThreshUsd;
             boolean downFavorableImpulse = (-impulse2sUsd) >= impulseThreshUsd;
 
-            int upRungs = buildDesiredLadderCents(pUp, uUp, lastBestBidUp, lastBestAskUp, upMaxAddShares, upFavorableImpulse, desiredUpCents);
-            int downRungs = buildDesiredLadderCents(pDown, uDown, lastBestBidDown, lastBestAskDown, downMaxAddShares, downFavorableImpulse, desiredDownCents);
+            double peerBestBidUp = resolvePeerBestBid(TradeDirection.UP, lastBestBidUp);
+            double peerBestBidDown = resolvePeerBestBid(TradeDirection.DOWN, lastBestBidDown);
 
-            reconcileExistingSideSlots(true, nowMs, pUp, uUp, lastBestBidUp, lastBestAskUp, upMaxAddShares, upRungs, desiredUpCents, upRungMatched);
-            reconcileExistingSideSlots(false, nowMs, pDown, uDown, lastBestBidDown, lastBestAskDown, downMaxAddShares, downRungs, desiredDownCents, downRungMatched);
+            int upRungs = buildDesiredLadderCents(pUp, uUp, peerBestBidUp, lastBestAskUp, upMaxAddShares, upFavorableImpulse, desiredUpCents);
+            int downRungs = buildDesiredLadderCents(pDown, uDown, peerBestBidDown, lastBestAskDown, downMaxAddShares, downFavorableImpulse, desiredDownCents);
+
+            reconcileExistingSideSlots(true, nowMs, pUp, uUp, peerBestBidUp, lastBestAskUp, upMaxAddShares, upRungs, desiredUpCents, upRungMatched);
+            reconcileExistingSideSlots(false, nowMs, pDown, uDown, peerBestBidDown, lastBestAskDown, downMaxAddShares, downRungs, desiredDownCents, downRungMatched);
 
             double remainingFreeUsd = context.getAccountBalanceUsd();
             int cmdCount = 0;
@@ -1367,6 +1372,18 @@ public class ParameciumMakerStrategy
             }
         }
         return Double.NaN;
+    }
+
+    /**
+     * Resolves peer-only best bid for {@code side}, excluding our own resting {@code LIVE} quotes on {@code /ws/market}
+     * while falling back to {@code rawBestBid} in unbacked synthetic contexts.
+     */
+    private double resolvePeerBestBid(TradeDirection side, double rawBestBid) {
+        if (context == null || !Double.isFinite(rawBestBid) || rawBestBid <= 0.0) {
+            return rawBestBid;
+        }
+        double peerBid = context.getPeerBestBid(side);
+        return Double.isNaN(peerBid) ? rawBestBid : peerBid;
     }
 
     private static int strictBelowAskCent(double bestAsk) {
