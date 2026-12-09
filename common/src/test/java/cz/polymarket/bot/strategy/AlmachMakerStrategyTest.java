@@ -1447,6 +1447,7 @@ class AlmachMakerStrategyTest {
         //    Stale $0.21 passive bid (> $0.19 ask) cancels in 40ms, and on CANCELLED strategy immediately dispatches
         //    50-sh Taker Profit-Merge FAK, surviving 3000ms and auto-merging all 50 shares!
         long tProf = tRev1 + 3_600L;
+        drainScheduled(pq, engine, tProf - 1L);
         setBook(book, tProf, 7900, 8100, 1700, 1900);
         engine.onOrderBookUpdated(tProf);
         drainScheduled(pq, engine, tProf + 60L);

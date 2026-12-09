@@ -796,8 +796,8 @@ class CoreTradingEngineMakerTest {
     }
 
     @Test
-    @DisplayName("Should serialize in-flight cancelOrder strictly after POST /order HTTP ack and expose order to adverse fills in the meantime")
-    void shouldSerializeInFlightCancelOrderAfterPostOrderAckAndAllowAdverseFill() {
+    @DisplayName("Should dispatch overlapped in-flight cancelOrder immediately using precomputed orderId and model adverse race before cancel arrival")
+    void shouldDispatchOverlappedInFlightCancelOrderImmediatelyAndAllowAdverseFillBeforeArrival() {
         PolymarketOrderBook book = createBalancedBook(1_000L);
         RecordingStrategy strategy = new RecordingStrategy();
         CoreTradingEngine engine = new CoreTradingEngine(
@@ -819,17 +819,17 @@ class CoreTradingEngineMakerTest {
         engine.setExecutionGateway(simClob);
         engine.beginCandleCycle(100L, 1_000L, 70_000.0, "UP-1", "DOWN-1", false);
 
-        // 1. Submit maker order A at t=1000ms -> rests at 1165ms, HTTP NEW ack at 1180ms
+        // 1. Submit maker order A at t=1000ms -> rests at 1165ms, HTTP NEW ack at 1180ms.
+        //    Cancel requested while POST /order is still in flight at t=1030ms -> overlapped DELETE arrives at 1030 + 165 = 1195ms!
         engine.setCurrentClockMs(1_000L);
         strategy.ctx.getExecutionRouter().submitOrder(new OrderCommand(
                 "inflight-cancel-ok", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
                 "BUY", new BigDecimal("0.480"), new BigDecimal("20"), OrderType.GTC_POST_ONLY
         ));
-        // Cancel requested while POST /order is still in flight at t=1030ms -> MUST NOT send DELETE until t=1180ms!
         engine.setCurrentClockMs(1_030L);
         strategy.ctx.getExecutionRouter().cancelOrder("inflight-cancel-ok");
 
-        // Order MUST still rest on book at t=1165ms and stay exposed until t = 1180 + 165 = 1345ms
+        // Order rests at t=1165ms and stays exposed ONLY until overlapped DELETE arrives at t=1195ms (30ms exposure vs 180ms!)
         drainQueue(pq, engine, 1_165L);
         assertThat(simClob.getRestingOrderCount()).isEqualTo(1);
         drainQueue(pq, engine, 1_180L);
@@ -838,44 +838,45 @@ class CoreTradingEngineMakerTest {
         assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(1_180L);
         assertThat(simClob.getRestingOrderCount()).isEqualTo(1);
 
-        // At t=1344ms (1ms before serialized DELETE arrives at CLOB), order is still resting!
-        drainQueue(pq, engine, 1_344L);
+        // At t=1194ms (1ms before overlapped DELETE arrives at CLOB), order is still resting; at t=1195ms it is removed!
+        drainQueue(pq, engine, 1_194L);
         assertThat(simClob.getRestingOrderCount()).isEqualTo(1);
-        drainQueue(pq, engine, 1_345L);
+        drainQueue(pq, engine, 1_195L);
         assertThat(simClob.getRestingOrderCount()).isZero();
-        drainQueue(pq, engine, 1_360L);
+        drainQueue(pq, engine, 1_210L);
         assertThat(strategy.reports).hasSize(2);
         assertThat(strategy.reports.getLast().status()).isEqualTo("CANCELLED");
-        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(1_360L);
+        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(1_210L);
 
-        // 2. Second order B: cancelled while in flight at t=2030ms, adversely filled at t=2250ms (before serialized DELETE at 2345ms!)
+        // 2. Second order B: submitted at t=2000ms (rests at 2165ms), cancelled in flight at t=2100ms (overlapped DELETE arrives at 2265ms),
+        //    adversely filled at t=2200ms (inside the 165..265ms race window before overlapped DELETE arrives!)
         engine.setCurrentClockMs(2_000L);
         strategy.ctx.getExecutionRouter().submitOrder(new OrderCommand(
                 "inflight-adverse", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
                 "BUY", new BigDecimal("0.490"), new BigDecimal("20"), OrderType.GTC_POST_ONLY
         ));
-        engine.setCurrentClockMs(2_030L);
+        engine.setCurrentClockMs(2_100L);
         strategy.ctx.getExecutionRouter().cancelOrder("inflight-adverse");
-        drainQueue(pq, engine, 2_200L);
+        drainQueue(pq, engine, 2_190L);
         assertThat(simClob.getRestingOrderCount()).isEqualTo(1);
 
-        // Aggressive trade hits 0.490 UP (zero queue ahead inside spread) at t=2250ms -> fills before DELETE arrives at 2345ms!
-        // /ws/user fill notification arrives at 2250 + 15 + 120 = 2385ms; HTTP CANCEL_REJECTED arrives at 2345 + 15 = 2360ms.
-        simClob.onLastTrade(true, false, 4900, 25.0, 2_250L);
+        // Aggressive trade hits 0.490 UP at t=2200ms -> fills before overlapped DELETE arrives at 2265ms!
+        // /ws/user fill notification arrives at 2200 + 15 + 120 = 2335ms; HTTP CANCEL_REJECTED arrives at 2265 + 15 = 2280ms.
+        simClob.onLastTrade(true, false, 4900, 25.0, 2_200L);
         assertThat(simClob.getRestingOrderCount()).isZero();
-        drainQueue(pq, engine, 2_360L);
+        drainQueue(pq, engine, 2_280L);
         assertThat(strategy.reports.getLast().status()).isEqualTo("CANCEL_REJECTED");
-        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(2_360L);
-        drainQueue(pq, engine, 2_384L);
+        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(2_280L);
+        drainQueue(pq, engine, 2_334L);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isZero();
-        drainQueue(pq, engine, 2_385L);
+        drainQueue(pq, engine, 2_335L);
         assertThat(strategy.reports.getLast().status()).isEqualTo("FILLED");
-        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(2_385L);
+        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(2_335L);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(20.0, within(1e-6));
     }
 
     @Test
-    @DisplayName("Should not emit spurious cancel for in-flight POST_ONLY rejection and should defer in-flight orders on cancelAllOrders")
+    @DisplayName("Should not emit spurious cancel for in-flight POST_ONLY rejection and should cancel in-flight orders early on cancelAllOrders")
     void shouldHandleInFlightRejectedPostOnlyAndCancelAllOrders() {
         PolymarketOrderBook book = createBalancedBook(1_000L);
         RecordingStrategy strategy = new RecordingStrategy();
@@ -925,16 +926,15 @@ class CoreTradingEngineMakerTest {
         engine.setCurrentClockMs(3_020L);
         strategy.ctx.getExecutionRouter().cancelAllOrders();
 
-        // acked-1 cancels via bulk cancel at 3020 + 165 = 3185ms (ack at 3200ms);
-        // inflight-2 rests at 3165ms, acks NEW at 3180ms, then auto-cancels at 3180 + 165 = 3345ms (ack at 3360ms).
-        drainQueue(pq, engine, 3_200L);
-        assertThat(simClob.getRestingOrderCount()).isEqualTo(1);
-        assertThat(strategy.reports.stream().filter(r -> "acked-1".equals(r.clientOrderId()) && "CANCELLED".equals(r.status())).count()).isEqualTo(1);
+        // inflight-2 rests at 3165ms (acks NEW at 3180ms); bulk overlapped cancel sent at 3020ms arrives at 3020 + 165 = 3185ms
+        // and removes BOTH acked-1 and inflight-2 in one atomic batch (CANCELLED reports delivered at 3200ms)!
+        drainQueue(pq, engine, 3_180L);
+        assertThat(simClob.getRestingOrderCount()).isEqualTo(2);
         assertThat(strategy.reports.stream().filter(r -> "inflight-2".equals(r.clientOrderId()) && "NEW".equals(r.status())).count()).isEqualTo(1);
-        assertThat(strategy.reports.stream().filter(r -> "inflight-2".equals(r.clientOrderId()) && "CANCELLED".equals(r.status())).count()).isZero();
 
-        drainQueue(pq, engine, 3_360L);
+        drainQueue(pq, engine, 3_200L);
         assertThat(simClob.getRestingOrderCount()).isZero();
+        assertThat(strategy.reports.stream().filter(r -> "acked-1".equals(r.clientOrderId()) && "CANCELLED".equals(r.status())).count()).isEqualTo(1);
         assertThat(strategy.reports.stream().filter(r -> "inflight-2".equals(r.clientOrderId()) && "CANCELLED".equals(r.status())).count()).isEqualTo(1);
     }
 

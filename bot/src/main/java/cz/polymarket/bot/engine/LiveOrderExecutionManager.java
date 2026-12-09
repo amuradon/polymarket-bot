@@ -19,8 +19,8 @@ import io.quarkus.logging.Log;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -32,7 +32,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -192,15 +191,27 @@ public final class LiveOrderExecutionManager {
     private static final class PendingOrderState {
         final String instanceId;
         final String clientOrderId;
-        final AtomicBoolean cancelRequested = new AtomicBoolean(false);
-        final AtomicBoolean resolved = new AtomicBoolean(false);
-        final AtomicBoolean terminatedViaWs = new AtomicBoolean(false);
-        final AtomicReference<String> clobOrderId = new AtomicReference<>("");
-        final AtomicReference<String> precomputedClobOrderId = new AtomicReference<>("");
+        final boolean postOnly;
+        volatile boolean cancelRequested = false;
+        volatile boolean terminatedViaWs = false;
+        boolean resolved = false;
+        boolean restingLiveOnClob = false;
+        boolean earlyCancelDispatched = false;
+        boolean earlyCancelInFlight = false;
+        boolean earlyCancelConfirmed = false;
+        boolean backstopCancelDispatched = false;
+        String clobOrderId = "";
+        String precomputedClobOrderId = "";
+        String effectiveClobId = "";
+        String earlyCancelClobId = "";
+        long earlyCancelFinishMs = 0L;
+        long earlyCancelRttMs = 0L;
+        LiveMarketTelemetryContext marketContext = LiveMarketTelemetryContext.EMPTY;
 
-        PendingOrderState(String instanceId, String clientOrderId) {
+        PendingOrderState(String instanceId, String clientOrderId, boolean postOnly) {
             this.instanceId = instanceId;
             this.clientOrderId = clientOrderId;
+            this.postOnly = postOnly;
         }
     }
 
@@ -291,7 +302,10 @@ public final class LiveOrderExecutionManager {
     public void enqueueSubmit(LiveExecutionTask.SubmitOrderTask task) {
         pendingByClientId.put(
                 task.command().clientOrderId(),
-                new PendingOrderState(task.instanceId(), task.command().clientOrderId()));
+                new PendingOrderState(
+                        task.instanceId(),
+                        task.command().clientOrderId(),
+                        task.command().orderType().isPostOnly()));
         dispatchOrRunInline(task);
     }
 
@@ -311,7 +325,10 @@ public final class LiveOrderExecutionManager {
         for (LiveExecutionTask.SubmitOrderTask item : batchTask.items()) {
             pendingByClientId.put(
                     item.command().clientOrderId(),
-                    new PendingOrderState(item.instanceId(), item.command().clientOrderId()));
+                    new PendingOrderState(
+                            item.instanceId(),
+                            item.command().clientOrderId(),
+                            item.command().orderType().isPostOnly()));
         }
         dispatchOrRunInline(batchTask);
     }
@@ -325,10 +342,7 @@ public final class LiveOrderExecutionManager {
         if (task == null || task.clientOrderId() == null || task.clientOrderId().isBlank()) {
             return;
         }
-        PendingOrderState pending = pendingByClientId.get(task.clientOrderId());
-        if (pending != null) {
-            pending.cancelRequested.set(true);
-        }
+        flagCancelRequested(pendingByClientId.get(task.clientOrderId()));
         dispatchOrRunInline(task);
     }
 
@@ -344,10 +358,7 @@ public final class LiveOrderExecutionManager {
         for (int i = 0, n = task.clientOrderIds().size(); i < n; i++) {
             String cid = task.clientOrderIds().get(i);
             if (cid != null) {
-                PendingOrderState pending = pendingByClientId.get(cid);
-                if (pending != null) {
-                    pending.cancelRequested.set(true);
-                }
+                flagCancelRequested(pendingByClientId.get(cid));
             }
         }
         dispatchOrRunInline(task);
@@ -362,7 +373,7 @@ public final class LiveOrderExecutionManager {
         if (task.instanceId() != null) {
             for (PendingOrderState pending : pendingByClientId.values()) {
                 if (task.instanceId().equals(pending.instanceId)) {
-                    pending.cancelRequested.set(true);
+                    flagCancelRequested(pending);
                 }
             }
         }
@@ -376,9 +387,17 @@ public final class LiveOrderExecutionManager {
      */
     public void enqueueCancelAllGlobal(LiveExecutionTask.CancelAllGlobalOrdersTask task) {
         for (PendingOrderState pending : pendingByClientId.values()) {
-            pending.cancelRequested.set(true);
+            flagCancelRequested(pending);
         }
         dispatchOrRunInline(task);
+    }
+
+    private static void flagCancelRequested(PendingOrderState pending) {
+        if (pending != null) {
+            synchronized (pending) {
+                pending.cancelRequested = true;
+            }
+        }
     }
 
     /**
@@ -407,11 +426,15 @@ public final class LiveOrderExecutionManager {
             }
             PendingOrderState pending = pendingByClientId.remove(clientOrderId);
             if (pending != null) {
-                String pre = pending.precomputedClobOrderId.get();
+                String pre;
+                String ack;
+                synchronized (pending) {
+                    pre = pending.precomputedClobOrderId;
+                    ack = pending.clobOrderId;
+                }
                 if (!pre.isEmpty()) {
                     clobToOwner.remove(normalizeClobId(pre));
                 }
-                String ack = pending.clobOrderId.get();
                 if (!ack.isEmpty()) {
                     clobToOwner.remove(normalizeClobId(ack));
                 }
@@ -434,7 +457,9 @@ public final class LiveOrderExecutionManager {
         if (clientOrderId != null && !clientOrderId.isBlank()) {
             PendingOrderState pending = pendingByClientId.get(clientOrderId);
             if (pending != null) {
-                pending.terminatedViaWs.set(true);
+                synchronized (pending) {
+                    pending.terminatedViaWs = true;
+                }
             }
         }
         clearOrderMapping(clientOrderId, clobOrderId);
@@ -587,7 +612,9 @@ public final class LiveOrderExecutionManager {
                 for (LiveExecutionTask.SubmitOrderTask t : chunk) {
                     PendingOrderState p = pendingByClientId.remove(t.command().clientOrderId());
                     if (p != null) {
-                        p.resolved.set(true);
+                        synchronized (p) {
+                            p.resolved = true;
+                        }
                     }
                     emitReport(t.instanceId(), new ExecutionReport(
                             t.command().clientOrderId(), "", "REJECTED", BigDecimal.ZERO, BigDecimal.ZERO,
@@ -599,9 +626,15 @@ public final class LiveOrderExecutionManager {
             for (LiveExecutionTask.SubmitOrderTask t : chunk) {
                 OrderCommand cmd = t.command();
                 PendingOrderState pending = pendingByClientId.computeIfAbsent(
-                        cmd.clientOrderId(), id -> new PendingOrderState(t.instanceId(), id));
+                        cmd.clientOrderId(),
+                        id -> new PendingOrderState(t.instanceId(), id, cmd.orderType().isPostOnly()));
+                if (tryShortCircuitCancelledBeforeSend(t.instanceId(), cmd.clientOrderId(), pending, "")) {
+                    continue;
+                }
                 if (t.clobTokenId() == null || t.clobTokenId().isBlank()) {
-                    pending.resolved.set(true);
+                    synchronized (pending) {
+                        pending.resolved = true;
+                    }
                     pendingByClientId.remove(cmd.clientOrderId());
                     emitReport(t.instanceId(), new ExecutionReport(
                             cmd.clientOrderId(), "", "REJECTED", BigDecimal.ZERO, BigDecimal.ZERO,
@@ -625,8 +658,12 @@ public final class LiveOrderExecutionManager {
                                 PolymarketEip712Signer.generateOrderSalt(), startMs);
                     }
                     String preId = signer.computeOrderId(env.order());
-                    pending.precomputedClobOrderId.set(preId);
-                    if (cmd.orderType().isRestingCapable()) {
+                    boolean restingCapable = cmd.orderType().isRestingCapable();
+                    if (tryShortCircuitOrPublishPrecomputedId(
+                            t.instanceId(), cmd.clientOrderId(), pending, preId, restingCapable, t.marketContext())) {
+                        continue;
+                    }
+                    if (restingCapable) {
                         clobToOwner.put(normalizeClobId(preId), new OrderOwner(t.instanceId(), cmd.clientOrderId()));
                     }
                     signedTasks.add(t);
@@ -635,11 +672,27 @@ public final class LiveOrderExecutionManager {
                     envelopes.add(env);
                 } catch (Exception signEx) {
                     long finishMs = System.currentTimeMillis();
-                    pending.resolved.set(true);
+                    synchronized (pending) {
+                        pending.resolved = true;
+                    }
                     pendingByClientId.remove(cmd.clientOrderId());
                     emitReport(t.instanceId(), new ExecutionReport(
                             cmd.clientOrderId(), "", "REJECTED", BigDecimal.ZERO, BigDecimal.ZERO,
                             finishMs, signEx.getMessage() != null ? signEx.getMessage() : "Signing error", false), 0L);
+                }
+            }
+
+            // Second-chance pre-send check in case CPU #2 flagged an earlier batch item while remaining items were signing
+            for (int i = signedTasks.size() - 1; i >= 0; i--) {
+                PendingOrderState p = signedPendings.get(i);
+                String cid = signedTasks.get(i).command().clientOrderId();
+                String instId = signedTasks.get(i).instanceId();
+                String preId = precomputedIds.get(i);
+                if (tryShortCircuitCancelledBeforeSend(instId, cid, p, preId)) {
+                    signedTasks.remove(i);
+                    signedPendings.remove(i);
+                    precomputedIds.remove(i);
+                    envelopes.remove(i);
                 }
             }
 
@@ -696,7 +749,16 @@ public final class LiveOrderExecutionManager {
 
     private void handleSubmit(LiveExecutionTask.SubmitOrderTask task) {
         OrderCommand command = task.command();
+        PendingOrderState pending = pendingByClientId.computeIfAbsent(
+                command.clientOrderId(),
+                id -> new PendingOrderState(task.instanceId(), id, command.orderType().isPostOnly()));
+        if (tryShortCircuitCancelledBeforeSend(task.instanceId(), command.clientOrderId(), pending, "")) {
+            return;
+        }
         if (task.clobTokenId() == null || task.clobTokenId().isBlank()) {
+            synchronized (pending) {
+                pending.resolved = true;
+            }
             pendingByClientId.remove(command.clientOrderId());
             emitReport(task.instanceId(), new ExecutionReport(
                     command.clientOrderId(),
@@ -713,9 +775,6 @@ public final class LiveOrderExecutionManager {
 
         long startMs = System.currentTimeMillis();
         long t0Ns = System.nanoTime();
-        PendingOrderState pending = pendingByClientId.computeIfAbsent(
-                command.clientOrderId(),
-                id -> new PendingOrderState(task.instanceId(), id));
         ClobOrderEnvelope envelope;
         String precomputedOrderId;
         try {
@@ -754,7 +813,9 @@ public final class LiveOrderExecutionManager {
             precomputedOrderId = signer.computeOrderId(envelope.order());
         } catch (Exception e) {
             long finishMs = System.currentTimeMillis();
-            pending.resolved.set(true);
+            synchronized (pending) {
+                pending.resolved = true;
+            }
             pendingByClientId.remove(command.clientOrderId());
             emitReport(task.instanceId(), new ExecutionReport(
                     command.clientOrderId(),
@@ -769,9 +830,13 @@ public final class LiveOrderExecutionManager {
             return;
         }
 
-        // Pre-register deterministic EIP-712 order hash BEFORE HTTP POST /order so fast /ws/user fills never race (Bug 3b)
-        pending.precomputedClobOrderId.set(precomputedOrderId);
-        if (command.orderType().isRestingCapable()) {
+        // Pre-register deterministic EIP-712 order hash BEFORE HTTP POST /order (unless cancelled during signing)
+        boolean restingCapable = command.orderType().isRestingCapable();
+        if (tryShortCircuitOrPublishPrecomputedId(
+                task.instanceId(), command.clientOrderId(), pending, precomputedOrderId, restingCapable, task.marketContext())) {
+            return;
+        }
+        if (restingCapable) {
             clobToOwner.put(normalizeClobId(precomputedOrderId), new OrderOwner(task.instanceId(), command.clientOrderId()));
         }
 
@@ -809,6 +874,85 @@ public final class LiveOrderExecutionManager {
         });
     }
 
+    private boolean tryShortCircuitCancelledBeforeSend(
+            String instanceId,
+            String clientOrderId,
+            PendingOrderState pending,
+            String precomputedOrderId) {
+        if (pending == null) {
+            return false;
+        }
+        boolean shouldCancel = false;
+        boolean emitCancelled = false;
+        synchronized (pending) {
+            if ((pending.cancelRequested || pending.terminatedViaWs) && !pending.earlyCancelDispatched) {
+                pending.resolved = true;
+                shouldCancel = true;
+                emitCancelled = !pending.terminatedViaWs;
+                pending.terminatedViaWs = true;
+            }
+        }
+        if (!shouldCancel) {
+            return false;
+        }
+        clearOrderMapping(clientOrderId, precomputedOrderId);
+        if (emitCancelled) {
+            emitReport(instanceId, new ExecutionReport(
+                    clientOrderId,
+                    "",
+                    "CANCELLED",
+                    BigDecimal.ZERO,
+                    BigDecimal.ZERO,
+                    System.currentTimeMillis(),
+                    "Cancelled before CLOB POST dispatch",
+                    false
+            ), 0L);
+        }
+        return true;
+    }
+
+    private boolean tryShortCircuitOrPublishPrecomputedId(
+            String instanceId,
+            String clientOrderId,
+            PendingOrderState pending,
+            String precomputedOrderId,
+            boolean restingCapable,
+            LiveMarketTelemetryContext mktCtx) {
+        boolean shouldCancel = false;
+        boolean emitCancelled = false;
+        synchronized (pending) {
+            if (pending.cancelRequested || pending.terminatedViaWs) {
+                pending.resolved = true;
+                shouldCancel = true;
+                emitCancelled = !pending.terminatedViaWs;
+                pending.terminatedViaWs = true;
+            } else {
+                if (restingCapable) {
+                    pending.precomputedClobOrderId = precomputedOrderId;
+                }
+                pending.effectiveClobId = precomputedOrderId;
+                pending.marketContext = mktCtx != null ? mktCtx : LiveMarketTelemetryContext.EMPTY;
+            }
+        }
+        if (!shouldCancel) {
+            return false;
+        }
+        clearOrderMapping(clientOrderId, precomputedOrderId);
+        if (emitCancelled) {
+            emitReport(instanceId, new ExecutionReport(
+                    clientOrderId,
+                    "",
+                    "CANCELLED",
+                    BigDecimal.ZERO,
+                    BigDecimal.ZERO,
+                    System.currentTimeMillis(),
+                    "Cancelled before CLOB POST dispatch",
+                    false
+            ), 0L);
+        }
+        return true;
+    }
+
     private void handleSubmitCompletion(
             LiveExecutionTask.SubmitOrderTask task,
             PendingOrderState pending,
@@ -819,53 +963,57 @@ public final class LiveOrderExecutionManager {
             ClobOrderResponse response,
             Throwable ex) {
         OrderCommand command = task.command();
-        if (pending != null) {
-            pending.resolved.set(true);
-        }
-        pendingByClientId.remove(command.clientOrderId());
+        String respId = (response != null && response.orderID() != null) ? response.orderID().trim() : "";
+        String effectiveClobId = !respId.isEmpty() ? respId : precomputedOrderId;
 
-        if (pending != null && pending.terminatedViaWs.get()) {
-            String respId = response != null && response.orderID() != null ? response.orderID().trim() : "";
-            clearOrderMapping(command.clientOrderId(), !respId.isEmpty() ? respId : precomputedOrderId);
-            return;
-        }
-
-        if (ex != null || response == null) {
-            clearOrderMapping(command.clientOrderId(), precomputedOrderId);
-            String msg = ex != null && ex.getMessage() != null ? ex.getMessage() : "CLOB REST failure";
-            emitReport(task.instanceId(), new ExecutionReport(
-                    command.clientOrderId(),
-                    "",
-                    "REJECTED",
-                    BigDecimal.ZERO,
-                    BigDecimal.ZERO,
-                    finishMs,
-                    msg,
-                    false
-            ), rttMs);
-            return;
-        }
-
-        String clobOrderId = response.orderID() != null ? response.orderID().trim() : "";
-        String respStatus = response.status() != null ? response.status().trim() : "";
-        if (!clobOrderId.isEmpty() && pending != null) {
-            pending.clobOrderId.set(clobOrderId);
-        }
-        String normPre = normalizeClobId(precomputedOrderId);
-        String normResp = normalizeClobId(clobOrderId);
-        if (!normPre.isEmpty() && !normResp.isEmpty() && !normPre.equals(normResp)) {
-            clobToOwner.remove(normPre);
-        }
-        String effectiveClobId = !clobOrderId.isEmpty() ? clobOrderId : precomputedOrderId;
-
-        if (!response.success()) {
+        if (ex != null || response == null || !response.success()) {
+            boolean alreadyTerminated = false;
+            boolean deferredEarlyCancel = false;
+            String earlyClobId = "";
+            long earlyFinishMs = finishMs;
+            long earlyRttMs = rttMs;
+            if (pending != null) {
+                synchronized (pending) {
+                    pending.resolved = true;
+                    pending.restingLiveOnClob = false;
+                    alreadyTerminated = pending.terminatedViaWs;
+                    if (!alreadyTerminated && pending.earlyCancelConfirmed) {
+                        deferredEarlyCancel = true;
+                        pending.terminatedViaWs = true;
+                        earlyClobId = !pending.earlyCancelClobId.isEmpty() ? pending.earlyCancelClobId : effectiveClobId;
+                        earlyFinishMs = Math.max(finishMs, pending.earlyCancelFinishMs);
+                        earlyRttMs = pending.earlyCancelRttMs;
+                    }
+                }
+            }
             clearOrderMapping(command.clientOrderId(), effectiveClobId);
-            String err = (response.errorMsg() != null && !response.errorMsg().isBlank())
-                    ? response.errorMsg()
-                    : ("Order status: " + response.status());
+            if (alreadyTerminated) {
+                return;
+            }
+            if (deferredEarlyCancel) {
+                emitReport(task.instanceId(), new ExecutionReport(
+                        command.clientOrderId(),
+                        earlyClobId,
+                        "CANCELLED",
+                        BigDecimal.ZERO,
+                        BigDecimal.ZERO,
+                        earlyFinishMs,
+                        "In-flight order cancelled via overlapped DELETE on Polymarket CLOB",
+                        false
+                ), earlyRttMs);
+                return;
+            }
+            String err;
+            if (ex != null || response == null) {
+                err = (ex != null && ex.getMessage() != null) ? ex.getMessage() : "CLOB REST failure";
+            } else {
+                err = (response.errorMsg() != null && !response.errorMsg().isBlank())
+                        ? response.errorMsg()
+                        : ("Order status: " + response.status());
+            }
             emitReport(task.instanceId(), new ExecutionReport(
                     command.clientOrderId(),
-                    clobOrderId,
+                    ex != null || response == null ? "" : respId,
                     "REJECTED",
                     BigDecimal.ZERO,
                     BigDecimal.ZERO,
@@ -876,17 +1024,71 @@ public final class LiveOrderExecutionManager {
             return;
         }
 
+        String respStatus = response.status() != null ? response.status().trim() : "";
+        String normPre = normalizeClobId(precomputedOrderId);
+        String normResp = normalizeClobId(respId);
+        if (!normPre.isEmpty() && !normResp.isEmpty() && !normPre.equals(normResp)) {
+            clobToOwner.remove(normPre);
+        }
+
         String sideLabel = task.isBuy() ? "BUY" : "SELL";
         double actualShares = response.filledShares(sideLabel);
         boolean isLiveResting = "live".equalsIgnoreCase(respStatus)
                 || "delayed".equalsIgnoreCase(respStatus)
                 || (command.orderType().isRestingCapable() && !effectiveClobId.isEmpty());
-        boolean cancelWasRequested = pending != null && pending.cancelRequested.get();
+        double filledShares = actualShares > 0.0
+                ? (task.isBuy() ? actualShares : Math.min(task.normalizedShares(), actualShares))
+                : 0.0;
+        boolean partialWithRest = actualShares > 0.0
+                && isLiveResting
+                && !effectiveClobId.isEmpty()
+                && (filledShares + 1e-9 < task.normalizedShares());
+        boolean restsOnBook = actualShares > 0.0 ? partialWithRest : (isLiveResting && !effectiveClobId.isEmpty());
+
+        boolean alreadyTerminated = false;
+        boolean deferredEarlyCancel = false;
+        String earlyClobId = "";
+        long earlyFinishMs = finishMs;
+        long earlyRttMs = rttMs;
+        boolean keepPendingForEarlyCancel = false;
+        boolean triggerBackstopCancel = false;
+        if (pending != null) {
+            synchronized (pending) {
+                pending.resolved = true;
+                if (!respId.isEmpty()) {
+                    pending.clobOrderId = respId;
+                }
+                pending.effectiveClobId = effectiveClobId;
+                alreadyTerminated = pending.terminatedViaWs;
+                if (!alreadyTerminated && pending.earlyCancelConfirmed) {
+                    deferredEarlyCancel = true;
+                    pending.terminatedViaWs = true;
+                    earlyClobId = !pending.earlyCancelClobId.isEmpty() ? pending.earlyCancelClobId : effectiveClobId;
+                    earlyFinishMs = Math.max(finishMs, pending.earlyCancelFinishMs);
+                    earlyRttMs = pending.earlyCancelRttMs;
+                } else if (!alreadyTerminated && restsOnBook) {
+                    pending.restingLiveOnClob = true;
+                    if (pending.earlyCancelInFlight) {
+                        keepPendingForEarlyCancel = true;
+                    } else if (pending.cancelRequested && !pending.backstopCancelDispatched) {
+                        pending.backstopCancelDispatched = true;
+                        triggerBackstopCancel = true;
+                    }
+                }
+            }
+        }
+        boolean backstopClaimed = triggerBackstopCancel && tryClaimBackstopCancel(command.clientOrderId());
+        if (!keepPendingForEarlyCancel && pending != null) {
+            pendingByClientId.remove(command.clientOrderId(), pending);
+        }
+        if (alreadyTerminated) {
+            clearOrderMapping(command.clientOrderId(), effectiveClobId);
+            return;
+        }
 
         if (actualShares > 0.0) {
             int avgMc = response.avgPriceMc(sideLabel);
             double fillPrice = avgMc > 0 ? (avgMc / 1_000.0) : (task.limitPriceMc() / 1_000.0);
-            double filledShares = task.isBuy() ? actualShares : Math.min(task.normalizedShares(), actualShares);
             double feeUsd = PolymarketFeeSchedule.computeFeeUsd(
                     filledShares, fillPrice, PolymarketFeeSchedule.CURRENT_TAKER_FEE_RATE);
             double signedDeltaUsd = task.isBuy()
@@ -897,9 +1099,7 @@ public final class LiveOrderExecutionManager {
                         effectiveClobId, task.instanceId(), task.isBuy(), filledShares, fillPrice, signedDeltaUsd, finishMs));
             }
 
-            boolean partialWithRest = isLiveResting && !effectiveClobId.isEmpty()
-                    && (filledShares + 1e-9 < task.normalizedShares());
-            if (partialWithRest) {
+            if (partialWithRest && !deferredEarlyCancel) {
                 registerOrderOwner(task.instanceId(), command.clientOrderId(), effectiveClobId);
             } else {
                 clearOrderMapping(command.clientOrderId(), effectiveClobId);
@@ -916,14 +1116,40 @@ public final class LiveOrderExecutionManager {
                     false
             ), rttMs);
 
-            if (partialWithRest && cancelWasRequested) {
-                dispatchAutoCancelAfterInFlight(
+            if (partialWithRest && deferredEarlyCancel) {
+                emitReport(task.instanceId(), new ExecutionReport(
+                        command.clientOrderId(),
+                        earlyClobId,
+                        "CANCELLED",
+                        BigDecimal.ZERO,
+                        BigDecimal.ZERO,
+                        earlyFinishMs,
+                        "In-flight order cancelled via overlapped DELETE on Polymarket CLOB",
+                        false
+                ), earlyRttMs);
+            } else if (backstopClaimed) {
+                dispatchClaimedBackstopCancel(
                         task.instanceId(), command.clientOrderId(), effectiveClobId, task.marketContext());
             }
             return;
         }
 
-        if (isLiveResting && !effectiveClobId.isEmpty()) {
+        if (deferredEarlyCancel) {
+            clearOrderMapping(command.clientOrderId(), effectiveClobId);
+            emitReport(task.instanceId(), new ExecutionReport(
+                    command.clientOrderId(),
+                    earlyClobId,
+                    "CANCELLED",
+                    BigDecimal.ZERO,
+                    BigDecimal.ZERO,
+                    earlyFinishMs,
+                    "In-flight order cancelled via overlapped DELETE on Polymarket CLOB",
+                    false
+            ), earlyRttMs);
+            return;
+        }
+
+        if (restsOnBook) {
             registerOrderOwner(task.instanceId(), command.clientOrderId(), effectiveClobId);
             emitReport(task.instanceId(), new ExecutionReport(
                     command.clientOrderId(),
@@ -935,8 +1161,8 @@ public final class LiveOrderExecutionManager {
                     "Maker order resting on Polymarket CLOB (status=" + respStatus + ")",
                     false
             ), rttMs);
-            if (cancelWasRequested) {
-                dispatchAutoCancelAfterInFlight(
+            if (backstopClaimed) {
+                dispatchClaimedBackstopCancel(
                         task.instanceId(), command.clientOrderId(), effectiveClobId, task.marketContext());
             }
             return;
@@ -948,7 +1174,7 @@ public final class LiveOrderExecutionManager {
                 : ("Order status: " + response.status());
         emitReport(task.instanceId(), new ExecutionReport(
                 command.clientOrderId(),
-                clobOrderId,
+                respId,
                 "REJECTED",
                 BigDecimal.ZERO,
                 BigDecimal.ZERO,
@@ -958,14 +1184,171 @@ public final class LiveOrderExecutionManager {
         ), rttMs);
     }
 
-    private void dispatchAutoCancelAfterInFlight(
+    private boolean tryClaimBackstopCancel(String clientOrderId) {
+        return clientOrderId == null || clientOrderId.isBlank() || autoCancelInFlightClientIds.add(clientOrderId);
+    }
+
+    private void dispatchClaimedBackstopCancel(
             String instanceId,
             String clientOrderId,
             String clobOrderId,
             LiveMarketTelemetryContext mktCtx) {
-        if (clientOrderId != null && !autoCancelInFlightClientIds.add(clientOrderId)) {
+        boolean hasClaimedClientId = clientOrderId != null && !clientOrderId.isBlank();
+        long startMs = System.currentTimeMillis();
+        long t1Ns = System.nanoTime();
+        try {
+            if (latencyTracker != null) {
+                LiveMarketTelemetryContext ctx = mktCtx != null ? mktCtx : LiveMarketTelemetryContext.EMPTY;
+                latencyTracker.registerInFlight(
+                        clobOrderId,
+                        OrderLatencyCategory.MAKER_CANCEL,
+                        OrderLatencySource.LIVE_ORDER,
+                        instanceId,
+                        ctx.timeframe(),
+                        ctx.tauMs(),
+                        ctx.wsMarketLagMs(),
+                        t1Ns,
+                        t1Ns,
+                        true
+                );
+            }
+            inFlightHttpCount.incrementAndGet();
+            clobRestClient.cancelOrderAsync(clobOrderId).whenComplete((resp, ex) -> {
+                if (hasClaimedClientId) {
+                    autoCancelInFlightClientIds.remove(clientOrderId);
+                }
+                long t2Ns = System.nanoTime();
+                inFlightHttpCount.decrementAndGet();
+                long finishMs = System.currentTimeMillis();
+                long rttMs = Math.max(0L, finishMs - startMs);
+                if (latencyTracker != null) {
+                    boolean cancelOk = ex == null && resp != null
+                            && (resp.isCanceled(clobOrderId) || resp.isAlreadyGoneFromBook(clobOrderId));
+                    String outcome = cancelOk ? "OK" : (ex != null ? "ERROR" : "CANCEL_REJECTED");
+                    latencyTracker.onHttpCompleted(clobOrderId, OrderLatencyCategory.MAKER_CANCEL, t2Ns, cancelOk, outcome);
+                }
+                if (ex != null) {
+                    emitReport(instanceId, new ExecutionReport(
+                            clientOrderId,
+                            clobOrderId,
+                            "CANCEL_REJECTED",
+                            BigDecimal.ZERO,
+                            BigDecimal.ZERO,
+                            finishMs,
+                            ex.getMessage() != null ? ex.getMessage() : "Auto-cancel transport error",
+                            false
+                    ), rttMs);
+                    return;
+                }
+                if (resp != null && (resp.isCanceled(clobOrderId) || resp.isAlreadyGoneFromBook(clobOrderId))) {
+                    clearOrderMapping(clientOrderId, clobOrderId);
+                    emitReport(instanceId, new ExecutionReport(
+                            clientOrderId,
+                            clobOrderId,
+                            "CANCELLED",
+                            BigDecimal.ZERO,
+                            BigDecimal.ZERO,
+                            finishMs,
+                            "Auto-cancelled in-flight order on Polymarket CLOB",
+                            false
+                    ), rttMs);
+                } else {
+                    String reason = resp != null ? resp.notCanceledReason(clobOrderId) : "Unknown cancel error";
+                    emitReport(instanceId, new ExecutionReport(
+                            clientOrderId,
+                            clobOrderId,
+                            "CANCEL_REJECTED",
+                            BigDecimal.ZERO,
+                            BigDecimal.ZERO,
+                            finishMs,
+                            reason != null ? reason : "Cancel rejected",
+                            false
+                    ), rttMs);
+                }
+            });
+        } catch (RuntimeException dispatchEx) {
+            if (hasClaimedClientId) {
+                autoCancelInFlightClientIds.remove(clientOrderId);
+            }
+            throw dispatchEx;
+        }
+    }
+
+    private void claimClientCancelTarget(
+            String clientId,
+            String explicitClobId,
+            String instanceId,
+            Map<String, String> restingNormClobToClient,
+            Map<String, PendingOrderState> earlyNormClobToPending,
+            List<String> orderedBatchIds,
+            Set<String> visitedClientIds) {
+        if (clientId == null || clientId.isBlank()) {
             return;
         }
+        if (visitedClientIds != null && !visitedClientIds.add(clientId)) {
+            return;
+        }
+        if (autoCancelInFlightClientIds.contains(clientId)) {
+            return;
+        }
+        PendingOrderState pending = pendingByClientId.get(clientId);
+        if (pending != null) {
+            String earlyClobId = "";
+            boolean fallThroughToResting = false;
+            synchronized (pending) {
+                pending.cancelRequested = true;
+                if (pending.terminatedViaWs || pending.earlyCancelConfirmed || pending.backstopCancelDispatched) {
+                    return;
+                }
+                if (!pending.resolved) {
+                    if (!pending.precomputedClobOrderId.isEmpty() && !pending.earlyCancelDispatched) {
+                        pending.earlyCancelDispatched = true;
+                        pending.earlyCancelInFlight = true;
+                        earlyClobId = pending.precomputedClobOrderId;
+                    } else {
+                        return;
+                    }
+                } else if (pending.restingLiveOnClob && !pending.earlyCancelInFlight) {
+                    fallThroughToResting = true;
+                } else {
+                    return;
+                }
+            }
+            if (!earlyClobId.isEmpty()) {
+                String trimmed = earlyClobId.trim();
+                String norm = normalizeClobId(trimmed);
+                if (!norm.isEmpty()
+                        && !restingNormClobToClient.containsKey(norm)
+                        && earlyNormClobToPending.putIfAbsent(norm, pending) == null
+                        && orderedBatchIds != null) {
+                    orderedBatchIds.add(trimmed);
+                }
+                return;
+            }
+            if (!fallThroughToResting) {
+                return;
+            }
+        }
+        String clobId = resolveClobOrderId(clientId, explicitClobId);
+        if (clobId != null && !clobId.isBlank()) {
+            String trimmed = clobId.trim();
+            String norm = normalizeClobId(trimmed);
+            if (!norm.isEmpty()
+                    && !earlyNormClobToPending.containsKey(norm)
+                    && restingNormClobToClient.putIfAbsent(norm, clientId) == null
+                    && orderedBatchIds != null) {
+                orderedBatchIds.add(trimmed);
+            }
+        } else {
+            Log.debugf("Skipping LIVE cancel item %s (%s): no CLOB order ID mapped yet", clientId, instanceId);
+        }
+    }
+
+    private void dispatchEarlySingleCancel(
+            String instanceId,
+            PendingOrderState pending,
+            String clobOrderId,
+            LiveMarketTelemetryContext mktCtx) {
         long startMs = System.currentTimeMillis();
         long t1Ns = System.nanoTime();
         if (latencyTracker != null) {
@@ -985,90 +1368,140 @@ public final class LiveOrderExecutionManager {
         }
         inFlightHttpCount.incrementAndGet();
         clobRestClient.cancelOrderAsync(clobOrderId).whenComplete((resp, ex) -> {
-            if (clientOrderId != null) {
-                autoCancelInFlightClientIds.remove(clientOrderId);
-            }
             long t2Ns = System.nanoTime();
             inFlightHttpCount.decrementAndGet();
             long finishMs = System.currentTimeMillis();
             long rttMs = Math.max(0L, finishMs - startMs);
             if (latencyTracker != null) {
-                boolean cancelOk = ex == null && resp != null
-                        && (resp.isCanceled(clobOrderId) || resp.isAlreadyGoneFromBook(clobOrderId));
-                String outcome = cancelOk ? "OK" : (ex != null ? "ERROR" : "CANCEL_REJECTED");
+                boolean cancelOk = ex == null && resp != null && resp.isExplicitlyCanceled(clobOrderId);
+                String outcome = cancelOk ? "OK" : (ex != null ? "ERROR" : "EARLY_MISS");
                 latencyTracker.onHttpCompleted(clobOrderId, OrderLatencyCategory.MAKER_CANCEL, t2Ns, cancelOk, outcome);
             }
-            if (ex != null) {
-                emitReport(instanceId, new ExecutionReport(
-                        clientOrderId,
-                        clobOrderId,
-                        "CANCEL_REJECTED",
-                        BigDecimal.ZERO,
-                        BigDecimal.ZERO,
-                        finishMs,
-                        ex.getMessage() != null ? ex.getMessage() : "Auto-cancel transport error",
-                        false
-                ), rttMs);
-                return;
+            completeEarlyCancelItem(pending, clobOrderId, resp, ex, finishMs, rttMs);
+        });
+    }
+
+    private void completeEarlyCancelItem(
+            PendingOrderState pending,
+            String reqClobId,
+            ClobCancelResponse resp,
+            Throwable ex,
+            long finishMs,
+            long rttMs) {
+        boolean confirmedCanceled = ex == null && resp != null && resp.isExplicitlyCanceled(reqClobId);
+        if (confirmedCanceled) {
+            boolean shouldEmitNow = false;
+            boolean removePendingNow = false;
+            synchronized (pending) {
+                pending.earlyCancelInFlight = false;
+                if (!pending.terminatedViaWs && !pending.earlyCancelConfirmed) {
+                    if (pending.postOnly || pending.resolved) {
+                        pending.terminatedViaWs = true;
+                        shouldEmitNow = true;
+                    } else {
+                        pending.earlyCancelConfirmed = true;
+                        pending.earlyCancelClobId = reqClobId;
+                        pending.earlyCancelFinishMs = finishMs;
+                        pending.earlyCancelRttMs = rttMs;
+                    }
+                } else if (pending.resolved) {
+                    removePendingNow = true;
+                }
             }
-            if (resp != null && (resp.isCanceled(clobOrderId) || resp.isAlreadyGoneFromBook(clobOrderId))) {
-                clearOrderMapping(clientOrderId, clobOrderId);
-                emitReport(instanceId, new ExecutionReport(
-                        clientOrderId,
-                        clobOrderId,
+            if (shouldEmitNow) {
+                clearOrderMapping(pending.clientOrderId, reqClobId);
+                emitReport(pending.instanceId, new ExecutionReport(
+                        pending.clientOrderId,
+                        reqClobId,
                         "CANCELLED",
                         BigDecimal.ZERO,
                         BigDecimal.ZERO,
                         finishMs,
-                        "Auto-cancelled in-flight order on Polymarket CLOB",
+                        "In-flight order cancelled via overlapped DELETE on Polymarket CLOB",
                         false
                 ), rttMs);
-            } else {
-                String reason = resp != null ? resp.notCanceledReason(clobOrderId) : "Unknown cancel error";
-                emitReport(instanceId, new ExecutionReport(
-                        clientOrderId,
-                        clobOrderId,
-                        "CANCEL_REJECTED",
-                        BigDecimal.ZERO,
-                        BigDecimal.ZERO,
-                        finishMs,
-                        reason != null ? reason : "Cancel rejected",
-                        false
-                ), rttMs);
+            } else if (removePendingNow) {
+                pendingByClientId.remove(pending.clientOrderId, pending);
             }
-        });
+            return;
+        }
+
+        boolean shouldRemovePending = false;
+        boolean triggerBackstop = false;
+        String backstopClobId = "";
+        LiveMarketTelemetryContext backstopCtx = LiveMarketTelemetryContext.EMPTY;
+        synchronized (pending) {
+            pending.earlyCancelInFlight = false;
+            if (pending.resolved) {
+                shouldRemovePending = true;
+                if (!pending.terminatedViaWs
+                        && !pending.earlyCancelConfirmed
+                        && pending.restingLiveOnClob
+                        && !pending.backstopCancelDispatched) {
+                    pending.backstopCancelDispatched = true;
+                    triggerBackstop = true;
+                    backstopClobId = !pending.effectiveClobId.isEmpty() ? pending.effectiveClobId : reqClobId;
+                    backstopCtx = pending.marketContext;
+                }
+            }
+        }
+        boolean backstopClaimed = triggerBackstop
+                && !backstopClobId.isEmpty()
+                && tryClaimBackstopCancel(pending.clientOrderId);
+        if (shouldRemovePending) {
+            pendingByClientId.remove(pending.clientOrderId, pending);
+        }
+        if (backstopClaimed) {
+            dispatchClaimedBackstopCancel(pending.instanceId, pending.clientOrderId, backstopClobId, backstopCtx);
+        }
     }
 
     private void handleCancel(LiveExecutionTask.CancelOrderTask task) {
         if (task == null || task.clientOrderId() == null || task.clientOrderId().isBlank()) {
             return;
         }
-        if (autoCancelInFlightClientIds.contains(task.clientOrderId())) {
+        Map<String, String> restingNormClobToClient = new LinkedHashMap<>(1);
+        Map<String, PendingOrderState> earlyNormClobToPending = new LinkedHashMap<>(1);
+        List<String> batch = new ArrayList<>(1);
+        claimClientCancelTarget(
+                task.clientOrderId(),
+                task.clobOrderId(),
+                task.instanceId(),
+                restingNormClobToClient,
+                earlyNormClobToPending,
+                batch,
+                null
+        );
+        if (batch.isEmpty()) {
             return;
         }
-        PendingOrderState inFlight = pendingByClientId.get(task.clientOrderId());
-        if (inFlight != null && !inFlight.resolved.get()) {
-            inFlight.cancelRequested.set(true);
+        String wireClobOrderId = batch.getFirst();
+        String normId = normalizeClobId(wireClobOrderId);
+        PendingOrderState earlyPending = earlyNormClobToPending.get(normId);
+        if (earlyPending != null) {
+            dispatchEarlySingleCancel(task.instanceId(), earlyPending, wireClobOrderId, task.marketContext());
             return;
         }
-        String clobOrderId = resolveClobOrderId(task.clientOrderId(), task.clobOrderId());
-        if (clobOrderId == null || clobOrderId.isBlank()) {
-            Log.debugf("Skipping LIVE cancel for %s (%s): no CLOB order ID mapped yet (flagged if in-flight)",
-                    task.clientOrderId(), task.instanceId());
-            return;
-        }
+        dispatchRestingSingleCancel(task.instanceId(), task.clientOrderId(), wireClobOrderId, task.marketContext());
+    }
+
+    private void dispatchRestingSingleCancel(
+            String instanceId,
+            String clientOrderId,
+            String clobOrderId,
+            LiveMarketTelemetryContext mktCtx) {
         long startMs = System.currentTimeMillis();
         long t1Ns = System.nanoTime();
         if (latencyTracker != null) {
-            LiveMarketTelemetryContext mktCtx = task.marketContext();
+            LiveMarketTelemetryContext ctx = mktCtx != null ? mktCtx : LiveMarketTelemetryContext.EMPTY;
             latencyTracker.registerInFlight(
                     clobOrderId,
                     OrderLatencyCategory.MAKER_CANCEL,
                     OrderLatencySource.LIVE_ORDER,
-                    task.instanceId(),
-                    mktCtx.timeframe(),
-                    mktCtx.tauMs(),
-                    mktCtx.wsMarketLagMs(),
+                    instanceId,
+                    ctx.timeframe(),
+                    ctx.tauMs(),
+                    ctx.wsMarketLagMs(),
                     t1Ns,
                     t1Ns,
                     true
@@ -1087,9 +1520,9 @@ public final class LiveOrderExecutionManager {
                 latencyTracker.onHttpCompleted(clobOrderId, OrderLatencyCategory.MAKER_CANCEL, t2Ns, cancelOk, outcome);
             }
             if (ex != null) {
-                Log.errorf("Failed to cancel CLOB order %s (%s): %s", task.clientOrderId(), clobOrderId, ex.getMessage());
-                emitReport(task.instanceId(), new ExecutionReport(
-                        task.clientOrderId(),
+                Log.errorf("Failed to cancel CLOB order %s (%s): %s", clientOrderId, clobOrderId, ex.getMessage());
+                emitReport(instanceId, new ExecutionReport(
+                        clientOrderId,
                         clobOrderId,
                         "CANCEL_REJECTED",
                         BigDecimal.ZERO,
@@ -1101,9 +1534,9 @@ public final class LiveOrderExecutionManager {
                 return;
             }
             if (resp != null && (resp.isCanceled(clobOrderId) || resp.isAlreadyGoneFromBook(clobOrderId))) {
-                clearOrderMapping(task.clientOrderId(), clobOrderId);
-                emitReport(task.instanceId(), new ExecutionReport(
-                        task.clientOrderId(),
+                clearOrderMapping(clientOrderId, clobOrderId);
+                emitReport(instanceId, new ExecutionReport(
+                        clientOrderId,
                         clobOrderId,
                         "CANCELLED",
                         BigDecimal.ZERO,
@@ -1114,8 +1547,8 @@ public final class LiveOrderExecutionManager {
                 ), rttMs);
             } else {
                 String reason = resp != null ? resp.notCanceledReason(clobOrderId) : "Unknown cancel error";
-                emitReport(task.instanceId(), new ExecutionReport(
-                        task.clientOrderId(),
+                emitReport(instanceId, new ExecutionReport(
+                        clientOrderId,
                         clobOrderId,
                         "CANCEL_REJECTED",
                         BigDecimal.ZERO,
@@ -1134,42 +1567,40 @@ public final class LiveOrderExecutionManager {
         if (clientIds == null || clientIds.isEmpty()) {
             return;
         }
-        Map<String, String> batchClobToClient = new LinkedHashMap<>(clientIds.size());
+        Map<String, String> restingNormClobToClient = new LinkedHashMap<>(clientIds.size());
+        Map<String, PendingOrderState> earlyNormClobToPending = new LinkedHashMap<>(clientIds.size());
+        List<String> batch = new ArrayList<>(clientIds.size());
+        Set<String> visitedClientIds = new HashSet<>(clientIds.size());
         for (int i = 0, n = clientIds.size(); i < n; i++) {
             String clientId = clientIds.get(i);
-            if (clientId == null || clientId.isBlank() || autoCancelInFlightClientIds.contains(clientId)) {
-                continue;
-            }
-            PendingOrderState inFlight = pendingByClientId.get(clientId);
-            if (inFlight != null && !inFlight.resolved.get()) {
-                inFlight.cancelRequested.set(true);
-                continue;
-            }
             String explicitClob = (explicitClobIds != null && i < explicitClobIds.size()) ? explicitClobIds.get(i) : "";
-            String clobId = resolveClobOrderId(clientId, explicitClob);
-            if (clobId != null && !clobId.isBlank()) {
-                batchClobToClient.putIfAbsent(clobId.trim(), clientId);
-            } else {
-                Log.debugf("Skipping LIVE batch cancel item %s (%s): no CLOB order ID mapped yet",
-                        clientId, task.instanceId());
-            }
+            claimClientCancelTarget(
+                    clientId,
+                    explicitClob,
+                    task.instanceId(),
+                    restingNormClobToClient,
+                    earlyNormClobToPending,
+                    batch,
+                    visitedClientIds
+            );
         }
-        if (batchClobToClient.isEmpty()) {
+        int totalTargets = batch.size();
+        if (totalTargets == 0) {
             return;
         }
-        if (batchClobToClient.size() == 1) {
-            Map.Entry<String, String> only = batchClobToClient.entrySet().iterator().next();
-            handleCancel(new LiveExecutionTask.CancelOrderTask(
-                    task.instanceId(),
-                    only.getValue(),
-                    only.getKey(),
-                    task.cancelTimestampMs(),
-                    task.marketContext()
-            ));
+        if (totalTargets == 1) {
+            String wireClobId = batch.getFirst();
+            String normId = normalizeClobId(wireClobId);
+            PendingOrderState earlyPending = earlyNormClobToPending.get(normId);
+            if (earlyPending != null) {
+                dispatchEarlySingleCancel(task.instanceId(), earlyPending, wireClobId, task.marketContext());
+            } else {
+                dispatchRestingSingleCancel(
+                        task.instanceId(), restingNormClobToClient.get(normId), wireClobId, task.marketContext());
+            }
             return;
         }
 
-        List<String> batch = List.copyOf(batchClobToClient.keySet());
         long startMs = System.currentTimeMillis();
         long t1Ns = System.nanoTime();
         if (latencyTracker != null) {
@@ -1198,34 +1629,47 @@ public final class LiveOrderExecutionManager {
             if (latencyTracker != null) {
                 for (int i = 0, n = batch.size(); i < n; i++) {
                     String reqClobId = batch.get(i);
+                    String normReq = normalizeClobId(reqClobId);
+                    boolean isEarly = earlyNormClobToPending.containsKey(normReq);
                     boolean cancelOk = ex == null && resp != null
-                            && (resp.isCanceled(reqClobId) || resp.isAlreadyGoneFromBook(reqClobId));
-                    String outcome = cancelOk ? "OK" : (ex != null ? "ERROR" : "CANCEL_REJECTED");
+                            && (isEarly
+                            ? resp.isExplicitlyCanceled(reqClobId)
+                            : (resp.isCanceled(reqClobId) || resp.isAlreadyGoneFromBook(reqClobId)));
+                    String outcome = cancelOk ? "OK" : (ex != null ? "ERROR" : (isEarly ? "EARLY_MISS" : "CANCEL_REJECTED"));
                     latencyTracker.onHttpCompleted(reqClobId, OrderLatencyCategory.MAKER_CANCEL, t2Ns, cancelOk, outcome);
                 }
             }
-            if (ex != null) {
+            if (ex != null && !restingNormClobToClient.isEmpty()) {
                 Log.errorf("Failed to batch-cancel %d orders for %s via DELETE /orders: %s",
                         batch.size(), task.instanceId(), ex.getMessage());
-                String errMsg = ex.getMessage() != null ? ex.getMessage() : "Batch cancel transport error";
-                for (Map.Entry<String, String> entry : batchClobToClient.entrySet()) {
+            }
+            String transportErrMsg = ex != null
+                    ? (ex.getMessage() != null ? ex.getMessage() : "Batch cancel transport error")
+                    : null;
+            for (int i = 0, n = batch.size(); i < n; i++) {
+                String reqClobId = batch.get(i);
+                String normReq = normalizeClobId(reqClobId);
+                PendingOrderState earlyPending = earlyNormClobToPending.get(normReq);
+                if (earlyPending != null) {
+                    completeEarlyCancelItem(earlyPending, reqClobId, resp, ex, finishMs, rttMs);
+                    continue;
+                }
+                String clientOrderId = restingNormClobToClient.get(normReq);
+                if (clientOrderId == null) {
+                    continue;
+                }
+                if (ex != null) {
                     emitReport(task.instanceId(), new ExecutionReport(
-                            entry.getValue(),
-                            entry.getKey(),
+                            clientOrderId,
+                            reqClobId,
                             "CANCEL_REJECTED",
                             BigDecimal.ZERO,
                             BigDecimal.ZERO,
                             finishMs,
-                            errMsg,
+                            transportErrMsg,
                             false
                     ), rttMs);
-                }
-                return;
-            }
-            for (Map.Entry<String, String> entry : batchClobToClient.entrySet()) {
-                String reqClobId = entry.getKey();
-                String clientOrderId = entry.getValue();
-                if (resp != null && (resp.isCanceled(reqClobId) || resp.isAlreadyGoneFromBook(reqClobId))) {
+                } else if (resp != null && (resp.isCanceled(reqClobId) || resp.isAlreadyGoneFromBook(reqClobId))) {
                     clearOrderMapping(clientOrderId, reqClobId);
                     emitReport(task.instanceId(), new ExecutionReport(
                             clientOrderId,
@@ -1255,46 +1699,65 @@ public final class LiveOrderExecutionManager {
     }
 
     private void handleCancelStrategy(LiveExecutionTask.CancelStrategyOrdersTask task) {
-        Set<String> clobIds = new LinkedHashSet<>();
-        if (task.knownClobOrderIds() != null) {
-            for (String id : task.knownClobOrderIds()) {
-                if (id != null && !id.isBlank()) {
-                    clobIds.add(id.trim());
-                }
-            }
-        }
+        Map<String, String> restingNormClobToClient = new LinkedHashMap<>();
+        Map<String, PendingOrderState> earlyNormClobToPending = new LinkedHashMap<>();
+        List<String> batch = new ArrayList<>();
+        Set<String> visitedClientIds = new HashSet<>();
+        Set<String> extraNormClobIds = new HashSet<>();
+
         if (task.clientOrderIds() != null) {
             for (String clientId : task.clientOrderIds()) {
-                PendingOrderState inFlight = pendingByClientId.get(clientId);
-                if (inFlight != null && !inFlight.resolved.get()) {
-                    inFlight.cancelRequested.set(true);
-                    continue;
-                }
-                String resolved = resolveClobOrderId(clientId, "");
-                if (resolved != null && !resolved.isBlank()) {
-                    clobIds.add(resolved);
-                }
+                claimClientCancelTarget(
+                        clientId, "", task.instanceId(),
+                        restingNormClobToClient, earlyNormClobToPending, batch, visitedClientIds);
             }
         }
         if (task.instanceId() != null) {
+            for (PendingOrderState pending : pendingByClientId.values()) {
+                if (task.instanceId().equals(pending.instanceId)) {
+                    claimClientCancelTarget(
+                            pending.clientOrderId, "", task.instanceId(),
+                            restingNormClobToClient, earlyNormClobToPending, batch, visitedClientIds);
+                }
+            }
             for (Map.Entry<String, OrderOwner> entry : clobToOwner.entrySet()) {
                 OrderOwner owner = entry.getValue();
                 if (task.instanceId().equals(owner.instanceId())) {
-                    PendingOrderState inFlight = pendingByClientId.get(owner.clientOrderId());
-                    if (inFlight != null && !inFlight.resolved.get()) {
-                        inFlight.cancelRequested.set(true);
-                        continue;
-                    }
-                    String exactClobId = clientToClobOrderId.getOrDefault(owner.clientOrderId(), entry.getKey());
-                    clobIds.add(exactClobId);
+                    claimClientCancelTarget(
+                            owner.clientOrderId(), "", task.instanceId(),
+                            restingNormClobToClient, earlyNormClobToPending, batch, visitedClientIds);
                 }
             }
         }
-        if (clobIds.isEmpty()) {
+        if (task.knownClobOrderIds() != null) {
+            for (String id : task.knownClobOrderIds()) {
+                if (id == null || id.isBlank()) {
+                    continue;
+                }
+                String trimmed = id.trim();
+                String norm = normalizeClobId(trimmed);
+                if (norm.isEmpty()
+                        || restingNormClobToClient.containsKey(norm)
+                        || earlyNormClobToPending.containsKey(norm)
+                        || extraNormClobIds.contains(norm)) {
+                    continue;
+                }
+                OrderOwner owner = resolveOwner(trimmed);
+                String mappedClientId = owner != null ? owner.clientOrderId() : findClientIdForClob(trimmed);
+                if (mappedClientId != null && !mappedClientId.isBlank()) {
+                    claimClientCancelTarget(
+                            mappedClientId, trimmed, task.instanceId(),
+                            restingNormClobToClient, earlyNormClobToPending, batch, visitedClientIds);
+                } else if (extraNormClobIds.add(norm)) {
+                    batch.add(trimmed);
+                }
+            }
+        }
+
+        if (batch.isEmpty()) {
             return;
         }
 
-        List<String> batch = new ArrayList<>(clobIds);
         long startMs = System.currentTimeMillis();
         long t1Ns = System.nanoTime();
         if (latencyTracker != null) {
@@ -1322,19 +1785,34 @@ public final class LiveOrderExecutionManager {
             long rttMs = Math.max(0L, finishMs - startMs);
             if (latencyTracker != null) {
                 for (String reqClobId : batch) {
+                    String normReq = normalizeClobId(reqClobId);
+                    boolean isEarly = earlyNormClobToPending.containsKey(normReq);
                     boolean cancelOk = ex == null && resp != null
-                            && (resp.isCanceled(reqClobId) || resp.isAlreadyGoneFromBook(reqClobId));
-                    String outcome = cancelOk ? "OK" : (ex != null ? "ERROR" : "CANCEL_REJECTED");
+                            && (isEarly
+                            ? resp.isExplicitlyCanceled(reqClobId)
+                            : (resp.isCanceled(reqClobId) || resp.isAlreadyGoneFromBook(reqClobId)));
+                    String outcome = cancelOk ? "OK" : (ex != null ? "ERROR" : (isEarly ? "EARLY_MISS" : "CANCEL_REJECTED"));
                     latencyTracker.onHttpCompleted(reqClobId, OrderLatencyCategory.MAKER_CANCEL, t2Ns, cancelOk, outcome);
                 }
             }
-            if (ex != null) {
+            if (ex != null && batch.size() > earlyNormClobToPending.size()) {
                 Log.errorf("Failed to batch-cancel orders for instance %s via DELETE /orders: %s",
                         task.instanceId(), ex.getMessage());
-                for (String reqClobId : batch) {
-                    OrderOwner owner = resolveOwner(reqClobId);
-                    String resolvedClientId = owner != null ? owner.clientOrderId() : findClientIdForClob(reqClobId);
-                    String resolvedInstanceId = owner != null ? owner.instanceId() : task.instanceId();
+            }
+            for (String reqClobId : batch) {
+                String normReq = normalizeClobId(reqClobId);
+                PendingOrderState earlyPending = earlyNormClobToPending.get(normReq);
+                if (earlyPending != null) {
+                    completeEarlyCancelItem(earlyPending, reqClobId, resp, ex, finishMs, rttMs);
+                    continue;
+                }
+                String mappedClient = restingNormClobToClient.get(normReq);
+                OrderOwner owner = resolveOwner(reqClobId);
+                String resolvedClientId = mappedClient != null
+                        ? mappedClient
+                        : (owner != null ? owner.clientOrderId() : findClientIdForClob(reqClobId));
+                String resolvedInstanceId = owner != null ? owner.instanceId() : task.instanceId();
+                if (ex != null) {
                     if (resolvedClientId != null) {
                         emitReport(resolvedInstanceId, new ExecutionReport(
                                 resolvedClientId,
@@ -1347,14 +1825,7 @@ public final class LiveOrderExecutionManager {
                                 false
                         ), rttMs);
                     }
-                }
-                return;
-            }
-            if (resp != null) {
-                for (String reqClobId : batch) {
-                    OrderOwner owner = resolveOwner(reqClobId);
-                    String resolvedClientId = owner != null ? owner.clientOrderId() : findClientIdForClob(reqClobId);
-                    String resolvedInstanceId = owner != null ? owner.instanceId() : task.instanceId();
+                } else if (resp != null) {
                     if (resp.isCanceled(reqClobId) || resp.isAlreadyGoneFromBook(reqClobId)) {
                         clearOrderMapping(resolvedClientId, reqClobId);
                         if (resolvedClientId != null) {
@@ -1422,10 +1893,9 @@ public final class LiveOrderExecutionManager {
             }
             if (resp != null && resp.canceled() != null) {
                 for (String canceledClobId : resp.canceled()) {
-                    OrderOwner owner = clobToOwner.remove(normalizeClobId(canceledClobId));
+                    OrderOwner owner = clobToOwner.get(normalizeClobId(canceledClobId));
                     if (owner != null) {
-                        clientToClobOrderId.remove(owner.clientOrderId());
-                        pendingByClientId.remove(owner.clientOrderId());
+                        markOrderTerminatedViaWs(owner.clientOrderId(), canceledClobId);
                         emitReport(owner.instanceId(), new ExecutionReport(
                                 owner.clientOrderId(),
                                 canceledClobId,
@@ -1451,7 +1921,12 @@ public final class LiveOrderExecutionManager {
             return mapped;
         }
         PendingOrderState pending = clientOrderId != null ? pendingByClientId.get(clientOrderId) : null;
-        return pending != null ? pending.clobOrderId.get() : "";
+        if (pending != null) {
+            synchronized (pending) {
+                return pending.clobOrderId;
+            }
+        }
+        return "";
     }
 
     private String findClientIdForClob(String clobOrderId) {

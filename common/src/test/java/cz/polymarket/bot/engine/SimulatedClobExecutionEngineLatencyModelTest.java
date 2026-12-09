@@ -348,5 +348,108 @@ class SimulatedClobExecutionEngineLatencyModelTest {
         assertThat(sim.getRestingOrderCount()).isZero();
         assertThat(reports).extracting(r -> r.clientOrderId() + ":" + r.status())
                 .contains("cid-1:FILLED", "cid-1:CANCEL_REJECTED", "cid-2:CANCELLED", "cid-3:CANCELLED", "cid-4:CANCELLED");
+        // Overlapped early batch cancel removed in-flight cid-4 without firing a second post-ack cancel!
+        assertThat(cancelSampleCalls[0]).isEqualTo(1);
+    }
+
+    @Test
+    void overlappedInFlightCancelRemovesOrderEarlyWhenArrivingAfterPostAndFiresBackstopWhenArrivingBeforePost() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        long t0 = 1_796_500_000_000L;
+        book.setMarketTokenIds("UP", "DOWN");
+        book.tryAcceptServerTimestamp(true, t0);
+        book.clearSideForSnapshot(true);
+        book.setSnapshotLevel(true, true, 5000, 10.0);
+        book.setSnapshotLevel(true, false, 5200, 100.0);
+        book.finishBookSnapshot(true, t0);
+        book.tryAcceptServerTimestamp(false, t0);
+        book.clearSideForSnapshot(false);
+        book.setSnapshotLevel(false, true, 4800, 10.0);
+        book.setSnapshotLevel(false, false, 5000, 100.0);
+        book.finishBookSnapshot(false, t0);
+
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L, 0L);
+        long[] nextPlaceClobMs = {800L};
+        long[] nextCancelClobMs = {750L};
+        sim.setClobLatencyModel(new ClobLatencyModel() {
+            @Override
+            public long sampleMakerPlaceClobMs(long nowMs, long tauMs) {
+                return nextPlaceClobMs[0];
+            }
+
+            @Override
+            public long sampleMakerCancelClobMs(long nowMs, long tauMs) {
+                return nextCancelClobMs[0];
+            }
+
+            @Override
+            public long sampleTakerClobMs(long nowMs, long tauMs, long baseTakerClobMs) {
+                return 190L;
+            }
+
+            @Override
+            public long sampleUserWsExtraLagMs(long nowMs, long tauMs, long baseUserWsMs) {
+                return 0L;
+            }
+        });
+
+        PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
+                Comparator.comparingLong(ScheduledTask::tsMs).thenComparingLong(ScheduledTask::seq));
+        long[] seq = {0L};
+        List<ExecutionReport> reports = new ArrayList<>();
+        List<Long> reportTimestamps = new ArrayList<>();
+        sim.bind(
+                (ts, action) -> pq.add(new ScheduledTask(ts, ++seq[0], action)),
+                (report, ts, rtt) -> {
+                    reports.add(report);
+                    reportTimestamps.add(ts);
+                }
+        );
+
+        // 1. Overlapped cancel arrives AFTER slow POST (tOrderArrive = t0 + 815ms, tCancelArrive = t0 + 100 + 765 = t0 + 865ms):
+        //    Order is removed at t0 + 865ms (only 50ms resting exposure instead of waiting until t0 + 830 + 765 = t0 + 1595ms!),
+        //    so an aggressor sweep at t0 + 950ms CANNOT snipe it!
+        OrderCommand earlyOkCmd = new OrderCommand("cid-early-ok", "mkt", "UP", Timeframe.FIVE_MINUTES, "BUY",
+                BigDecimal.valueOf(0.50), BigDecimal.valueOf(6.0), OrderType.GTC_POST_ONLY);
+        sim.executeOrder(earlyOkCmd, TradeDirection.UP, true, 500, 6.0, t0);
+        sim.cancelOrder("cid-early-ok", "", t0 + 100L);
+
+        while (!pq.isEmpty() && pq.peek().tsMs() <= t0 + 950L) {
+            pq.poll().action().run();
+        }
+        sim.onLastTrade(true, false, 5000, 100.0, t0 + 950L);
+        while (!pq.isEmpty()) {
+            pq.poll().action().run();
+        }
+        assertThat(sim.getRestingOrderCount()).isZero();
+        assertThat(reports).extracting(r -> r.clientOrderId() + ":" + r.status())
+                .containsExactly("cid-early-ok:NEW", "cid-early-ok:CANCELLED");
+        assertThat(reportTimestamps.get(1)).isEqualTo(t0 + 100L + 765L + 15L);
+
+        // 2. Early cancel arrives BEFORE slow POST (tOrderArrive = t0 + 2000 + 1515 = t0 + 3515ms,
+        //    tCancelArrive = t0 + 2100 + 215 = t0 + 2315ms < tOrderArrive):
+        //    No premature CANCEL_REJECTED at t0 + 2330ms; backstop auto-cancel fires at tOrderAck (t0 + 3530ms) and closes order!
+        reports.clear();
+        reportTimestamps.clear();
+        nextPlaceClobMs[0] = 1_500L;
+        nextCancelClobMs[0] = 200L;
+
+        OrderCommand backstopCmd = new OrderCommand("cid-backstop", "mkt", "UP", Timeframe.FIVE_MINUTES, "BUY",
+                BigDecimal.valueOf(0.50), BigDecimal.valueOf(6.0), OrderType.GTC_POST_ONLY);
+        sim.executeOrder(backstopCmd, TradeDirection.UP, true, 500, 6.0, t0 + 2_000L);
+        sim.cancelOrder("cid-backstop", "", t0 + 2_100L);
+
+        while (!pq.isEmpty() && pq.peek().tsMs() <= t0 + 3_000L) {
+            pq.poll().action().run();
+        }
+        assertThat(reports).isEmpty();
+
+        while (!pq.isEmpty()) {
+            pq.poll().action().run();
+        }
+        assertThat(sim.getRestingOrderCount()).isZero();
+        assertThat(reports).extracting(r -> r.clientOrderId() + ":" + r.status())
+                .containsExactly("cid-backstop:NEW", "cid-backstop:CANCELLED");
+        assertThat(reportTimestamps.get(1)).isEqualTo(t0 + 3_530L + 215L + 15L);
     }
 }

@@ -21,6 +21,27 @@ public record ClobCancelResponse(
 ) {
 
     /**
+     * Checks whether the specified {@code orderId} was explicitly listed in {@code canceled} (case-insensitive).
+     * <p>
+     * Unlike {@link #isCanceled(String)}, this method returns {@code false} on empty responses or when an overlapped
+     * {@code DELETE} arrived before an in-flight {@code POST} reached the matching engine.
+     *
+     * @param orderId order ID to check
+     * @return {@code true} strictly if {@code canceled} is non-null and contains {@code orderId}
+     */
+    public boolean isExplicitlyCanceled(String orderId) {
+        if (orderId == null || orderId.isBlank() || canceled == null) {
+            return false;
+        }
+        for (String c : canceled) {
+            if (c != null && c.equalsIgnoreCase(orderId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Checks whether the specified {@code orderId} was confirmed canceled (case-insensitive).
      *
      * @param orderId order ID to check
@@ -30,14 +51,7 @@ public record ClobCancelResponse(
         if (orderId == null || orderId.isBlank()) {
             return false;
         }
-        if (canceled != null) {
-            for (String c : canceled) {
-                if (c != null && c.equalsIgnoreCase(orderId)) {
-                    return true;
-                }
-            }
-        }
-        return notCanceledReason(orderId) == null;
+        return isExplicitlyCanceled(orderId) || notCanceledReason(orderId) == null;
     }
 
     /**

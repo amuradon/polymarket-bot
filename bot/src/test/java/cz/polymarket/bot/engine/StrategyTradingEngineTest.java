@@ -451,17 +451,23 @@ class StrategyTradingEngineTest {
                 "race-order-1", "mkt-15m", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
                 "BUY", BigDecimal.valueOf(0.48), BigDecimal.valueOf(20.0), OrderType.GTC_POST_ONLY
         ));
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(2))
+                .until(() -> !orderBodies.isEmpty());
         assertThat(core.getOpenOrders()).hasSize(1);
         assertThat(core.getOpenOrders().getFirst().status()).isEqualTo(OpenOrder.OrderStatus.PENDING_NEW);
 
-        // Cancel BEFORE POST /order returns clobOrderId
+        // Cancel WHILE POST /order is still in flight on the wire (before 220ms HTTP ack returns)
         engine.cancelInstanceOrders(liveId);
         assertThat(core.getOpenOrders().getFirst().status()).isEqualTo(OpenOrder.OrderStatus.PENDING_CANCEL);
 
-        // Once 220ms POST /order ack resolves with 0xorder-live-maker-1, manager must auto-cancel it via DELETE /order or /orders
+        // Manager immediately sends overlapped DELETE /orders with precomputed EIP-712 hash, and since mock DELETE /orders
+        // does not echo the hash in "canceled", backstop DELETE /order cleans up 0xorder-live-maker-1 once POST ack arrives
         Awaitility.await()
                 .atMost(Duration.ofSeconds(3))
                 .untilAsserted(() -> {
+                    assertThat(cancelPathsAndBodies)
+                            .anyMatch(s -> s.startsWith("DELETE /orders ") && s.contains("0x"));
                     assertThat(cancelPathsAndBodies)
                             .anyMatch(s -> (s.startsWith("DELETE /order ") || s.startsWith("DELETE /orders "))
                                     && s.contains("0xorder-live-maker-"));

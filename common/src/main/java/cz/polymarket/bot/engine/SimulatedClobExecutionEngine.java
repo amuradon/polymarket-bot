@@ -31,13 +31,14 @@ import java.util.Map;
  *       {@code maxTakerClobLatencyMs} under CLOB mutation bursts) before an atomic canonical L2 sweep on
  *       {@link PolymarketOrderBook} depleting both explicit and complementary liquidity ({@code *Consumed}),
  *       plus symmetric inbound {@code networkLatencyMs}.</li>
- *   <li><b>Maker Orders ({@code GTC_POST_ONLY}, passive {@code GTC}) &amp; Serialized In-Flight Cancellations</b>:
+ *   <li><b>Maker Orders ({@code GTC_POST_ONLY}, passive {@code GTC}) &amp; Overlapped In-Flight Cancellations</b>:
  *       Outbound {@code networkLatencyMs + makerClobLatencyMs + extraWsCongestionMs} and symmetric inbound
  *       {@code networkLatencyMs} for HTTP acks/cancels ({@code networkLatencyMs + userWsLatencyMs} for passive
- *       fills), strictly serializing cancellations requested while {@code POST /order} is still in flight until
- *       the HTTP ack returns the {@code clobOrderId} (mirroring {@code LiveOrderExecutionManager}), supporting
- *       self-trade prevention (STP), cancel-in-flight adverse-selection race with realistic {@code CANCEL_REJECTED}
- *       reports, segmented per-level FIFO queues ({@code peerGapAhead}), Cont–Kukanov pro-rata peer cancellation
+ *       fills), dispatching overlapped {@code DELETE /order(s)} immediately for in-flight {@code POST} orders via
+ *       their deterministic EIP-712 {@code orderId} (with automatic post-ack backstop cancellation if an early
+ *       {@code DELETE} reaches the matching engine ahead of {@code POST}, mirroring {@code LiveOrderExecutionManager}),
+ *       supporting self-trade prevention (STP), cancel-in-flight adverse-selection race with realistic
+ *       {@code CANCEL_REJECTED} reports, segmented per-level FIFO queues ({@code peerGapAhead}), Cont–Kukanov pro-rata peer cancellation
  *       scaling paired with exact per-order restoration inside a {@code 150 ms} clamp-credit ring, strict shared
  *       aggressor volume conservation, and volume-capped L2 strict cross-through against {@link PolymarketOrderBook}.</li>
  *   <li><b>Pre-2026-11-28 Untyped {@code event_code = 3} Reconstruction</b>:
@@ -186,7 +187,17 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     }
 
     private static final class InFlightOrder {
+        final boolean restingCapable;
         boolean cancelRequested;
+        boolean earlyCancelDispatched;
+        boolean earlyCancelInFlight;
+        boolean earlyCancelHandled;
+        boolean restedOnBook;
+        boolean ackDelivered;
+
+        InFlightOrder(boolean restingCapable) {
+            this.restingCapable = restingCapable;
+        }
     }
 
     private static final class RestingOrder {
@@ -665,7 +676,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         long totalRttMs = outboundDelayMs + returnDelayMs;
 
         String clientOrderId = command.clientOrderId();
-        inFlightOrders.put(clientOrderId, new InFlightOrder());
+        inFlightOrders.put(clientOrderId, new InFlightOrder(orderType.isRestingCapable()));
 
         if (timeoutServerMs >= 0L) {
             scheduleOrRun(arriveTimestampMs, outboundDelayMs, () -> {
@@ -700,7 +711,18 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         InFlightOrder inFlight = inFlightOrders.get(clientOrderId);
         if (inFlight != null) {
             inFlight.cancelRequested = true;
-            return;
+            if (!inFlight.restingCapable) {
+                return;
+            }
+            if (!inFlight.ackDelivered && !inFlight.earlyCancelDispatched) {
+                inFlight.earlyCancelDispatched = true;
+                inFlight.earlyCancelInFlight = true;
+                dispatchEarlyInFlightCancel(clientOrderId, inFlight, timestampMs);
+                return;
+            }
+            if (!inFlight.ackDelivered || inFlight.earlyCancelInFlight || inFlight.earlyCancelHandled) {
+                return;
+            }
         }
         dispatchCancelOrder(clientOrderId, clobOrderId, timestampMs);
     }
@@ -721,7 +743,9 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         int inputSize = clientOrderIds.size();
         String[] targetClientIds = new String[inputSize];
         String[] targetClobIds = new String[inputSize];
+        InFlightOrder[] targetEarlyInFlights = new InFlightOrder[inputSize];
         int targetCount = 0;
+        boolean[] seenSkip = null;
         for (int i = 0; i < inputSize; i++) {
             String cid = clientOrderIds.get(i);
             if (cid == null || cid.isBlank()) {
@@ -734,26 +758,61 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                     break;
                 }
             }
+            if (!duplicate && seenSkip != null) {
+                for (int j = 0; j < i; j++) {
+                    if (seenSkip[j] && cid.equals(clientOrderIds.get(j))) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+            }
             if (duplicate) {
                 continue;
             }
             InFlightOrder inFlight = inFlightOrders.get(cid);
             if (inFlight != null) {
                 inFlight.cancelRequested = true;
-                continue;
+                if (!inFlight.restingCapable) {
+                    if (seenSkip == null) {
+                        seenSkip = new boolean[inputSize];
+                    }
+                    seenSkip[i] = true;
+                    continue;
+                }
+                if (!inFlight.ackDelivered && !inFlight.earlyCancelDispatched) {
+                    inFlight.earlyCancelDispatched = true;
+                    inFlight.earlyCancelInFlight = true;
+                    targetClientIds[targetCount] = cid;
+                    targetClobIds[targetCount] = "";
+                    targetEarlyInFlights[targetCount] = inFlight;
+                    targetCount++;
+                    continue;
+                }
+                if (!inFlight.ackDelivered || inFlight.earlyCancelInFlight || inFlight.earlyCancelHandled) {
+                    if (seenSkip == null) {
+                        seenSkip = new boolean[inputSize];
+                    }
+                    seenSkip[i] = true;
+                    continue;
+                }
             }
             String clobId = (clobOrderIds != null && i < clobOrderIds.size() && clobOrderIds.get(i) != null)
                     ? clobOrderIds.get(i)
                     : "";
             targetClientIds[targetCount] = cid;
             targetClobIds[targetCount] = clobId;
+            targetEarlyInFlights[targetCount] = null;
             targetCount++;
         }
         if (targetCount == 0) {
             return;
         }
         if (targetCount == 1) {
-            dispatchCancelOrder(targetClientIds[0], targetClobIds[0], timestampMs);
+            if (targetEarlyInFlights[0] != null) {
+                dispatchEarlyInFlightCancel(targetClientIds[0], targetEarlyInFlights[0], timestampMs);
+            } else {
+                dispatchCancelOrder(targetClientIds[0], targetClobIds[0], timestampMs);
+            }
             return;
         }
 
@@ -769,6 +828,11 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 long reportTs = arriveTs + returnDelayMs;
                 for (int i = 0; i < count; i++) {
                     String cid = targetClientIds[i];
+                    InFlightOrder earlyInFlight = targetEarlyInFlights[i];
+                    if (earlyInFlight != null) {
+                        completeEarlyCancelAtServer(cid, earlyInFlight, reportTs, returnDelayMs, totalRttMs);
+                        continue;
+                    }
                     String clobId = targetClobIds[i];
                     RestingOrder removed = removeRestingOrderAndMergeGap(cid);
                     if (removed != null) {
@@ -804,6 +868,60 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 endScratchGuardAndFlush();
             }
         });
+    }
+
+    private void dispatchEarlyInFlightCancel(String clientOrderId, InFlightOrder inFlight, long timestampMs) {
+        long outboundDelayMs = computeMakerCancelOutboundDelayMs(timestampMs);
+        long returnDelayMs = computeNetworkOneWayDelayMs();
+        long arriveTs = timestampMs + outboundDelayMs;
+        long totalRttMs = outboundDelayMs + returnDelayMs;
+
+        scheduleOrRun(arriveTs, outboundDelayMs, () -> {
+            long reportTs = arriveTs + returnDelayMs;
+            completeEarlyCancelAtServer(clientOrderId, inFlight, reportTs, returnDelayMs, totalRttMs);
+        });
+    }
+
+    private void completeEarlyCancelAtServer(
+            String cid,
+            InFlightOrder inFlight,
+            long reportTs,
+            long returnDelayMs,
+            long totalRttMs) {
+        inFlight.earlyCancelInFlight = false;
+        if (inFlight.ackDelivered) {
+            inFlightOrders.remove(cid, inFlight);
+        }
+        if (!inFlight.restedOnBook) {
+            return;
+        }
+        inFlight.earlyCancelHandled = true;
+        RestingOrder removed = removeRestingOrderAndMergeGap(cid);
+        if (removed != null) {
+            ExecutionReport cancelled = new ExecutionReport(
+                    cid,
+                    removed.simOrderId,
+                    "CANCELLED",
+                    BigDecimal.ZERO,
+                    BigDecimal.ZERO,
+                    reportTs,
+                    "Simulated overlapped in-flight maker order cancelled",
+                    false
+            );
+            deliverAt(reportTs, returnDelayMs, cancelled, totalRttMs);
+        } else {
+            ExecutionReport rejected = new ExecutionReport(
+                    cid,
+                    "sim-maker-" + cid,
+                    "CANCEL_REJECTED",
+                    BigDecimal.ZERO,
+                    BigDecimal.ZERO,
+                    reportTs,
+                    "In-flight order filled before overlapped cancel arrival",
+                    false
+            );
+            deliverAt(reportTs, returnDelayMs, rejected, totalRttMs);
+        }
     }
 
     private void dispatchCancelOrder(String clientOrderId, String clobOrderId, long timestampMs) {
@@ -854,8 +972,24 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         if (reportSink == null) {
             return;
         }
-        for (InFlightOrder inFlight : inFlightOrders.values()) {
-            inFlight.cancelRequested = true;
+        String[] earlyCids = null;
+        InFlightOrder[] earlyInFlights = null;
+        int earlyCount = 0;
+        if (!inFlightOrders.isEmpty()) {
+            int cap = inFlightOrders.size();
+            earlyCids = new String[cap];
+            earlyInFlights = new InFlightOrder[cap];
+            for (Map.Entry<String, InFlightOrder> entry : inFlightOrders.entrySet()) {
+                InFlightOrder inFlight = entry.getValue();
+                inFlight.cancelRequested = true;
+                if (inFlight.restingCapable && !inFlight.ackDelivered && !inFlight.earlyCancelDispatched) {
+                    inFlight.earlyCancelDispatched = true;
+                    inFlight.earlyCancelInFlight = true;
+                    earlyCids[earlyCount] = entry.getKey();
+                    earlyInFlights[earlyCount] = inFlight;
+                    earlyCount++;
+                }
+            }
         }
         boolean hasAckedResting = false;
         for (RestingOrder order : restingOrders.values()) {
@@ -864,20 +998,31 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 break;
             }
         }
-        if (!hasAckedResting) {
+        if (!hasAckedResting && earlyCount == 0) {
             return;
         }
+        final String[] capturedEarlyCids = earlyCids;
+        final InFlightOrder[] capturedEarlyInFlights = earlyInFlights;
+        final int capturedEarlyCount = earlyCount;
         long outboundDelayMs = computeMakerCancelOutboundDelayMs(timestampMs);
         long returnDelayMs = computeNetworkOneWayDelayMs();
         long arriveTs = timestampMs + outboundDelayMs;
         long totalRttMs = outboundDelayMs + returnDelayMs;
 
         scheduleOrRun(arriveTs, outboundDelayMs, () -> {
-            if (restingOrders.isEmpty()) {
+            if (restingOrders.isEmpty() && capturedEarlyCount == 0) {
                 return;
             }
             beginScratchGuard();
             try {
+                long reportTs = arriveTs + returnDelayMs;
+                for (int i = 0; i < capturedEarlyCount; i++) {
+                    completeEarlyCancelAtServer(
+                            capturedEarlyCids[i], capturedEarlyInFlights[i], reportTs, returnDelayMs, totalRttMs);
+                }
+                if (restingOrders.isEmpty()) {
+                    return;
+                }
                 ensureScratchCapacity(restingOrders.size());
                 int count = 0;
                 for (RestingOrder order : restingOrders.values()) {
@@ -888,7 +1033,6 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 if (count == 0) {
                     return;
                 }
-                long reportTs = arriveTs + returnDelayMs;
                 for (int i = 0; i < count; i++) {
                     RestingOrder order = scratchOrders[i];
                     scratchOrders[i] = null;
@@ -1607,6 +1751,10 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 restingOrders.put(clientOrderId, new RestingOrder(
                         command, simId, limitPrice, canonIsUpBid, canonUpTick,
                         ++arrivalSequence, reportTs, remaining, peerGapForNew, levelDepth));
+                InFlightOrder partialInFlight = inFlightOrders.get(clientOrderId);
+                if (partialInFlight != null) {
+                    partialInFlight.restedOnBook = true;
+                }
                 deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
                         clientOrderId, simId, "PARTIALLY_FILLED",
                         BigDecimal.valueOf(fill.avgPrice()), BigDecimal.valueOf(executed),
@@ -1647,6 +1795,10 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         restingOrders.put(clientOrderId, new RestingOrder(
                 command, simId, limitPrice, canonIsUpBid, canonUpTick,
                 ++arrivalSequence, reportTs, shares, peerGapForNew, levelPeerDepth));
+        InFlightOrder makerInFlight = inFlightOrders.get(clientOrderId);
+        if (makerInFlight != null) {
+            makerInFlight.restedOnBook = true;
+        }
         deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
                 clientOrderId, simId, "NEW",
                 BigDecimal.ZERO, BigDecimal.ZERO, reportTs,
@@ -1892,9 +2044,22 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             long totalRttMs,
             boolean restedOnBook) {
         scheduleOrRun(reportTs, returnDelayMs, () -> {
-            InFlightOrder completed = inFlightOrders.remove(clientOrderId);
+            InFlightOrder completed = inFlightOrders.get(clientOrderId);
+            boolean triggerBackstopCancel = false;
+            if (completed != null) {
+                completed.ackDelivered = true;
+                if (!completed.earlyCancelInFlight) {
+                    inFlightOrders.remove(clientOrderId, completed);
+                }
+                if (restedOnBook
+                        && completed.cancelRequested
+                        && !completed.earlyCancelInFlight
+                        && !completed.earlyCancelHandled) {
+                    triggerBackstopCancel = true;
+                }
+            }
             reportSink.onSimulatedExecutionReport(report, reportTs, totalRttMs);
-            if (restedOnBook && completed != null && completed.cancelRequested) {
+            if (triggerBackstopCancel) {
                 dispatchCancelOrder(clientOrderId, report.exchangeOrderId(), reportTs);
             }
         });
