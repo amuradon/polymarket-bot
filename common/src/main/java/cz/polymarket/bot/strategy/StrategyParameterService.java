@@ -43,7 +43,8 @@ public class StrategyParameterService {
                     "impulseStepSigmaMult", "overweightEdgeSkew", "underweightEdgeSkew",
                     "inventoryBboSkewCents", "minSigma1sBps", "twapEffectiveLagSec",
                     "sigmaFloorTwapUsd", "binanceQuoteLeadWeight", "binanceCancelLeadWeight",
-                    "toxicFlowEdgeSkew", "minQuotePrice", "maxQuotePrice"
+                    "toxicFlowEdgeSkew", "cancelStrandedAbovePeerBid", "peerExodusMinPeakShares",
+                    "peerExodusDropRatio", "peerExodusMinRemainingShares", "minQuotePrice", "maxQuotePrice"
             )
     );
 
@@ -528,7 +529,8 @@ public class StrategyParameterService {
                 || lower.contains("imbalance") || lower.contains("logit") || lower.contains("minz")
                 || lower.contains("maxz") || lower.contains("bankedsigma")
                 || lower.contains("takerlockin") || lower.contains("takerpairing")
-                || lower.contains("surgeshield") || lower.contains("queuecollapse")) {
+                || lower.contains("surgeshield") || lower.contains("queuecollapse")
+                || lower.contains("peerexodus") || lower.contains("stranded")) {
             return "Signal & Edge";
         }
         if (lower.contains("risk") || lower.contains("kelly") || lower.contains("share")
