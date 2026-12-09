@@ -6,9 +6,11 @@ import cz.polymarket.bot.backtest.TypedClobParquetTestHelper.GammaMetadataRow;
 import cz.polymarket.bot.backtest.data.CollectorMarketMetadata;
 import cz.polymarket.bot.backtest.data.DatasetSymbolSummary;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.DatasetValidationResult;
+import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.DailyOrderLatencyData;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.DateBounds;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService.GammaMarketPrices;
 import cz.polymarket.bot.domain.Timeframe;
+import cz.polymarket.bot.engine.ReplayClobLatencyModel;
 import cz.polymarket.bot.strategy.TradeDirection;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -330,6 +332,39 @@ class CollectorParquetDatasetServiceTest {
                     Files.write(req.getKey(), backup);
                 }
             }
+        }
+    }
+
+    @Test
+    @DisplayName("Should exclude EARLY_MISS overlapped cancel tombstone samples when loading order_latency Parquet window")
+    void shouldExcludeEarlyMissSamplesFromOrderLatencyReplayWindow(@TempDir Path tempDir) throws Exception {
+        try (DuckDbSessionManager duckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
+            CollectorParquetDatasetService service = new CollectorParquetDatasetService(tempDir.toString(), duckDb);
+            String date = "2026-12-09";
+            long baseTsMs = 1_796_774_400_000L; // 2026-12-09T00:00:00Z
+            Path latencyFile = service.getOrderLatencyFile(date);
+            Files.createDirectories(latencyFile.getParent());
+
+            try (Connection conn = duckDb.openSession();
+                 Statement stmt = conn.createStatement()) {
+                String normLat = latencyFile.toAbsolutePath().toString().replace('\\', '/');
+                stmt.execute("COPY (SELECT * FROM (VALUES " +
+                        "(" + (baseTsMs + 1_000L) + "::UBIGINT, 'MAKER_CANCEL'::VARCHAR, 'LIVE_ORDER'::VARCHAR, 'inst-1'::VARCHAR, '5m'::VARCHAR, 250000::BIGINT, 0.2::DOUBLE, 31.3::DOUBLE, 31.5::DOUBLE, NULL::DOUBLE, 10::BIGINT, FALSE, 'EARLY_MISS'::VARCHAR), " +
+                        "(" + (baseTsMs + 1_500L) + "::UBIGINT, 'MAKER_CANCEL'::VARCHAR, 'LIVE_ORDER'::VARCHAR, 'inst-1'::VARCHAR, '5m'::VARCHAR, 249500::BIGINT, 0.2::DOUBLE, 33.8::DOUBLE, 34.0::DOUBLE, NULL::DOUBLE, 10::BIGINT, FALSE, 'early_miss'::VARCHAR), " +
+                        "(" + (baseTsMs + 2_000L) + "::UBIGINT, 'MAKER_CANCEL'::VARCHAR, 'LIVE_ORDER'::VARCHAR, 'inst-1'::VARCHAR, '5m'::VARCHAR, 249000::BIGINT, 0.2::DOUBLE, 160.5::DOUBLE, 161.0::DOUBLE, 181.0::DOUBLE, 10::BIGINT, TRUE, 'OK'::VARCHAR), " +
+                        "(" + (baseTsMs + 3_000L) + "::UBIGINT, 'MAKER_PLACE'::VARCHAR, 'LIVE_ORDER'::VARCHAR, 'inst-1'::VARCHAR, '5m'::VARCHAR, 248000::BIGINT, 1.0::DOUBLE, 1149.0::DOUBLE, 1150.0::DOUBLE, NULL::DOUBLE, 12::BIGINT, FALSE, 'ALREADY_CANCELED'::VARCHAR)" +
+                        ") AS t(timestampMs, category, source, instanceId, timeframe, tauMs, appSignMs, httpTransitMs, totalRttMs, wsAckMs, wsMarketLagMs, success, outcome)) TO '" + normLat + "' (FORMAT PARQUET)");
+            }
+
+            DailyOrderLatencyData loaded = service.loadDailyOrderLatencyWindow(
+                    date, Timeframe.FIVE_MINUTES, baseTsMs, baseTsMs + 10_000L);
+            assertThat(loaded.size()).isEqualTo(2);
+            assertThat(loaded.catCodes()[0]).isEqualTo(ReplayClobLatencyModel.CAT_MAKER_CANCEL);
+            assertThat(loaded.totalRttMs()[0]).isEqualTo(161);
+            assertThat(loaded.wsExtraLagMs()[0]).isEqualTo(20);
+            assertThat(loaded.catCodes()[1]).isEqualTo(ReplayClobLatencyModel.CAT_MAKER_PLACE);
+            assertThat(loaded.totalRttMs()[1]).isEqualTo(1_150);
+            assertThat(loaded.outcomeFlags()[1]).isEqualTo(ReplayClobLatencyModel.OUTCOME_NORMAL);
         }
     }
 }

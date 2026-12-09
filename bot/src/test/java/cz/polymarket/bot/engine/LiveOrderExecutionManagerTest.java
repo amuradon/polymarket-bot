@@ -599,5 +599,53 @@ class LiveOrderExecutionManagerTest {
         fakPost.complete(new ClobOrderResponse("", fakPreId, "10", "5.2", "matched", List.of("0xtx2"), true));
         assertThat(reports).extracting(c -> c.report().clientOrderId() + ":" + c.report().status())
                 .containsExactly("fak-1:FILLED");
+
+        // 3. Tombstone "Already canceled" HTTP 400 on POST /order:
+        //    (a) When cancel WAS requested (early DELETE returned EARLY_MISS before POST hit matching engine),
+        //        POST returning HTTP 400 "Already canceled." emits CANCELLED (NOT REJECTED) and records ALREADY_CANCELED!
+        reports.clear();
+        restClient.singleCancelIds.clear();
+        CompletableFuture<ClobOrderResponse> tombPost = new CompletableFuture<>();
+        CompletableFuture<ClobCancelResponse> tombEarlyDelete = new CompletableFuture<>();
+        restClient.nextSingleSubmitFuture = tombPost;
+        restClient.nextSingleCancelFuture = tombEarlyDelete;
+
+        mgr.enqueueSubmit(new LiveOrderExecutionManager.LiveExecutionTask.SubmitOrderTask(
+                "inst-5m",
+                new OrderCommand("pm5-tomb-1", "mkt", "UP", Timeframe.FIVE_MINUTES, "BUY",
+                        BigDecimal.valueOf(0.44), BigDecimal.valueOf(10), OrderType.GTC_POST_ONLY),
+                TradeDirection.UP, true, 440, 10.0, t0 + 200L, TEST_TOKEN_UP, mktCtx));
+        String tombPreId = signer.computeOrderId(restClient.lastSubmittedSingleEnvelope.order());
+
+        mgr.enqueueCancel(new LiveOrderExecutionManager.LiveExecutionTask.CancelOrderTask(
+                "inst-5m", "pm5-tomb-1", "", t0 + 230L, mktCtx));
+        tombEarlyDelete.complete(new ClobCancelResponse(List.of(), Map.of(tombPreId, "order can't be found")));
+        assertThat(reports).isEmpty();
+
+        ClobOrderResponse tombResp = new ClobOrderResponse(
+                "HTTP 400: {\"error\":\"order " + tombPreId + " is invalid. Already canceled.\"}",
+                "", "0", "0", "rejected", List.of(), false);
+        assertThat(OrderLatencyTracker.classifyOrderOutcome(tombResp, null, false, false))
+                .isEqualTo("ALREADY_CANCELED");
+        tombPost.complete(tombResp);
+        assertThat(reports).extracting(c -> c.report().clientOrderId() + ":" + c.report().status())
+                .containsExactly("pm5-tomb-1:CANCELLED");
+        assertThat(mgr.resolveOwner(tombPreId)).isNull();
+
+        //    (b) Fail-fast guard: if cancel was NEVER requested by us, an unexpected "Already canceled." still emits REJECTED!
+        reports.clear();
+        CompletableFuture<ClobOrderResponse> unreqPost = new CompletableFuture<>();
+        restClient.nextSingleSubmitFuture = unreqPost;
+        mgr.enqueueSubmit(new LiveOrderExecutionManager.LiveExecutionTask.SubmitOrderTask(
+                "inst-5m",
+                new OrderCommand("pm5-unreq-1", "mkt", "UP", Timeframe.FIVE_MINUTES, "BUY",
+                        BigDecimal.valueOf(0.43), BigDecimal.valueOf(10), OrderType.GTC_POST_ONLY),
+                TradeDirection.UP, true, 430, 10.0, t0 + 300L, TEST_TOKEN_UP, mktCtx));
+        String unreqPreId = signer.computeOrderId(restClient.lastSubmittedSingleEnvelope.order());
+        unreqPost.complete(new ClobOrderResponse(
+                "HTTP 400: {\"error\":\"order " + unreqPreId + " is invalid. Already canceled.\"}",
+                "", "0", "0", "rejected", List.of(), false));
+        assertThat(reports).extracting(c -> c.report().clientOrderId() + ":" + c.report().status())
+                .containsExactly("pm5-unreq-1:REJECTED");
     }
 }

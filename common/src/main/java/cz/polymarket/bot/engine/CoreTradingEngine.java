@@ -257,6 +257,7 @@ public class CoreTradingEngine implements
     private long maxQuoteAgeMsObserved = 0L;
     private long ordersSubmitted = 0L;
     private long ordersFilled = 0L;
+    private long ordersCancelled = 0L;
     private long ordersRejected = 0L;
     private long lastOrderRttMs = 0L;
     private long maxOrderRttMs = 0L;
@@ -2059,6 +2060,9 @@ public class CoreTradingEngine implements
                 releaseTrackedOrderReservations(tracked);
                 activeOrders.remove(report.clientOrderId());
                 openOrdersSnapshotDirty = true;
+                if ("CANCELLED".equalsIgnoreCase(status)) {
+                    ordersCancelled++;
+                }
             }
             if ("REJECTED".equalsIgnoreCase(status) || "EXPIRED".equalsIgnoreCase(status)) {
                 ordersRejected++;
@@ -2281,6 +2285,11 @@ public class CoreTradingEngine implements
     /** Returns total count of filled orders. */
     public long getOrdersFilled() {
         return ordersFilled;
+    }
+
+    /** Returns total count of cancelled active orders. */
+    public long getOrdersCancelled() {
+        return ordersCancelled;
     }
 
     /** Returns total count of rejected orders. */

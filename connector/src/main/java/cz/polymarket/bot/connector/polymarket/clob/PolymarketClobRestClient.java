@@ -24,6 +24,7 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -195,10 +196,7 @@ public class PolymarketClobRestClient {
                             } else if (Log.isDebugEnabled()) {
                                 Log.debugf("CLOB probe POST /order returned HTTP %d: %s", response.statusCode(), respBody);
                             }
-                        } else if (response.statusCode() == 400
-                                && (respBody.contains("no orders found to match with FAK order")
-                                || respBody.contains("post-only")
-                                || respBody.contains("post only"))) {
+                        } else if (response.statusCode() == 400 && isExpectedMicrostructureHttp400(respBody)) {
                             if (Log.isDebugEnabled()) {
                                 Log.debugf("CLOB POST /order expected microstructure rejection (HTTP 400): %s", respBody);
                             }
@@ -226,6 +224,19 @@ public class PolymarketClobRestClient {
                         throw new IllegalStateException("CLOB POST /order transport error: " + parseEx.getMessage(), parseEx);
                     }
                 });
+    }
+
+    private static boolean isExpectedMicrostructureHttp400(String respBody) {
+        if (respBody == null || respBody.isEmpty()) {
+            return false;
+        }
+        if (respBody.contains("no orders found to match with FAK order")
+                || respBody.contains("post-only")
+                || respBody.contains("post only")) {
+            return true;
+        }
+        String norm = respBody.toLowerCase(Locale.ROOT);
+        return norm.contains("already canceled") || norm.contains("already cancelled");
     }
 
     /**
@@ -276,7 +287,13 @@ public class PolymarketClobRestClient {
                     int code = response.statusCode();
                     String respBody = response.body() != null ? response.body() : "";
                     if (code < 200 || code >= 300) {
-                        Log.warnf("CLOB POST /orders returned HTTP %d: %s", code, respBody);
+                        if (code == 400 && isExpectedMicrostructureHttp400(respBody)) {
+                            if (Log.isDebugEnabled()) {
+                                Log.debugf("CLOB POST /orders expected microstructure rejection (HTTP 400): %s", respBody);
+                            }
+                        } else {
+                            Log.warnf("CLOB POST /orders returned HTTP %d: %s", code, respBody);
+                        }
                         List<ClobOrderResponse> rejected = new ArrayList<>(envelopes.size());
                         for (int i = 0; i < envelopes.size(); i++) {
                             rejected.add(new ClobOrderResponse(

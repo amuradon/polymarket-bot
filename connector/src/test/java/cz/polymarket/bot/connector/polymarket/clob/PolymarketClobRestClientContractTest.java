@@ -496,7 +496,27 @@ class PolymarketClobRestClientContractTest {
         assertThat(responses).hasSize(2);
         assertThat(responses.get(0).orderID()).isEqualTo("0xbatch-1");
         assertThat(responses.get(1).orderID()).isEqualTo("0xbatch-2");
+        assertThat(responses.get(0).isAlreadyCanceledRejection()).isFalse();
         assertThat(observedBody.get()).startsWith("[");
+    }
+
+    @Test
+    void submitOrderMapsAlreadyCanceledHttp400ToExpectedAlreadyCanceledRejection() throws Exception {
+        server = vertx.createHttpServer();
+        server.requestHandler(req -> req.response()
+                .setStatusCode(400)
+                .putHeader("Content-Type", "application/json")
+                .end("{\"error\":\"order 0x8131ca1510fb143b182f27d45b3e6ebb4d1fc3f8887af147cde726e7f8ffa770 is invalid. Already canceled.\"}"));
+
+        int port = server.listen(0).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS).actualPort();
+        PolymarketClobRestClient client = createClient(port);
+        PolymarketEip712Signer signer = new PolymarketEip712Signer(TEST_PRIVATE_KEY_HEX);
+        ClobOrderEnvelope env = signer.buildSignedBuyOrder(
+                TEST_MAKER_ADDR, TEST_API_KEY, TEST_TOKEN_ID_NO, 440, 10L, "GTC", true, 2001L, 1792741778200L);
+
+        ClobOrderResponse resp = client.submitOrderAsync(env).get(5, TimeUnit.SECONDS);
+        assertThat(resp.success()).isFalse();
+        assertThat(resp.isAlreadyCanceledRejection()).isTrue();
     }
 
     private PolymarketClobRestClient createClient(int port) {

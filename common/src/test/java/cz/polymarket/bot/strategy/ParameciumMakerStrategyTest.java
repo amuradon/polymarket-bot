@@ -1062,20 +1062,9 @@ class ParameciumMakerStrategyTest {
         engine.onBinanceUsdtTrade(t5_05s, 49_975.0, 0.30, false);
         assertThat(batchCancels).hasSize(1);
         assertThat(batchCancels.getFirst()).containsAll(initialUpIds);
-
-        // Verify anti-churn invariant: replacement lower UP orders (if within maxBidOffsetCents) do NOT self-cancel on next stationary tick
-        List<String> postBinanceUpIds = engine.getOpenOrders().stream()
-                .filter(o -> o.side() == TradeDirection.UP)
-                .map(OpenOrder::clientOrderId).sorted().toList();
+        assertThat(engine.getOrdersCancelled()).isGreaterThanOrEqualTo(4L);
         batchCancels.clear();
         singleCancels.clear();
-        engine.onBinanceUsdtTrade(t5_05s + 20L, 49_975.0, 0.10, true);
-        assertThat(engine.getOpenOrders().stream()
-                .filter(o -> o.side() == TradeDirection.UP)
-                .map(OpenOrder::clientOrderId).sorted().toList())
-                .isEqualTo(postBinanceUpIds);
-        assertThat(batchCancels).isEmpty();
-        assertThat(singleCancels).isEmpty();
 
         // 2. Asymmetric worst-of ("fastest venue wins") guard:
         //    Restore equilibrium at 50,000.0 USD, then drop Coinbase FIRST to 49,975.0 while Binance stays at 50,000.0
@@ -1121,6 +1110,70 @@ class ParameciumMakerStrategyTest {
                 .filter(o -> o.side() == TradeDirection.DOWN)
                 .map(OpenOrder::clientOrderId).sorted().toList())
                 .isEqualTo(preToxicDownIds);
+    }
+
+    @Test
+    void shouldPreserveFullHysteresisBandAgainstMicroNoiseUnderCrossVenueLead() {
+        // Sweep 11 fine Binance Spot anchors ($0.20 apart = ~3.4c of binary option probability) while Coinbase rests at
+        // 50,000.0 USD (-7..-9 USD cross-venue divergence, where cancelEntryMaxPx strictly governs the UP ladder cap).
+        // Over half of these anchors land within <0.60c above an integer-cent boundary, where a 20-tick 0.00/-0.35 USD
+        // micro-noise oscillation every 120ms would churn violently without the full 0.80c hysteresisBand cushion.
+        for (int step = 0; step <= 10; step++) {
+            double anchorBinance = 49_993.0 - step * 0.20;
+            PolymarketOrderBook book = new PolymarketOrderBook();
+            ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(ParameciumMakerStrategyConfig.defaults());
+            EngineFixture fx = createImmediateFixture(book, strategy, 2_500.0);
+            CoreTradingEngine engine = fx.engine();
+
+            long cStartSec = 1_796_520_000L;
+            long cStartMs = cStartSec * 1_000L;
+            engine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+            engine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+
+            for (int i = 0; i < 6; i++) {
+                long ts = cStartMs + 2_000L + i * 200L;
+                engine.onCoinbaseUsdTrade(ts, 50_000.0, 0.20, i % 2 == 0);
+                engine.onBinanceUsdtTrade(ts, 50_000.0, 0.20, i % 2 != 0);
+            }
+            // Establish steady cross-venue Binance divergence for >2.2s while Coinbase keeps trading at 50,000.0 USD
+            engine.onBinanceUsdtTrade(cStartMs + 4_000L, anchorBinance, 0.20, false);
+            engine.onCoinbaseUsdTrade(cStartMs + 5_200L, 50_000.0, 0.10, true);
+            engine.onBinanceUsdtTrade(cStartMs + 6_300L, anchorBinance, 0.05, true);
+            engine.onCoinbaseUsdTrade(cStartMs + 6_350L, 50_000.0, 0.10, false);
+            long tPlace = cStartMs + 6_400L;
+            engine.onPolyBoltCryptoPrice(tPlace, "btcusd", "chainlink", 50_000.0, tPlace);
+            setBook(book, tPlace, 3800, 4200, 5800, 6200);
+            engine.onOrderBookUpdated(tPlace);
+
+            List<String> restingUpIds = engine.getOpenOrders().stream()
+                    .filter(o -> o.side() == TradeDirection.UP)
+                    .map(OpenOrder::clientOrderId).sorted().toList();
+            assertThat(restingUpIds).as("step=%d should rest 4 UP rungs", step).hasSize(4);
+            long submittedBefore = engine.getOrdersSubmitted();
+            long cancelledBefore = engine.getOrdersCancelled();
+
+            for (int k = 0; k < 20; k++) {
+                long noiseTs = tPlace + 250L + k * 120L;
+                if (k % 5 == 0) {
+                    engine.onCoinbaseUsdTrade(noiseTs - 10L, 50_000.0, 0.05, (k / 5) % 2 == 0);
+                }
+                double microDelta = (k % 2 == 0) ? -0.35 : 0.0;
+                engine.onBinanceUsdtTrade(noiseTs, anchorBinance + microDelta, 0.03, k % 2 != 0);
+                setBook(book, noiseTs, 3800, 4200, 5800, 6200);
+                engine.onOrderBookUpdated(noiseTs);
+            }
+
+            assertThat(engine.getOrdersCancelled())
+                    .as("step=%d must trigger ZERO micro-noise cancellations", step)
+                    .isEqualTo(cancelledBefore);
+            assertThat(engine.getOrdersSubmitted())
+                    .as("step=%d must trigger ZERO micro-noise re-submissions", step)
+                    .isEqualTo(submittedBefore);
+            assertThat(engine.getOpenOrders().stream()
+                    .filter(o -> o.side() == TradeDirection.UP)
+                    .map(OpenOrder::clientOrderId).sorted().toList())
+                    .isEqualTo(restingUpIds);
+        }
     }
 
     @Test

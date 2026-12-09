@@ -282,6 +282,32 @@ class OrderLatencyTrackerTest {
         assertThat(events.get(2).rttMs()).isEqualTo(950L);
         assertThat(events.get(2).isProbe()).isFalse();
 
+        // 5. Overlapped pre-book tombstone cancel (EARLY_MISS) is persisted in telemetry but MUST NOT dilute fast listener EMA
+        tracker.registerInFlight("0xtombstone", OrderLatencyCategory.MAKER_CANCEL, OrderLatencySource.LIVE_ORDER,
+                "inst-1", "5m", 35_000L, 12L, t0, t0 + 500_000L, true);
+        tracker.onHttpCompleted("0xtombstone", OrderLatencyCategory.MAKER_CANCEL, t0 + 31_500_000L, false, "EARLY_MISS");
+        assertThat(events).hasSize(3);
+
+        // 6. Delayed POST /order hitting ALREADY_CANCELED tombstone DOES reflect genuine ingestion queue RTT -> notifies fast listener
+        cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse tombstoneResp =
+                new cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse(
+                        "HTTP 400: {\"error\":\"order 0xtombstone is invalid. Already canceled.\"}",
+                        "", "", "", "rejected", java.util.List.of(), false);
+        String outcomeTag = OrderLatencyTracker.classifyOrderOutcome(tombstoneResp, null, false, false);
+        assertThat(outcomeTag).isEqualTo("ALREADY_CANCELED");
+        tracker.registerInFlight("0xtombstone", OrderLatencyCategory.MAKER_PLACE, OrderLatencySource.LIVE_ORDER,
+                "inst-1", "5m", 35_000L, 12L, t0, t0 + 1_000_000L, true);
+        tracker.onHttpCompleted("0xtombstone", OrderLatencyCategory.MAKER_PLACE, t0 + 1_450_000_000L, false, outcomeTag);
+        assertThat(events).hasSize(4);
+        assertThat(events.get(3).rttMs()).isEqualTo(1_450L);
+
+        OrderLatencyQueryDto raw = tracker.query(baseMs - 1_000L, baseMs + 10_000L, "LIVE_ORDER", "5m", "RAW", 0, true, 10);
+        assertThat(raw.points())
+                .extracting(OrderLatencyQueryDto.LatencyPointDto::cat, OrderLatencyQueryDto.LatencyPointDto::out)
+                .contains(
+                        org.assertj.core.groups.Tuple.tuple("MAKER_CANCEL", "EARLY_MISS"),
+                        org.assertj.core.groups.Tuple.tuple("MAKER_PLACE", "ALREADY_CANCELED"));
+
         storage.close();
     }
 }

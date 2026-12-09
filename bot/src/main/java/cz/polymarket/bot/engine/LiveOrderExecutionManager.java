@@ -969,6 +969,7 @@ public final class LiveOrderExecutionManager {
         if (ex != null || response == null || !response.success()) {
             boolean alreadyTerminated = false;
             boolean deferredEarlyCancel = false;
+            boolean preCanceledTombstone = false;
             String earlyClobId = "";
             long earlyFinishMs = finishMs;
             long earlyRttMs = rttMs;
@@ -983,6 +984,13 @@ public final class LiveOrderExecutionManager {
                         earlyClobId = !pending.earlyCancelClobId.isEmpty() ? pending.earlyCancelClobId : effectiveClobId;
                         earlyFinishMs = Math.max(finishMs, pending.earlyCancelFinishMs);
                         earlyRttMs = pending.earlyCancelRttMs;
+                    } else if (!alreadyTerminated
+                            && ex == null
+                            && response != null
+                            && response.isAlreadyCanceledRejection()
+                            && (pending.cancelRequested || pending.earlyCancelDispatched)) {
+                        preCanceledTombstone = true;
+                        pending.terminatedViaWs = true;
                     }
                 }
             }
@@ -1001,6 +1009,19 @@ public final class LiveOrderExecutionManager {
                         "In-flight order cancelled via overlapped DELETE on Polymarket CLOB",
                         false
                 ), earlyRttMs);
+                return;
+            }
+            if (preCanceledTombstone) {
+                emitReport(task.instanceId(), new ExecutionReport(
+                        command.clientOrderId(),
+                        effectiveClobId,
+                        "CANCELLED",
+                        BigDecimal.ZERO,
+                        BigDecimal.ZERO,
+                        finishMs,
+                        "In-flight order pre-cancelled via tombstone on Polymarket CLOB",
+                        false
+                ), rttMs);
                 return;
             }
             String err;

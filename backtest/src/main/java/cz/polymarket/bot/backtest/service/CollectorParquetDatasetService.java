@@ -341,6 +341,8 @@ public class CollectorParquetDatasetService {
      * Loads recorded Polymarket CLOB {@code order_latency} samples covering {@code [minTsMs, maxTsMs]}
      * across {@code prevDateStr} (when {@code minTsMs} precedes UTC midnight) and {@code dateStr} for
      * the specified {@link Timeframe}, sorted chronologically by submission timestamp {@code timestampMs}.
+     * Pre-book overlapped cancel tombstone hits ({@code outcome = 'EARLY_MISS'}) are excluded so fast
+     * tombstone responses do not understate resting {@code MAKER_CANCEL} matching-engine latency.
      * Returns {@link DailyOrderLatencyData#EMPTY} when no latency Parquet archive exists for the window.
      *
      * @param dateStr   primary UTC date string ({@code yyyy-MM-dd})
@@ -394,6 +396,7 @@ public class CollectorParquetDatasetService {
                 + "WHERE CAST(timestampMs AS BIGINT) >= " + minTsMs
                 + " AND CAST(timestampMs AS BIGINT) <= " + maxTsMs
                 + " AND category IN ('MAKER_PLACE', 'MAKER_CANCEL', 'TAKER_ORDER') "
+                + " AND UPPER(COALESCE(outcome, '')) <> 'EARLY_MISS' "
                 + " AND (timeframe IS NULL OR timeframe = '' OR LOWER(timeframe) = '" + tfLower + "') "
                 + "ORDER BY ts_ms ASC";
 

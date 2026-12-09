@@ -281,7 +281,7 @@ public class OrderLatencyTracker {
             pending.httpCompletedAtMs = clock.millis();
             pending.success = success;
             pending.outcome = outcome != null ? outcome : "";
-            if (shouldNotifyFastListener(pending.category, pending.source)) {
+            if (shouldNotifyFastListener(pending.category, pending.source, pending.outcome)) {
                 emitFast = true;
                 fastTimeframe = pending.timeframe;
                 fastTsMs = pending.httpCompletedAtMs;
@@ -335,7 +335,7 @@ public class OrderLatencyTracker {
                 pending.wsAckNs = Math.max(pending.t1Ns, recvNs);
             }
             if (pending.httpDone) {
-                if (shouldNotifyFastListener(pending.category, pending.source)) {
+                if (shouldNotifyFastListener(pending.category, pending.source, pending.outcome)) {
                     emitFastWs = true;
                     fastTimeframe = pending.timeframe;
                     fastTsMs = clock.millis();
@@ -366,7 +366,13 @@ public class OrderLatencyTracker {
         }
     }
 
-    private static boolean shouldNotifyFastListener(OrderLatencyCategory category, OrderLatencySource source) {
+    private static boolean shouldNotifyFastListener(
+            OrderLatencyCategory category,
+            OrderLatencySource source,
+            String outcome) {
+        if ("EARLY_MISS".equalsIgnoreCase(outcome)) {
+            return false;
+        }
         if (category == OrderLatencyCategory.MAKER_PLACE || category == OrderLatencyCategory.MAKER_CANCEL) {
             return true;
         }
@@ -416,7 +422,7 @@ public class OrderLatencyTracker {
                     pending.t2Ns = Math.max(pending.t1Ns, nowNs);
                     pending.success = false;
                     pending.outcome = "TIMEOUT";
-                    if (shouldNotifyFastListener(pending.category, pending.source)) {
+                    if (shouldNotifyFastListener(pending.category, pending.source, pending.outcome)) {
                         emitTimeoutFast = true;
                         fastTimeframe = pending.timeframe;
                         fastRttMs = Math.max(15_000L, Math.round((pending.t2Ns - pending.t0Ns) * 1e-6));
@@ -572,6 +578,9 @@ public class OrderLatencyTracker {
         }
         if (resp.success()) {
             return (probeFokTag && isTaker && resp.filledMicroShares("BUY") > 0L) ? "UNEXPECTED_FILL" : "OK";
+        }
+        if (resp.isAlreadyCanceledRejection()) {
+            return "ALREADY_CANCELED";
         }
         String err = resp.errorMsg() != null ? resp.errorMsg().toLowerCase(Locale.ROOT) : "";
         if (err.contains("post-only") || err.contains("post only")) {

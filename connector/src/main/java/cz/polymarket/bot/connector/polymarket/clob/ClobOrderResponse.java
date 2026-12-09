@@ -3,6 +3,7 @@ package cz.polymarket.bot.connector.polymarket.clob;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Response payload returned by Polymarket CLOB {@code POST /order}.
@@ -103,5 +104,20 @@ public record ClobOrderResponse(
         }
         long mc = (usdcMicro * 1_000L) / sharesMicro;
         return (int) Math.max(0L, Math.min(1_000L, mc));
+    }
+
+    /**
+     * Returns {@code true} when Polymarket rejected the order submission because an overlapped {@code DELETE}
+     * pre-cancelled (tombstoned) the EIP-712 order ID before {@code POST} entered the matching engine
+     * (e.g. {@code HTTP 400: {"error":"order 0x... is invalid. Already canceled."}}).
+     *
+     * @return {@code true} if {@code !success} and {@code errorMsg} indicates {@code already canceled}
+     */
+    public boolean isAlreadyCanceledRejection() {
+        if (success || errorMsg == null || errorMsg.isBlank()) {
+            return false;
+        }
+        String norm = errorMsg.toLowerCase(Locale.ROOT);
+        return norm.contains("already canceled") || norm.contains("already cancelled");
     }
 }

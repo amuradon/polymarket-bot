@@ -1137,8 +1137,9 @@ public class ParameciumMakerStrategy
     /**
      * Computes desired passive {@code BUY} ladder prices in integer cents for one side using Gamma-adaptive,
      * inventory-skewed, and flow-toxicity-cushioned fair-value margin, {@code bboCapCent}, and any active L2
-     * {@code exodusCeilingCent}, bounded so no newly submitted rung violates the worst-of defensive
-     * {@code keepEdgeMargin} under {@code pCancelSide}.
+     * {@code exodusCeilingCent}, bounded by the full {@code effectiveBaseEdgeMargin} under both {@code pFairSide}
+     * and {@code pCancelSide} so every newly submitted rung retains the full {@code hysteresisBand} cushion above
+     * the worst-of defensive {@code keepEdgeMargin}.
      *
      * @param pFairSide         model quoting fair probability for this side
      * @param pCancelSide       worst-of defensive fair probability for this side
@@ -1171,9 +1172,9 @@ public class ParameciumMakerStrategy
         }
         int strictBelowAskCent = strictBelowAskCent(bestAskSide);
         double quoteMaxPx = pFairSide - effectiveBaseEdgeMargin(pFairSide, uSide, adverseToxicSide);
+        double cancelEntryMaxPx = pCancelSide - effectiveBaseEdgeMargin(pCancelSide, uSide, adverseToxicSide);
         double effectiveCancelKeepEdge = effectiveKeepEdgeMargin(pCancelSide, uSide, adverseToxicSide);
-        double keepSafeMaxPx = pCancelSide - effectiveCancelKeepEdge;
-        int fairBidCent = (int) Math.floor(Math.min(quoteMaxPx, keepSafeMaxPx) * 100.0 + 1e-9);
+        int fairBidCent = (int) Math.floor(Math.min(quoteMaxPx, cancelEntryMaxPx) * 100.0 + 1e-9);
         if (fairBidCent >= minQuotePriceCent && (pCancelSide - (fairBidCent * 0.01)) < effectiveCancelKeepEdge) {
             fairBidCent--;
         }
