@@ -24,10 +24,23 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
     /** Source code for real {@code LIVE_ORDER}. */
     public static final byte SRC_LIVE_ORDER = 2;
 
+    /** Outcome flag for normal non-timeout CLOB responses ({@code OK}, {@code FOK_MISS}, {@code POST_ONLY_REJECT}, etc.). */
+    public static final byte OUTCOME_NORMAL = 0;
+    /** Outcome flag for Polymarket CLOB HTTP 500 {@code {"error":"order timed out"}} rejections. */
+    public static final byte OUTCOME_TIMEOUT_500 = 1;
+
     /** Causal freshness horizon for recorded {@code LIVE_ORDER} samples in ms. */
     public static final long LIVE_ORDER_MAX_AGE_MS = 5_000L;
     /** Causal freshness horizon for recorded 10s {@code PROBE} samples in ms. */
     public static final long PROBE_MAX_AGE_MS = 20_000L;
+
+    private static final double LIVE_AFTER_TIMEOUT_PROB = 0.43;
+    private static final double LIVE_AFTER_SLOW_PROB = 0.38;
+    private static final double PROBE_AFTER_TIMEOUT_PROB = 0.15;
+    private static final double PROBE_AFTER_SLOW_PROB = 0.10;
+    private static final double TAKER_AFTER_TIMEOUT_PROB = 0.40;
+    private static final double TAKER_AFTER_SLOW_PROB = 0.38;
+    private static final long MAX_REPLAY_TIMEOUT_OVERHEAD_MS = 100L;
 
     private static final long[] EMPTY_LONGS = new long[0];
     private static final byte[] EMPTY_BYTES = new byte[0];
@@ -41,14 +54,18 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
     private byte[] srcCodes = EMPTY_BYTES;
     private int[] totalRttMs = EMPTY_INTS;
     private int[] wsExtraLagMs = EMPTY_INTS;
+    private byte[] outcomeFlags = EMPTY_BYTES;
     private int length = 0;
     private int cursor = 0;
+    private long replayTimeoutSequence = 0L;
 
     // Latest causal observations per (category, source)
     private long lastLivePlaceTs = Long.MIN_VALUE;
     private int lastLivePlaceRtt = -1;
+    private boolean lastLivePlaceTimedOut = false;
     private long lastProbePlaceTs = Long.MIN_VALUE;
     private int lastProbePlaceRtt = -1;
+    private boolean lastProbePlaceTimedOut = false;
 
     private long lastLiveCancelTs = Long.MIN_VALUE;
     private int lastLiveCancelRtt = -1;
@@ -57,6 +74,7 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
 
     private long lastTakerTs = Long.MIN_VALUE;
     private int lastTakerRtt = -1;
+    private boolean lastTakerTimedOut = false;
 
     private long lastWsExtraTs = Long.MIN_VALUE;
     private int lastWsExtraLag = -1;
@@ -87,13 +105,15 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
      * @param srcCodes     source codes ({@link #SRC_PROBE}, {@link #SRC_LIVE_ORDER})
      * @param totalRttMs   recorded total HTTP RTT in ms
      * @param wsExtraLagMs recorded {@code max(0, wsAckMs - totalRttMs)} in ms, or {@code -1} when unavailable
+     * @param outcomeFlags outcome flags ({@link #OUTCOME_NORMAL}, {@link #OUTCOME_TIMEOUT_500})
      */
     public void loadDaySamples(
             long[] tsMs,
             byte[] catCodes,
             byte[] srcCodes,
             int[] totalRttMs,
-            int[] wsExtraLagMs) {
+            int[] wsExtraLagMs,
+            byte[] outcomeFlags) {
         if (tsMs == null || tsMs.length == 0) {
             clearDaySamples();
             return;
@@ -102,7 +122,8 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
         if (catCodes == null || catCodes.length != n
                 || srcCodes == null || srcCodes.length != n
                 || totalRttMs == null || totalRttMs.length != n
-                || wsExtraLagMs == null || wsExtraLagMs.length != n) {
+                || wsExtraLagMs == null || wsExtraLagMs.length != n
+                || outcomeFlags == null || outcomeFlags.length != n) {
             throw new IllegalArgumentException("All replay latency arrays must have identical length");
         }
         this.tsMs = tsMs;
@@ -110,6 +131,7 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
         this.srcCodes = srcCodes;
         this.totalRttMs = totalRttMs;
         this.wsExtraLagMs = wsExtraLagMs;
+        this.outcomeFlags = outcomeFlags;
         this.length = n;
         this.cursor = 0;
         resetLatestState();
@@ -124,6 +146,7 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
         this.srcCodes = EMPTY_BYTES;
         this.totalRttMs = EMPTY_INTS;
         this.wsExtraLagMs = EMPTY_INTS;
+        this.outcomeFlags = EMPTY_BYTES;
         this.length = 0;
         this.cursor = 0;
         resetLatestState();
@@ -132,14 +155,17 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
     private void resetLatestState() {
         lastLivePlaceTs = Long.MIN_VALUE;
         lastLivePlaceRtt = -1;
+        lastLivePlaceTimedOut = false;
         lastProbePlaceTs = Long.MIN_VALUE;
         lastProbePlaceRtt = -1;
+        lastProbePlaceTimedOut = false;
         lastLiveCancelTs = Long.MIN_VALUE;
         lastLiveCancelRtt = -1;
         lastProbeCancelTs = Long.MIN_VALUE;
         lastProbeCancelRtt = -1;
         lastTakerTs = Long.MIN_VALUE;
         lastTakerRtt = -1;
+        lastTakerTimedOut = false;
         lastWsExtraTs = Long.MIN_VALUE;
         lastWsExtraLag = -1;
     }
@@ -203,6 +229,67 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
         return fallbackModel.sampleUserWsExtraLagMs(nowMs, tauMs, baseUserWsMs);
     }
 
+    @Override
+    public long evaluateOrderTimeoutServerMs(long nowMs, long sampledServerMs, boolean isTaker) {
+        advanceTo(nowMs);
+        double timeoutProb;
+        int recordedTimeoutRtt = -1;
+
+        if (!isTaker) {
+            if (isFresh(lastLivePlaceTs, nowMs, LIVE_ORDER_MAX_AGE_MS) && lastLivePlaceRtt >= 0) {
+                if (lastLivePlaceTimedOut) {
+                    timeoutProb = LIVE_AFTER_TIMEOUT_PROB;
+                    recordedTimeoutRtt = lastLivePlaceRtt;
+                } else if (sampledServerMs >= SERVER_ORDER_TIMEOUT_MS) {
+                    timeoutProb = LIVE_AFTER_SLOW_PROB;
+                } else {
+                    return -1L;
+                }
+            } else if (isFresh(lastProbePlaceTs, nowMs, PROBE_MAX_AGE_MS) && lastProbePlaceRtt >= 0) {
+                if (lastProbePlaceTimedOut) {
+                    timeoutProb = PROBE_AFTER_TIMEOUT_PROB;
+                    recordedTimeoutRtt = lastProbePlaceRtt;
+                } else if (sampledServerMs >= SERVER_ORDER_TIMEOUT_MS) {
+                    timeoutProb = PROBE_AFTER_SLOW_PROB;
+                } else {
+                    return -1L;
+                }
+            } else {
+                return fallbackModel.evaluateOrderTimeoutServerMs(nowMs, sampledServerMs, false);
+            }
+        } else {
+            if (isFresh(lastTakerTs, nowMs, PROBE_MAX_AGE_MS) && lastTakerRtt >= 0) {
+                if (lastTakerTimedOut) {
+                    timeoutProb = TAKER_AFTER_TIMEOUT_PROB;
+                    recordedTimeoutRtt = lastTakerRtt;
+                } else if (sampledServerMs >= SERVER_ORDER_TIMEOUT_MS) {
+                    timeoutProb = TAKER_AFTER_SLOW_PROB;
+                } else {
+                    return -1L;
+                }
+            } else {
+                return fallbackModel.evaluateOrderTimeoutServerMs(nowMs, sampledServerMs, true);
+            }
+        }
+
+        long salt = isTaker ? 0x3C4D_5E6F_7081_92A3L : 0x1A2B_3C4D_5E6F_7081L;
+        long rngState = fallbackModel.getConfig().seed()
+                ^ (nowMs * 0x9E3779B97F4A7C15L)
+                ^ salt
+                ^ (++replayTimeoutSequence * 0xBF58476D1CE4E5B9L);
+        double u = HeuristicClobLatencyModel.toUnitOpen(HeuristicClobLatencyModel.splitMix64(rngState));
+        if (u >= timeoutProb) {
+            return -1L;
+        }
+        if (recordedTimeoutRtt >= 0) {
+            return Math.clamp(
+                    toServerProcessingMs(recordedTimeoutRtt),
+                    SERVER_ORDER_TIMEOUT_MS,
+                    SERVER_ORDER_TIMEOUT_MS + MAX_REPLAY_TIMEOUT_OVERHEAD_MS);
+        }
+        return SERVER_ORDER_TIMEOUT_MS + HeuristicClobLatencyModel.sampleTimeoutOverheadMs(rngState);
+    }
+
     private long toServerProcessingMs(int recordedTotalRttMs) {
         long netRoundTrip = symmetricNetworkLatencyMs * 2L;
         return Math.max(0L, recordedTotalRttMs - netRoundTrip);
@@ -215,6 +302,7 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
             byte src = srcCodes[cursor];
             int rtt = totalRttMs[cursor];
             int wsLag = wsExtraLagMs[cursor];
+            boolean timedOut = outcomeFlags[cursor] == OUTCOME_TIMEOUT_500;
             cursor++;
 
             if (rtt >= 0) {
@@ -222,9 +310,11 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
                     if (src == SRC_LIVE_ORDER) {
                         lastLivePlaceTs = ts;
                         lastLivePlaceRtt = rtt;
+                        lastLivePlaceTimedOut = timedOut;
                     } else if (src == SRC_PROBE) {
                         lastProbePlaceTs = ts;
                         lastProbePlaceRtt = rtt;
+                        lastProbePlaceTimedOut = timedOut;
                     }
                 } else if (cat == CAT_MAKER_CANCEL) {
                     if (src == SRC_LIVE_ORDER) {
@@ -237,6 +327,7 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
                 } else if (cat == CAT_TAKER_ORDER) {
                     lastTakerTs = ts;
                     lastTakerRtt = rtt;
+                    lastTakerTimedOut = timedOut;
                 }
             }
             if (wsLag >= 0 && (cat == CAT_MAKER_PLACE || cat == CAT_MAKER_CANCEL)) {

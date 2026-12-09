@@ -4,30 +4,33 @@ import java.util.Locale;
 
 /**
  * Empirically calibrated presets for {@link HeuristicClobLatencyModel}, grounded in
- * live Dublin-to-London Polymarket CLOB {@code order_latency} telemetry ({@code 2026-12-05..06}).
+ * live Dublin-to-London Polymarket CLOB {@code order_latency} telemetry ({@code 2026-12-05..08}).
  */
 public enum HeuristicLatencyPreset {
 
     /**
-     * Realistic profile calibrated directly to measured {@code 2026-12-05..06} live order &amp; probe
-     * congestion distributions ({@code p50 ~ 125 ms}, {@code p90 ~ 750 ms}, {@code p99 ~ 2,350 ms}).
+     * Realistic profile calibrated to combined {@code 2026-12-05..08} live order and probe
+     * congestion distributions, including {@code >= 4 000 ms} tail bursts that trigger HTTP 500
+     * {@code order timed out} rejections ({@code p50 ~ 220 ms}, {@code p95 ~ 2 250 ms}, {@code p99 ~ 4 500 ms}).
      */
-    EMPIRICAL(0.30, 0.55, 100L, 550L, 3_500L, 220L, 2_000L, 1.0),
+    EMPIRICAL(0.38, 0.62, 120L, 850L, 6_000L, 250L, 2_500L, 1.0),
 
     /**
-     * Pessimistic stress-test profile ({@code ~1.5x} congestion severity and slower recovery).
+     * Pessimistic stress-test profile matching heavy-congestion live sessions ({@code 2026-12-08} peak,
+     * {@code ~1.8%} HTTP 500 order timeout rate).
      */
-    PESSIMISTIC(0.45, 0.65, 150L, 900L, 5_000L, 450L, 3_000L, 1.4),
+    PESSIMISTIC(0.50, 0.70, 170L, 1_250L, 7_500L, 450L, 3_500L, 1.4),
 
     /**
-     * Severe worst-case storm profile ({@code ~2.2x} sustained matching-engine congestion).
+     * Severe worst-case storm profile matching sustained peak-hour matching-engine congestion
+     * ({@code ~4.5%} HTTP 500 order timeout rate).
      */
-    SEVERE(0.60, 0.75, 220L, 1_400L, 7_000L, 800L, 4_500L, 2.0),
+    SEVERE(0.65, 0.78, 240L, 1_800L, 9_000L, 800L, 5_000L, 2.0),
 
     /**
      * User-specified custom heuristic parameters (defaults to {@link #EMPIRICAL} values for omitted fields).
      */
-    CUSTOM(0.30, 0.55, 100L, 550L, 3_500L, 220L, 2_000L, 1.0);
+    CUSTOM(0.38, 0.62, 120L, 850L, 6_000L, 250L, 2_500L, 1.0);
 
     private final double congestionProbability;
     private final double stayCongestedProb;

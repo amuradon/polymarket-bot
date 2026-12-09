@@ -92,11 +92,13 @@ class BacktestEngineLatencyReplayTest {
                 // 1) BASELINE_TIME (must be filtered out)
                 // 2) 15m probe (must be filtered out for 5m)
                 // 3) 5m PROBE MAKER_PLACE at cStartMs + 2_000ms with totalRttMs=2200ms (completes at +4_200ms -> trips breaker before +5_000ms quote!)
+                // 4) 5m LIVE_ORDER MAKER_PLACE HTTP 500 timeout at cStartMs + 20_000ms (outcome=REJECTED, totalRttMs=4040ms)
                 String normLat = latencyFile.toAbsolutePath().toString().replace('\\', '/');
                 stmt.execute("COPY (SELECT * FROM (VALUES " +
                         "(" + (cStartMs + 1_000L) + "::UBIGINT, 'BASELINE_TIME'::VARCHAR, 'PROBE'::VARCHAR, ''::VARCHAR, ''::VARCHAR, -1::BIGINT, 0.0::DOUBLE, 25.0::DOUBLE, 25.0::DOUBLE, NULL::DOUBLE, -1::BIGINT, TRUE, 'OK'::VARCHAR), " +
                         "(" + (cStartMs + 1_500L) + "::UBIGINT, 'MAKER_PLACE'::VARCHAR, 'PROBE'::VARCHAR, ''::VARCHAR, '15m'::VARCHAR, 60000::BIGINT, 1.0::DOUBLE, 100.0::DOUBLE, 101.0::DOUBLE, 110.0::DOUBLE, 10::BIGINT, TRUE, 'OK'::VARCHAR), " +
-                        "(" + (cStartMs + 2_000L) + "::UBIGINT, 'MAKER_PLACE'::VARCHAR, 'PROBE'::VARCHAR, ''::VARCHAR, '5m'::VARCHAR, 298000::BIGINT, 1.0::DOUBLE, 2199.0::DOUBLE, 2200.0::DOUBLE, 2600.0::DOUBLE, 12::BIGINT, TRUE, 'OK'::VARCHAR)" +
+                        "(" + (cStartMs + 2_000L) + "::UBIGINT, 'MAKER_PLACE'::VARCHAR, 'PROBE'::VARCHAR, ''::VARCHAR, '5m'::VARCHAR, 298000::BIGINT, 1.0::DOUBLE, 2199.0::DOUBLE, 2200.0::DOUBLE, 2600.0::DOUBLE, 12::BIGINT, TRUE, 'OK'::VARCHAR), " +
+                        "(" + (cStartMs + 20_000L) + "::UBIGINT, 'MAKER_PLACE'::VARCHAR, 'LIVE_ORDER'::VARCHAR, 'inst-1'::VARCHAR, '5m'::VARCHAR, 280000::BIGINT, 1.0::DOUBLE, 4039.0::DOUBLE, 4040.0::DOUBLE, NULL::DOUBLE, 15::BIGINT, FALSE, 'REJECTED'::VARCHAR)" +
                         ") AS t(timestampMs, category, source, instanceId, timeframe, tauMs, appSignMs, httpTransitMs, totalRttMs, wsAckMs, wsMarketLagMs, success, outcome)) TO '" + normLat + "' (FORMAT PARQUET)");
 
                 TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
@@ -114,12 +116,17 @@ class BacktestEngineLatencyReplayTest {
             // 1. Verify CollectorParquetDatasetService.loadDailyOrderLatencyWindow filters category & timeframe cleanly
             DailyOrderLatencyData loaded = datasetService.loadDailyOrderLatencyWindow(
                     TEST_DATE, Timeframe.FIVE_MINUTES, cStartMs, cEndMs);
-            assertThat(loaded.size()).isEqualTo(1);
+            assertThat(loaded.size()).isEqualTo(2);
             assertThat(loaded.tsMs()[0]).isEqualTo(cStartMs + 2_000L);
             assertThat(loaded.catCodes()[0]).isEqualTo(ReplayClobLatencyModel.CAT_MAKER_PLACE);
             assertThat(loaded.srcCodes()[0]).isEqualTo(ReplayClobLatencyModel.SRC_PROBE);
             assertThat(loaded.totalRttMs()[0]).isEqualTo(2_200);
             assertThat(loaded.wsExtraLagMs()[0]).isEqualTo(400);
+            assertThat(loaded.outcomeFlags()[0]).isEqualTo(ReplayClobLatencyModel.OUTCOME_NORMAL);
+            assertThat(loaded.tsMs()[1]).isEqualTo(cStartMs + 20_000L);
+            assertThat(loaded.srcCodes()[1]).isEqualTo(ReplayClobLatencyModel.SRC_LIVE_ORDER);
+            assertThat(loaded.totalRttMs()[1]).isEqualTo(4_040);
+            assertThat(loaded.outcomeFlags()[1]).isEqualTo(ReplayClobLatencyModel.OUTCOME_TIMEOUT_500);
 
             PerformanceMetricsCalculator calc = new PerformanceMetricsCalculator();
             try (BacktestHistoryRepository history = new BacktestHistoryRepository(

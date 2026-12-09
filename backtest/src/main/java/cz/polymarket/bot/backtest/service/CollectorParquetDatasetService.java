@@ -3,6 +3,7 @@ package cz.polymarket.bot.backtest.service;
 import cz.polymarket.bot.backtest.data.CollectorMarketMetadata;
 import cz.polymarket.bot.backtest.data.DatasetSymbolSummary;
 import cz.polymarket.bot.domain.Timeframe;
+import cz.polymarket.bot.engine.ClobLatencyModel;
 import cz.polymarket.bot.engine.ReplayClobLatencyModel;
 import cz.polymarket.bot.strategy.TradeDirection;
 import io.quarkus.logging.Log;
@@ -318,11 +319,12 @@ public class CollectorParquetDatasetService {
             byte[] catCodes,
             byte[] srcCodes,
             int[] totalRttMs,
-            int[] wsExtraLagMs) {
+            int[] wsExtraLagMs,
+            byte[] outcomeFlags) {
 
         /** Shared empty instance returned on dates lacking recorded {@code order_latency} archives. */
         public static final DailyOrderLatencyData EMPTY = new DailyOrderLatencyData(
-                new long[0], new byte[0], new byte[0], new int[0], new int[0]);
+                new long[0], new byte[0], new byte[0], new int[0], new int[0], new byte[0]);
 
         /** Returns {@code true} when zero latency samples are present. */
         public boolean isEmpty() {
@@ -386,7 +388,8 @@ public class CollectorParquetDatasetService {
         String sql = "SELECT CAST(timestampMs AS BIGINT) AS ts_ms, "
                 + "category, source, "
                 + "CAST(ROUND(GREATEST(0.0, COALESCE(totalRttMs, 0.0))) AS INTEGER) AS total_rtt_ms, "
-                + "CASE WHEN wsAckMs IS NOT NULL THEN CAST(ROUND(GREATEST(0.0, wsAckMs - COALESCE(totalRttMs, 0.0))) AS INTEGER) ELSE -1 END AS ws_extra_lag_ms "
+                + "CASE WHEN wsAckMs IS NOT NULL THEN CAST(ROUND(GREATEST(0.0, wsAckMs - COALESCE(totalRttMs, 0.0))) AS INTEGER) ELSE -1 END AS ws_extra_lag_ms, "
+                + "COALESCE(outcome, '') AS outcome "
                 + "FROM read_parquet(" + pathArraySql + ") "
                 + "WHERE CAST(timestampMs AS BIGINT) >= " + minTsMs
                 + " AND CAST(timestampMs AS BIGINT) <= " + maxTsMs
@@ -400,6 +403,7 @@ public class CollectorParquetDatasetService {
         byte[] srcArr = new byte[cap];
         int[] rttArr = new int[cap];
         int[] wsArr = new int[cap];
+        byte[] outcomeArr = new byte[cap];
         int count = 0;
 
         try (Connection conn = duckDbSessionManager.openSession();
@@ -421,6 +425,12 @@ public class CollectorParquetDatasetService {
                 byte srcCode = "LIVE_ORDER".equalsIgnoreCase(srcStr)
                         ? ReplayClobLatencyModel.SRC_LIVE_ORDER
                         : ReplayClobLatencyModel.SRC_PROBE;
+                int totalRtt = Math.max(0, rs.getInt(4));
+                String outcomeStr = rs.getString(6);
+                byte outcomeFlag = ("REJECTED".equalsIgnoreCase(outcomeStr)
+                        && totalRtt >= ClobLatencyModel.SERVER_ORDER_TIMEOUT_MS)
+                        ? ReplayClobLatencyModel.OUTCOME_TIMEOUT_500
+                        : ReplayClobLatencyModel.OUTCOME_NORMAL;
 
                 if (count == cap) {
                     cap <<= 1;
@@ -429,12 +439,14 @@ public class CollectorParquetDatasetService {
                     srcArr = Arrays.copyOf(srcArr, cap);
                     rttArr = Arrays.copyOf(rttArr, cap);
                     wsArr = Arrays.copyOf(wsArr, cap);
+                    outcomeArr = Arrays.copyOf(outcomeArr, cap);
                 }
                 tsArr[count] = rs.getLong(1);
                 catArr[count] = catCode;
                 srcArr[count] = srcCode;
-                rttArr[count] = Math.max(0, rs.getInt(4));
+                rttArr[count] = totalRtt;
                 wsArr[count] = rs.getInt(5);
+                outcomeArr[count] = outcomeFlag;
                 count++;
             }
         } catch (SQLException e) {
@@ -451,7 +463,8 @@ public class CollectorParquetDatasetService {
                 Arrays.copyOf(catArr, count),
                 Arrays.copyOf(srcArr, count),
                 Arrays.copyOf(rttArr, count),
-                Arrays.copyOf(wsArr, count));
+                Arrays.copyOf(wsArr, count),
+                Arrays.copyOf(outcomeArr, count));
     }
 
     /**

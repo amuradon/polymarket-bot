@@ -769,7 +769,8 @@ public class BacktestEngine {
                             dayOrderLatency.catCodes(),
                             dayOrderLatency.srcCodes(),
                             dayOrderLatency.totalRttMs(),
-                            dayOrderLatency.wsExtraLagMs());
+                            dayOrderLatency.wsExtraLagMs(),
+                            dayOrderLatency.outcomeFlags());
                     if (!dayOrderLatency.isEmpty()) {
                         replayCoveredDays++;
                         if (Log.isInfoEnabled()) {

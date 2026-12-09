@@ -34,7 +34,13 @@ class ReplayClobLatencyModelTest {
                         ReplayClobLatencyModel.SRC_PROBE
                 },
                 new int[]{430, 1_530, 5_030, 2_230},
-                new int[]{100, 420, 150, -1}
+                new int[]{100, 420, 150, -1},
+                new byte[]{
+                        ReplayClobLatencyModel.OUTCOME_NORMAL,
+                        ReplayClobLatencyModel.OUTCOME_NORMAL,
+                        ReplayClobLatencyModel.OUTCOME_NORMAL,
+                        ReplayClobLatencyModel.OUTCOME_NORMAL
+                }
         );
 
         // Before t0 -> zero lookahead, hasLiveReplayAt is false
@@ -62,5 +68,67 @@ class ReplayClobLatencyModelTest {
         assertThat(replay.hasLiveReplayAt(t0 + 30_000L)).isFalse();
         long fallbackVal = replay.sampleMakerPlaceClobMs(t0 + 30_000L, 50_000L);
         assertThat(fallbackVal).isBetween(0L, cfg.maxCongestedMakerMs());
+    }
+
+    @Test
+    void shouldEvaluateCausalHttp500TimeoutsFromRecordedTimeoutAndSlowSamples() {
+        ClobLatencyModelConfig cfg = ClobLatencyModelConfig.ofPreset(
+                ClobLatencyMode.REPLAY_WITH_HEURISTIC_FALLBACK, HeuristicLatencyPreset.EMPIRICAL, 19L);
+        ReplayClobLatencyModel replay = new ReplayClobLatencyModel(new HeuristicClobLatencyModel(cfg), 15L);
+
+        long t0 = 1_796_601_540_000L;
+        replay.loadDaySamples(
+                new long[]{t0, t0 + 10_000L, t0 + 30_000L},
+                new byte[]{
+                        ReplayClobLatencyModel.CAT_MAKER_PLACE,
+                        ReplayClobLatencyModel.CAT_MAKER_PLACE,
+                        ReplayClobLatencyModel.CAT_MAKER_PLACE
+                },
+                new byte[]{
+                        ReplayClobLatencyModel.SRC_LIVE_ORDER,
+                        ReplayClobLatencyModel.SRC_LIVE_ORDER,
+                        ReplayClobLatencyModel.SRC_PROBE
+                },
+                new int[]{350, 4_040, 4_036},
+                new int[]{10, -1, -1},
+                new byte[]{
+                        ReplayClobLatencyModel.OUTCOME_NORMAL,
+                        ReplayClobLatencyModel.OUTCOME_TIMEOUT_500,
+                        ReplayClobLatencyModel.OUTCOME_TIMEOUT_500
+                }
+        );
+
+        // Normal <4000ms live sample -> strictly 0 timeouts
+        for (int i = 0; i < 100; i++) {
+            long ts = t0 + 100L + i * 10L;
+            long srv = replay.sampleMakerPlaceClobMs(ts, 50_000L);
+            assertThat(replay.evaluateOrderTimeoutServerMs(ts, srv, false)).isEqualTo(-1L);
+        }
+
+        // Fresh LIVE_ORDER TIMEOUT_500 -> ~43% deterministic timeout rate, clamped near 4_010 ms server time
+        int liveTimeouts = 0;
+        for (int i = 0; i < 400; i++) {
+            long ts = t0 + 10_100L + (i % 4_000);
+            long srv = replay.sampleMakerPlaceClobMs(ts, 50_000L);
+            long toMs = replay.evaluateOrderTimeoutServerMs(ts, srv, false);
+            if (toMs >= 0L) {
+                assertThat(toMs).isEqualTo(4_010L);
+                liveTimeouts++;
+            }
+        }
+        assertThat(liveTimeouts).isBetween(120, 220);
+
+        // Fresh PROBE TIMEOUT_500 -> ~15% deterministic timeout rate
+        int probeTimeouts = 0;
+        for (int i = 0; i < 400; i++) {
+            long ts = t0 + 30_100L + (i % 15_000);
+            long srv = replay.sampleMakerPlaceClobMs(ts, 50_000L);
+            long toMs = replay.evaluateOrderTimeoutServerMs(ts, srv, false);
+            if (toMs >= 0L) {
+                assertThat(toMs).isEqualTo(4_006L);
+                probeTimeouts++;
+            }
+        }
+        assertThat(probeTimeouts).isBetween(30, 100);
     }
 }

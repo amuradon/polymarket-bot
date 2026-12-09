@@ -54,7 +54,8 @@ class SimulatedClobExecutionEngineLatencyModelTest {
                 new byte[]{ReplayClobLatencyModel.CAT_MAKER_PLACE, ReplayClobLatencyModel.CAT_MAKER_CANCEL},
                 new byte[]{ReplayClobLatencyModel.SRC_LIVE_ORDER, ReplayClobLatencyModel.SRC_LIVE_ORDER},
                 new int[]{900, 1_200},
-                new int[]{450, 600}
+                new int[]{450, 600},
+                new byte[]{ReplayClobLatencyModel.OUTCOME_NORMAL, ReplayClobLatencyModel.OUTCOME_NORMAL}
         );
 
         sim.setClobLatencyModel(replay);
@@ -149,5 +150,102 @@ class SimulatedClobExecutionEngineLatencyModelTest {
         }
         assertThat(maxPlaceDelay).isGreaterThan(1_000L);
         assertThat(maxWsDelay).isGreaterThan(400L);
+    }
+
+    @Test
+    void http500OrderTimeoutRejectsMakerAndTakerAfter4sWithZeroGhostFillsAndAbsorbsInFlightCancel() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        long t0 = 1_796_500_000_000L;
+        book.setMarketTokenIds("UP", "DOWN");
+        book.tryAcceptServerTimestamp(true, t0);
+        book.clearSideForSnapshot(true);
+        book.setSnapshotLevel(true, true, 5000, 100.0);
+        book.setSnapshotLevel(true, false, 5200, 100.0);
+        book.finishBookSnapshot(true, t0);
+        book.tryAcceptServerTimestamp(false, t0);
+        book.clearSideForSnapshot(false);
+        book.setSnapshotLevel(false, true, 4800, 100.0);
+        book.setSnapshotLevel(false, false, 5000, 100.0);
+        book.finishBookSnapshot(false, t0);
+
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L, 0L);
+        ClobLatencyModel alwaysTimeoutModel = new ClobLatencyModel() {
+            @Override
+            public long sampleMakerPlaceClobMs(long nowMs, long tauMs) {
+                return 4_500L;
+            }
+
+            @Override
+            public long sampleMakerCancelClobMs(long nowMs, long tauMs) {
+                return 100L;
+            }
+
+            @Override
+            public long sampleTakerClobMs(long nowMs, long tauMs, long baseTakerClobMs) {
+                return 4_600L;
+            }
+
+            @Override
+            public long sampleUserWsExtraLagMs(long nowMs, long tauMs, long baseUserWsMs) {
+                return 0L;
+            }
+
+            @Override
+            public long evaluateOrderTimeoutServerMs(long nowMs, long sampledServerMs, boolean isTaker) {
+                return 4_012L;
+            }
+        };
+        sim.setClobLatencyModel(alwaysTimeoutModel);
+        sim.setActiveCandleEndMs(t0 + 60_000L);
+
+        PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
+                Comparator.comparingLong(ScheduledTask::tsMs).thenComparingLong(ScheduledTask::seq));
+        long[] seq = {0L};
+        List<ExecutionReport> reports = new ArrayList<>();
+        List<Long> reportTimestamps = new ArrayList<>();
+        List<Long> reportRtts = new ArrayList<>();
+        sim.bind(
+                (ts, action) -> pq.add(new ScheduledTask(ts, ++seq[0], action)),
+                (report, ts, rtt) -> {
+                    reports.add(report);
+                    reportTimestamps.add(ts);
+                    reportRtts.add(rtt);
+                }
+        );
+
+        // 1. Maker order times out after 15 + 4012 + 15 = 4042ms; in-flight cancel & trade produce 0 ghost fills / 0 CANCEL_REJECTED
+        OrderCommand makerCmd = new OrderCommand(
+                "cid-to-maker", "mkt", "UP", Timeframe.FIVE_MINUTES, "BUY",
+                BigDecimal.valueOf(0.50), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY);
+        sim.executeOrder(makerCmd, TradeDirection.UP, true, 500, 10.0, t0 + 100L);
+        sim.cancelOrder("cid-to-maker", "", t0 + 500L);
+        sim.onLastTrade(true, false, 5000, 200.0, t0 + 1_000L);
+
+        while (!pq.isEmpty()) {
+            pq.poll().action().run();
+        }
+        assertThat(sim.getRestingOrderCount()).isZero();
+        assertThat(reports).hasSize(1);
+        assertThat(reports.get(0).clientOrderId()).isEqualTo("cid-to-maker");
+        assertThat(reports.get(0).status()).isEqualTo("REJECTED");
+        assertThat(reports.get(0).message()).isEqualTo("HTTP 500: {\"error\":\"order timed out\"}");
+        assertThat(reportRtts.get(0)).isEqualTo(4_042L);
+        assertThat(reportTimestamps.get(0)).isEqualTo(t0 + 100L + 4_042L);
+
+        // 2. Marketable taker FAK order times out cleanly without sweeping book liquidity
+        OrderCommand takerCmd = new OrderCommand(
+                "cid-to-taker", "mkt", "UP", Timeframe.FIVE_MINUTES, "BUY",
+                BigDecimal.valueOf(0.55), BigDecimal.valueOf(10.0), OrderType.FAK);
+        sim.executeOrder(takerCmd, TradeDirection.UP, true, 550, 10.0, t0 + 5_000L);
+        while (!pq.isEmpty()) {
+            pq.poll().action().run();
+        }
+        assertThat(reports).hasSize(2);
+        assertThat(reports.get(1).clientOrderId()).isEqualTo("cid-to-taker");
+        assertThat(reports.get(1).status()).isEqualTo("REJECTED");
+        assertThat(reports.get(1).message()).isEqualTo("HTTP 500: {\"error\":\"order timed out\"}");
+        assertThat(reportRtts.get(1)).isEqualTo(4_042L);
+        assertThat(reportTimestamps.get(1)).isEqualTo(t0 + 5_000L + 4_042L);
+        assertThat(book.getRestingDepthAtTick(true, false, 5200)).isEqualTo(100.0);
     }
 }

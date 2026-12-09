@@ -8,6 +8,25 @@ package cz.polymarket.bot.engine;
 public interface ClobLatencyModel {
 
     /**
+     * Polymarket CLOB server-side matching-engine timeout deadline in milliseconds ({@code 4 000 ms})
+     * above which {@code POST /order} may fail with HTTP 500 {@code {"error":"order timed out"}}.
+     */
+    long SERVER_ORDER_TIMEOUT_MS = 4_000L;
+
+    /**
+     * Empirical probability ({@code 40%}) that a {@code POST /order} reaching or exceeding
+     * {@link #SERVER_ORDER_TIMEOUT_MS} fails with HTTP 500 {@code {"error":"order timed out"}}
+     * rather than completing successfully through the two-stage CLOB pipeline.
+     */
+    double EMPIRICAL_TIMEOUT_PROB_AT_THRESHOLD = 0.40;
+
+    /** Minimum CLOB API gateway/serialization overhead in ms added on top of {@link #SERVER_ORDER_TIMEOUT_MS}. */
+    long MIN_TIMEOUT_SERVER_OVERHEAD_MS = 8L;
+
+    /** Maximum CLOB API gateway/serialization overhead in ms added on top of {@link #SERVER_ORDER_TIMEOUT_MS}. */
+    long MAX_TIMEOUT_SERVER_OVERHEAD_MS = 45L;
+
+    /**
      * Samples the CLOB server-side matching/queue processing delay in ms for a maker {@code POST /order}.
      *
      * @param nowMs current simulated epoch timestamp in ms UTC
@@ -65,5 +84,22 @@ public interface ClobLatencyModel {
      */
     default boolean hasLiveReplayAt(long nowMs) {
         return false;
+    }
+
+    /**
+     * Evaluates whether a {@code POST /order} ({@code MAKER_PLACE} or {@code TAKER_ORDER}) submitted at
+     * {@code nowMs} with sampled CLOB server processing delay {@code sampledServerMs} fails with Polymarket's
+     * HTTP 500 {@code {"error":"order timed out"}}.
+     * <p>
+     * Never applies to {@code DELETE /order} cancellations (empirically {@code 0 / 53 318} timeouts).
+     *
+     * @param nowMs           current simulated epoch timestamp in ms UTC
+     * @param sampledServerMs CLOB server-side processing delay previously sampled for this order in ms
+     * @param isTaker         {@code true} for taker orders, {@code false} for maker placements
+     * @return CLOB server-side elapsed delay in ms until the HTTP 500 timeout is emitted
+     *         ({@code >= SERVER_ORDER_TIMEOUT_MS}), or {@code -1L} if the order does not time out
+     */
+    default long evaluateOrderTimeoutServerMs(long nowMs, long sampledServerMs, boolean isTaker) {
+        return -1L;
     }
 }

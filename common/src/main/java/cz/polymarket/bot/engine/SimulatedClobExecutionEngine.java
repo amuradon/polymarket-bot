@@ -114,6 +114,8 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             "HTTP 400: {\"error\":\"order couldn't be fully filled. FOK orders are fully filled or killed.\"}";
     private static final String POST_ONLY_CROSS_ERROR =
             "HTTP 400: {\"error\":\"invalid post-only order: order crosses book\"}";
+    private static final String ORDER_TIMED_OUT_ERROR =
+            "HTTP 500: {\"error\":\"order timed out\"}";
     private static final String RECONSTRUCTED_FILL_MSG =
             "Simulated CLOB maker fill (reconstructed historical trade)";
 
@@ -643,15 +645,45 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
 
         boolean useTakerLatency = !orderType.isRestingCapable()
                 || (orderType == OrderType.GTC && isMarketableNow(isUp, isBuy, limitTick));
-        long outboundDelayMs = useTakerLatency
-                ? computeTakerOutboundDelayMs(submitTimestampMs)
-                : computeMakerPlaceOutboundDelayMs(submitTimestampMs);
+        long outboundDelayMs;
+        long timeoutServerMs = -1L;
+        if (latencyModel != null) {
+            long tauMs = computeRemainingTauMs(submitTimestampMs);
+            long sampledServerMs = useTakerLatency
+                    ? latencyModel.sampleTakerClobMs(submitTimestampMs, tauMs, takerClobLatencyMs)
+                    : latencyModel.sampleMakerPlaceClobMs(submitTimestampMs, tauMs);
+            timeoutServerMs = latencyModel.evaluateOrderTimeoutServerMs(
+                    submitTimestampMs, sampledServerMs, useTakerLatency);
+            outboundDelayMs = networkLatencyMs + (timeoutServerMs >= 0L ? timeoutServerMs : sampledServerMs);
+        } else {
+            outboundDelayMs = useTakerLatency
+                    ? computeTakerOutboundDelayMs(submitTimestampMs)
+                    : computeMakerPlaceOutboundDelayMs(submitTimestampMs);
+        }
         long returnDelayMs = computeNetworkOneWayDelayMs();
         long arriveTimestampMs = submitTimestampMs + outboundDelayMs;
         long totalRttMs = outboundDelayMs + returnDelayMs;
 
         String clientOrderId = command.clientOrderId();
         inFlightOrders.put(clientOrderId, new InFlightOrder());
+
+        if (timeoutServerMs >= 0L) {
+            scheduleOrRun(arriveTimestampMs, outboundDelayMs, () -> {
+                long reportTs = arriveTimestampMs + returnDelayMs;
+                ExecutionReport timedOut = new ExecutionReport(
+                        clientOrderId,
+                        "",
+                        "REJECTED",
+                        BigDecimal.ZERO,
+                        BigDecimal.ZERO,
+                        reportTs,
+                        ORDER_TIMED_OUT_ERROR,
+                        false
+                );
+                deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, timedOut, totalRttMs, false);
+            });
+            return;
+        }
 
         scheduleOrRun(arriveTimestampMs, outboundDelayMs, () -> {
             long reportTs = arriveTimestampMs + returnDelayMs;

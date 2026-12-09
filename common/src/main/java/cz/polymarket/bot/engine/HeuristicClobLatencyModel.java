@@ -166,6 +166,20 @@ public final class HeuristicClobLatencyModel implements ClobLatencyModel {
         return Math.clamp(Math.round(sample), base, cap);
     }
 
+    @Override
+    public long evaluateOrderTimeoutServerMs(long nowMs, long sampledServerMs, boolean isTaker) {
+        if (sampledServerMs < SERVER_ORDER_TIMEOUT_MS) {
+            return -1L;
+        }
+        long salt = isTaker ? 0x7A1E_5000_1111_2222L : 0x5A1E_5000_3333_4444L;
+        long rngState = mixKey(nowMs, salt, ++sampleSequence);
+        double u = toUnitOpen(splitMix64(rngState));
+        if (u >= EMPIRICAL_TIMEOUT_PROB_AT_THRESHOLD) {
+            return -1L;
+        }
+        return SERVER_ORDER_TIMEOUT_MS + sampleTimeoutOverheadMs(rngState);
+    }
+
     private long sampleMakerOperationMs(long nowMs, long tauMs, long salt, double opScale) {
         advanceRegimeTo(nowMs);
         long rngState = mixKey(nowMs, salt, ++sampleSequence);
@@ -263,14 +277,20 @@ public final class HeuristicClobLatencyModel implements ClobLatencyModel {
                 ^ (seq * 0xBF58476D1CE4E5B9L);
     }
 
-    private static long splitMix64(long z) {
+    static long sampleTimeoutOverheadMs(long rngState) {
+        double u = toUnitOpen(splitMix64(rngState ^ 0x6C62_272E_07BB_0142L));
+        long span = MAX_TIMEOUT_SERVER_OVERHEAD_MS - MIN_TIMEOUT_SERVER_OVERHEAD_MS;
+        return MIN_TIMEOUT_SERVER_OVERHEAD_MS + Math.round(u * u * span);
+    }
+
+    static long splitMix64(long z) {
         z += 0x9E3779B97F4A7C15L;
         z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
         z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
         return z ^ (z >>> 31);
     }
 
-    private static double toUnitOpen(long bits) {
+    static double toUnitOpen(long bits) {
         // Map top 53 bits strictly into (0.0, 1.0) so log(u) never hits -Infinity
         long mantissa = (bits >>> 11) & ((1L << 53) - 1L);
         return (mantissa + 0.5) * (1.0 / (1L << 53));
