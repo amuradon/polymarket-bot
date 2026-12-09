@@ -1828,6 +1828,47 @@ public class CoreTradingEngine implements
     }
 
     @Override
+    public void cancelOrders(List<String> clientOrderIds) {
+        if (clientOrderIds == null || clientOrderIds.isEmpty() || activeOrders.isEmpty()) {
+            return;
+        }
+        if (clientOrderIds.size() == 1) {
+            cancelOrder(clientOrderIds.getFirst());
+            return;
+        }
+        List<String> validClientIds = new ArrayList<>(clientOrderIds.size());
+        List<String> validClobIds = new ArrayList<>(clientOrderIds.size());
+        for (int i = 0, n = clientOrderIds.size(); i < n; i++) {
+            String cid = clientOrderIds.get(i);
+            if (cid == null || cid.isBlank()) {
+                continue;
+            }
+            TrackedOrder tracked = activeOrders.get(cid);
+            if (tracked == null || tracked.status == OpenOrder.OrderStatus.PENDING_CANCEL) {
+                continue;
+            }
+            tracked.status = OpenOrder.OrderStatus.PENDING_CANCEL;
+            validClientIds.add(cid);
+            validClobIds.add(tracked.clobOrderId != null ? tracked.clobOrderId : "");
+        }
+        if (validClientIds.isEmpty()) {
+            return;
+        }
+        openOrdersSnapshotDirty = true;
+        long ts = currentClockMs > 0L ? currentClockMs : System.currentTimeMillis();
+        if (executionGateway != null) {
+            if (validClientIds.size() == 1) {
+                executionGateway.cancelOrder(validClientIds.getFirst(), validClobIds.getFirst(), ts);
+            } else {
+                executionGateway.cancelOrdersBatch(
+                        Collections.unmodifiableList(validClientIds),
+                        Collections.unmodifiableList(validClobIds),
+                        ts);
+            }
+        }
+    }
+
+    @Override
     public void cancelAllOrders() {
         if (activeOrders.isEmpty()) {
             return;

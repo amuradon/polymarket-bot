@@ -3181,32 +3181,8 @@ public class StrategyTradingEngine {
                     (targetTsMs, action) -> schedulePaperAction(inst, targetTsMs, action),
                     (report, reportTsMs, totalRttMs) -> onPaperSimulatedReport(inst, report, reportTsMs, totalRttMs)
             );
-            OrderExecutionGateway paperGw = new OrderExecutionGateway() {
-                @Override
-                public boolean isSimulated() {
-                    return true;
-                }
-
-                @Override
-                public void executeOrder(
-                        OrderCommand command, TradeDirection side, boolean isBuy,
-                        int limitPriceMc, double normalizedShares, long submitTimestampMs) {
-                    inst.paperExecutionEngine.executeOrder(
-                            command, side, isBuy, limitPriceMc, normalizedShares, submitTimestampMs);
-                }
-
-                @Override
-                public void cancelOrder(String clientOrderId, String clobOrderId, long cancelTimestampMs) {
-                    inst.paperExecutionEngine.cancelOrder(clientOrderId, clobOrderId, cancelTimestampMs);
-                }
-
-                @Override
-                public void cancelAllOrders(List<String> clientOrderIds, List<String> clobOrderIds, long cancelTimestampMs) {
-                    inst.paperExecutionEngine.cancelAllOrders(clientOrderIds, clobOrderIds, cancelTimestampMs);
-                }
-            };
-            inst.executionGateway = paperGw;
-            core.setExecutionGateway(paperGw);
+            inst.executionGateway = paperSim;
+            core.setExecutionGateway(paperSim);
         } else {
             core.detachIndicatorListeners();
         }
@@ -3695,6 +3671,21 @@ public class StrategyTradingEngine {
         public void cancelOrder(String clientOrderId, String clobOrderId, long cancelTimestampMs) {
             liveOrderExecutionManager.enqueueCancel(new LiveExecutionTask.CancelOrderTask(
                     inst.config.instanceId(), clientOrderId, clobOrderId, cancelTimestampMs,
+                    captureMarketContext()));
+        }
+
+        @Override
+        public void cancelOrdersBatch(List<String> clientOrderIds, List<String> clobOrderIds, long cancelTimestampMs) {
+            if (clientOrderIds == null || clientOrderIds.isEmpty()) {
+                return;
+            }
+            if (clientOrderIds.size() == 1) {
+                String clobId = (clobOrderIds != null && !clobOrderIds.isEmpty()) ? clobOrderIds.getFirst() : "";
+                cancelOrder(clientOrderIds.getFirst(), clobId, cancelTimestampMs);
+                return;
+            }
+            liveOrderExecutionManager.enqueueCancelBatch(new LiveExecutionTask.CancelOrdersBatchTask(
+                    inst.config.instanceId(), clientOrderIds, clobOrderIds, cancelTimestampMs,
                     captureMarketContext()));
         }
 

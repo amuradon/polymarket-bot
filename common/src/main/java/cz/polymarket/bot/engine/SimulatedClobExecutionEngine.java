@@ -705,6 +705,107 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         dispatchCancelOrder(clientOrderId, clobOrderId, timestampMs);
     }
 
+    @Override
+    public void cancelOrdersBatch(
+            List<String> clientOrderIds,
+            List<String> clobOrderIds,
+            long timestampMs) {
+        if (clientOrderIds == null || clientOrderIds.isEmpty() || reportSink == null) {
+            return;
+        }
+        if (clientOrderIds.size() == 1) {
+            String clobId = (clobOrderIds != null && !clobOrderIds.isEmpty()) ? clobOrderIds.getFirst() : "";
+            cancelOrder(clientOrderIds.getFirst(), clobId, timestampMs);
+            return;
+        }
+        int inputSize = clientOrderIds.size();
+        String[] targetClientIds = new String[inputSize];
+        String[] targetClobIds = new String[inputSize];
+        int targetCount = 0;
+        for (int i = 0; i < inputSize; i++) {
+            String cid = clientOrderIds.get(i);
+            if (cid == null || cid.isBlank()) {
+                continue;
+            }
+            boolean duplicate = false;
+            for (int j = 0; j < targetCount; j++) {
+                if (cid.equals(targetClientIds[j])) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                continue;
+            }
+            InFlightOrder inFlight = inFlightOrders.get(cid);
+            if (inFlight != null) {
+                inFlight.cancelRequested = true;
+                continue;
+            }
+            String clobId = (clobOrderIds != null && i < clobOrderIds.size() && clobOrderIds.get(i) != null)
+                    ? clobOrderIds.get(i)
+                    : "";
+            targetClientIds[targetCount] = cid;
+            targetClobIds[targetCount] = clobId;
+            targetCount++;
+        }
+        if (targetCount == 0) {
+            return;
+        }
+        if (targetCount == 1) {
+            dispatchCancelOrder(targetClientIds[0], targetClobIds[0], timestampMs);
+            return;
+        }
+
+        final int count = targetCount;
+        long outboundDelayMs = computeMakerCancelOutboundDelayMs(timestampMs);
+        long returnDelayMs = computeNetworkOneWayDelayMs();
+        long arriveTs = timestampMs + outboundDelayMs;
+        long totalRttMs = outboundDelayMs + returnDelayMs;
+
+        scheduleOrRun(arriveTs, outboundDelayMs, () -> {
+            beginScratchGuard();
+            try {
+                long reportTs = arriveTs + returnDelayMs;
+                for (int i = 0; i < count; i++) {
+                    String cid = targetClientIds[i];
+                    String clobId = targetClobIds[i];
+                    RestingOrder removed = removeRestingOrderAndMergeGap(cid);
+                    if (removed != null) {
+                        ExecutionReport cancelled = new ExecutionReport(
+                                cid,
+                                removed.simOrderId,
+                                "CANCELLED",
+                                BigDecimal.ZERO,
+                                BigDecimal.ZERO,
+                                reportTs,
+                                "Simulated batch maker order cancelled",
+                                false
+                        );
+                        deliverAt(reportTs, returnDelayMs, cancelled, totalRttMs);
+                    } else {
+                        String rejectedId = (clobId != null && !clobId.isBlank())
+                                ? clobId
+                                : ("sim-cancel-rej-" + cid);
+                        ExecutionReport rejected = new ExecutionReport(
+                                cid,
+                                rejectedId,
+                                "CANCEL_REJECTED",
+                                BigDecimal.ZERO,
+                                BigDecimal.ZERO,
+                                reportTs,
+                                "Order already filled or closed before batch cancel arrival",
+                                false
+                        );
+                        deliverAt(reportTs, returnDelayMs, rejected, totalRttMs);
+                    }
+                }
+            } finally {
+                endScratchGuardAndFlush();
+            }
+        });
+    }
+
     private void dispatchCancelOrder(String clientOrderId, String clobOrderId, long timestampMs) {
         long outboundDelayMs = computeMakerCancelOutboundDelayMs(timestampMs);
         long returnDelayMs = computeNetworkOneWayDelayMs();

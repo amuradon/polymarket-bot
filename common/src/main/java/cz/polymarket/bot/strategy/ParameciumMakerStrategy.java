@@ -142,6 +142,8 @@ public class ParameciumMakerStrategy
     private final boolean[] downRungMatched = new boolean[MAX_LADDER_SLOTS];
     private final boolean[] slotPassHandledScratch = new boolean[MAX_LADDER_SLOTS];
     private final OrderCommand[] batchSubmitScratch = new OrderCommand[MAX_LADDER_SLOTS * 2];
+    private final String[] batchCancelScratch = new String[MAX_LADDER_SLOTS * 2];
+    private int pendingBatchCancelCount = 0;
 
     private StrategyContext context;
 
@@ -520,6 +522,7 @@ public class ParameciumMakerStrategy
             long nowMs = Math.max(lastQuoteTsMs, lastFastSpotMs);
             cancelAllSideSlots(true, nowMs);
             cancelAllSideSlots(false, nowMs);
+            flushPreparedCancels();
         }
     }
 
@@ -689,6 +692,7 @@ public class ParameciumMakerStrategy
         if (shutdownRequested || (activeCandleEndMs - nowMs) < minTauMs) {
             cancelAllSideSlots(true, nowMs);
             cancelAllSideSlots(false, nowMs);
+            flushPreparedCancels();
             return;
         }
         double openUp = context.getOpenShares(TradeDirection.UP);
@@ -703,6 +707,7 @@ public class ParameciumMakerStrategy
 
         cancelSideRiskViolations(true, nowMs, pUp, uUp, lastBestAskUp, upMaxAddShares);
         cancelSideRiskViolations(false, nowMs, pDown, uDown, lastBestAskDown, downMaxAddShares);
+        flushPreparedCancels();
     }
 
     private void cancelSideRiskViolations(
@@ -820,6 +825,7 @@ public class ParameciumMakerStrategy
 
             reconcileExistingSideSlots(true, nowMs, pUp, uUp, peerBestBidUp, lastBestAskUp, upMaxAddShares, upRungs, desiredUpCents, upRungMatched);
             reconcileExistingSideSlots(false, nowMs, pDown, uDown, peerBestBidDown, lastBestAskDown, downMaxAddShares, downRungs, desiredDownCents, downRungMatched);
+            flushPreparedCancels();
 
             double remainingFreeUsd = context.getAccountBalanceUsd();
             int cmdCount = 0;
@@ -833,6 +839,7 @@ public class ParameciumMakerStrategy
 
             dispatchPreparedBatch(cmdCount);
         } finally {
+            flushPreparedCancels();
             evaluatingQuotes = false;
         }
     }
@@ -1128,7 +1135,10 @@ public class ParameciumMakerStrategy
         if (!ids[slotIdx].isEmpty() && !cancelPending[slotIdx]) {
             cancelPending[slotIdx] = true;
             cancelReqMs[slotIdx] = nowMs;
-            context.getExecutionRouter().cancelOrder(ids[slotIdx]);
+            if (pendingBatchCancelCount >= batchCancelScratch.length) {
+                flushPreparedCancels();
+            }
+            batchCancelScratch[pendingBatchCancelCount++] = ids[slotIdx];
         }
     }
 
@@ -1136,6 +1146,64 @@ public class ParameciumMakerStrategy
         for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
             cancelSlot(isUp, s, nowMs);
         }
+    }
+
+    /**
+     * Flushes all staged slot cancellations accumulated during the current evaluation pass as a single
+     * {@code cancelOrder} (for 1 slot) or atomic {@code cancelOrders} batch (for 2..8 slots) without heap List builders,
+     * clearing scratch references prior to router dispatch so synchronous callback re-entrancy remains safe.
+     */
+    private void flushPreparedCancels() {
+        int count = pendingBatchCancelCount;
+        if (count <= 0) {
+            return;
+        }
+        pendingBatchCancelCount = 0;
+        String c0 = batchCancelScratch[0];
+        batchCancelScratch[0] = null;
+        if (count == 1) {
+            context.getExecutionRouter().cancelOrder(c0);
+            return;
+        }
+        String c1 = batchCancelScratch[1];
+        batchCancelScratch[1] = null;
+        if (count == 2) {
+            context.getExecutionRouter().cancelOrders(List.of(c0, c1));
+            return;
+        }
+        String c2 = batchCancelScratch[2];
+        batchCancelScratch[2] = null;
+        if (count == 3) {
+            context.getExecutionRouter().cancelOrders(List.of(c0, c1, c2));
+            return;
+        }
+        String c3 = batchCancelScratch[3];
+        batchCancelScratch[3] = null;
+        if (count == 4) {
+            context.getExecutionRouter().cancelOrders(List.of(c0, c1, c2, c3));
+            return;
+        }
+        String c4 = batchCancelScratch[4];
+        batchCancelScratch[4] = null;
+        if (count == 5) {
+            context.getExecutionRouter().cancelOrders(List.of(c0, c1, c2, c3, c4));
+            return;
+        }
+        String c5 = batchCancelScratch[5];
+        batchCancelScratch[5] = null;
+        if (count == 6) {
+            context.getExecutionRouter().cancelOrders(List.of(c0, c1, c2, c3, c4, c5));
+            return;
+        }
+        String c6 = batchCancelScratch[6];
+        batchCancelScratch[6] = null;
+        if (count == 7) {
+            context.getExecutionRouter().cancelOrders(List.of(c0, c1, c2, c3, c4, c5, c6));
+            return;
+        }
+        String c7 = batchCancelScratch[7];
+        batchCancelScratch[7] = null;
+        context.getExecutionRouter().cancelOrders(List.of(c0, c1, c2, c3, c4, c5, c6, c7));
     }
 
     /**
@@ -1204,6 +1272,10 @@ public class ParameciumMakerStrategy
     }
 
     private void clearAllLocalSlots() {
+        for (int i = 0; i < pendingBatchCancelCount; i++) {
+            batchCancelScratch[i] = null;
+        }
+        pendingBatchCancelCount = 0;
         for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
             restingUpIds[s] = "";
             restingUpCents[s] = 0;

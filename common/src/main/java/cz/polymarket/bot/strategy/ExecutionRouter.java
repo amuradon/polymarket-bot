@@ -40,6 +40,21 @@ public interface ExecutionRouter {
     void cancelOrder(String clientOrderId);
 
     /**
+     * Requests atomic batch cancellation of the specified open orders by {@code clientOrderId}
+     * (dispatched as a single {@code DELETE /orders} call in {@code LIVE} when two or more orders are active).
+     *
+     * @param clientOrderIds list of client-assigned order IDs to cancel
+     */
+    default void cancelOrders(List<String> clientOrderIds) {
+        if (clientOrderIds == null) {
+            return;
+        }
+        for (int i = 0, n = clientOrderIds.size(); i < n; i++) {
+            cancelOrder(clientOrderIds.get(i));
+        }
+    }
+
+    /**
      * Requests bulk cancellation of all active in-flight and resting orders.
      */
     default void cancelAllOrders() {

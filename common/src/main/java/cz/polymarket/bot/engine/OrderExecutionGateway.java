@@ -76,6 +76,27 @@ public interface OrderExecutionGateway {
     }
 
     /**
+     * Requests atomic batch cancellation of a specific subset of active orders on the execution venue
+     * (dispatched as a single {@code DELETE /orders} call in {@code LIVE}).
+     *
+     * @param clientOrderIds aligned list of client order identifiers to cancel
+     * @param clobOrderIds   aligned list of known exchange CLOB order identifiers ({@code ""} when not yet acknowledged)
+     * @param timestampMs    cancellation request timestamp in epoch milliseconds UTC
+     */
+    default void cancelOrdersBatch(
+            List<String> clientOrderIds,
+            List<String> clobOrderIds,
+            long timestampMs) {
+        if (clientOrderIds == null) {
+            return;
+        }
+        for (int i = 0, n = clientOrderIds.size(); i < n; i++) {
+            String clobId = (clobOrderIds != null && i < clobOrderIds.size()) ? clobOrderIds.get(i) : "";
+            cancelOrder(clientOrderIds.get(i), clobId, timestampMs);
+        }
+    }
+
+    /**
      * Requests bulk cancellation of all active in-flight and resting orders on the execution venue.
      *
      * @param clientOrderIds client order IDs

@@ -19,6 +19,7 @@ import io.quarkus.logging.Log;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -112,6 +113,7 @@ public final class LiveOrderExecutionManager {
             LiveExecutionTask.SubmitOrderTask,
             LiveExecutionTask.SubmitOrdersBatchTask,
             LiveExecutionTask.CancelOrderTask,
+            LiveExecutionTask.CancelOrdersBatchTask,
             LiveExecutionTask.CancelStrategyOrdersTask,
             LiveExecutionTask.CancelAllGlobalOrdersTask {
 
@@ -146,6 +148,27 @@ public final class LiveOrderExecutionManager {
                 LiveMarketTelemetryContext marketContext
         ) implements LiveExecutionTask {
             public CancelOrderTask {
+                marketContext = marketContext != null ? marketContext : LiveMarketTelemetryContext.EMPTY;
+            }
+        }
+
+        /**
+         * Task cancelling a specific subset of open orders for {@code instanceId} via {@code DELETE /orders}.
+         *
+         * @param instanceId        owning strategy instance identifier
+         * @param clientOrderIds    aligned list of client order IDs to cancel
+         * @param clobOrderIds      aligned list of known CLOB order IDs ({@code ""} when not yet acknowledged)
+         * @param cancelTimestampMs cancellation request timestamp in epoch ms UTC
+         * @param marketContext     active market telemetry snapshot
+         */
+        record CancelOrdersBatchTask(
+                String instanceId,
+                List<String> clientOrderIds,
+                List<String> clobOrderIds,
+                long cancelTimestampMs,
+                LiveMarketTelemetryContext marketContext
+        ) implements LiveExecutionTask {
+            public CancelOrdersBatchTask {
                 marketContext = marketContext != null ? marketContext : LiveMarketTelemetryContext.EMPTY;
             }
         }
@@ -193,6 +216,7 @@ public final class LiveOrderExecutionManager {
     private final ConcurrentHashMap<String, PendingOrderState> pendingByClientId = new ConcurrentHashMap<>(32);
     private final ConcurrentHashMap<String, String> clientToClobOrderId = new ConcurrentHashMap<>(32);
     private final ConcurrentHashMap<String, OrderOwner> clobToOwner = new ConcurrentHashMap<>(32);
+    private final Set<String> autoCancelInFlightClientIds = ConcurrentHashMap.newKeySet();
     private final AtomicInteger inFlightHttpCount = new AtomicInteger(0);
     private final AtomicLong workerBusyNs = new AtomicLong(0L);
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -298,9 +322,33 @@ public final class LiveOrderExecutionManager {
      * @param task cancel task
      */
     public void enqueueCancel(LiveExecutionTask.CancelOrderTask task) {
+        if (task == null || task.clientOrderId() == null || task.clientOrderId().isBlank()) {
+            return;
+        }
         PendingOrderState pending = pendingByClientId.get(task.clientOrderId());
         if (pending != null) {
             pending.cancelRequested.set(true);
+        }
+        dispatchOrRunInline(task);
+    }
+
+    /**
+     * Enqueues a multi-order batch cancel task dispatched as a single {@code DELETE /orders} request.
+     *
+     * @param task batch cancel task
+     */
+    public void enqueueCancelBatch(LiveExecutionTask.CancelOrdersBatchTask task) {
+        if (task == null || task.clientOrderIds() == null || task.clientOrderIds().isEmpty()) {
+            return;
+        }
+        for (int i = 0, n = task.clientOrderIds().size(); i < n; i++) {
+            String cid = task.clientOrderIds().get(i);
+            if (cid != null) {
+                PendingOrderState pending = pendingByClientId.get(cid);
+                if (pending != null) {
+                    pending.cancelRequested.set(true);
+                }
+            }
         }
         dispatchOrRunInline(task);
     }
@@ -352,6 +400,7 @@ public final class LiveOrderExecutionManager {
      */
     public void clearOrderMapping(String clientOrderId, String clobOrderId) {
         if (clientOrderId != null && !clientOrderId.isBlank()) {
+            autoCancelInFlightClientIds.remove(clientOrderId);
             String mappedClob = clientToClobOrderId.remove(clientOrderId);
             if (mappedClob != null && !mappedClob.isBlank()) {
                 clobToOwner.remove(normalizeClobId(mappedClob));
@@ -416,6 +465,7 @@ public final class LiveOrderExecutionManager {
         pendingByClientId.clear();
         clientToClobOrderId.clear();
         clobToOwner.clear();
+        autoCancelInFlightClientIds.clear();
     }
 
     /**
@@ -502,6 +552,7 @@ public final class LiveOrderExecutionManager {
             case LiveExecutionTask.SubmitOrderTask submit -> handleSubmit(submit);
             case LiveExecutionTask.SubmitOrdersBatchTask batch -> handleSubmitBatch(batch);
             case LiveExecutionTask.CancelOrderTask cancel -> handleCancel(cancel);
+            case LiveExecutionTask.CancelOrdersBatchTask cancelBatch -> handleCancelBatch(cancelBatch);
             case LiveExecutionTask.CancelStrategyOrdersTask cancelStrat -> handleCancelStrategy(cancelStrat);
             case LiveExecutionTask.CancelAllGlobalOrdersTask cancelAll -> handleCancelAllGlobal(cancelAll);
         }
@@ -912,6 +963,9 @@ public final class LiveOrderExecutionManager {
             String clientOrderId,
             String clobOrderId,
             LiveMarketTelemetryContext mktCtx) {
+        if (clientOrderId != null && !autoCancelInFlightClientIds.add(clientOrderId)) {
+            return;
+        }
         long startMs = System.currentTimeMillis();
         long t1Ns = System.nanoTime();
         if (latencyTracker != null) {
@@ -931,6 +985,9 @@ public final class LiveOrderExecutionManager {
         }
         inFlightHttpCount.incrementAndGet();
         clobRestClient.cancelOrderAsync(clobOrderId).whenComplete((resp, ex) -> {
+            if (clientOrderId != null) {
+                autoCancelInFlightClientIds.remove(clientOrderId);
+            }
             long t2Ns = System.nanoTime();
             inFlightHttpCount.decrementAndGet();
             long finishMs = System.currentTimeMillis();
@@ -983,7 +1040,13 @@ public final class LiveOrderExecutionManager {
     }
 
     private void handleCancel(LiveExecutionTask.CancelOrderTask task) {
-        PendingOrderState inFlight = task.clientOrderId() != null ? pendingByClientId.get(task.clientOrderId()) : null;
+        if (task == null || task.clientOrderId() == null || task.clientOrderId().isBlank()) {
+            return;
+        }
+        if (autoCancelInFlightClientIds.contains(task.clientOrderId())) {
+            return;
+        }
+        PendingOrderState inFlight = pendingByClientId.get(task.clientOrderId());
         if (inFlight != null && !inFlight.resolved.get()) {
             inFlight.cancelRequested.set(true);
             return;
@@ -1061,6 +1124,132 @@ public final class LiveOrderExecutionManager {
                         reason != null ? reason : "Cancel rejected",
                         false
                 ), rttMs);
+            }
+        });
+    }
+
+    private void handleCancelBatch(LiveExecutionTask.CancelOrdersBatchTask task) {
+        List<String> clientIds = task.clientOrderIds();
+        List<String> explicitClobIds = task.clobOrderIds();
+        if (clientIds == null || clientIds.isEmpty()) {
+            return;
+        }
+        Map<String, String> batchClobToClient = new LinkedHashMap<>(clientIds.size());
+        for (int i = 0, n = clientIds.size(); i < n; i++) {
+            String clientId = clientIds.get(i);
+            if (clientId == null || clientId.isBlank() || autoCancelInFlightClientIds.contains(clientId)) {
+                continue;
+            }
+            PendingOrderState inFlight = pendingByClientId.get(clientId);
+            if (inFlight != null && !inFlight.resolved.get()) {
+                inFlight.cancelRequested.set(true);
+                continue;
+            }
+            String explicitClob = (explicitClobIds != null && i < explicitClobIds.size()) ? explicitClobIds.get(i) : "";
+            String clobId = resolveClobOrderId(clientId, explicitClob);
+            if (clobId != null && !clobId.isBlank()) {
+                batchClobToClient.putIfAbsent(clobId.trim(), clientId);
+            } else {
+                Log.debugf("Skipping LIVE batch cancel item %s (%s): no CLOB order ID mapped yet",
+                        clientId, task.instanceId());
+            }
+        }
+        if (batchClobToClient.isEmpty()) {
+            return;
+        }
+        if (batchClobToClient.size() == 1) {
+            Map.Entry<String, String> only = batchClobToClient.entrySet().iterator().next();
+            handleCancel(new LiveExecutionTask.CancelOrderTask(
+                    task.instanceId(),
+                    only.getValue(),
+                    only.getKey(),
+                    task.cancelTimestampMs(),
+                    task.marketContext()
+            ));
+            return;
+        }
+
+        List<String> batch = List.copyOf(batchClobToClient.keySet());
+        long startMs = System.currentTimeMillis();
+        long t1Ns = System.nanoTime();
+        if (latencyTracker != null) {
+            LiveMarketTelemetryContext mktCtx = task.marketContext();
+            for (int i = 0, n = batch.size(); i < n; i++) {
+                latencyTracker.registerInFlight(
+                        batch.get(i),
+                        OrderLatencyCategory.MAKER_CANCEL,
+                        OrderLatencySource.LIVE_ORDER,
+                        task.instanceId(),
+                        mktCtx.timeframe(),
+                        mktCtx.tauMs(),
+                        mktCtx.wsMarketLagMs(),
+                        t1Ns,
+                        t1Ns,
+                        true
+                );
+            }
+        }
+        inFlightHttpCount.incrementAndGet();
+        clobRestClient.cancelOrdersAsync(batch).whenComplete((resp, ex) -> {
+            long t2Ns = System.nanoTime();
+            inFlightHttpCount.decrementAndGet();
+            long finishMs = System.currentTimeMillis();
+            long rttMs = Math.max(0L, finishMs - startMs);
+            if (latencyTracker != null) {
+                for (int i = 0, n = batch.size(); i < n; i++) {
+                    String reqClobId = batch.get(i);
+                    boolean cancelOk = ex == null && resp != null
+                            && (resp.isCanceled(reqClobId) || resp.isAlreadyGoneFromBook(reqClobId));
+                    String outcome = cancelOk ? "OK" : (ex != null ? "ERROR" : "CANCEL_REJECTED");
+                    latencyTracker.onHttpCompleted(reqClobId, OrderLatencyCategory.MAKER_CANCEL, t2Ns, cancelOk, outcome);
+                }
+            }
+            if (ex != null) {
+                Log.errorf("Failed to batch-cancel %d orders for %s via DELETE /orders: %s",
+                        batch.size(), task.instanceId(), ex.getMessage());
+                String errMsg = ex.getMessage() != null ? ex.getMessage() : "Batch cancel transport error";
+                for (Map.Entry<String, String> entry : batchClobToClient.entrySet()) {
+                    emitReport(task.instanceId(), new ExecutionReport(
+                            entry.getValue(),
+                            entry.getKey(),
+                            "CANCEL_REJECTED",
+                            BigDecimal.ZERO,
+                            BigDecimal.ZERO,
+                            finishMs,
+                            errMsg,
+                            false
+                    ), rttMs);
+                }
+                return;
+            }
+            for (Map.Entry<String, String> entry : batchClobToClient.entrySet()) {
+                String reqClobId = entry.getKey();
+                String clientOrderId = entry.getValue();
+                if (resp != null && (resp.isCanceled(reqClobId) || resp.isAlreadyGoneFromBook(reqClobId))) {
+                    clearOrderMapping(clientOrderId, reqClobId);
+                    emitReport(task.instanceId(), new ExecutionReport(
+                            clientOrderId,
+                            reqClobId,
+                            "CANCELLED",
+                            BigDecimal.ZERO,
+                            BigDecimal.ZERO,
+                            finishMs,
+                            "Orders batch-cancelled on Polymarket CLOB",
+                            false
+                    ), rttMs);
+                } else {
+                    String reason = resp != null ? resp.notCanceledReason(reqClobId) : "Unknown batch cancel error";
+                    emitReport(task.instanceId(), new ExecutionReport(
+                            clientOrderId,
+                            reqClobId,
+                            "CANCEL_REJECTED",
+                            BigDecimal.ZERO,
+                            BigDecimal.ZERO,
+                            finishMs,
+                            reason != null ? reason : "Batch cancel rejected",
+                            false
+                    ), rttMs);
+                }
             }
         });
     }

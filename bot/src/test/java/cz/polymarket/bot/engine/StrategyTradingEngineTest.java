@@ -875,6 +875,28 @@ class StrategyTradingEngineTest {
                 .isCloseTo(42_412.34, within(1e-9));
     }
 
+    @Test
+    void paperInstanceDelegatesCancelOrdersDirectlyToSimulatedClobExecutionEngine() {
+        StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-batch-cancel", "Paper-Batch", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
+                null, null, 0L, 0L, 0L, 0L, Map.of()
+        ));
+        CoreTradingEngine core = engine.getCoreEngine("paper-batch-cancel");
+        assertThat(core).isNotNull();
+        core.beginCandleCycle(1_796_400_000L, 1_796_400_300L, 50_000.0, "UP-TOK", "DOWN-TOK", true);
+        core.submitOrders(List.of(
+                new OrderCommand("pb-1", "mkt", "UP-TOK", Timeframe.FIVE_MINUTES, "BUY",
+                        BigDecimal.valueOf(0.45), BigDecimal.valueOf(10), OrderType.GTC_POST_ONLY),
+                new OrderCommand("pb-2", "mkt", "UP-TOK", Timeframe.FIVE_MINUTES, "BUY",
+                        BigDecimal.valueOf(0.44), BigDecimal.valueOf(10), OrderType.GTC_POST_ONLY)
+        ));
+        assertThat(core.getOpenOrderCount()).isEqualTo(2);
+
+        core.cancelOrders(List.of("pb-1", "pb-2"));
+        assertThat(core.getOpenOrderCount()).isZero();
+    }
+
     private StrategyTradingEngine createEngine(boolean streamsEnabled, long maxQuoteAgeMs, long paperTakerClobLatencyMs) {
         return createEngineWithPaperMaxLatency(streamsEnabled, maxQuoteAgeMs, paperTakerClobLatencyMs, 0L);
     }

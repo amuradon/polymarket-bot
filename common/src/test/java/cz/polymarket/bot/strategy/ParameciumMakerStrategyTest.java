@@ -21,6 +21,7 @@ import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -831,6 +832,91 @@ class ParameciumMakerStrategyTest {
         liveBook.applyTickDelta(true, true, 4900, up49Depth, t24s + 100L);
         liveEngine.onOrderBookUpdated(t24s + 100L);
         assertThat(liveEngine.getOpenOrderCount()).isGreaterThan(0);
+    }
+
+    @Test
+    void batchesMultiSlotCancellationsIntoSingleGatewayCall() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(ParameciumMakerStrategyConfig.defaults());
+        SpotTwapIndicator twap = new SpotTwapIndicator();
+        FastSpotMicroIndicator fastMicro = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
+        SpotVolatilityIndicator spotVol = new SpotVolatilityIndicator(SpotVolatilityIndicatorConfig.defaults(), fastMicro);
+        SpotFlowToxicityIndicator flowTox = new SpotFlowToxicityIndicator(SpotFlowToxicityIndicatorConfig.defaults());
+        CoreTradingEngine engine = new CoreTradingEngine(
+                book,
+                List.of(twap, fastMicro, spotVol, flowTox),
+                strategy,
+                "BTCUSDT",
+                5_000.0
+        );
+
+        int[] singleCancelCalls = {0};
+        List<List<String>> batchCancelCalls = new ArrayList<>();
+        OrderExecutionGateway recordingGateway = new OrderExecutionGateway() {
+            private long seq = 0L;
+
+            @Override
+            public void executeOrder(
+                    OrderCommand command, TradeDirection side, boolean isBuy,
+                    int limitPriceMc, double normalizedShares, long submitTimestampMs) {
+                String clobId = "0xclob-" + (++seq);
+                engine.onExecutionReport(new ExecutionReport(
+                        command.clientOrderId(), clobId, "NEW",
+                        BigDecimal.ZERO, BigDecimal.ZERO, submitTimestampMs, "Resting", false), submitTimestampMs, 10L);
+            }
+
+            @Override
+            public void cancelOrder(String clientOrderId, String clobOrderId, long timestampMs) {
+                singleCancelCalls[0]++;
+                engine.onExecutionReport(new ExecutionReport(
+                        clientOrderId, clobOrderId, "CANCELLED",
+                        BigDecimal.ZERO, BigDecimal.ZERO, timestampMs, "Single cancelled", false), timestampMs, 10L);
+            }
+
+            @Override
+            public void cancelOrdersBatch(List<String> clientOrderIds, List<String> clobOrderIds, long timestampMs) {
+                batchCancelCalls.add(List.copyOf(clientOrderIds));
+                for (int i = 0; i < clientOrderIds.size(); i++) {
+                    engine.onExecutionReport(new ExecutionReport(
+                            clientOrderIds.get(i), clobOrderIds.get(i), "CANCELLED",
+                            BigDecimal.ZERO, BigDecimal.ZERO, timestampMs, "Batch cancelled", false), timestampMs, 10L);
+                }
+            }
+        };
+        engine.setExecutionGateway(recordingGateway);
+
+        long cStartSec = 1_796_400_000L;
+        long cStartMs = cStartSec * 1_000L;
+        engine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        engine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+        engine.onPolyBoltCryptoPrice(cStartMs + 3_000L, "btcusd", "chainlink", 50_000.0, cStartMs + 3_000L);
+        engine.onCoinbaseUsdTrade(cStartMs + 3_000L, 50_000.0, 1.0, true);
+        setBook(book, cStartMs + 3_500L, 4800, 5200, 4800, 5200);
+        engine.onOrderBookUpdated(cStartMs + 3_500L);
+
+        // Both UP and DOWN 4-rung ladders should be resting (8 open orders total)
+        assertThat(engine.getOpenOrderCount()).isEqualTo(8);
+        assertThat(singleCancelCalls[0]).isZero();
+        assertThat(batchCancelCalls).isEmpty();
+
+        // 1. Sharp downward spot shock invalidates all 4 UP rungs AND rolls all 4 DOWN rungs up +2c in ONE atomic 8-order batch cancel!
+        long tShockMs = cStartMs + 5_000L;
+        engine.onCoinbaseUsdTrade(tShockMs, 49_850.0, 2.0, false);
+        assertThat(singleCancelCalls[0]).isZero();
+        assertThat(batchCancelCalls).hasSize(1);
+        assertThat(batchCancelCalls.getFirst())
+                .containsExactly("pm5-u-1", "pm5-u-2", "pm5-u-3", "pm5-u-4", "pm5-d-5", "pm5-d-6", "pm5-d-7", "pm5-d-8");
+
+        // 2. End-of-candle minTauMs cutoff cancels all remaining resting orders across UP/DOWN in ONE single batch call
+        batchCancelCalls.clear();
+        assertThat(engine.getOpenOrderCount()).isGreaterThanOrEqualTo(2);
+        int openBeforeCutoff = engine.getOpenOrderCount();
+        long tCutoffMs = cStartMs + 296_000L; // tau = 4s < minTauMs (5s)
+        engine.onCoinbaseUsdTrade(tCutoffMs, 49_850.0, 0.5, false);
+        assertThat(singleCancelCalls[0]).isZero();
+        assertThat(batchCancelCalls).hasSize(1);
+        assertThat(batchCancelCalls.getFirst()).hasSize(openBeforeCutoff);
+        assertThat(engine.getOpenOrderCount()).isZero();
     }
 
     private static EngineFixture createImmediateFixture(

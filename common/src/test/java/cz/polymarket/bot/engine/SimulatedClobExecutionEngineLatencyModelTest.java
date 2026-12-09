@@ -248,4 +248,105 @@ class SimulatedClobExecutionEngineLatencyModelTest {
         assertThat(reportTimestamps.get(1)).isEqualTo(t0 + 5_000L + 4_042L);
         assertThat(book.getRestingDepthAtTick(true, false, 5200)).isEqualTo(100.0);
     }
+
+    @Test
+    void cancelOrdersBatchUsesSingleSharedOutboundSampleAndHandlesRestingFilledAndInFlightItems() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        long t0 = 1_796_500_000_000L;
+        book.setMarketTokenIds("UP", "DOWN");
+        book.tryAcceptServerTimestamp(true, t0);
+        book.clearSideForSnapshot(true);
+        book.setSnapshotLevel(true, true, 5000, 20.0);
+        book.setSnapshotLevel(true, false, 5200, 100.0);
+        book.finishBookSnapshot(true, t0);
+        book.tryAcceptServerTimestamp(false, t0);
+        book.clearSideForSnapshot(false);
+        book.setSnapshotLevel(false, true, 4800, 20.0);
+        book.setSnapshotLevel(false, false, 5000, 100.0);
+        book.finishBookSnapshot(false, t0);
+
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L, 0L);
+        int[] cancelSampleCalls = {0};
+        ClobLatencyModel countingModel = new ClobLatencyModel() {
+            @Override
+            public long sampleMakerPlaceClobMs(long nowMs, long tauMs) {
+                return 80L;
+            }
+
+            @Override
+            public long sampleMakerCancelClobMs(long nowMs, long tauMs) {
+                cancelSampleCalls[0]++;
+                return 200L + cancelSampleCalls[0] * 100L;
+            }
+
+            @Override
+            public long sampleTakerClobMs(long nowMs, long tauMs, long baseTakerClobMs) {
+                return 190L;
+            }
+
+            @Override
+            public long sampleUserWsExtraLagMs(long nowMs, long tauMs, long baseUserWsMs) {
+                return 0L;
+            }
+        };
+        sim.setClobLatencyModel(countingModel);
+        sim.setActiveCandleEndMs(t0 + 60_000L);
+
+        PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
+                Comparator.comparingLong(ScheduledTask::tsMs).thenComparingLong(ScheduledTask::seq));
+        long[] seq = {0L};
+        List<ExecutionReport> reports = new ArrayList<>();
+        List<Long> reportTimestamps = new ArrayList<>();
+        sim.bind(
+                (ts, action) -> pq.add(new ScheduledTask(ts, ++seq[0], action)),
+                (report, ts, rtt) -> {
+                    reports.add(report);
+                    reportTimestamps.add(ts);
+                }
+        );
+
+        OrderCommand c1 = new OrderCommand("cid-1", "mkt", "UP", Timeframe.FIVE_MINUTES, "BUY",
+                BigDecimal.valueOf(0.50), BigDecimal.valueOf(6.0), OrderType.GTC_POST_ONLY);
+        OrderCommand c2 = new OrderCommand("cid-2", "mkt", "UP", Timeframe.FIVE_MINUTES, "BUY",
+                BigDecimal.valueOf(0.49), BigDecimal.valueOf(6.0), OrderType.GTC_POST_ONLY);
+        OrderCommand c3 = new OrderCommand("cid-3", "mkt", "DOWN", Timeframe.FIVE_MINUTES, "BUY",
+                BigDecimal.valueOf(0.48), BigDecimal.valueOf(6.0), OrderType.GTC_POST_ONLY);
+        sim.executeOrdersBatch(List.of(
+                new OrderExecutionGateway.BatchOrderItem(c1, TradeDirection.UP, true, 500, 6.0),
+                new OrderExecutionGateway.BatchOrderItem(c2, TradeDirection.UP, true, 490, 6.0),
+                new OrderExecutionGateway.BatchOrderItem(c3, TradeDirection.DOWN, true, 480, 6.0)
+        ), t0 + 100L);
+
+        while (!pq.isEmpty() && pq.peek().tsMs() <= t0 + 250L) {
+            pq.poll().action().run();
+        }
+        assertThat(sim.getRestingOrderCount()).isEqualTo(3);
+        reports.clear();
+        reportTimestamps.clear();
+
+        // Also submit an in-flight order c4 at t0 + 290L (not yet arrived at t0 + 300L)
+        OrderCommand c4 = new OrderCommand("cid-4", "mkt", "DOWN", Timeframe.FIVE_MINUTES, "BUY",
+                BigDecimal.valueOf(0.47), BigDecimal.valueOf(6.0), OrderType.GTC_POST_ONLY);
+        sim.executeOrder(c4, TradeDirection.DOWN, true, 470, 6.0, t0 + 290L);
+
+        // Batch-cancel all 4 at t0 + 300L -> resting c1, c2, c3 share ONE sampleMakerCancelClobMs call (300ms + 15ms = 315ms outbound)
+        sim.cancelOrdersBatch(
+                List.of("cid-1", "cid-2", "cid-3", "cid-4"),
+                List.of("sim-maker-cid-1", "sim-maker-cid-2", "sim-maker-cid-3", ""),
+                t0 + 300L);
+        assertThat(cancelSampleCalls[0]).isEqualTo(1);
+
+        // Fill c1 at t0 + 450L BEFORE the batch cancel arrives at t0 + 615L (120 peer shares + 6 own shares)
+        while (!pq.isEmpty() && pq.peek().tsMs() <= t0 + 450L) {
+            pq.poll().action().run();
+        }
+        sim.onLastTrade(true, false, 5000, 150.0, t0 + 450L);
+
+        while (!pq.isEmpty()) {
+            pq.poll().action().run();
+        }
+        assertThat(sim.getRestingOrderCount()).isZero();
+        assertThat(reports).extracting(r -> r.clientOrderId() + ":" + r.status())
+                .contains("cid-1:FILLED", "cid-1:CANCEL_REJECTED", "cid-2:CANCELLED", "cid-3:CANCELLED", "cid-4:CANCELLED");
+    }
 }
