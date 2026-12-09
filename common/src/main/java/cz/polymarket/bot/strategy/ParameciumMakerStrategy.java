@@ -4,6 +4,7 @@ import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.engine.OpenOrder;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
+import cz.polymarket.bot.indicators.SpotFlowToxicityListener;
 import cz.polymarket.bot.indicators.SpotVolatilityIndicatorListener;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -19,7 +20,9 @@ import java.util.List;
  * Core mechanics:
  * <ol>
  *   <li><b>Existing Indicator Reuse</b>: Consumes low-latency direct-USD spot from {@link FastSpotMicroListener}
- *       (de-biased against PolyBolt Chainlink {@code price_crypto} via a slow relative-basis EMA) and continuous
+ *       (de-biased against PolyBolt Chainlink {@code price_crypto} via a slow relative-basis EMA), de-biased real-time
+ *       {@code Binance Spot aggTrades} cross-venue lead and flow-toxicity from {@link SpotFlowToxicityListener} for
+ *       symmetric fair-value quoting and worst-of ("fastest venue wins") defensive ladder cancellation, and continuous
  *       cross-candle 1-second realized volatility from {@link SpotVolatilityIndicatorListener}.</li>
  *   <li><b>60-Second Chainlink TWAP Binary Fair Value</b>: Evaluates {@code P_fair(UP)} against the candle's
  *       opening 60s TWAP strike {@code K} using calibrated effective TWAP variance {@code max(1, tau - twapEffectiveLagSec)s}
@@ -49,7 +52,8 @@ import java.util.List;
 public class ParameciumMakerStrategy
         implements TradingStrategy,
                 FastSpotMicroListener,
-                SpotVolatilityIndicatorListener {
+                SpotVolatilityIndicatorListener,
+                SpotFlowToxicityListener {
 
     private static final int MIN_CLOB_SHARES = 5;
     private static final int MAX_LADDER_SLOTS = 4;
@@ -61,10 +65,13 @@ public class ParameciumMakerStrategy
     private static final long IMPULSE_LOOKBACK_MS = 2_000L;
     private static final long IMPULSE_MAX_LAG_MS = 3_000L;
     private static final long IMPULSE_MAX_STALE_MS = 2_500L;
+    private static final long FLOW_TOXICITY_MAX_STALE_MS = 2_500L;
     private static final long PROACTIVE_CEX_EVAL_INTERVAL_MS = 100L;
     private static final long CANCEL_WATCHDOG_MS = 15_000L;
     private static final double BASIS_EMA_ALPHA = 0.12;
     private static final double PROACTIVE_CEX_MOVE_SIGMA_MULT = 0.35;
+    private static final double PROACTIVE_TOXIC_EDGE_STEP = 0.005;
+    private static final double MAX_TOXIC_EDGE_ADD = 0.15;
 
     private static final int FM_RING_CAP = 4_096;
     private static final int FM_RING_MASK = FM_RING_CAP - 1;
@@ -109,6 +116,10 @@ public class ParameciumMakerStrategy
     private final double minSigma1sRatio;
     private final double twapEffectiveLagSec;
     private final double sigmaFloorTwapUsd;
+    private final double binanceQuoteLeadWeight;
+    private final double binanceCancelLeadWeight;
+    private final double toxicFlowEdgeSkew;
+    private final boolean flowToxicityEnabled;
     private final String defaultMarketId;
     private final String upToken;
     private final String downToken;
@@ -157,8 +168,15 @@ public class ParameciumMakerStrategy
 
     private long lastFastSpotMs = 0L;
     private double lastFastSpotUsd = Double.NaN;
+    private double lastEffectiveFastSpotUsd = Double.NaN;
+    private long lastFlowToxicityMs = 0L;
+    private double lastCrossVenueLeadUsd = 0.0;
+    private double lastSignedToxicSurge = 0.0;
     private long lastProactiveEvalMs = 0L;
     private double lastProactiveEvalSpotUsd = Double.NaN;
+    private double lastProactiveEvalCancelUpUsd = Double.NaN;
+    private double lastProactiveEvalCancelDownUsd = Double.NaN;
+    private double lastProactiveEvalToxicAbs = 0.0;
 
     private double relBasisEma = 0.0;
     private boolean hasBasisSample = false;
@@ -173,6 +191,8 @@ public class ParameciumMakerStrategy
     private double lastBestBidDown = Double.NaN;
     private double lastBestAskDown = Double.NaN;
     private double lastModelProbUp = Double.NaN;
+    private double lastCancelProbUp = Double.NaN;
+    private double lastCancelProbDown = Double.NaN;
 
     private boolean evaluatingQuotes = false;
     private boolean shutdownRequested = false;
@@ -212,6 +232,12 @@ public class ParameciumMakerStrategy
         this.minSigma1sRatio = unwrapped.minSigma1sBps() * 1e-4;
         this.twapEffectiveLagSec = unwrapped.twapEffectiveLagSec();
         this.sigmaFloorTwapUsd = unwrapped.sigmaFloorTwapUsd();
+        this.binanceQuoteLeadWeight = unwrapped.binanceQuoteLeadWeight();
+        this.binanceCancelLeadWeight = unwrapped.binanceCancelLeadWeight();
+        this.toxicFlowEdgeSkew = unwrapped.toxicFlowEdgeSkew();
+        this.flowToxicityEnabled = this.binanceQuoteLeadWeight > 0.0
+                || this.binanceCancelLeadWeight > 0.0
+                || this.toxicFlowEdgeSkew > 0.0;
         this.defaultMarketId = unwrapped.defaultMarketId();
         this.upToken = unwrapped.upToken();
         this.downToken = unwrapped.downToken();
@@ -245,7 +271,8 @@ public class ParameciumMakerStrategy
     @Override
     public boolean usesIndicatorListener(Class<?> listenerType) {
         return listenerType == FastSpotMicroListener.class
-                || listenerType == SpotVolatilityIndicatorListener.class;
+                || listenerType == SpotVolatilityIndicatorListener.class
+                || (flowToxicityEnabled && listenerType == SpotFlowToxicityListener.class);
     }
 
     @Override
@@ -255,7 +282,7 @@ public class ParameciumMakerStrategy
         }
         this.context = context;
         if (Log.isInfoEnabled()) {
-            Log.infof("Initialized %s (tf=%s, tau=[%d..%d ms], price=[%.2f..%.2f], edge=%.3f/%.3f+gamma=%.3f, bboGammaOff=%.2fc, impSig=%.2f, invSkew=+%.3f/-%.3f/%.2fc, minSig=%.2fbps, twapLag=%.1fs, twapFlr=%.2f, ladder=%dx%dc @ %d sh, maxNetImb=%d sh)",
+            Log.infof("Initialized %s (tf=%s, tau=[%d..%d ms], price=[%.2f..%.2f], edge=%.3f/%.3f+gamma=%.3f, bboGammaOff=%.2fc, impSig=%.2f, invSkew=+%.3f/-%.3f/%.2fc, bnLead=%.2f/%.2f, toxSkew=%.4f, minSig=%.2fbps, twapLag=%.1fs, twapFlr=%.2f, ladder=%dx%dc @ %d sh, maxNetImb=%d sh)",
                     getName(),
                     config.timeframe().getCode(),
                     minTauMs,
@@ -270,6 +297,9 @@ public class ParameciumMakerStrategy
                     overweightEdgeSkew,
                     underweightEdgeSkew,
                     inventoryBboSkewCents,
+                    binanceQuoteLeadWeight,
+                    binanceCancelLeadWeight,
+                    toxicFlowEdgeSkew,
                     config.minSigma1sBps(),
                     twapEffectiveLagSec,
                     sigmaFloorTwapUsd,
@@ -296,8 +326,15 @@ public class ParameciumMakerStrategy
         nextCandleTargetUsd = 0.0;
         lastFastSpotMs = 0L;
         lastFastSpotUsd = Double.NaN;
+        lastEffectiveFastSpotUsd = Double.NaN;
+        lastFlowToxicityMs = 0L;
+        lastCrossVenueLeadUsd = 0.0;
+        lastSignedToxicSurge = 0.0;
         lastProactiveEvalMs = 0L;
         lastProactiveEvalSpotUsd = Double.NaN;
+        lastProactiveEvalCancelUpUsd = Double.NaN;
+        lastProactiveEvalCancelDownUsd = Double.NaN;
+        lastProactiveEvalToxicAbs = 0.0;
         relBasisEma = 0.0;
         hasBasisSample = false;
         lastPbReceiptMs = 0L;
@@ -310,6 +347,8 @@ public class ParameciumMakerStrategy
         lastBestBidDown = Double.NaN;
         lastBestAskDown = Double.NaN;
         lastModelProbUp = Double.NaN;
+        lastCancelProbUp = Double.NaN;
+        lastCancelProbDown = Double.NaN;
         lastSubmitUpMs = -60_000L;
         lastSubmitDownMs = -60_000L;
         clearAllLocalSlots();
@@ -333,6 +372,25 @@ public class ParameciumMakerStrategy
     }
 
     @Override
+    public void onSpotFlowToxicity(
+            long timestampMs,
+            String symbol,
+            double crossVenueLeadUsd,
+            double signedOfi5s,
+            double signedToxicSurge) {
+        if (!flowToxicityEnabled || timestampMs <= 0L) {
+            return;
+        }
+        if ((lastFlowToxicityMs > 0L && timestampMs < lastFlowToxicityMs)
+                || (activeCandleStartMs > 0L && timestampMs < activeCandleStartMs)) {
+            return;
+        }
+        lastFlowToxicityMs = timestampMs;
+        lastCrossVenueLeadUsd = Double.isFinite(crossVenueLeadUsd) ? crossVenueLeadUsd : 0.0;
+        lastSignedToxicSurge = Double.isFinite(signedToxicSurge) ? signedToxicSurge : 0.0;
+    }
+
+    @Override
     public void onFastSpotMicro(
             long timestampMs,
             String symbol,
@@ -349,19 +407,35 @@ public class ParameciumMakerStrategy
         ensureActiveCandle(timestampMs);
         lastFastSpotMs = timestampMs;
         lastFastSpotUsd = fastDirectUsd;
-        recordFastSpotSample(timestampMs, fastDirectUsd);
+
+        double freshLeadUsd = resolveFreshCrossVenueLeadUsd(timestampMs);
+        double quoteFastUsd = Math.max(1e-6, fastDirectUsd + binanceQuoteLeadWeight * freshLeadUsd);
+        double cancelUpFastUsd = Math.max(1e-6,
+                Math.min(quoteFastUsd, fastDirectUsd + Math.min(0.0, binanceCancelLeadWeight * freshLeadUsd)));
+        double cancelDownFastUsd = Math.max(1e-6,
+                Math.max(quoteFastUsd, fastDirectUsd + Math.max(0.0, binanceCancelLeadWeight * freshLeadUsd)));
+        lastEffectiveFastSpotUsd = quoteFastUsd;
+        recordFastSpotSample(timestampMs, quoteFastUsd);
 
         updateFairValueModel(timestampMs);
 
         long bookTsMs = latestBookTimestampMs();
         if (bookTsMs > 0L && (timestampMs - bookTsMs) <= maxQuoteAgeMs) {
-            double sig1s = effectiveSig1sUsd(fastDirectUsd);
+            double sig1s = effectiveSig1sUsd(quoteFastUsd);
+            double moveThreshUsd = PROACTIVE_CEX_MOVE_SIGMA_MULT * sig1s;
+            double toxicAbs = Math.abs(resolveFreshSignedToxicSurge(timestampMs)) * toxicFlowEdgeSkew;
             boolean moved = Double.isNaN(lastProactiveEvalSpotUsd)
-                    || Math.abs(fastDirectUsd - lastProactiveEvalSpotUsd) >= PROACTIVE_CEX_MOVE_SIGMA_MULT * sig1s
+                    || Math.abs(quoteFastUsd - lastProactiveEvalSpotUsd) >= moveThreshUsd
+                    || Math.abs(cancelUpFastUsd - lastProactiveEvalCancelUpUsd) >= moveThreshUsd
+                    || Math.abs(cancelDownFastUsd - lastProactiveEvalCancelDownUsd) >= moveThreshUsd
+                    || Math.abs(toxicAbs - lastProactiveEvalToxicAbs) >= PROACTIVE_TOXIC_EDGE_STEP
                     || (timestampMs - lastProactiveEvalMs) >= PROACTIVE_CEX_EVAL_INTERVAL_MS;
             if (moved) {
                 lastProactiveEvalMs = timestampMs;
-                lastProactiveEvalSpotUsd = fastDirectUsd;
+                lastProactiveEvalSpotUsd = quoteFastUsd;
+                lastProactiveEvalCancelUpUsd = cancelUpFastUsd;
+                lastProactiveEvalCancelDownUsd = cancelDownFastUsd;
+                lastProactiveEvalToxicAbs = toxicAbs;
                 evaluateQuotes(timestampMs);
                 return;
             }
@@ -605,6 +679,8 @@ public class ParameciumMakerStrategy
             nextCandleStartMs = 0L;
             nextCandleTargetUsd = 0.0;
             lastModelProbUp = Double.NaN;
+            lastCancelProbUp = Double.NaN;
+            lastCancelProbDown = Double.NaN;
             lastQuoteTsMs = 0L;
             lastBestBidUp = Double.NaN;
             lastBestAskUp = Double.NaN;
@@ -615,34 +691,59 @@ public class ParameciumMakerStrategy
     }
 
     /**
-     * Updates {@code lastModelProbUp} using the 60-second Chainlink TWAP Gaussian binary fair-value model
-     * against the candle's opening 60s TWAP strike {@code targetTwapOpenUsd}.
+     * Updates {@code lastModelProbUp} (symmetric quoting fair value incorporating {@code binanceQuoteLeadWeight})
+     * together with {@code lastCancelProbUp} and {@code lastCancelProbDown} (asymmetric worst-of defensive fair
+     * values incorporating {@code binanceCancelLeadWeight}) using the 60-second Chainlink TWAP Gaussian binary
+     * fair-value model against the candle's opening 60s TWAP strike {@code targetTwapOpenUsd}.
      *
      * @param nowMs current timestamp in epoch milliseconds
      */
     private void updateFairValueModel(long nowMs) {
         if (activeCandleEndMs <= 0L || targetTwapOpenUsd <= 0.0 || nowMs <= 0L) {
             lastModelProbUp = Double.NaN;
+            lastCancelProbUp = Double.NaN;
+            lastCancelProbDown = Double.NaN;
             return;
         }
-        double sHat;
+        double sQuoteHat;
+        double sCancelUpHat;
+        double sCancelDownHat;
         if (!Double.isNaN(lastFastSpotUsd) && lastFastSpotUsd > 0.0) {
-            sHat = lastFastSpotUsd * (1.0 + relBasisEma);
+            double freshLeadUsd = resolveFreshCrossVenueLeadUsd(nowMs);
+            double basisMult = 1.0 + relBasisEma;
+            double quoteFastUsd = Math.max(1e-6, lastFastSpotUsd + binanceQuoteLeadWeight * freshLeadUsd);
+            double cancelUpFastUsd = Math.max(1e-6,
+                    Math.min(quoteFastUsd, lastFastSpotUsd + Math.min(0.0, binanceCancelLeadWeight * freshLeadUsd)));
+            double cancelDownFastUsd = Math.max(1e-6,
+                    Math.max(quoteFastUsd, lastFastSpotUsd + Math.max(0.0, binanceCancelLeadWeight * freshLeadUsd)));
+            sQuoteHat = quoteFastUsd * basisMult;
+            sCancelUpHat = cancelUpFastUsd * basisMult;
+            sCancelDownHat = cancelDownFastUsd * basisMult;
         } else if (!Double.isNaN(lastPbPriceUsd) && lastPbPriceUsd > 0.0) {
-            sHat = lastPbPriceUsd;
+            sQuoteHat = lastPbPriceUsd;
+            sCancelUpHat = lastPbPriceUsd;
+            sCancelDownHat = lastPbPriceUsd;
         } else {
             lastModelProbUp = Double.NaN;
+            lastCancelProbUp = Double.NaN;
+            lastCancelProbDown = Double.NaN;
             return;
         }
 
-        double sig1s = effectiveSig1sUsd(sHat);
+        double sig1s = effectiveSig1sUsd(sQuoteHat);
         double tauSec = Math.max(0.1, (activeCandleEndMs - nowMs) * 0.001);
 
-        double z;
         if (tauSec >= 60.0) {
             double tauEff = Math.max(1.0, tauSec - twapEffectiveLagSec);
-            double denom = Math.max(1e-6, sig1s * Math.sqrt(tauEff));
-            z = (sHat - targetTwapOpenUsd) / denom;
+            double invDenom = 1.0 / Math.max(1e-6, sig1s * Math.sqrt(tauEff));
+            double pQuoteUp = Math.clamp(normCdf((sQuoteHat - targetTwapOpenUsd) * invDenom), 0.001, 0.999);
+            lastModelProbUp = pQuoteUp;
+            lastCancelProbUp = (sCancelUpHat == sQuoteHat)
+                    ? pQuoteUp
+                    : Math.clamp(normCdf((sCancelUpHat - targetTwapOpenUsd) * invDenom), 0.001, 0.999);
+            lastCancelProbDown = (sCancelDownHat == sQuoteHat)
+                    ? (1.0 - pQuoteUp)
+                    : (1.0 - Math.clamp(normCdf((sCancelDownHat - targetTwapOpenUsd) * invDenom), 0.001, 0.999));
         } else {
             long twapStartMs = activeCandleEndMs - TWAP_WINDOW_MS;
             double obsSum = 0.0;
@@ -661,21 +762,34 @@ public class ParameciumMakerStrategy
             }
 
             double elapsedSec = Math.clamp(60.0 - tauSec, 0.0, 60.0);
-            double projectedTwap = obsCount > 0
-                    ? ((elapsedSec * (obsSum / obsCount)) + (tauSec * sHat)) / 60.0
-                    : sHat;
+            double bankedPart = obsCount > 0 ? (elapsedSec * (obsSum / obsCount)) : 0.0;
             double remVar = (sig1s * sig1s * tauSec * tauSec * tauSec) / 10_800.0;
             double floorStd = Math.max(0.05, sigmaFloorTwapUsd * (tauSec / 60.0));
-            double remStd = Math.sqrt(remVar + floorStd * floorStd);
-            z = (projectedTwap - targetTwapOpenUsd) / remStd;
+            double invRemStd = 1.0 / Math.sqrt(remVar + floorStd * floorStd);
+
+            double projQuote = obsCount > 0 ? (bankedPart + (tauSec * sQuoteHat)) / 60.0 : sQuoteHat;
+            double pQuoteUp = Math.clamp(normCdf((projQuote - targetTwapOpenUsd) * invRemStd), 0.001, 0.999);
+            lastModelProbUp = pQuoteUp;
+
+            if (sCancelUpHat == sQuoteHat) {
+                lastCancelProbUp = pQuoteUp;
+            } else {
+                double projCancelUp = obsCount > 0 ? (bankedPart + (tauSec * sCancelUpHat)) / 60.0 : sCancelUpHat;
+                lastCancelProbUp = Math.clamp(normCdf((projCancelUp - targetTwapOpenUsd) * invRemStd), 0.001, 0.999);
+            }
+            if (sCancelDownHat == sQuoteHat) {
+                lastCancelProbDown = 1.0 - pQuoteUp;
+            } else {
+                double projCancelDown = obsCount > 0 ? (bankedPart + (tauSec * sCancelDownHat)) / 60.0 : sCancelDownHat;
+                lastCancelProbDown = 1.0 - Math.clamp(normCdf((projCancelDown - targetTwapOpenUsd) * invRemStd), 0.001, 0.999);
+            }
         }
-        lastModelProbUp = Math.clamp(normCdf(z), 0.001, 0.999);
     }
 
     /**
      * Defensively cancels any resting orders that violate the end-of-candle cutoff, net directional imbalance cap,
-     * minimum fair-value edge cushion ({@code keepEdgeMargin}), or known opposite-side ask — even when the CLOB
-     * orderbook quote age exceeds {@code maxQuoteAgeMs}.
+     * worst-of minimum fair-value edge cushion ({@code keepEdgeMargin} + adverse flow-toxicity margin), or known
+     * opposite-side ask — even when the CLOB orderbook quote age exceeds {@code maxQuoteAgeMs}.
      *
      * @param nowMs current timestamp in epoch milliseconds
      */
@@ -702,19 +816,26 @@ public class ParameciumMakerStrategy
         double uUp = computeSideImbalanceRatio(openUp, openDown);
         double uDown = -uUp;
 
-        double pUp = lastModelProbUp;
-        double pDown = Double.isFinite(pUp) ? (1.0 - pUp) : Double.NaN;
+        double pQuoteUp = lastModelProbUp;
+        double pCancelUp = Double.isFinite(lastCancelProbUp) ? lastCancelProbUp : pQuoteUp;
+        double pCancelDown = Double.isFinite(lastCancelProbDown)
+                ? lastCancelProbDown
+                : (Double.isFinite(pQuoteUp) ? (1.0 - pQuoteUp) : Double.NaN);
+        double freshToxic = resolveFreshSignedToxicSurge(nowMs);
+        double advToxicUp = Math.max(0.0, -freshToxic);
+        double advToxicDown = Math.max(0.0, freshToxic);
 
-        cancelSideRiskViolations(true, nowMs, pUp, uUp, lastBestAskUp, upMaxAddShares);
-        cancelSideRiskViolations(false, nowMs, pDown, uDown, lastBestAskDown, downMaxAddShares);
+        cancelSideRiskViolations(true, nowMs, pCancelUp, uUp, advToxicUp, lastBestAskUp, upMaxAddShares);
+        cancelSideRiskViolations(false, nowMs, pCancelDown, uDown, advToxicDown, lastBestAskDown, downMaxAddShares);
         flushPreparedCancels();
     }
 
     private void cancelSideRiskViolations(
             boolean isUp,
             long nowMs,
-            double pFairSide,
+            double pCancelSide,
             double uSide,
+            double adverseToxicSide,
             double bestAskSide,
             int maxAddShares) {
         String[] ids = isUp ? restingUpIds : restingDownIds;
@@ -722,8 +843,8 @@ public class ParameciumMakerStrategy
         int[] shares = isUp ? restingUpShares : restingDownShares;
         boolean[] cancelPending = isUp ? cancelPendingUp : cancelPendingDown;
 
-        boolean hasFair = Double.isFinite(pFairSide);
-        double effectiveKeepEdge = hasFair ? effectiveKeepEdgeMargin(pFairSide, uSide) : keepEdgeMargin;
+        boolean hasFair = Double.isFinite(pCancelSide);
+        double effectiveKeepEdge = hasFair ? effectiveKeepEdgeMargin(pCancelSide, uSide, adverseToxicSide) : keepEdgeMargin;
         boolean hasAsk = Double.isFinite(bestAskSide) && bestAskSide > 0.01;
         int strictBelowAskCent = hasAsk ? strictBelowAskCent(bestAskSide) : MAX_CENT;
 
@@ -738,7 +859,7 @@ public class ParameciumMakerStrategy
             }
             int slotCent = cents[s];
             boolean capExceeded = maxAddShares < MIN_CLOB_SHARES || (keptShares + shares[s]) > maxAddShares;
-            boolean edgeLost = hasFair && (pFairSide - (slotCent * 0.01)) < effectiveKeepEdge;
+            boolean edgeLost = hasFair && (pCancelSide - (slotCent * 0.01)) < effectiveKeepEdge;
             boolean crossedKnownAsk = hasAsk && slotCent > strictBelowAskCent;
             if (capExceeded || edgeLost || crossedKnownAsk) {
                 cancelSlot(isUp, s, nowMs);
@@ -801,6 +922,11 @@ public class ParameciumMakerStrategy
 
             double pUp = lastModelProbUp;
             double pDown = 1.0 - pUp;
+            double pCancelUp = Double.isFinite(lastCancelProbUp) ? lastCancelProbUp : pUp;
+            double pCancelDown = Double.isFinite(lastCancelProbDown) ? lastCancelProbDown : pDown;
+            double freshToxic = resolveFreshSignedToxicSurge(nowMs);
+            double advToxicUp = Math.max(0.0, -freshToxic);
+            double advToxicDown = Math.max(0.0, freshToxic);
             double openUp = context.getOpenShares(TradeDirection.UP);
             double openDown = context.getOpenShares(TradeDirection.DOWN);
 
@@ -809,8 +935,8 @@ public class ParameciumMakerStrategy
             double uUp = computeSideImbalanceRatio(openUp, openDown);
             double uDown = -uUp;
 
-            double refSpotUsd = (!Double.isNaN(lastFastSpotUsd) && lastFastSpotUsd > 0.0)
-                    ? lastFastSpotUsd
+            double refSpotUsd = (!Double.isNaN(lastEffectiveFastSpotUsd) && lastEffectiveFastSpotUsd > 0.0)
+                    ? lastEffectiveFastSpotUsd
                     : targetTwapOpenUsd;
             double impulseThreshUsd = impulseStepSigmaMult * effectiveSig1sUsd(refSpotUsd);
             double impulse2sUsd = computeFastSpotImpulse2sUsd(nowMs);
@@ -820,11 +946,15 @@ public class ParameciumMakerStrategy
             double peerBestBidUp = resolvePeerBestBid(TradeDirection.UP, lastBestBidUp);
             double peerBestBidDown = resolvePeerBestBid(TradeDirection.DOWN, lastBestBidDown);
 
-            int upRungs = buildDesiredLadderCents(pUp, uUp, peerBestBidUp, lastBestAskUp, upMaxAddShares, upFavorableImpulse, desiredUpCents);
-            int downRungs = buildDesiredLadderCents(pDown, uDown, peerBestBidDown, lastBestAskDown, downMaxAddShares, downFavorableImpulse, desiredDownCents);
+            int upRungs = buildDesiredLadderCents(
+                    pUp, pCancelUp, uUp, advToxicUp, peerBestBidUp, lastBestAskUp, upMaxAddShares, upFavorableImpulse, desiredUpCents);
+            int downRungs = buildDesiredLadderCents(
+                    pDown, pCancelDown, uDown, advToxicDown, peerBestBidDown, lastBestAskDown, downMaxAddShares, downFavorableImpulse, desiredDownCents);
 
-            reconcileExistingSideSlots(true, nowMs, pUp, uUp, peerBestBidUp, lastBestAskUp, upMaxAddShares, upRungs, desiredUpCents, upRungMatched);
-            reconcileExistingSideSlots(false, nowMs, pDown, uDown, peerBestBidDown, lastBestAskDown, downMaxAddShares, downRungs, desiredDownCents, downRungMatched);
+            reconcileExistingSideSlots(
+                    true, nowMs, pCancelUp, uUp, advToxicUp, peerBestBidUp, lastBestAskUp, upMaxAddShares, upRungs, desiredUpCents, upRungMatched);
+            reconcileExistingSideSlots(
+                    false, nowMs, pCancelDown, uDown, advToxicDown, peerBestBidDown, lastBestAskDown, downMaxAddShares, downRungs, desiredDownCents, downRungMatched);
             flushPreparedCancels();
 
             double remainingFreeUsd = context.getAccountBalanceUsd();
@@ -872,22 +1002,27 @@ public class ParameciumMakerStrategy
     }
 
     /**
-     * Computes desired passive {@code BUY} ladder prices in integer cents for one side using Gamma-adaptive
-     * and inventory-skewed fair-value margin and {@code best_bid} anchoring with conditional favorable fast-spot
-     * impulse BBO step-up.
+     * Computes desired passive {@code BUY} ladder prices in integer cents for one side using Gamma-adaptive,
+     * inventory-skewed, and flow-toxicity-cushioned fair-value margin and {@code best_bid} anchoring with conditional
+     * favorable fast-spot impulse BBO step-up, bounded so no newly submitted rung violates the worst-of defensive
+     * {@code keepEdgeMargin} under {@code pCancelSide}.
      *
-     * @param pFairSide        model fair probability for this side
+     * @param pFairSide        model quoting fair probability for this side
+     * @param pCancelSide      worst-of defensive fair probability for this side
      * @param uSide            normalized net directional imbalance ratio in {@code [-1.0, +1.0]} for this side
-     * @param bestBidSide      current CLOB best bid for this side
+     * @param adverseToxicSide non-negative adverse aggressive order-flow surge magnitude facing this side
+     * @param bestBidSide      current peer-only CLOB best bid for this side
      * @param bestAskSide      current CLOB best ask for this side
      * @param maxAddShares     remaining net directional share headroom on this side
-     * @param favorableImpulse {@code true} when fast direct-USD spot exhibits a fresh favorable 2s impulse for this side
+     * @param favorableImpulse {@code true} when effective fast spot exhibits a fresh favorable 2s impulse for this side
      * @param outCents         destination buffer receiving desired rung prices in descending order
      * @return number of valid ladder rungs populated into {@code outCents}
      */
     private int buildDesiredLadderCents(
             double pFairSide,
+            double pCancelSide,
             double uSide,
+            double adverseToxicSide,
             double bestBidSide,
             double bestAskSide,
             int maxAddShares,
@@ -900,7 +1035,13 @@ public class ParameciumMakerStrategy
             return 0;
         }
         int strictBelowAskCent = strictBelowAskCent(bestAskSide);
-        int fairBidCent = (int) Math.floor((pFairSide - effectiveBaseEdgeMargin(pFairSide, uSide)) * 100.0 + 1e-9);
+        double quoteMaxPx = pFairSide - effectiveBaseEdgeMargin(pFairSide, uSide, adverseToxicSide);
+        double effectiveCancelKeepEdge = effectiveKeepEdgeMargin(pCancelSide, uSide, adverseToxicSide);
+        double keepSafeMaxPx = pCancelSide - effectiveCancelKeepEdge;
+        int fairBidCent = (int) Math.floor(Math.min(quoteMaxPx, keepSafeMaxPx) * 100.0 + 1e-9);
+        if (fairBidCent >= minQuotePriceCent && (pCancelSide - (fairBidCent * 0.01)) < effectiveCancelKeepEdge) {
+            fairBidCent--;
+        }
         int bestBidCent = (int) Math.floor(bestBidSide * 100.0 + 1e-6);
         int passiveOffsetCent = (int) Math.round(
                 bboGammaOffsetCents * binaryGammaFactor(pFairSide) + inventoryBboSkewCents * uSide);
@@ -941,8 +1082,9 @@ public class ParameciumMakerStrategy
     private void reconcileExistingSideSlots(
             boolean isUp,
             long nowMs,
-            double pFairSide,
+            double pCancelSide,
             double uSide,
+            double adverseToxicSide,
             double bestBidSide,
             double bestAskSide,
             int maxAddShares,
@@ -962,7 +1104,7 @@ public class ParameciumMakerStrategy
         int strictBelowAskCent = strictBelowAskCent(bestAskSide);
         int bestBidCent = (int) Math.floor(bestBidSide * 100.0 + 1e-6);
         int minAllowedCent = Math.max(minQuotePriceCent, bestBidCent - maxBidOffsetCents);
-        double effectiveKeepEdge = effectiveKeepEdgeMargin(pFairSide, uSide);
+        double effectiveKeepEdge = effectiveKeepEdgeMargin(pCancelSide, uSide, adverseToxicSide);
         boolean cooldownReady = (nowMs - lastSubmitMs) >= requoteCooldownMs;
 
         int keptShares = 0;
@@ -981,7 +1123,7 @@ public class ParameciumMakerStrategy
             double slotPx = slotCent * 0.01;
             boolean capExceeded = maxAddShares < MIN_CLOB_SHARES || (keptShares + shares[s]) > maxAddShares;
             boolean crossedOrAboveMax = slotCent > strictBelowAskCent || slotCent > maxQuotePriceCent;
-            boolean edgeLost = (pFairSide - slotPx) < effectiveKeepEdge;
+            boolean edgeLost = (pCancelSide - slotPx) < effectiveKeepEdge;
             boolean tooDeep = slotCent < (minAllowedCent - 1);
 
             if (capExceeded || crossedOrAboveMax || edgeLost || tooDeep) {
@@ -1391,13 +1533,35 @@ public class ParameciumMakerStrategy
         fmRingLen++;
     }
 
-    private double effectiveBaseEdgeMargin(double pFairSide, double uSide) {
+    private double effectiveBaseEdgeMargin(double pFairSide, double uSide, double adverseToxicSide) {
         double invShift = uSide >= 0.0 ? (overweightEdgeSkew * uSide) : (underweightEdgeSkew * uSide);
-        return Math.max(0.0, baseEdgeMargin + gammaEdgeMargin * binaryGammaFactor(pFairSide) + invShift);
+        double toxicAdd = adverseToxicSide > 0.0 ? Math.min(MAX_TOXIC_EDGE_ADD, toxicFlowEdgeSkew * adverseToxicSide) : 0.0;
+        return Math.max(0.0, baseEdgeMargin + gammaEdgeMargin * binaryGammaFactor(pFairSide) + invShift + toxicAdd);
     }
 
-    private double effectiveKeepEdgeMargin(double pFairSide, double uSide) {
-        return effectiveBaseEdgeMargin(pFairSide, uSide) - hysteresisBand;
+    private double effectiveKeepEdgeMargin(double pFairSide, double uSide, double adverseToxicSide) {
+        return effectiveBaseEdgeMargin(pFairSide, uSide, adverseToxicSide) - hysteresisBand;
+    }
+
+    private double resolveFreshCrossVenueLeadUsd(long nowMs) {
+        if (!flowToxicityEnabled
+                || lastFlowToxicityMs <= 0L
+                || nowMs < lastFlowToxicityMs
+                || (nowMs - lastFlowToxicityMs) > FLOW_TOXICITY_MAX_STALE_MS) {
+            return 0.0;
+        }
+        return lastCrossVenueLeadUsd;
+    }
+
+    private double resolveFreshSignedToxicSurge(long nowMs) {
+        if (!flowToxicityEnabled
+                || toxicFlowEdgeSkew <= 0.0
+                || lastFlowToxicityMs <= 0L
+                || nowMs < lastFlowToxicityMs
+                || (nowMs - lastFlowToxicityMs) > FLOW_TOXICITY_MAX_STALE_MS) {
+            return 0.0;
+        }
+        return lastSignedToxicSurge;
     }
 
     private static double binaryGammaFactor(double pFairSide) {
@@ -1405,10 +1569,10 @@ public class ParameciumMakerStrategy
     }
 
     /**
-     * Computes the signed 2-second fast direct-USD spot move {@code S(now) - S(now - 2s)} without allocations.
+     * Computes the signed 2-second effective fast-spot move {@code S_eff(now) - S_eff(now - 2s)} without allocations.
      */
     private double computeFastSpotImpulse2sUsd(long nowMs) {
-        if (fmRingLen == 0 || Double.isNaN(lastFastSpotUsd) || (nowMs - lastFastSpotMs) > IMPULSE_MAX_STALE_MS) {
+        if (fmRingLen == 0 || Double.isNaN(lastEffectiveFastSpotUsd) || (nowMs - lastFastSpotMs) > IMPULSE_MAX_STALE_MS) {
             return 0.0;
         }
         long targetTs = nowMs - IMPULSE_LOOKBACK_MS;
@@ -1418,7 +1582,7 @@ public class ParameciumMakerStrategy
             long ts = fmRingTs[idx];
             if (ts <= targetTs) {
                 if ((targetTs - ts) <= IMPULSE_MAX_LAG_MS) {
-                    return lastFastSpotUsd - fmRingPx[idx];
+                    return lastEffectiveFastSpotUsd - fmRingPx[idx];
                 }
                 break;
             }
@@ -1426,7 +1590,7 @@ public class ParameciumMakerStrategy
                 fallbackRecentPx = fmRingPx[idx];
             }
         }
-        return !Double.isNaN(fallbackRecentPx) ? (lastFastSpotUsd - fallbackRecentPx) : 0.0;
+        return !Double.isNaN(fallbackRecentPx) ? (lastEffectiveFastSpotUsd - fallbackRecentPx) : 0.0;
     }
 
     /**

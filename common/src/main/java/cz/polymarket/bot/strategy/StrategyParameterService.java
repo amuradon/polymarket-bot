@@ -42,7 +42,8 @@ public class StrategyParameterService {
                     "baseEdgeMargin", "keepEdgeMargin", "gammaEdgeMargin", "bboGammaOffsetCents",
                     "impulseStepSigmaMult", "overweightEdgeSkew", "underweightEdgeSkew",
                     "inventoryBboSkewCents", "minSigma1sBps", "twapEffectiveLagSec",
-                    "sigmaFloorTwapUsd", "minQuotePrice", "maxQuotePrice"
+                    "sigmaFloorTwapUsd", "binanceQuoteLeadWeight", "binanceCancelLeadWeight",
+                    "toxicFlowEdgeSkew", "minQuotePrice", "maxQuotePrice"
             )
     );
 

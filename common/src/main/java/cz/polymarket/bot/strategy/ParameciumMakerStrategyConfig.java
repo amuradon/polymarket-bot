@@ -9,9 +9,10 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
  * Immutable configuration bean for {@link ParameciumMakerStrategy}.
  * <p>
  * Models a two-sided {@code BUY}-only {@code GTC_POST_ONLY} binary market maker with a 1-cent order ladder,
- * 60-second Chainlink TWAP fair-value pricing, Gamma-adaptive {@code best_bid} anchoring and fair-value edge cushion,
- * conditional fast-spot impulse BBO improvement, asymmetric inventory price skew, queue-preserving hysteresis,
- * and a hard net directional inventory imbalance ceiling ({@code |Q_Up - Q_Down| <= maxNetImbalanceShares}).
+ * 60-second Chainlink TWAP fair-value pricing, real-time de-biased {@code Binance Spot aggTrades} lead and worst-of
+ * defensive cancellation, Gamma-adaptive {@code best_bid} anchoring and fair-value edge cushion, conditional fast-spot
+ * impulse BBO improvement, asymmetric inventory price skew, queue-preserving hysteresis, and a hard net directional
+ * inventory imbalance ceiling ({@code |Q_Up - Q_Down| <= maxNetImbalanceShares}).
  */
 @ApplicationScoped
 public class ParameciumMakerStrategyConfig {
@@ -42,6 +43,9 @@ public class ParameciumMakerStrategyConfig {
     private final double minSigma1sBps;
     private final double twapEffectiveLagSec;
     private final double sigmaFloorTwapUsd;
+    private final double binanceQuoteLeadWeight;
+    private final double binanceCancelLeadWeight;
+    private final double toxicFlowEdgeSkew;
     private final String defaultMarketId;
     private final String upToken;
     private final String downToken;
@@ -49,32 +53,35 @@ public class ParameciumMakerStrategyConfig {
     /**
      * Constructs a {@link ParameciumMakerStrategyConfig} with MicroProfile properties and fail-fast validation.
      *
-     * @param timeframeCode         candle timeframe code (default {@code "5m"})
-     * @param minTauMs              minimum remaining candle time in ms before cancelling resting quotes (default {@code 5000})
-     * @param maxTauMs              maximum remaining candle time in ms to begin quoting after target lock (default {@code 298000})
-     * @param maxQuoteAgeMs         maximum acceptable CLOB quote age in ms (default {@code 5000})
-     * @param requoteCooldownMs     minimum interval between upward ladder repricings per side in ms (default {@code 200})
-     * @param minQuotePrice         minimum passive quote price in {@code [0.01, 0.90]} (default {@code 0.02})
-     * @param maxQuotePrice         maximum passive quote price in {@code (minQuotePrice, 0.99]} (default {@code 0.98})
-     * @param baseEdgeMargin        wing/baseline fair-value cushion {@code P_fair - bid} when binary Gamma is zero (default {@code 0.012})
-     * @param keepEdgeMargin        wing/baseline fair-value cushion {@code P_fair - restingBid} to retain queue priority (default {@code 0.004})
-     * @param gammaEdgeMargin       additional fair-value cushion added at peak ATM binary Gamma {@code 4*p*(1-p) = 1} (default {@code 0.030})
-     * @param bboGammaOffsetCents   passive depth offset below {@code bestBid} in cents at peak ATM binary Gamma (default {@code 1.0})
-     * @param impulseStepSigmaMult  2-second favorable fast-spot move in multiples of {@code sigma_1s} allowing {@code +1c} BBO step-up (default {@code 0.50})
-     * @param overweightEdgeSkew    extra fair-value margin added at full overweight net imbalance {@code u = +1.0} (default {@code 0.075})
-     * @param underweightEdgeSkew   fair-value margin reduction applied at full underweight net imbalance {@code u = -1.0} (default {@code 0.030})
-     * @param inventoryBboSkewCents linear {@code bestBid} offset shift in cents at full net imbalance {@code |u| = 1.0} (default {@code 0.0})
-     * @param maxBidOffsetCents     maximum allowed distance below current {@code bestBid} in cents (default {@code 6})
-     * @param lotShares             order size per ladder level in whole shares, {@code >= 5} (default {@code 25})
-     * @param ladderLevels          number of resting ladder rungs per side in {@code [1, 4]} (default {@code 4})
-     * @param ladderStepCents       price spacing between consecutive ladder rungs in cents (default {@code 1})
-     * @param maxNetImbalanceShares hard cap on net directional exposure {@code |Q_Up - Q_Down|} in shares (default {@code 100})
-     * @param minSigma1sBps         floor on 1-second spot volatility in basis points (default {@code 0.28})
-     * @param twapEffectiveLagSec   effective variance lag subtracted from remaining candle seconds {@code tau} for {@code tau >= 60s} (default {@code 48.0})
-     * @param sigmaFloorTwapUsd     residual basis/oracle uncertainty floor inside final 60s TWAP window in USD (default {@code 0.75})
-     * @param defaultMarketId       logical fallback market identifier (default {@code "pm-updown"})
-     * @param upToken               logical UP outcome token identifier (default {@code "UP"})
-     * @param downToken             logical DOWN outcome token identifier (default {@code "DOWN"})
+     * @param timeframeCode           candle timeframe code (default {@code "5m"})
+     * @param minTauMs                minimum remaining candle time in ms before cancelling resting quotes (default {@code 5000})
+     * @param maxTauMs                maximum remaining candle time in ms to begin quoting after target lock (default {@code 298000})
+     * @param maxQuoteAgeMs           maximum acceptable CLOB quote age in ms (default {@code 5000})
+     * @param requoteCooldownMs       minimum interval between upward ladder repricings per side in ms (default {@code 200})
+     * @param minQuotePrice           minimum passive quote price in {@code [0.01, 0.90]} (default {@code 0.02})
+     * @param maxQuotePrice           maximum passive quote price in {@code (minQuotePrice, 0.99]} (default {@code 0.98})
+     * @param baseEdgeMargin          wing/baseline fair-value cushion {@code P_fair - bid} when binary Gamma is zero (default {@code 0.012})
+     * @param keepEdgeMargin          wing/baseline fair-value cushion {@code P_fair - restingBid} to retain queue priority (default {@code 0.004})
+     * @param gammaEdgeMargin         additional fair-value cushion added at peak ATM binary Gamma {@code 4*p*(1-p) = 1} (default {@code 0.030})
+     * @param bboGammaOffsetCents     passive depth offset below {@code bestBid} in cents at peak ATM binary Gamma (default {@code 1.0})
+     * @param impulseStepSigmaMult    2-second favorable fast-spot move in multiples of {@code sigma_1s} allowing {@code +1c} BBO step-up (default {@code 0.50})
+     * @param overweightEdgeSkew      extra fair-value margin added at full overweight net imbalance {@code u = +1.0} (default {@code 0.075})
+     * @param underweightEdgeSkew     fair-value margin reduction applied at full underweight net imbalance {@code u = -1.0} (default {@code 0.030})
+     * @param inventoryBboSkewCents   linear {@code bestBid} offset shift in cents at full net imbalance {@code |u| = 1.0} (default {@code 0.0})
+     * @param maxBidOffsetCents       maximum allowed distance below current {@code bestBid} in cents (default {@code 6})
+     * @param lotShares               order size per ladder level in whole shares, {@code >= 5} (default {@code 25})
+     * @param ladderLevels            number of resting ladder rungs per side in {@code [1, 4]} (default {@code 4})
+     * @param ladderStepCents         price spacing between consecutive ladder rungs in cents (default {@code 1})
+     * @param maxNetImbalanceShares   hard cap on net directional exposure {@code |Q_Up - Q_Down|} in shares (default {@code 100})
+     * @param minSigma1sBps           floor on 1-second spot volatility in basis points (default {@code 0.28})
+     * @param twapEffectiveLagSec     effective variance lag subtracted from remaining candle seconds {@code tau} for {@code tau >= 60s} (default {@code 48.0})
+     * @param sigmaFloorTwapUsd       residual basis/oracle uncertainty floor inside final 60s TWAP window in USD (default {@code 0.75})
+     * @param binanceQuoteLeadWeight  weight in {@code [0.0, 1.0]} applied to de-biased Binance Spot {@code crossVenueLeadUsd} for symmetric fair-value quoting (default {@code 0.65})
+     * @param binanceCancelLeadWeight weight in {@code [0.0, 1.5]} applied to adverse de-biased Binance Spot {@code crossVenueLeadUsd} for worst-of defensive cancellation (default {@code 1.00})
+     * @param toxicFlowEdgeSkew       extra fair-value margin demanded per unit of adverse 1s-vs-60s {@code signedToxicSurge} in {@code [0.0, 0.20]} (default {@code 0.0})
+     * @param defaultMarketId         logical fallback market identifier (default {@code "pm-updown"})
+     * @param upToken                 logical UP outcome token identifier (default {@code "UP"})
+     * @param downToken               logical DOWN outcome token identifier (default {@code "DOWN"})
      */
     @Inject
     public ParameciumMakerStrategyConfig(
@@ -124,6 +131,12 @@ public class ParameciumMakerStrategyConfig {
             double twapEffectiveLagSec,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.sigma-floor-twap-usd", defaultValue = "0.75")
             double sigmaFloorTwapUsd,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.binance-quote-lead-weight", defaultValue = "0.65")
+            double binanceQuoteLeadWeight,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.binance-cancel-lead-weight", defaultValue = "1.00")
+            double binanceCancelLeadWeight,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.toxic-flow-edge-skew", defaultValue = "0.0")
+            double toxicFlowEdgeSkew,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.default-market-id", defaultValue = "pm-updown")
             String defaultMarketId,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.up-token", defaultValue = "UP")
@@ -200,6 +213,18 @@ public class ParameciumMakerStrategyConfig {
         if (!Double.isFinite(sigmaFloorTwapUsd) || sigmaFloorTwapUsd < 0.05 || sigmaFloorTwapUsd > 50.0) {
             throw new IllegalArgumentException("sigmaFloorTwapUsd must be in [0.05, 50.0], got " + sigmaFloorTwapUsd);
         }
+        if (!Double.isFinite(binanceQuoteLeadWeight) || binanceQuoteLeadWeight < 0.0 || binanceQuoteLeadWeight > 1.0) {
+            throw new IllegalArgumentException(
+                    "binanceQuoteLeadWeight must be in [0.0, 1.0], got " + binanceQuoteLeadWeight);
+        }
+        if (!Double.isFinite(binanceCancelLeadWeight) || binanceCancelLeadWeight < 0.0 || binanceCancelLeadWeight > 1.5) {
+            throw new IllegalArgumentException(
+                    "binanceCancelLeadWeight must be in [0.0, 1.5], got " + binanceCancelLeadWeight);
+        }
+        if (!Double.isFinite(toxicFlowEdgeSkew) || toxicFlowEdgeSkew < 0.0 || toxicFlowEdgeSkew > 0.20) {
+            throw new IllegalArgumentException(
+                    "toxicFlowEdgeSkew must be in [0.0, 0.20], got " + toxicFlowEdgeSkew);
+        }
         if (defaultMarketId == null || defaultMarketId.isBlank()) {
             throw new IllegalArgumentException("defaultMarketId cannot be null or blank");
         }
@@ -233,6 +258,9 @@ public class ParameciumMakerStrategyConfig {
         this.minSigma1sBps = minSigma1sBps;
         this.twapEffectiveLagSec = twapEffectiveLagSec;
         this.sigmaFloorTwapUsd = sigmaFloorTwapUsd;
+        this.binanceQuoteLeadWeight = binanceQuoteLeadWeight;
+        this.binanceCancelLeadWeight = binanceCancelLeadWeight;
+        this.toxicFlowEdgeSkew = toxicFlowEdgeSkew;
         this.defaultMarketId = defaultMarketId.trim();
         this.upToken = upToken.trim();
         this.downToken = downToken.trim();
@@ -268,6 +296,9 @@ public class ParameciumMakerStrategyConfig {
                 0.28,
                 48.0,
                 0.75,
+                0.65,
+                1.00,
+                0.0,
                 "pm-updown",
                 "UP",
                 "DOWN"
@@ -312,6 +343,9 @@ public class ParameciumMakerStrategyConfig {
                 config.minSigma1sBps(),
                 config.twapEffectiveLagSec(),
                 config.sigmaFloorTwapUsd(),
+                config.binanceQuoteLeadWeight(),
+                config.binanceCancelLeadWeight(),
+                config.toxicFlowEdgeSkew(),
                 config.defaultMarketId(),
                 config.upToken(),
                 config.downToken()
@@ -436,6 +470,21 @@ public class ParameciumMakerStrategyConfig {
     /** Returns the residual basis uncertainty floor inside the final 60s TWAP window in USD. */
     public double sigmaFloorTwapUsd() {
         return sigmaFloorTwapUsd;
+    }
+
+    /** Returns the weight in {@code [0.0, 1.0]} applied to de-biased Binance Spot {@code crossVenueLeadUsd} for symmetric fair-value quoting. */
+    public double binanceQuoteLeadWeight() {
+        return binanceQuoteLeadWeight;
+    }
+
+    /** Returns the weight in {@code [0.0, 1.5]} applied to adverse de-biased Binance Spot {@code crossVenueLeadUsd} for worst-of defensive cancellation. */
+    public double binanceCancelLeadWeight() {
+        return binanceCancelLeadWeight;
+    }
+
+    /** Returns the extra fair-value margin demanded per unit of adverse 1s-vs-60s {@code signedToxicSurge} in {@code [0.0, 0.20]}. */
+    public double toxicFlowEdgeSkew() {
+        return toxicFlowEdgeSkew;
     }
 
     /** Returns the fallback logical market ID. */

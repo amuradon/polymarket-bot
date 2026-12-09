@@ -53,7 +53,7 @@ class ParameciumMakerStrategyTest {
         assertThat(defaultStrategy.usesIndicatorListener(FastSpotMicroListener.class)).isTrue();
         assertThat(defaultStrategy.usesIndicatorListener(SpotVolatilityIndicatorListener.class)).isTrue();
         assertThat(defaultStrategy.usesIndicatorListener(SpotTwapListener.class)).isFalse();
-        assertThat(defaultStrategy.usesIndicatorListener(SpotFlowToxicityListener.class)).isFalse();
+        assertThat(defaultStrategy.usesIndicatorListener(SpotFlowToxicityListener.class)).isTrue();
 
         StrategyParameterService paramService = new StrategyParameterService(
                 new StrategyRegistry(Map.of(defaultStrategy.getName(), defaultStrategy)));
@@ -87,6 +87,20 @@ class ParameciumMakerStrategyTest {
                 && Double.valueOf(48.0).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "sigmaFloorTwapUsd".equals(p.name())
                 && Double.valueOf(0.75).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "binanceQuoteLeadWeight".equals(p.name())
+                && Double.valueOf(defaultStrategy.getConfig().binanceQuoteLeadWeight()).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "binanceCancelLeadWeight".equals(p.name())
+                && Double.valueOf(defaultStrategy.getConfig().binanceCancelLeadWeight()).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "toxicFlowEdgeSkew".equals(p.name())
+                && Double.valueOf(defaultStrategy.getConfig().toxicFlowEdgeSkew()).equals(p.defaultValue()) && p.keyParam());
+
+        ParameciumMakerStrategy zeroFlowStrategy = (ParameciumMakerStrategy) paramService.instantiateStrategy(
+                "ParameciumMakerStrategy",
+                Map.of(
+                        "binanceQuoteLeadWeight", 0.0,
+                        "binanceCancelLeadWeight", 0.0,
+                        "toxicFlowEdgeSkew", 0.0)).strategy();
+        assertThat(zeroFlowStrategy.usesIndicatorListener(SpotFlowToxicityListener.class)).isFalse();
 
         StrategyParameterService.ConfiguredStrategy custom = paramService.instantiateStrategy(
                 "ParameciumMakerStrategy",
@@ -156,6 +170,18 @@ class ParameciumMakerStrategyTest {
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("minQuotePrice", 0.55, "maxQuotePrice", 0.50)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("maxTauMs", 305_000L)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("binanceQuoteLeadWeight", -0.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("binanceQuoteLeadWeight", 1.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("binanceCancelLeadWeight", -0.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("binanceCancelLeadWeight", 1.51)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("toxicFlowEdgeSkew", -0.001)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("toxicFlowEdgeSkew", 0.25)))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -333,6 +359,7 @@ class ParameciumMakerStrategyTest {
                 0.02, 0.98, 0.012, 0.004, 0.020, 2.0, 1.50,
                 0.0, 0.0, 0.0,
                 6, 25, 2, 1, 150, 0.65, 40.0, 0.50,
+                0.0, 0.0, 0.0,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
         EngineFixture fx = createImmediateFixture(book, strategy, 10_000.0);
@@ -436,6 +463,7 @@ class ParameciumMakerStrategyTest {
                 0.0, 0.0, 0.0,
                 6, 25, 2, 1, 150,
                 0.65, 40.0, 0.50,
+                0.0, 0.0, 0.0,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
         EngineFixture fx = createImmediateFixture(book, strategy, 10_000.0);
@@ -514,6 +542,7 @@ class ParameciumMakerStrategyTest {
                 0.040, 0.030, 2.0,
                 6, 25, 2, 1, 100,
                 0.65, 40.0, 0.50,
+                0.0, 0.0, 0.0,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
         EngineFixture fx = createImmediateFixture(book, strategy, 10_000.0);
@@ -606,15 +635,15 @@ class ParameciumMakerStrategyTest {
         ParameciumMakerStrategy highFloor = new ParameciumMakerStrategy(new ParameciumMakerStrategyConfig(
                 "5m", 5_000L, 298_000L, 5_000L, 200L, 0.02, 0.98,
                 0.012, 0.004, 0.030, 1.0, 0.50, 0.075, 0.030, 0.0,
-                6, 25, 2, 1, 100, 0.65, 40.0, 0.50, "pm-updown", UP_TOKEN, DOWN_TOKEN));
+                6, 25, 2, 1, 100, 0.65, 40.0, 0.50, 0.0, 0.0, 0.0, "pm-updown", UP_TOKEN, DOWN_TOKEN));
         ParameciumMakerStrategy lowFloorLag40 = new ParameciumMakerStrategy(new ParameciumMakerStrategyConfig(
                 "5m", 5_000L, 298_000L, 5_000L, 200L, 0.02, 0.98,
                 0.012, 0.004, 0.030, 1.0, 0.50, 0.075, 0.030, 0.0,
-                6, 25, 2, 1, 100, 0.28, 40.0, 0.50, "pm-updown", UP_TOKEN, DOWN_TOKEN));
+                6, 25, 2, 1, 100, 0.28, 40.0, 0.50, 0.0, 0.0, 0.0, "pm-updown", UP_TOKEN, DOWN_TOKEN));
         ParameciumMakerStrategy lowFloorLag20 = new ParameciumMakerStrategy(new ParameciumMakerStrategyConfig(
                 "5m", 5_000L, 298_000L, 5_000L, 200L, 0.02, 0.98,
                 0.012, 0.004, 0.030, 1.0, 0.50, 0.075, 0.030, 0.0,
-                6, 25, 2, 1, 100, 0.28, 20.0, 0.50, "pm-updown", UP_TOKEN, DOWN_TOKEN));
+                6, 25, 2, 1, 100, 0.28, 20.0, 0.50, 0.0, 0.0, 0.0, "pm-updown", UP_TOKEN, DOWN_TOKEN));
 
         for (ParameciumMakerStrategy s : List.of(highFloor, lowFloorLag40, lowFloorLag20)) {
             PolymarketOrderBook b = new PolymarketOrderBook();
@@ -658,6 +687,7 @@ class ParameciumMakerStrategyTest {
                 0.075, 0.030, 0.0,
                 6, 10, 2, 1, 40,
                 0.28, 48.0, 0.75,
+                0.0, 0.0, 0.0,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
 
@@ -917,6 +947,156 @@ class ParameciumMakerStrategyTest {
         assertThat(batchCancelCalls).hasSize(1);
         assertThat(batchCancelCalls.getFirst()).hasSize(openBeforeCutoff);
         assertThat(engine.getOpenOrderCount()).isZero();
+    }
+
+    @Test
+    void shouldCancelThreatenedLadderOnPureBinanceSpotBreakoutPreserveCoinbaseWorstOfAndWidenOnToxicFlow() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        ParameciumMakerStrategyConfig cfg = new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 200L,
+                0.02, 0.98,
+                0.012, 0.004,
+                0.030, 1.0, 0.50,
+                0.075, 0.030, 0.0,
+                6, 10, 4, 1, 100,
+                0.28, 48.0, 0.75,
+                0.50, 1.00, 0.010,
+                "pm-updown", UP_TOKEN, DOWN_TOKEN);
+        ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
+
+        SpotTwapIndicator twap = new SpotTwapIndicator();
+        FastSpotMicroIndicator fastMicro = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
+        SpotVolatilityIndicator spotVol = new SpotVolatilityIndicator(SpotVolatilityIndicatorConfig.defaults(), fastMicro);
+        SpotFlowToxicityIndicator flowTox = new SpotFlowToxicityIndicator(SpotFlowToxicityIndicatorConfig.defaults());
+        CoreTradingEngine engine = new CoreTradingEngine(
+                book, List.of(twap, fastMicro, spotVol, flowTox), strategy, "BTCUSDT", 5_000.0);
+
+        List<List<String>> batchCancels = new ArrayList<>();
+        List<String> singleCancels = new ArrayList<>();
+        engine.setExecutionGateway(new OrderExecutionGateway() {
+            private long seq = 0L;
+
+            @Override
+            public void executeOrder(
+                    OrderCommand command, TradeDirection side, boolean isBuy,
+                    int limitPriceMc, double normalizedShares, long submitTimestampMs) {
+                engine.onExecutionReport(new ExecutionReport(
+                        command.clientOrderId(), "0x-" + (++seq), "NEW",
+                        BigDecimal.ZERO, BigDecimal.ZERO, submitTimestampMs, "Resting", false), submitTimestampMs, 5L);
+            }
+
+            @Override
+            public void cancelOrder(String clientOrderId, String clobOrderId, long timestampMs) {
+                singleCancels.add(clientOrderId);
+                engine.onExecutionReport(new ExecutionReport(
+                        clientOrderId, clobOrderId, "CANCELLED",
+                        BigDecimal.ZERO, BigDecimal.ZERO, timestampMs, "Cancelled", false), timestampMs, 5L);
+            }
+
+            @Override
+            public void cancelOrdersBatch(List<String> clientOrderIds, List<String> clobOrderIds, long timestampMs) {
+                batchCancels.add(List.copyOf(clientOrderIds));
+                for (int i = 0; i < clientOrderIds.size(); i++) {
+                    engine.onExecutionReport(new ExecutionReport(
+                            clientOrderIds.get(i), clobOrderIds.get(i), "CANCELLED",
+                            BigDecimal.ZERO, BigDecimal.ZERO, timestampMs, "Batch cancelled", false), timestampMs, 5L);
+                }
+            }
+        });
+
+        long cStartSec = 1_796_520_000L;
+        long cStartMs = cStartSec * 1_000L;
+        engine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        engine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+
+        // Seed balanced two-way Coinbase + Binance Spot trades at 50,000.0 USD so cross-venue basis is 0 and baseline volume is warm
+        for (int i = 0; i < 6; i++) {
+            long ts = cStartMs + 3_000L + i * 250L;
+            boolean buy = (i % 2 == 0);
+            engine.onCoinbaseUsdTrade(ts, 50_000.0, 0.25, buy);
+            engine.onBinanceUsdtTrade(ts, 50_000.0, 0.25, !buy);
+        }
+        long t5s = cStartMs + 5_000L;
+        engine.onPolyBoltCryptoPrice(t5s, "btcusd", "chainlink", 50_000.0, t5s);
+        setBook(book, t5s, 4800, 5200, 4800, 5200);
+        engine.onOrderBookUpdated(t5s);
+
+        List<String> initialUpIds = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(OpenOrder::clientOrderId).toList();
+        assertThat(initialUpIds).hasSize(4);
+        assertThat(engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
+                .containsExactlyInAnyOrder(45L, 44L, 43L, 42L);
+        batchCancels.clear();
+        singleCancels.clear();
+
+        // 1. Pure Binance Spot aggTrade crash (-25 USD to 49,975.0) with ZERO Coinbase/Kraken/CLOB ticks:
+        //    Threatened UP rungs MUST batch-cancel immediately on the first Binance Spot tick without waiting for Coinbase!
+        long t5_05s = t5s + 50L;
+        engine.onBinanceUsdtTrade(t5_05s, 49_975.0, 0.30, false);
+        assertThat(batchCancels).hasSize(1);
+        assertThat(batchCancels.getFirst()).containsAll(initialUpIds);
+
+        // Verify anti-churn invariant: replacement lower UP orders (if within maxBidOffsetCents) do NOT self-cancel on next stationary tick
+        List<String> postBinanceUpIds = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(OpenOrder::clientOrderId).sorted().toList();
+        batchCancels.clear();
+        singleCancels.clear();
+        engine.onBinanceUsdtTrade(t5_05s + 20L, 49_975.0, 0.10, true);
+        assertThat(engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(OpenOrder::clientOrderId).sorted().toList())
+                .isEqualTo(postBinanceUpIds);
+        assertThat(batchCancels).isEmpty();
+        assertThat(singleCancels).isEmpty();
+
+        // 2. Asymmetric worst-of ("fastest venue wins") guard:
+        //    Restore equilibrium at 50,000.0 USD, then drop Coinbase FIRST to 49,975.0 while Binance stays at 50,000.0
+        //    (crossVenueLeadUsd > +20 USD!). Positive Tokyo lag MUST NOT delay cancelling threatened UP rungs!
+        long t8s = cStartMs + 8_000L;
+        engine.onCoinbaseUsdTrade(t8s, 50_000.0, 0.25, true);
+        engine.onBinanceUsdtTrade(t8s + 10L, 50_000.0, 0.25, false);
+        setBook(book, t8s + 20L, 4800, 5200, 4800, 5200);
+        engine.onOrderBookUpdated(t8s + 20L);
+        List<String> restoredUpIds = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(OpenOrder::clientOrderId).toList();
+        assertThat(restoredUpIds).hasSize(4);
+        batchCancels.clear();
+        singleCancels.clear();
+
+        engine.onCoinbaseUsdTrade(t8s + 60L, 49_975.0, 0.30, false);
+        assertThat(batchCancels).hasSize(1);
+        assertThat(batchCancels.getFirst()).containsAll(restoredUpIds);
+
+        // 3. Flow-toxicity edge widening (toxicFlowEdgeSkew):
+        //    Restore equilibrium at 50,000.0 USD, then inject an aggressive one-sided taker-sell volume surge AT CONSTANT PRICE (50,000.0 USD).
+        //    Even with zero price change, negative signedToxicSurge widens UP keepEdge and cancels top UP rung(s) while sparing DOWN!
+        long t12s = cStartMs + 12_000L;
+        engine.onCoinbaseUsdTrade(t12s, 50_000.0, 0.20, true);
+        engine.onBinanceUsdtTrade(t12s + 10L, 50_000.0, 0.20, false);
+        setBook(book, t12s + 20L, 4800, 5200, 4800, 5200);
+        engine.onOrderBookUpdated(t12s + 20L);
+        List<String> preToxicDownIds = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.DOWN)
+                .map(OpenOrder::clientOrderId).sorted().toList();
+        assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList()).contains(45L, 44L);
+        batchCancels.clear();
+        singleCancels.clear();
+
+        // Burst of heavy taker sells on Binance Spot at flat 50,000.0 USD -> signedToxicSurge << -2.0
+        engine.onBinanceUsdtTrade(t12s + 50L, 50_000.0, 12.0, false);
+        assertThat(engine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
+                .doesNotContain(45L);
+        assertThat(engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.DOWN)
+                .map(OpenOrder::clientOrderId).sorted().toList())
+                .isEqualTo(preToxicDownIds);
     }
 
     private static EngineFixture createImmediateFixture(
