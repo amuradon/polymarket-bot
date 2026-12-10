@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
@@ -463,6 +464,90 @@ public class PolymarketClobRestClient {
         }
     }
 
+    /**
+     * Asynchronously queries the authoritative state of a single order by ID via {@code GET /data/order/{orderId}}.
+     * <p>
+     * Used as the {@code 2,000 ms} authoritative grace-timeout fallback when {@code DELETE /order(s)} returns an
+     * ambiguous {@code not_canceled} response and the corresponding {@code /ws/user} frame was delayed or lost.
+     * Returns {@link Optional#empty()} when the CLOB server responds with HTTP 404 or {@code null}/{@code not found},
+     * and fails exceptionally on transport or HTTP 5xx errors so callers can retry safely.
+     *
+     * @param orderId Polymarket CLOB order identifier ({@code 0x...})
+     * @return future completing with {@link Optional} of {@link ClobOpenOrder}
+     */
+    public CompletableFuture<Optional<ClobOpenOrder>> getOrderAsync(String orderId) {
+        if (orderId == null || orderId.isBlank()) {
+            throw new IllegalArgumentException("orderId must not be blank");
+        }
+        String cleanId = orderId.trim();
+        for (int i = 0; i < cleanId.length(); i++) {
+            char ch = cleanId.charAt(i);
+            if (ch == '/' || ch == '?' || ch == '#' || Character.isWhitespace(ch)) {
+                throw new IllegalArgumentException("Invalid characters in CLOB orderId: " + cleanId);
+            }
+        }
+        PolymarketCredentials creds = requireL2Credentials();
+        String cleanPath = "/data/order/" + cleanId;
+        HttpRequest request = signedRequestBuilder(
+                URI.create(baseUrl + cleanPath),
+                creds,
+                METHOD_GET_BYTES,
+                cleanPath.getBytes(StandardCharsets.UTF_8),
+                EMPTY_BODY_BYTES)
+                .GET()
+                .build();
+
+        return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                .handle((response, ex) -> {
+                    if (ex != null) {
+                        Throwable root = unwrap(ex);
+                        Log.warnf("CLOB GET %s failed: %s", cleanPath, root.getMessage());
+                        throw new IllegalStateException("CLOB GET " + cleanPath + " failed: " + root.getMessage(), root);
+                    }
+                    int status = response.statusCode();
+                    String body = response.body() != null ? response.body().trim() : "";
+                    if (Log.isTraceEnabled()) {
+                        Log.tracef("CLOB GET %s response (HTTP %d): %s", cleanPath, status, body);
+                    }
+                    if (status == 404) {
+                        return Optional.empty();
+                    }
+                    if (status == 400) {
+                        String lower = body.toLowerCase(Locale.ROOT);
+                        if (lower.contains("not found") || lower.contains("can't be found") || lower.contains("does not exist")) {
+                            return Optional.empty();
+                        }
+                    }
+                    if (status != 200) {
+                        Log.warnf("CLOB GET %s returned HTTP %d: %s", cleanPath, status, body);
+                        throw new IllegalStateException("CLOB GET " + cleanPath + " HTTP " + status + ": " + body);
+                    }
+                    if (body.isEmpty() || "null".equalsIgnoreCase(body)) {
+                        return Optional.empty();
+                    }
+                    try {
+                        JsonNode root = objectMapper.readTree(body);
+                        if (root == null || root.isNull() || root.isMissingNode()) {
+                            return Optional.empty();
+                        }
+                        JsonNode orderNode = (root.has("order") && root.get("order").isObject())
+                                ? root.get("order")
+                                : root;
+                        if (!orderNode.isObject()) {
+                            return Optional.empty();
+                        }
+                        ClobOpenOrder parsed = objectMapper.treeToValue(orderNode, ClobOpenOrder.class);
+                        if (parsed == null || (parsed.orderId() == null && parsed.status() == null)) {
+                            return Optional.empty();
+                        }
+                        return Optional.of(parsed);
+                    } catch (Exception parseEx) {
+                        Log.warnf("Failed to parse CLOB GET %s response: %s", cleanPath, parseEx.getMessage());
+                        throw new IllegalStateException("Failed to parse CLOB GET " + cleanPath, parseEx);
+                    }
+                });
+    }
+
     private CompletableFuture<ClobCancelResponse> sendCancelOrdersBatchAsync(List<String> orderIds) {
         PolymarketCredentials creds = requireL2Credentials();
         byte[] bodyBytes;
@@ -590,6 +675,17 @@ public class PolymarketClobRestClient {
      * @return balance in micro-shares
      */
     public long getConditionalTokenBalanceMicroShares(String tokenId) {
+        return awaitSync(getConditionalTokenBalanceMicroSharesAsync(tokenId));
+    }
+
+    /**
+     * Asynchronously queries {@code GET /balance-allowance?asset_type={CONDITIONAL|CONDITIONAL-V2}&signature_type=3&token_id={tokenId}}
+     * and returns the conditional token balance in micro-shares ({@code 1 share = 1,000,000}) without blocking caller threads.
+     *
+     * @param tokenId 256-bit decimal conditional token ID or Protocol V2 {@code PositionId}
+     * @return future completing with balance in micro-shares
+     */
+    public CompletableFuture<Long> getConditionalTokenBalanceMicroSharesAsync(String tokenId) {
         if (tokenId == null || tokenId.isBlank()) {
             throw new IllegalArgumentException("tokenId must not be blank");
         }
@@ -597,7 +693,7 @@ public class PolymarketClobRestClient {
         String assetType = PolymarketEip712Signer.isV2PositionId(cleanId) ? "CONDITIONAL-V2" : "CONDITIONAL";
         String querySuffix = "?asset_type=" + assetType + "&signature_type=3&token_id="
                 + URLEncoder.encode(cleanId, StandardCharsets.UTF_8);
-        return queryBalanceAllowanceMicroUnits(querySuffix, "conditional token " + cleanId);
+        return queryBalanceAllowanceMicroUnitsAsync(querySuffix, "conditional token " + cleanId);
     }
 
     /**
@@ -641,40 +737,53 @@ public class PolymarketClobRestClient {
     }
 
     private long queryBalanceAllowanceMicroUnits(String querySuffix, String description) {
+        return awaitSync(queryBalanceAllowanceMicroUnitsAsync(querySuffix, description));
+    }
+
+    private CompletableFuture<Long> queryBalanceAllowanceMicroUnitsAsync(String querySuffix, String description) {
         PolymarketCredentials creds = requireL2Credentials();
         String fullPathWithQuery = "/balance-allowance" + querySuffix;
-        try {
-            if (Log.isTraceEnabled()) {
-                Log.tracef("CLOB GET %s", fullPathWithQuery);
-            }
-            HttpRequest request = signedRequestBuilder(
-                    URI.create(baseUrl + fullPathWithQuery),
-                    creds,
-                    METHOD_GET_BYTES,
-                    PATH_BALANCE_ALLOWANCE_BYTES,
-                    EMPTY_BODY_BYTES)
-                    .GET()
-                    .build();
-
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-            if (Log.isTraceEnabled()) {
-                Log.tracef("CLOB GET %s response (HTTP %d): %s", fullPathWithQuery, response.statusCode(), response.body());
-            }
-            if (response.statusCode() != 200 || response.body() == null || response.body().isBlank()) {
-                Log.errorf("CLOB GET /balance-allowance returned HTTP %d for %s", response.statusCode(), description);
-                throw new IllegalStateException("CLOB GET /balance-allowance HTTP " + response.statusCode());
-            }
-            JsonNode root = objectMapper.readTree(response.body());
-            String balanceStr = root.path("balance").asText("0").trim();
-            if (balanceStr.contains(".")) {
-                double val = Double.parseDouble(balanceStr);
-                return val > 0.0 && Double.isFinite(val) ? Math.round(val * 1_000_000.0) : 0L;
-            }
-            return Long.parseLong(balanceStr);
-        } catch (Exception e) {
-            Log.errorf("Failed to query balance for %s: %s", description, e.getMessage());
-            throw new IllegalStateException("Failed to query balance for " + description, e);
+        if (Log.isTraceEnabled()) {
+            Log.tracef("CLOB GET %s", fullPathWithQuery);
         }
+        HttpRequest request = signedRequestBuilder(
+                URI.create(baseUrl + fullPathWithQuery),
+                creds,
+                METHOD_GET_BYTES,
+                PATH_BALANCE_ALLOWANCE_BYTES,
+                EMPTY_BODY_BYTES)
+                .GET()
+                .build();
+
+        return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                .handle((response, ex) -> {
+                    if (ex != null) {
+                        Throwable root = unwrap(ex);
+                        Log.errorf("Failed to query balance for %s: %s", description, root.getMessage());
+                        throw new IllegalStateException("Failed to query balance for " + description, root);
+                    }
+                    if (Log.isTraceEnabled()) {
+                        Log.tracef("CLOB GET %s response (HTTP %d): %s",
+                                fullPathWithQuery, response.statusCode(), response.body());
+                    }
+                    if (response.statusCode() != 200 || response.body() == null || response.body().isBlank()) {
+                        Log.errorf("CLOB GET /balance-allowance returned HTTP %d for %s",
+                                response.statusCode(), description);
+                        throw new IllegalStateException("CLOB GET /balance-allowance HTTP " + response.statusCode());
+                    }
+                    try {
+                        JsonNode root = objectMapper.readTree(response.body());
+                        String balanceStr = root.path("balance").asText("0").trim();
+                        if (balanceStr.contains(".")) {
+                            double val = Double.parseDouble(balanceStr);
+                            return val > 0.0 && Double.isFinite(val) ? Math.round(val * 1_000_000.0) : 0L;
+                        }
+                        return Long.parseLong(balanceStr);
+                    } catch (Exception parseEx) {
+                        Log.errorf("Failed to query balance for %s: %s", description, parseEx.getMessage());
+                        throw new IllegalStateException("Failed to query balance for " + description, parseEx);
+                    }
+                });
     }
 
     /**

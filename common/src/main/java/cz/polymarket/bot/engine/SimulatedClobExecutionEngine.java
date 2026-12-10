@@ -1,17 +1,34 @@
 package cz.polymarket.bot.engine;
 
+import cz.polymarket.bot.engine.clob.ClobClientProtocolCoordinator;
+import cz.polymarket.bot.engine.clob.ClobWireProtocol;
+import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireCancelResult;
+import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireOrderResult;
+import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireOrderState;
+import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireSubmitItem;
+import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireTransport;
+import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireUserOrderEvent;
+import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireUserTradeEvent;
+import cz.polymarket.bot.engine.clob.ClobWireProtocol.WireCallback;
 import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.OrderCommand;
 import cz.polymarket.bot.strategy.OrderType;
 import cz.polymarket.bot.strategy.TradeDirection;
 
-import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.function.BiConsumer;
+import java.util.function.Predicate;
+
+import static cz.polymarket.bot.engine.clob.ClobWireProtocol.normalizeClobId;
 
 /**
  * First-principles Polymarket CLOB L2 order matching simulator shared identically by {@code PAPER} trading
@@ -49,7 +66,7 @@ import java.util.Map;
  *       canonical FIFO engine.</li>
  * </ul>
  */
-public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
+public class SimulatedClobExecutionEngine implements OrderExecutionGateway, ClobWireTransport {
 
     /** Default symmetric one-way network latency in milliseconds between bot host and Polymarket CLOB edge. */
     public static final long DEFAULT_NETWORK_LATENCY_MS = 15L;
@@ -117,8 +134,9 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             "HTTP 400: {\"error\":\"invalid post-only order: order crosses book\"}";
     private static final String ORDER_TIMED_OUT_ERROR =
             "HTTP 500: {\"error\":\"order timed out\"}";
-    private static final String RECONSTRUCTED_FILL_MSG =
-            "Simulated CLOB maker fill (reconstructed historical trade)";
+    private static final String ALREADY_GONE_REASON =
+            "order can't be found - already canceled or matched";
+    private static final int MAX_SERVER_ORDER_HISTORY = 8_192;
 
     /**
      * Historical maker fill model applied when archived {@code event_code = 3} ({@code last_trade_price})
@@ -186,23 +204,27 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         void onProbeSample(long timestampMs, long rttMs, long wsExtraLagMs);
     }
 
-    private static final class InFlightOrder {
-        final boolean restingCapable;
-        boolean cancelRequested;
-        boolean earlyCancelDispatched;
-        boolean earlyCancelInFlight;
-        boolean earlyCancelHandled;
-        boolean restedOnBook;
-        boolean ackDelivered;
+    private static final class ServerOrderRecord {
+        final String orderId;
+        final double originalSizeShares;
+        final double price;
+        String status;
+        double sizeMatchedShares;
 
-        InFlightOrder(boolean restingCapable) {
-            this.restingCapable = restingCapable;
+        ServerOrderRecord(String orderId, double originalSizeShares, double price, String status, double sizeMatchedShares) {
+            this.orderId = orderId;
+            this.originalSizeShares = originalSizeShares;
+            this.price = price;
+            this.status = status;
+            this.sizeMatchedShares = sizeMatchedShares;
         }
     }
 
     private static final class RestingOrder {
         final OrderCommand command;
         final String simOrderId;
+        final String normSimOrderId;
+        final boolean isBuy;
         final double limitPrice;
         final boolean canonIsUpBid;
         final int canonUpTick;
@@ -218,6 +240,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         RestingOrder(
                 OrderCommand command,
                 String simOrderId,
+                boolean isBuy,
                 double limitPrice,
                 boolean canonIsUpBid,
                 int canonUpTick,
@@ -228,6 +251,8 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 double levelPeerDepth) {
             this.command = command;
             this.simOrderId = simOrderId;
+            this.normSimOrderId = normalizeClobId(simOrderId);
+            this.isBuy = isBuy;
             this.limitPrice = limitPrice;
             this.canonIsUpBid = canonIsUpBid;
             this.canonUpTick = canonUpTick;
@@ -265,8 +290,16 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     private final long makerClobLatencyMs;
     private final long userWsLatencyMs;
     private long maxTakerClobLatencyMs;
+    private final ClobClientProtocolCoordinator protocolCoordinator;
     private final Map<String, RestingOrder> restingOrders = new LinkedHashMap<>(8);
-    private final Map<String, InFlightOrder> inFlightOrders = new HashMap<>(8);
+    private final Map<String, String> restingClientByNormClobId = new HashMap<>(8);
+    private final Set<String> serverTombstonedNormIds = new HashSet<>(32);
+    private final Map<String, ServerOrderRecord> serverOrderHistory = new LinkedHashMap<>(128, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, ServerOrderRecord> eldest) {
+            return size() > MAX_SERVER_ORDER_HISTORY;
+        }
+    };
     private RestingOrder[] scratchOrders = new RestingOrder[16];
 
     // Re-entrancy guard buffer for synchronous report delivery while iterating scratchOrders
@@ -316,6 +349,8 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     private boolean typedTradesSeen = false;
     private long epochGeneration = 0L;
     private long arrivalSequence = 0L;
+    private long clientOrderSignSeq = 0L;
+    private long simTradeSeq = 0L;
 
     // Top-2 canonical UP BBO state prior to the latest book mutation (for pre-2026-11-28 reconstruction)
     private boolean prevCanonInitialized = false;
@@ -372,6 +407,16 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         this.makerClobLatencyMs = makerClobLatencyMs;
         this.userWsLatencyMs = userWsLatencyMs;
         this.maxTakerClobLatencyMs = takerClobLatencyMs;
+        this.protocolCoordinator = new ClobClientProtocolCoordinator(
+                this,
+                this::deliverCoordinatorReport,
+                null,
+                ClobClientProtocolCoordinator.DEFAULT_WS_RESOLUTION_GRACE_MS);
+    }
+
+    /** Returns the shared client-side CLOB protocol &amp; {@code /ws/user} coordinator driving this server stub. */
+    public ClobClientProtocolCoordinator getProtocolCoordinator() {
+        return protocolCoordinator;
     }
 
     /**
@@ -485,8 +530,16 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     /** Clears all resting, in-flight, and historical reconstruction simulator state (used on candle rollover/reset). */
     public void clearAllRestingOrders() {
         epochGeneration++;
+        for (RestingOrder resting : restingOrders.values()) {
+            ServerOrderRecord rec = serverOrderHistory.get(resting.normSimOrderId);
+            if (rec != null && "LIVE".equalsIgnoreCase(rec.status)) {
+                rec.status = "CANCELED";
+            }
+        }
         restingOrders.clear();
-        inFlightOrders.clear();
+        restingClientByNormClobId.clear();
+        serverTombstonedNormIds.clear();
+        protocolCoordinator.retireActiveOrdersOnRollover();
         Arrays.fill(activityCounts100Ms, 0);
         lastActivityBucket100Ms = Long.MIN_VALUE;
         clampRingCursor = 0;
@@ -650,57 +703,50 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         if (command == null || reportSink == null) {
             return;
         }
-        boolean isUp = side == TradeDirection.UP;
-        int limitTick = limitPriceMc * 10;
-        OrderType orderType = command.orderType();
-
-        boolean useTakerLatency = !orderType.isRestingCapable()
-                || (orderType == OrderType.GTC && isMarketableNow(isUp, isBuy, limitTick));
-        long outboundDelayMs;
-        long timeoutServerMs = -1L;
-        if (latencyModel != null) {
-            long tauMs = computeRemainingTauMs(submitTimestampMs);
-            long sampledServerMs = useTakerLatency
-                    ? latencyModel.sampleTakerClobMs(submitTimestampMs, tauMs, takerClobLatencyMs)
-                    : latencyModel.sampleMakerPlaceClobMs(submitTimestampMs, tauMs);
-            timeoutServerMs = latencyModel.evaluateOrderTimeoutServerMs(
-                    submitTimestampMs, sampledServerMs, useTakerLatency);
-            outboundDelayMs = networkLatencyMs + (timeoutServerMs >= 0L ? timeoutServerMs : sampledServerMs);
-        } else {
-            outboundDelayMs = useTakerLatency
-                    ? computeTakerOutboundDelayMs(submitTimestampMs)
-                    : computeMakerPlaceOutboundDelayMs(submitTimestampMs);
+        String preId = nextDeterministicSimOrderId(command.clientOrderId());
+        protocolCoordinator.registerQueuedSubmit(
+                "SIM", command, side, isBuy, limitPriceMc, normalizedShares, null);
+        ClobWireSubmitItem item = new ClobWireSubmitItem(
+                "SIM", command, side, isBuy, limitPriceMc, normalizedShares,
+                submitTimestampMs, "", preId, null);
+        if (!protocolCoordinator.tryShortCircuitOrPublishPrecomputedId(item, submitTimestampMs)) {
+            protocolCoordinator.dispatchPreparedSubmit(item);
         }
-        long returnDelayMs = computeNetworkOneWayDelayMs();
-        long arriveTimestampMs = submitTimestampMs + outboundDelayMs;
-        long totalRttMs = outboundDelayMs + returnDelayMs;
+    }
 
-        String clientOrderId = command.clientOrderId();
-        inFlightOrders.put(clientOrderId, new InFlightOrder(orderType.isRestingCapable()));
-
-        if (timeoutServerMs >= 0L) {
-            scheduleOrRun(arriveTimestampMs, outboundDelayMs, () -> {
-                long reportTs = arriveTimestampMs + returnDelayMs;
-                ExecutionReport timedOut = new ExecutionReport(
-                        clientOrderId,
-                        "",
-                        "REJECTED",
-                        BigDecimal.ZERO,
-                        BigDecimal.ZERO,
-                        reportTs,
-                        ORDER_TIMED_OUT_ERROR,
-                        false
-                );
-                deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, timedOut, totalRttMs, false);
-            });
+    @Override
+    public void executeOrdersBatch(List<BatchOrderItem> items, long submitTimestampMs) {
+        if (items == null || items.isEmpty() || reportSink == null) {
             return;
         }
-
-        scheduleOrRun(arriveTimestampMs, outboundDelayMs, () -> {
-            long reportTs = arriveTimestampMs + returnDelayMs;
-            processOrderArrival(command, isUp, isBuy, limitPriceMc, limitTick, normalizedShares,
-                    reportTs, returnDelayMs, totalRttMs);
-        });
+        if (items.size() == 1) {
+            BatchOrderItem first = items.getFirst();
+            executeOrder(first.command(), first.side(), first.isBuy(),
+                    first.limitPriceMc(), first.normalizedShares(), submitTimestampMs);
+            return;
+        }
+        int maxChunk = ClobWireProtocol.MAX_BATCH_POST_ORDERS;
+        for (int offset = 0; offset < items.size(); offset += maxChunk) {
+            List<BatchOrderItem> slice = items.subList(offset, Math.min(items.size(), offset + maxChunk));
+            List<ClobWireSubmitItem> prepared = new ArrayList<>(slice.size());
+            for (BatchOrderItem b : slice) {
+                if (b == null || b.command() == null) {
+                    continue;
+                }
+                String preId = nextDeterministicSimOrderId(b.command().clientOrderId());
+                protocolCoordinator.registerQueuedSubmit(
+                        "SIM", b.command(), b.side(), b.isBuy(), b.limitPriceMc(), b.normalizedShares(), null);
+                ClobWireSubmitItem wireItem = new ClobWireSubmitItem(
+                        "SIM", b.command(), b.side(), b.isBuy(), b.limitPriceMc(), b.normalizedShares(),
+                        submitTimestampMs, "", preId, null);
+                if (!protocolCoordinator.tryShortCircuitOrPublishPrecomputedId(wireItem, submitTimestampMs)) {
+                    prepared.add(wireItem);
+                }
+            }
+            if (!prepared.isEmpty()) {
+                protocolCoordinator.dispatchPreparedBatchSubmit(prepared);
+            }
+        }
     }
 
     @Override
@@ -708,23 +754,8 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         if (clientOrderId == null || clientOrderId.isBlank() || reportSink == null) {
             return;
         }
-        InFlightOrder inFlight = inFlightOrders.get(clientOrderId);
-        if (inFlight != null) {
-            inFlight.cancelRequested = true;
-            if (!inFlight.restingCapable) {
-                return;
-            }
-            if (!inFlight.ackDelivered && !inFlight.earlyCancelDispatched) {
-                inFlight.earlyCancelDispatched = true;
-                inFlight.earlyCancelInFlight = true;
-                dispatchEarlyInFlightCancel(clientOrderId, inFlight, timestampMs);
-                return;
-            }
-            if (!inFlight.ackDelivered || inFlight.earlyCancelInFlight || inFlight.earlyCancelHandled) {
-                return;
-            }
-        }
-        dispatchCancelOrder(clientOrderId, clobOrderId, timestampMs);
+        protocolCoordinator.flagCancelRequested(clientOrderId);
+        protocolCoordinator.cancelOrder("SIM", clientOrderId, clobOrderId, timestampMs, null);
     }
 
     @Override
@@ -735,233 +766,8 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         if (clientOrderIds == null || clientOrderIds.isEmpty() || reportSink == null) {
             return;
         }
-        if (clientOrderIds.size() == 1) {
-            String clobId = (clobOrderIds != null && !clobOrderIds.isEmpty()) ? clobOrderIds.getFirst() : "";
-            cancelOrder(clientOrderIds.getFirst(), clobId, timestampMs);
-            return;
-        }
-        int inputSize = clientOrderIds.size();
-        String[] targetClientIds = new String[inputSize];
-        String[] targetClobIds = new String[inputSize];
-        InFlightOrder[] targetEarlyInFlights = new InFlightOrder[inputSize];
-        int targetCount = 0;
-        boolean[] seenSkip = null;
-        for (int i = 0; i < inputSize; i++) {
-            String cid = clientOrderIds.get(i);
-            if (cid == null || cid.isBlank()) {
-                continue;
-            }
-            boolean duplicate = false;
-            for (int j = 0; j < targetCount; j++) {
-                if (cid.equals(targetClientIds[j])) {
-                    duplicate = true;
-                    break;
-                }
-            }
-            if (!duplicate && seenSkip != null) {
-                for (int j = 0; j < i; j++) {
-                    if (seenSkip[j] && cid.equals(clientOrderIds.get(j))) {
-                        duplicate = true;
-                        break;
-                    }
-                }
-            }
-            if (duplicate) {
-                continue;
-            }
-            InFlightOrder inFlight = inFlightOrders.get(cid);
-            if (inFlight != null) {
-                inFlight.cancelRequested = true;
-                if (!inFlight.restingCapable) {
-                    if (seenSkip == null) {
-                        seenSkip = new boolean[inputSize];
-                    }
-                    seenSkip[i] = true;
-                    continue;
-                }
-                if (!inFlight.ackDelivered && !inFlight.earlyCancelDispatched) {
-                    inFlight.earlyCancelDispatched = true;
-                    inFlight.earlyCancelInFlight = true;
-                    targetClientIds[targetCount] = cid;
-                    targetClobIds[targetCount] = "";
-                    targetEarlyInFlights[targetCount] = inFlight;
-                    targetCount++;
-                    continue;
-                }
-                if (!inFlight.ackDelivered || inFlight.earlyCancelInFlight || inFlight.earlyCancelHandled) {
-                    if (seenSkip == null) {
-                        seenSkip = new boolean[inputSize];
-                    }
-                    seenSkip[i] = true;
-                    continue;
-                }
-            }
-            String clobId = (clobOrderIds != null && i < clobOrderIds.size() && clobOrderIds.get(i) != null)
-                    ? clobOrderIds.get(i)
-                    : "";
-            targetClientIds[targetCount] = cid;
-            targetClobIds[targetCount] = clobId;
-            targetEarlyInFlights[targetCount] = null;
-            targetCount++;
-        }
-        if (targetCount == 0) {
-            return;
-        }
-        if (targetCount == 1) {
-            if (targetEarlyInFlights[0] != null) {
-                dispatchEarlyInFlightCancel(targetClientIds[0], targetEarlyInFlights[0], timestampMs);
-            } else {
-                dispatchCancelOrder(targetClientIds[0], targetClobIds[0], timestampMs);
-            }
-            return;
-        }
-
-        final int count = targetCount;
-        long outboundDelayMs = computeMakerCancelOutboundDelayMs(timestampMs);
-        long returnDelayMs = computeNetworkOneWayDelayMs();
-        long arriveTs = timestampMs + outboundDelayMs;
-        long totalRttMs = outboundDelayMs + returnDelayMs;
-
-        scheduleOrRun(arriveTs, outboundDelayMs, () -> {
-            beginScratchGuard();
-            try {
-                long reportTs = arriveTs + returnDelayMs;
-                for (int i = 0; i < count; i++) {
-                    String cid = targetClientIds[i];
-                    InFlightOrder earlyInFlight = targetEarlyInFlights[i];
-                    if (earlyInFlight != null) {
-                        completeEarlyCancelAtServer(cid, earlyInFlight, reportTs, returnDelayMs, totalRttMs);
-                        continue;
-                    }
-                    String clobId = targetClobIds[i];
-                    RestingOrder removed = removeRestingOrderAndMergeGap(cid);
-                    if (removed != null) {
-                        ExecutionReport cancelled = new ExecutionReport(
-                                cid,
-                                removed.simOrderId,
-                                "CANCELLED",
-                                BigDecimal.ZERO,
-                                BigDecimal.ZERO,
-                                reportTs,
-                                "Simulated batch maker order cancelled",
-                                false
-                        );
-                        deliverAt(reportTs, returnDelayMs, cancelled, totalRttMs);
-                    } else {
-                        String rejectedId = (clobId != null && !clobId.isBlank())
-                                ? clobId
-                                : ("sim-cancel-rej-" + cid);
-                        ExecutionReport rejected = new ExecutionReport(
-                                cid,
-                                rejectedId,
-                                "CANCEL_REJECTED",
-                                BigDecimal.ZERO,
-                                BigDecimal.ZERO,
-                                reportTs,
-                                "Order already filled or closed before batch cancel arrival",
-                                false
-                        );
-                        deliverAt(reportTs, returnDelayMs, rejected, totalRttMs);
-                    }
-                }
-            } finally {
-                endScratchGuardAndFlush();
-            }
-        });
-    }
-
-    private void dispatchEarlyInFlightCancel(String clientOrderId, InFlightOrder inFlight, long timestampMs) {
-        long outboundDelayMs = computeMakerCancelOutboundDelayMs(timestampMs);
-        long returnDelayMs = computeNetworkOneWayDelayMs();
-        long arriveTs = timestampMs + outboundDelayMs;
-        long totalRttMs = outboundDelayMs + returnDelayMs;
-
-        scheduleOrRun(arriveTs, outboundDelayMs, () -> {
-            long reportTs = arriveTs + returnDelayMs;
-            completeEarlyCancelAtServer(clientOrderId, inFlight, reportTs, returnDelayMs, totalRttMs);
-        });
-    }
-
-    private void completeEarlyCancelAtServer(
-            String cid,
-            InFlightOrder inFlight,
-            long reportTs,
-            long returnDelayMs,
-            long totalRttMs) {
-        inFlight.earlyCancelInFlight = false;
-        if (inFlight.ackDelivered) {
-            inFlightOrders.remove(cid, inFlight);
-        }
-        if (!inFlight.restedOnBook) {
-            return;
-        }
-        inFlight.earlyCancelHandled = true;
-        RestingOrder removed = removeRestingOrderAndMergeGap(cid);
-        if (removed != null) {
-            ExecutionReport cancelled = new ExecutionReport(
-                    cid,
-                    removed.simOrderId,
-                    "CANCELLED",
-                    BigDecimal.ZERO,
-                    BigDecimal.ZERO,
-                    reportTs,
-                    "Simulated overlapped in-flight maker order cancelled",
-                    false
-            );
-            deliverAt(reportTs, returnDelayMs, cancelled, totalRttMs);
-        } else {
-            ExecutionReport rejected = new ExecutionReport(
-                    cid,
-                    "sim-maker-" + cid,
-                    "CANCEL_REJECTED",
-                    BigDecimal.ZERO,
-                    BigDecimal.ZERO,
-                    reportTs,
-                    "In-flight order filled before overlapped cancel arrival",
-                    false
-            );
-            deliverAt(reportTs, returnDelayMs, rejected, totalRttMs);
-        }
-    }
-
-    private void dispatchCancelOrder(String clientOrderId, String clobOrderId, long timestampMs) {
-        long outboundDelayMs = computeMakerCancelOutboundDelayMs(timestampMs);
-        long returnDelayMs = computeNetworkOneWayDelayMs();
-        long arriveTs = timestampMs + outboundDelayMs;
-        long totalRttMs = outboundDelayMs + returnDelayMs;
-
-        scheduleOrRun(arriveTs, outboundDelayMs, () -> {
-            long reportTs = arriveTs + returnDelayMs;
-            RestingOrder removed = removeRestingOrderAndMergeGap(clientOrderId);
-            if (removed != null) {
-                ExecutionReport cancelled = new ExecutionReport(
-                        clientOrderId,
-                        removed.simOrderId,
-                        "CANCELLED",
-                        BigDecimal.ZERO,
-                        BigDecimal.ZERO,
-                        reportTs,
-                        "Simulated maker order cancelled",
-                        false
-                );
-                deliverAt(reportTs, returnDelayMs, cancelled, totalRttMs);
-            } else {
-                String rejectedId = (clobOrderId != null && !clobOrderId.isBlank())
-                        ? clobOrderId
-                        : ("sim-cancel-rej-" + clientOrderId);
-                ExecutionReport rejected = new ExecutionReport(
-                        clientOrderId,
-                        rejectedId,
-                        "CANCEL_REJECTED",
-                        BigDecimal.ZERO,
-                        BigDecimal.ZERO,
-                        reportTs,
-                        "Order already filled or closed before cancel arrival",
-                        false
-                );
-                deliverAt(reportTs, returnDelayMs, rejected, totalRttMs);
-            }
-        });
+        protocolCoordinator.flagCancelBatchRequested(clientOrderIds);
+        protocolCoordinator.cancelOrdersBatch("SIM", clientOrderIds, clobOrderIds, timestampMs, null);
     }
 
     @Override
@@ -972,87 +778,223 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         if (reportSink == null) {
             return;
         }
-        String[] earlyCids = null;
-        InFlightOrder[] earlyInFlights = null;
-        int earlyCount = 0;
-        if (!inFlightOrders.isEmpty()) {
-            int cap = inFlightOrders.size();
-            earlyCids = new String[cap];
-            earlyInFlights = new InFlightOrder[cap];
-            for (Map.Entry<String, InFlightOrder> entry : inFlightOrders.entrySet()) {
-                InFlightOrder inFlight = entry.getValue();
-                inFlight.cancelRequested = true;
-                if (inFlight.restingCapable && !inFlight.ackDelivered && !inFlight.earlyCancelDispatched) {
-                    inFlight.earlyCancelDispatched = true;
-                    inFlight.earlyCancelInFlight = true;
-                    earlyCids[earlyCount] = entry.getKey();
-                    earlyInFlights[earlyCount] = inFlight;
-                    earlyCount++;
-                }
-            }
+        protocolCoordinator.flagCancelStrategyRequested("SIM");
+        protocolCoordinator.cancelStrategyOrders("SIM", clientOrderIds, clobOrderIds, timestampMs, null);
+    }
+
+    // -------------------------------------------------------------------------
+    // ClobWireTransport — Simulated Polymarket CLOB Server Stub
+    // -------------------------------------------------------------------------
+
+    @Override
+    public void submitOrder(ClobWireSubmitItem item, WireCallback<ClobWireOrderResult> callback) {
+        OrderCommand command = item.command();
+        boolean isUp = item.side() == TradeDirection.UP;
+        int limitTick = item.limitPriceMc() * 10;
+        OrderType orderType = command.orderType();
+        long submitTimestampMs = item.submitTimestampMs();
+
+        boolean useTakerLatency = !orderType.isRestingCapable()
+                || (orderType == OrderType.GTC && isMarketableNow(isUp, item.isBuy(), limitTick));
+        long[] sampled = sampleOrderOutboundAndTimeoutMs(submitTimestampMs, useTakerLatency);
+        long outboundDelayMs = sampled[0];
+        long timeoutServerMs = sampled[1];
+        long returnDelayMs = computeNetworkOneWayDelayMs();
+        long arriveTimestampMs = submitTimestampMs + outboundDelayMs;
+        long totalRttMs = outboundDelayMs + returnDelayMs;
+
+        if (timeoutServerMs >= 0L) {
+            scheduleOrRun(arriveTimestampMs, outboundDelayMs, () -> {
+                long reportTs = arriveTimestampMs + returnDelayMs;
+                ClobWireOrderResult timedOut = new ClobWireOrderResult(
+                        false, "", "rejected", 0L, 0L, ORDER_TIMED_OUT_ERROR);
+                scheduleOrRun(reportTs, returnDelayMs,
+                        () -> callback.onComplete(timedOut, null, reportTs, totalRttMs));
+            });
+            return;
         }
-        boolean hasAckedResting = false;
-        for (RestingOrder order : restingOrders.values()) {
-            if (order.ackTimestampMs <= timestampMs) {
-                hasAckedResting = true;
+
+        scheduleOrRun(arriveTimestampMs, outboundDelayMs, () -> {
+            long reportTs = arriveTimestampMs + returnDelayMs;
+            ClobWireOrderResult res = evaluateOrderArrivalAtServer(item, arriveTimestampMs, reportTs);
+            scheduleOrRun(reportTs, returnDelayMs,
+                    () -> callback.onComplete(res, null, reportTs, totalRttMs));
+        });
+    }
+
+    @Override
+    public void submitOrders(List<ClobWireSubmitItem> items, WireCallback<List<ClobWireOrderResult>> callback) {
+        if (items.isEmpty()) {
+            return;
+        }
+        long submitTimestampMs = items.getFirst().submitTimestampMs();
+        boolean anyTaker = false;
+        for (ClobWireSubmitItem it : items) {
+            OrderType ot = it.command().orderType();
+            boolean isUp = it.side() == TradeDirection.UP;
+            if (!ot.isRestingCapable() || (ot == OrderType.GTC && isMarketableNow(isUp, it.isBuy(), it.limitPriceMc() * 10))) {
+                anyTaker = true;
                 break;
             }
         }
-        if (!hasAckedResting && earlyCount == 0) {
+        long[] sampled = sampleOrderOutboundAndTimeoutMs(submitTimestampMs, anyTaker);
+        long outboundDelayMs = sampled[0];
+        long timeoutServerMs = sampled[1];
+        long returnDelayMs = computeNetworkOneWayDelayMs();
+        long arriveTimestampMs = submitTimestampMs + outboundDelayMs;
+        long totalRttMs = outboundDelayMs + returnDelayMs;
+
+        if (timeoutServerMs >= 0L) {
+            scheduleOrRun(arriveTimestampMs, outboundDelayMs, () -> {
+                long reportTs = arriveTimestampMs + returnDelayMs;
+                List<ClobWireOrderResult> timedOut = new ArrayList<>(items.size());
+                for (int i = 0; i < items.size(); i++) {
+                    timedOut.add(new ClobWireOrderResult(false, "", "rejected", 0L, 0L, ORDER_TIMED_OUT_ERROR));
+                }
+                scheduleOrRun(reportTs, returnDelayMs,
+                        () -> callback.onComplete(timedOut, null, reportTs, totalRttMs));
+            });
             return;
         }
-        final String[] capturedEarlyCids = earlyCids;
-        final InFlightOrder[] capturedEarlyInFlights = earlyInFlights;
-        final int capturedEarlyCount = earlyCount;
-        long outboundDelayMs = computeMakerCancelOutboundDelayMs(timestampMs);
+
+        scheduleOrRun(arriveTimestampMs, outboundDelayMs, () -> {
+            long reportTs = arriveTimestampMs + returnDelayMs;
+            List<ClobWireOrderResult> results = new ArrayList<>(items.size());
+            for (ClobWireSubmitItem it : items) {
+                results.add(evaluateOrderArrivalAtServer(it, arriveTimestampMs, reportTs));
+            }
+            scheduleOrRun(reportTs, returnDelayMs,
+                    () -> callback.onComplete(results, null, reportTs, totalRttMs));
+        });
+    }
+
+    @Override
+    public void cancelOrder(
+            String instanceId,
+            String clobOrderId,
+            boolean earlyInFlight,
+            long requestTimestampMs,
+            Object contextAttachment,
+            WireCallback<ClobWireCancelResult> callback) {
+        cancelOrders(instanceId, List.of(clobOrderId), id -> earlyInFlight, requestTimestampMs, contextAttachment, callback);
+    }
+
+    @Override
+    public void cancelOrders(
+            String instanceId,
+            List<String> clobOrderIds,
+            Predicate<String> earlyOrderIdPredicate,
+            long requestTimestampMs,
+            Object contextAttachment,
+            WireCallback<ClobWireCancelResult> callback) {
+        long outboundDelayMs = computeMakerCancelOutboundDelayMs(requestTimestampMs);
         long returnDelayMs = computeNetworkOneWayDelayMs();
-        long arriveTs = timestampMs + outboundDelayMs;
+        long arriveTs = requestTimestampMs + outboundDelayMs;
         long totalRttMs = outboundDelayMs + returnDelayMs;
 
         scheduleOrRun(arriveTs, outboundDelayMs, () -> {
-            if (restingOrders.isEmpty() && capturedEarlyCount == 0) {
-                return;
-            }
-            beginScratchGuard();
-            try {
-                long reportTs = arriveTs + returnDelayMs;
-                for (int i = 0; i < capturedEarlyCount; i++) {
-                    completeEarlyCancelAtServer(
-                            capturedEarlyCids[i], capturedEarlyInFlights[i], reportTs, returnDelayMs, totalRttMs);
+            long reportTs = arriveTs + returnDelayMs;
+            ClobWireCancelResult cancelRes = evaluateCancelAtServer(clobOrderIds, reportTs, returnDelayMs);
+            scheduleOrRun(reportTs, returnDelayMs, () -> {
+                callback.onComplete(cancelRes, null, reportTs, totalRttMs);
+                if (!cancelRes.notCanceled().isEmpty() && this.scheduler != null) {
+                    long graceTs = reportTs + ClobClientProtocolCoordinator.DEFAULT_WS_RESOLUTION_GRACE_MS;
+                    scheduleUserWsOrFallback(graceTs, ClobClientProtocolCoordinator.DEFAULT_WS_RESOLUTION_GRACE_MS,
+                            () -> protocolCoordinator.sweepExpiredAmbiguousCancels(graceTs));
                 }
-                if (restingOrders.isEmpty()) {
-                    return;
-                }
-                ensureScratchCapacity(restingOrders.size());
-                int count = 0;
-                for (RestingOrder order : restingOrders.values()) {
-                    if (order.ackTimestampMs <= timestampMs) {
-                        scratchOrders[count++] = order;
-                    }
-                }
-                if (count == 0) {
-                    return;
-                }
-                for (int i = 0; i < count; i++) {
-                    RestingOrder order = scratchOrders[i];
-                    scratchOrders[i] = null;
-                    removeRestingOrderAndMergeGap(order.command.clientOrderId());
-                    ExecutionReport cancelled = new ExecutionReport(
-                            order.command.clientOrderId(),
-                            order.simOrderId,
-                            "CANCELLED",
-                            BigDecimal.ZERO,
-                            BigDecimal.ZERO,
-                            reportTs,
-                            "Simulated bulk cancel",
-                            false
-                    );
-                    deliverAt(reportTs, returnDelayMs, cancelled, totalRttMs);
-                }
-            } finally {
-                endScratchGuardAndFlush();
-            }
+            });
         });
+    }
+
+    @Override
+    public void cancelAllOrders(long requestTimestampMs, WireCallback<ClobWireCancelResult> callback) {
+        long outboundDelayMs = computeMakerCancelOutboundDelayMs(requestTimestampMs);
+        long returnDelayMs = computeNetworkOneWayDelayMs();
+        long arriveTs = requestTimestampMs + outboundDelayMs;
+        long totalRttMs = outboundDelayMs + returnDelayMs;
+
+        scheduleOrRun(arriveTs, outboundDelayMs, () -> {
+            long reportTs = arriveTs + returnDelayMs;
+            List<String> allRestingIds = new ArrayList<>(restingOrders.size());
+            for (RestingOrder resting : restingOrders.values()) {
+                allRestingIds.add(resting.simOrderId);
+            }
+            ClobWireCancelResult cancelRes = evaluateCancelAtServer(allRestingIds, reportTs, returnDelayMs);
+            scheduleOrRun(reportTs, returnDelayMs,
+                    () -> callback.onComplete(cancelRes, null, reportTs, totalRttMs));
+        });
+    }
+
+    @Override
+    public void queryOrderState(
+            String instanceId,
+            String clobOrderId,
+            long queryTsMs,
+            BiConsumer<Optional<ClobWireOrderState>, Throwable> callback) {
+        long oneWay = computeNetworkOneWayDelayMs();
+        long arriveTs = queryTsMs + oneWay;
+        scheduleUserWsOrFallback(arriveTs, oneWay, () -> {
+            ServerOrderRecord rec = serverOrderHistory.get(normalizeClobId(clobOrderId));
+            Optional<ClobWireOrderState> snapshot = rec != null
+                    ? Optional.of(new ClobWireOrderState(
+                    rec.orderId, rec.status, rec.originalSizeShares, rec.sizeMatchedShares, rec.price))
+                    : Optional.empty();
+            long respTs = arriveTs + oneWay;
+            scheduleUserWsOrFallback(respTs, oneWay, () -> callback.accept(snapshot, null));
+        });
+    }
+
+    private long[] sampleOrderOutboundAndTimeoutMs(long submitTimestampMs, boolean useTakerLatency) {
+        if (latencyModel != null) {
+            long tauMs = computeRemainingTauMs(submitTimestampMs);
+            long sampledServerMs = useTakerLatency
+                    ? latencyModel.sampleTakerClobMs(submitTimestampMs, tauMs, takerClobLatencyMs)
+                    : latencyModel.sampleMakerPlaceClobMs(submitTimestampMs, tauMs);
+            long timeoutServerMs = latencyModel.evaluateOrderTimeoutServerMs(
+                    submitTimestampMs, sampledServerMs, useTakerLatency);
+            long outboundDelayMs = networkLatencyMs + (timeoutServerMs >= 0L ? timeoutServerMs : sampledServerMs);
+            return new long[]{outboundDelayMs, timeoutServerMs};
+        }
+        long outboundDelayMs = useTakerLatency
+                ? computeTakerOutboundDelayMs(submitTimestampMs)
+                : computeMakerPlaceOutboundDelayMs(submitTimestampMs);
+        return new long[]{outboundDelayMs, -1L};
+    }
+
+    private ClobWireCancelResult evaluateCancelAtServer(
+            List<String> clobOrderIds,
+            long wsEventTs,
+            long returnDelayMs) {
+        List<String> canceled = new ArrayList<>(clobOrderIds.size());
+        Map<String, String> notCanceled = new LinkedHashMap<>();
+        for (String reqId : clobOrderIds) {
+            if (reqId == null || reqId.isBlank()) {
+                continue;
+            }
+            String norm = normalizeClobId(reqId);
+            String restingClientId = restingClientByNormClobId.get(norm);
+            RestingOrder removed = restingClientId != null ? removeRestingOrderAndMergeGap(restingClientId) : null;
+            if (removed != null) {
+                ServerOrderRecord rec = serverOrderHistory.get(norm);
+                if (rec != null) {
+                    rec.status = "CANCELED";
+                }
+                canceled.add(reqId);
+                scheduleUserWsOrFallback(wsEventTs, returnDelayMs, () ->
+                        protocolCoordinator.onUserOrderEvent(
+                                new ClobWireUserOrderEvent(reqId, "CANCELLATION", "CANCELED", wsEventTs)));
+            } else {
+                if (!serverOrderHistory.containsKey(norm)) {
+                    serverTombstonedNormIds.add(norm);
+                }
+                notCanceled.put(reqId, ALREADY_GONE_REASON);
+            }
+        }
+        return new ClobWireCancelResult(canceled, notCanceled);
+    }
+
+    private String nextDeterministicSimOrderId(String clientOrderId) {
+        return "0xsim-" + (++clientOrderSignSeq) + "-" + clientOrderId;
     }
 
     /**
@@ -1275,8 +1217,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                         order.canonIsUpBid, order.canonUpTick, order.remainingShares);
                 if (filled > EPS) {
                     order.peerGapAhead = 0.0;
-                    emitMakerFill(order, filled, reportTs, fillReturnDelayMs,
-                            "Simulated CLOB maker fill (L2 strict cross-through)");
+                    emitMakerFill(order, filled, reportTs, fillReturnDelayMs);
                     if (order.canonIsUpBid) {
                         curUpAsk = orderBook.getEffectiveBestAskTick(true);
                     } else {
@@ -1317,7 +1258,6 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             double remainingTradeSize = tradeSize;
             long fillReturnDelayMs = computeUserWsInboundDelayMs(eventTsMs);
             long reportTs = eventTsMs + fillReturnDelayMs;
-            String lazyFillMsg = null;
 
             int idx = 0;
             while (idx < candidateCount && remainingTradeSize > EPS) {
@@ -1382,12 +1322,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                         double fill = Math.min(order.remainingShares, remainingTradeSize);
                         if (fill > EPS) {
                             remainingTradeSize -= fill;
-                            if (lazyFillMsg == null) {
-                                lazyFillMsg = reconstructedHistorical
-                                        ? RECONSTRUCTED_FILL_MSG
-                                        : ("Simulated CLOB maker fill (tradeTick=" + canonTradeTick + ")");
-                            }
-                            emitMakerFill(order, fill, reportTs, fillReturnDelayMs, lazyFillMsg);
+                            emitMakerFill(order, fill, reportTs, fillReturnDelayMs);
                         }
                     }
                 }
@@ -1569,25 +1504,34 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
             RestingOrder order,
             double fill,
             long reportTs,
-            long returnDelayMs,
-            String message) {
+            long returnDelayMs) {
         order.remainingShares = Math.max(0.0, order.remainingShares - fill);
         boolean isDone = order.remainingShares <= EPS;
+        ServerOrderRecord rec = serverOrderHistory.get(order.normSimOrderId);
+        if (rec != null) {
+            rec.sizeMatchedShares += fill;
+            if (isDone) {
+                rec.status = "MATCHED";
+            }
+        }
         if (isDone) {
             removeRestingOrderAndMergeGap(order.command.clientOrderId());
         }
-        ExecutionReport fillReport = new ExecutionReport(
-                order.command.clientOrderId(),
-                order.simOrderId,
-                isDone ? "FILLED" : "PARTIALLY_FILLED",
-                BigDecimal.valueOf(order.limitPrice),
-                BigDecimal.valueOf(fill),
-                reportTs,
-                message,
-                true
-        );
         long wsExtraLagMs = Math.max(0L, returnDelayMs - networkLatencyMs);
-        deliverAt(reportTs, returnDelayMs, fillReport, wsExtraLagMs);
+        String tradeId = "sim-tr-" + (++simTradeSeq);
+        ClobWireUserTradeEvent wsTrade = new ClobWireUserTradeEvent(
+                tradeId,
+                order.simOrderId,
+                "",
+                order.isBuy,
+                true,
+                order.limitPrice,
+                fill,
+                -1,
+                "MATCHED",
+                reportTs,
+                wsExtraLagMs);
+        scheduleUserWsOrFallback(reportTs, returnDelayMs, () -> protocolCoordinator.onUserTradeEvent(wsTrade));
     }
 
     private RestingOrder removeRestingOrderAndMergeGap(String clientOrderId) {
@@ -1595,6 +1539,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         if (removed == null) {
             return null;
         }
+        restingClientByNormClobId.remove(removed.normSimOrderId, clientOrderId);
         if (removed.peerGapAhead > EPS && !restingOrders.isEmpty()) {
             RestingOrder nextOnLevel = null;
             for (RestingOrder candidate : restingOrders.values()) {
@@ -1615,11 +1560,12 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
     private void applySelfTradePrevention(
             boolean incomingCanonIsUpBid,
             int incomingCanonTick,
-            long reportTs,
+            long arriveTs,
             long returnDelayMs) {
         if (restingOrders.isEmpty()) {
             return;
         }
+        long reportTs = arriveTs + returnDelayMs;
         beginScratchGuard();
         try {
             int count = copyRestingOrdersToScratch();
@@ -1634,17 +1580,14 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                         : resting.canonUpTick >= incomingCanonTick;
                 if (crosses) {
                     removeRestingOrderAndMergeGap(resting.command.clientOrderId());
-                    ExecutionReport cancelled = new ExecutionReport(
-                            resting.command.clientOrderId(),
-                            resting.simOrderId,
-                            "CANCELLED",
-                            BigDecimal.ZERO,
-                            BigDecimal.ZERO,
-                            reportTs,
-                            "Cancelled by self-trade prevention",
-                            false
-                    );
-                    deliverAt(reportTs, returnDelayMs, cancelled, -1L);
+                    ServerOrderRecord rec = serverOrderHistory.get(resting.normSimOrderId);
+                    if (rec != null) {
+                        rec.status = "CANCELED";
+                    }
+                    String cancelledOrderId = resting.simOrderId;
+                    scheduleUserWsOrFallback(reportTs, returnDelayMs, () ->
+                            protocolCoordinator.onUserOrderEvent(
+                                    new ClobWireUserOrderEvent(cancelledOrderId, "CANCELLATION", "CANCELED", reportTs)));
                 }
             }
         } finally {
@@ -1652,56 +1595,59 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         }
     }
 
-    private void processOrderArrival(
-            OrderCommand command,
-            boolean isUp,
-            boolean isBuy,
-            int limitPriceMc,
-            int limitTick,
-            double requestedShares,
-            long reportTs,
-            long returnDelayMs,
-            long totalRttMs) {
+    private ClobWireOrderResult evaluateOrderArrivalAtServer(
+            ClobWireSubmitItem item,
+            long arriveTs,
+            long reportTs) {
+        OrderCommand command = item.command();
         OrderType orderType = command.orderType();
+        boolean isUp = item.side() == TradeDirection.UP;
+        boolean isBuy = item.isBuy();
+        int limitPriceMc = item.limitPriceMc();
+        int limitTick = limitPriceMc * 10;
         double limitPrice = limitPriceMc * 1e-3;
-        String clientOrderId = command.clientOrderId();
+        double requestedShares = item.normalizedShares();
+        String simId = item.precomputedOrderId();
+        String normId = normalizeClobId(simId);
+
+        if (!normId.isEmpty() && serverTombstonedNormIds.remove(normId)) {
+            return new ClobWireOrderResult(
+                    false,
+                    "",
+                    "rejected",
+                    0L,
+                    0L,
+                    "HTTP 400: {\"error\":\"order " + simId + " is invalid. Already canceled.\"}");
+        }
+
         boolean canonIsUpBid = toCanonicalUpBid(isUp, isBuy);
         int canonUpTick = toCanonicalUpTick(isUp, limitTick);
 
         if (orderType == OrderType.GTC_POST_ONLY) {
             if (isMarketableNow(isUp, isBuy, limitTick)) {
-                deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
-                        clientOrderId, "sim-reject-" + clientOrderId, "REJECTED",
-                        BigDecimal.ZERO, BigDecimal.ZERO, reportTs, POST_ONLY_CROSS_ERROR, false
-                ), totalRttMs, false);
-                return;
+                return new ClobWireOrderResult(false, "", "rejected", 0L, 0L, POST_ONLY_CROSS_ERROR);
             }
-            applySelfTradePrevention(canonIsUpBid, canonUpTick, reportTs, computeNetworkOneWayDelayMs());
-            restOrderOnBook(command, limitPrice, canonIsUpBid, canonUpTick,
-                    requestedShares, reportTs, returnDelayMs, totalRttMs);
-            return;
+            applySelfTradePrevention(canonIsUpBid, canonUpTick, arriveTs, computeNetworkOneWayDelayMs());
+            restOrderOnServerBook(command, simId, isBuy, limitPrice, canonIsUpBid, canonUpTick,
+                    requestedShares, requestedShares, 0.0, reportTs);
+            return new ClobWireOrderResult(true, simId, "live", 0L, 0L, "");
         }
 
-        applySelfTradePrevention(canonIsUpBid, canonUpTick, reportTs, computeNetworkOneWayDelayMs());
+        applySelfTradePrevention(canonIsUpBid, canonUpTick, arriveTs, computeNetworkOneWayDelayMs());
 
         if (orderType == OrderType.FAK) {
             PolymarketOrderBook.FillResult fill = orderBook.executeFill(isUp, isBuy, requestedShares, limitPrice);
             if (fill.executedShares() <= EPS) {
-                deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
-                        clientOrderId, "sim-reject-" + clientOrderId, "REJECTED",
-                        BigDecimal.ZERO, BigDecimal.ZERO, reportTs, FAK_NO_MATCH_ERROR, false
-                ), totalRttMs, false);
-                return;
+                return new ClobWireOrderResult(false, "", "rejected", 0L, 0L, FAK_NO_MATCH_ERROR);
             }
             if (!typedTradesSeen) {
                 refreshPrevCanonicalBboSnapshot();
             }
-            deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
-                    clientOrderId, (isBuy ? "sim-fill-" : "sim-exit-") + clientOrderId, "FILLED",
-                    BigDecimal.valueOf(fill.avgPrice()), BigDecimal.valueOf(fill.executedShares()),
-                    reportTs, "Simulated CLOB FAK match (rtt=" + totalRttMs + "ms)", false
-            ), totalRttMs, false);
-            return;
+            long microSh = toMicroUnits(fill.executedShares());
+            long microUsdc = toMicroUnits(fill.executedShares() * fill.avgPrice());
+            serverOrderHistory.put(normId, new ServerOrderRecord(
+                    simId, requestedShares, fill.avgPrice(), "MATCHED", fill.executedShares()));
+            return new ClobWireOrderResult(true, simId, "matched", microSh, microUsdc, "");
         }
 
         if (orderType == OrderType.FOK) {
@@ -1709,22 +1655,17 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                     ? orderBook.estimateBuyFillableShares(isUp, limitPrice)
                     : orderBook.estimateSellFillableShares(isUp, limitPrice);
             if (fillable + EPS < requestedShares) {
-                deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
-                        clientOrderId, "sim-reject-" + clientOrderId, "REJECTED",
-                        BigDecimal.ZERO, BigDecimal.ZERO, reportTs, FOK_NO_MATCH_ERROR, false
-                ), totalRttMs, false);
-                return;
+                return new ClobWireOrderResult(false, "", "rejected", 0L, 0L, FOK_NO_MATCH_ERROR);
             }
             PolymarketOrderBook.FillResult fill = orderBook.executeFill(isUp, isBuy, requestedShares, limitPrice);
             if (!typedTradesSeen) {
                 refreshPrevCanonicalBboSnapshot();
             }
-            deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
-                    clientOrderId, (isBuy ? "sim-fill-" : "sim-exit-") + clientOrderId, "FILLED",
-                    BigDecimal.valueOf(fill.avgPrice()), BigDecimal.valueOf(fill.executedShares()),
-                    reportTs, "Simulated CLOB FOK match (rtt=" + totalRttMs + "ms)", false
-            ), totalRttMs, false);
-            return;
+            long microSh = toMicroUnits(fill.executedShares());
+            long microUsdc = toMicroUnits(fill.executedShares() * fill.avgPrice());
+            serverOrderHistory.put(normId, new ServerOrderRecord(
+                    simId, requestedShares, fill.avgPrice(), "MATCHED", fill.executedShares()));
+            return new ClobWireOrderResult(true, simId, "matched", microSh, microUsdc, "");
         }
 
         // GTC: cross marketable liquidity as taker first, then rest any unfilled remainder
@@ -1736,74 +1677,52 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
                 refreshPrevCanonicalBboSnapshot();
             }
             if (executed > EPS && remaining <= EPS) {
-                deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
-                        clientOrderId, (isBuy ? "sim-fill-" : "sim-exit-") + clientOrderId, "FILLED",
-                        BigDecimal.valueOf(fill.avgPrice()), BigDecimal.valueOf(executed),
-                        reportTs, "Simulated CLOB GTC taker match (rtt=" + totalRttMs + "ms)", false
-                ), totalRttMs, false);
-                return;
+                long microSh = toMicroUnits(executed);
+                long microUsdc = toMicroUnits(executed * fill.avgPrice());
+                serverOrderHistory.put(normId, new ServerOrderRecord(
+                        simId, requestedShares, fill.avgPrice(), "MATCHED", executed));
+                return new ClobWireOrderResult(true, simId, "matched", microSh, microUsdc, "");
             }
             if (executed > EPS) {
-                ensurePrevCanonicalBboInitialized();
-                String simId = "sim-maker-" + clientOrderId;
-                double levelDepth = orderBook.getRestingDepthAtTick(true, canonIsUpBid, canonUpTick);
-                double peerGapForNew = computePeerGapForNewOrder(canonIsUpBid, canonUpTick, levelDepth);
-                restingOrders.put(clientOrderId, new RestingOrder(
-                        command, simId, limitPrice, canonIsUpBid, canonUpTick,
-                        ++arrivalSequence, reportTs, remaining, peerGapForNew, levelDepth));
-                InFlightOrder partialInFlight = inFlightOrders.get(clientOrderId);
-                if (partialInFlight != null) {
-                    partialInFlight.restedOnBook = true;
-                }
-                deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
-                        clientOrderId, simId, "PARTIALLY_FILLED",
-                        BigDecimal.valueOf(fill.avgPrice()), BigDecimal.valueOf(executed),
-                        reportTs, "Simulated CLOB GTC partial taker match, remainder resting", false
-                ), totalRttMs, true);
-                return;
+                restOrderOnServerBook(command, simId, isBuy, limitPrice, canonIsUpBid, canonUpTick,
+                        requestedShares, remaining, executed, reportTs);
+                long microSh = toMicroUnits(executed);
+                long microUsdc = toMicroUnits(executed * fill.avgPrice());
+                return new ClobWireOrderResult(true, simId, "live", microSh, microUsdc, "");
             }
         }
-        restOrderOnBook(command, limitPrice, canonIsUpBid, canonUpTick,
-                requestedShares, reportTs, returnDelayMs, totalRttMs);
+
+        restOrderOnServerBook(command, simId, isBuy, limitPrice, canonIsUpBid, canonUpTick,
+                requestedShares, requestedShares, 0.0, reportTs);
+        return new ClobWireOrderResult(true, simId, "live", 0L, 0L, "");
     }
 
-    private void restOrderOnBook(
+    private void restOrderOnServerBook(
             OrderCommand command,
+            String simId,
+            boolean isBuy,
             double limitPrice,
             boolean canonIsUpBid,
             int canonUpTick,
-            double shares,
-            long reportTs,
-            long returnDelayMs,
-            long totalRttMs) {
+            double originalShares,
+            double remainingShares,
+            double alreadyMatchedShares,
+            long reportTs) {
         ensurePrevCanonicalBboInitialized();
         String clientOrderId = command.clientOrderId();
-        String simId = "sim-maker-" + clientOrderId;
-
         double levelPeerDepth = orderBook.getRestingDepthAtTick(true, canonIsUpBid, canonUpTick);
-        double priorPeerGaps = 0.0;
-        double priorOwnShares = 0.0;
-        for (RestingOrder existing : restingOrders.values()) {
-            if (existing.canonIsUpBid == canonIsUpBid && existing.canonUpTick == canonUpTick) {
-                priorPeerGaps += existing.peerGapAhead;
-                priorOwnShares += existing.remainingShares;
-            }
-        }
-        double peerGapForNew = Math.max(0.0, levelPeerDepth - priorPeerGaps);
-        double totalQueueAhead = priorPeerGaps + priorOwnShares + peerGapForNew;
+        double peerGapForNew = computePeerGapForNewOrder(canonIsUpBid, canonUpTick, levelPeerDepth);
+        RestingOrder resting = new RestingOrder(
+                command, simId, isBuy, limitPrice, canonIsUpBid, canonUpTick,
+                ++arrivalSequence, reportTs, remainingShares, peerGapForNew, levelPeerDepth);
+        restingOrders.put(clientOrderId, resting);
+        restingClientByNormClobId.put(resting.normSimOrderId, clientOrderId);
+        serverOrderHistory.put(resting.normSimOrderId, new ServerOrderRecord(
+                simId, originalShares, limitPrice, "LIVE", alreadyMatchedShares));
+    }
 
-        restingOrders.put(clientOrderId, new RestingOrder(
-                command, simId, limitPrice, canonIsUpBid, canonUpTick,
-                ++arrivalSequence, reportTs, shares, peerGapForNew, levelPeerDepth));
-        InFlightOrder makerInFlight = inFlightOrders.get(clientOrderId);
-        if (makerInFlight != null) {
-            makerInFlight.restedOnBook = true;
-        }
-        deliverOrderAckAt(clientOrderId, reportTs, returnDelayMs, new ExecutionReport(
-                clientOrderId, simId, "NEW",
-                BigDecimal.ZERO, BigDecimal.ZERO, reportTs,
-                "Simulated CLOB maker order resting (queueAhead=" + totalQueueAhead + ")", false
-        ), totalRttMs, true);
+    private static long toMicroUnits(double value) {
+        return value > 0.0 && Double.isFinite(value) ? Math.round(value * 1_000_000.0) : 0L;
     }
 
     private double computePeerGapForNewOrder(boolean canonIsUpBid, int canonUpTick, double levelPeerDepth) {
@@ -2036,46 +1955,24 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway {
         }
     }
 
-    private void deliverOrderAckAt(
-            String clientOrderId,
-            long reportTs,
-            long returnDelayMs,
-            ExecutionReport report,
-            long totalRttMs,
-            boolean restedOnBook) {
-        scheduleOrRun(reportTs, returnDelayMs, () -> {
-            InFlightOrder completed = inFlightOrders.get(clientOrderId);
-            boolean triggerBackstopCancel = false;
-            if (completed != null) {
-                completed.ackDelivered = true;
-                if (!completed.earlyCancelInFlight) {
-                    inFlightOrders.remove(clientOrderId, completed);
-                }
-                if (restedOnBook
-                        && completed.cancelRequested
-                        && !completed.earlyCancelInFlight
-                        && !completed.earlyCancelHandled) {
-                    triggerBackstopCancel = true;
-                }
-            }
-            reportSink.onSimulatedExecutionReport(report, reportTs, totalRttMs);
-            if (triggerBackstopCancel) {
-                dispatchCancelOrder(clientOrderId, report.exchangeOrderId(), reportTs);
-            }
-        });
+    private void scheduleUserWsOrFallback(long targetTs, long delayMs, Runnable action) {
+        DelayedActionScheduler activeScheduler = this.scheduler;
+        if (activeScheduler == null || delayMs <= 0L) {
+            action.run();
+        } else {
+            activeScheduler.scheduleAt(targetTs, action);
+        }
     }
 
-    private void deliverAt(long reportTs, long returnDelayMs, ExecutionReport report, long totalRttMs) {
-        if (this.scheduler == null || returnDelayMs <= 0L) {
-            if (scratchGuardDepth > 0) {
-                enqueueSyncReport(report, reportTs, totalRttMs);
-            } else {
-                reportSink.onSimulatedExecutionReport(report, reportTs, totalRttMs);
-            }
+    private void deliverCoordinatorReport(String instanceId, ExecutionReport report, long reportTs, long totalRttMs) {
+        if (reportSink == null) {
             return;
         }
-        scheduleOrRun(reportTs, returnDelayMs,
-                () -> reportSink.onSimulatedExecutionReport(report, reportTs, totalRttMs));
+        if (scratchGuardDepth > 0) {
+            enqueueSyncReport(report, reportTs, totalRttMs);
+        } else {
+            reportSink.onSimulatedExecutionReport(report, reportTs, totalRttMs);
+        }
     }
 
     private void recordClobActivity(long timestampMs) {

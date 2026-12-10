@@ -52,6 +52,8 @@ import java.math.BigDecimal;
 import java.net.http.HttpClient;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -241,15 +243,45 @@ class StrategyTradingEngineTest {
         });
 
         router.delete("/order").handler(ctx -> {
-            cancelPathsAndBodies.add("DELETE /order " + ctx.body().asString());
+            String raw = ctx.body().asString();
+            cancelPathsAndBodies.add("DELETE /order " + raw);
+            String orderId = "ok";
+            try {
+                String parsed = objectMapper.readTree(raw).path("orderID").asText("");
+                if (!parsed.isEmpty()) {
+                    orderId = parsed;
+                }
+            } catch (Exception ignored) {
+            }
             ctx.response().putHeader("Content-Type", "application/json")
-                    .end("{\"canceled\":[\"ok\"],\"not_canceled\":{}}");
+                    .end("{\"canceled\":[\"" + orderId + "\"],\"not_canceled\":{}}");
         });
 
         router.delete("/orders").handler(ctx -> {
-            cancelPathsAndBodies.add("DELETE /orders " + ctx.body().asString());
-            ctx.response().putHeader("Content-Type", "application/json")
-                    .end("{\"canceled\":[\"ok\"],\"not_canceled\":{}}");
+            String raw = ctx.body().asString();
+            cancelPathsAndBodies.add("DELETE /orders " + raw);
+            List<String> canceled = new ArrayList<>();
+            Map<String, String> notCanceled = new LinkedHashMap<>();
+            try {
+                var arr = objectMapper.readTree(raw);
+                if (arr != null && arr.isArray()) {
+                    for (var n : arr) {
+                        String id = n.asText("");
+                        if (id.startsWith(mockOrderIdPrefix.get())) {
+                            canceled.add(id);
+                        } else if (!id.isEmpty()) {
+                            notCanceled.put(id, "order can't be found");
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            try {
+                ctx.response().putHeader("Content-Type", "application/json")
+                        .end(objectMapper.writeValueAsString(Map.of("canceled", canceled, "not_canceled", notCanceled)));
+            } catch (Exception e) {
+                ctx.response().setStatusCode(500).end(e.getMessage());
+            }
         });
 
         router.delete("/cancel-all").handler(ctx -> {

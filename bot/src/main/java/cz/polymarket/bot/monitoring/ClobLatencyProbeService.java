@@ -340,10 +340,17 @@ public class ClobLatencyProbeService {
                 long ct2Ns = System.nanoTime();
                 activeProbeOrderIds.remove(preId);
                 activeProbeOrderIds.remove(respId);
-                boolean cancelOk = cancelEx == null
+                boolean cancelExplicit = cancelEx == null
                         && cancelResp != null
-                        && (cancelResp.isCanceled(respId) || cancelResp.isAlreadyGoneFromBook(respId));
-                String cancelOutcome = cancelOk ? "OK" : (cancelEx != null ? "ERROR" : "CANCEL_REJECTED");
+                        && cancelResp.isExplicitlyCanceled(respId);
+                boolean cancelAmbiguous = cancelEx == null
+                        && cancelResp != null
+                        && !cancelExplicit
+                        && (cancelResp.isAlreadyGoneFromBook(respId) || cancelResp.notCanceledReason(respId) == null);
+                boolean cancelOk = cancelExplicit || cancelAmbiguous;
+                String cancelOutcome = cancelExplicit
+                        ? "OK"
+                        : (cancelAmbiguous ? "AMBIGUOUS_GONE" : (cancelEx != null ? "ERROR" : "CANCEL_REJECTED"));
                 latencyTracker.onHttpCompleted(respId, OrderLatencyCategory.MAKER_CANCEL, ct2Ns, cancelOk, cancelOutcome);
             });
         });

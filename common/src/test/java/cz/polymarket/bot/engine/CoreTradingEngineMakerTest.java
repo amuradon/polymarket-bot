@@ -861,12 +861,13 @@ class CoreTradingEngineMakerTest {
         assertThat(simClob.getRestingOrderCount()).isEqualTo(1);
 
         // Aggressive trade hits 0.490 UP at t=2200ms -> fills before overlapped DELETE arrives at 2265ms!
-        // /ws/user fill notification arrives at 2200 + 15 + 120 = 2335ms; HTTP CANCEL_REJECTED arrives at 2265 + 15 = 2280ms.
+        // /ws/user fill notification arrives at 2200 + 15 + 120 = 2335ms; HTTP ambiguous not_canceled arrives at 2265 + 15 = 2280ms
+        // and holds in AWAITING_WS_RESOLUTION (emitting neither premature CANCELLED nor retry-spamming CANCEL_REJECTED).
         simClob.onLastTrade(true, false, 4900, 25.0, 2_200L);
         assertThat(simClob.getRestingOrderCount()).isZero();
         drainQueue(pq, engine, 2_280L);
-        assertThat(strategy.reports.getLast().status()).isEqualTo("CANCEL_REJECTED");
-        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(2_280L);
+        assertThat(strategy.reports.getLast().status()).isEqualTo("NEW");
+        assertThat(engine.getOpenOrders()).hasSize(1);
         drainQueue(pq, engine, 2_334L);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isZero();
         drainQueue(pq, engine, 2_335L);

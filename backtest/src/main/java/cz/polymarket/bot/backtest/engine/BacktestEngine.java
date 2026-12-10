@@ -1051,10 +1051,12 @@ public class BacktestEngine {
 
         historyRepository.saveRun(result);
         if (Log.isInfoEnabled()) {
-            Log.infof("Completed backtest runId=%s for strategy=%s on %s: totalMarkets=%d, evaluatedMarkets=%d, totalTrades=%d, netPnl=%.2f, winRate=%.2f%%, ordersSubmitted=%d, ordersCancelled=%d, ordersRejected=%d, clobLatencyMode=%s, replayCoveredDays=%d/%d, clobBreakerTrips=%d, durationMs=%d",
+            Log.infof("Completed backtest runId=%s for strategy=%s on %s: totalMarkets=%d, evaluatedMarkets=%d, totalTrades=%d, netPnl=%.2f, winRate=%.2f%%, ordersSubmitted=%d, ordersCancelled=%d, ordersRejected=%d, ambiguousCancels=%d, latePostCancelFills=%d, clobLatencyMode=%s, replayCoveredDays=%d/%d, clobBreakerTrips=%d, durationMs=%d",
                     targetRunId, activeStrategy.getName(), sym, markets.size(), evaluatedCount, trades.size(),
                     metrics.totalNetPnl(), metrics.winRatePct(),
                     coreEngine.getOrdersSubmitted(), coreEngine.getOrdersCancelled(), coreEngine.getOrdersRejected(),
+                    executionEngine.getProtocolCoordinator().getAmbiguousCancelCount(),
+                    coreEngine.getLatePostCancelFills(),
                     latencyModelConfig.mode(), replayCoveredDays, completedDays,
                     coreEngine.getClobCongestionTripCount(), durationMs);
         }

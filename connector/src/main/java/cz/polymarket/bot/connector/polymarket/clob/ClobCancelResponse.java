@@ -23,8 +23,9 @@ public record ClobCancelResponse(
     /**
      * Checks whether the specified {@code orderId} was explicitly listed in {@code canceled} (case-insensitive).
      * <p>
-     * Unlike {@link #isCanceled(String)}, this method returns {@code false} on empty responses or when an overlapped
-     * {@code DELETE} arrived before an in-flight {@code POST} reached the matching engine.
+     * Returns {@code false} on empty responses or when {@code DELETE} encountered an order that had already
+     * matched or left the book ({@code not_canceled}), preventing already-matched orders from being falsely
+     * classified as cancelled ahead of {@code /ws/user}.
      *
      * @param orderId order ID to check
      * @return {@code true} strictly if {@code canceled} is non-null and contains {@code orderId}
@@ -39,19 +40,6 @@ public record ClobCancelResponse(
             }
         }
         return false;
-    }
-
-    /**
-     * Checks whether the specified {@code orderId} was confirmed canceled (case-insensitive).
-     *
-     * @param orderId order ID to check
-     * @return {@code true} if present in {@code canceled} or absent from {@code notCanceled}
-     */
-    public boolean isCanceled(String orderId) {
-        if (orderId == null || orderId.isBlank()) {
-            return false;
-        }
-        return isExplicitlyCanceled(orderId) || notCanceledReason(orderId) == null;
     }
 
     /**

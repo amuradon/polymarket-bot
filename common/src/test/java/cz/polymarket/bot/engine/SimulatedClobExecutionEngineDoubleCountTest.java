@@ -432,8 +432,8 @@ class SimulatedClobExecutionEngineDoubleCountTest {
     }
 
     @Test
-    @DisplayName("Should enforce self-trade prevention and emit CANCEL_REJECTED when cancel arrives after fill")
-    void shouldEnforceSelfTradePreventionAndEmitCancelRejectedOnLateCancel() {
+    @DisplayName("Should enforce self-trade prevention and treat duplicate late cancel on closed order idempotently")
+    void shouldEnforceSelfTradePreventionAndIgnoreLateDuplicateCancel() {
         PolymarketOrderBook book = createBookWithQueue100At48c(900L, 890L);
         SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L, 0L);
         List<ExecutionReport> reports = new ArrayList<>();
@@ -457,9 +457,9 @@ class SimulatedClobExecutionEngineDoubleCountTest {
                         org.assertj.core.groups.Tuple.tuple("ask-49", "NEW")
                 );
 
-        // Late cancel for already-closed bid-49 emits CANCEL_REJECTED
+        // Late cancel for already-closed bid-49 is a no-op (zero spurious CANCEL_REJECTED / CANCELLED)
         sim.cancelOrder("bid-49", "sim-maker-bid-49", 970L);
-        assertThat(reports.getLast().status()).isEqualTo("CANCEL_REJECTED");
+        assertThat(reports).hasSize(3);
     }
 
     @Test

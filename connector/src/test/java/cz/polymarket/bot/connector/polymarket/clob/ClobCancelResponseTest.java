@@ -23,17 +23,25 @@ class ClobCancelResponseTest {
         assertThat(explicit.isExplicitlyCanceled(null)).isFalse();
         assertThat(explicit.isExplicitlyCanceled("   ")).isFalse();
 
-        // Empty response: isCanceled is lenient for legacy resting cancel-all, whereas isExplicitlyCanceled is strictly false
+        // Empty response: strictly NOT explicitly canceled (must defer to /ws/user or GET /data/order/{id})
         ClobCancelResponse empty = new ClobCancelResponse(List.of(), Map.of());
-        assertThat(empty.isCanceled(id1)).isTrue();
         assertThat(empty.isExplicitlyCanceled(id1)).isFalse();
+        assertThat(empty.isAlreadyGoneFromBook(id1)).isFalse();
+        assertThat(empty.notCanceledReason(id1)).isNull();
 
-        // Early overlapped DELETE arriving before slow POST: not_canceled reports "order can't be found"
+        // Ambiguous DELETE when order already matched or early overlapped DELETE beat slow POST
         ClobCancelResponse earlyRace = new ClobCancelResponse(
                 List.of(),
                 Map.of(id2.toLowerCase(), "order can't be found - already canceled or matched"));
         assertThat(earlyRace.isExplicitlyCanceled(id2)).isFalse();
-        assertThat(earlyRace.isCanceled(id2)).isFalse();
         assertThat(earlyRace.isAlreadyGoneFromBook(id2)).isTrue();
+
+        // Transient rate-limit / internal rejection where order may still rest on the book
+        ClobCancelResponse transientErr = new ClobCancelResponse(
+                List.of(),
+                Map.of(id2.toLowerCase(), "rate limit exceeded"));
+        assertThat(transientErr.isExplicitlyCanceled(id2)).isFalse();
+        assertThat(transientErr.isAlreadyGoneFromBook(id2)).isFalse();
+        assertThat(transientErr.notCanceledReason(id2)).isEqualTo("rate limit exceeded");
     }
 }

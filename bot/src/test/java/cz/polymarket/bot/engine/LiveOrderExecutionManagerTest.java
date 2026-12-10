@@ -9,6 +9,7 @@ import cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketClobRestClient;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketEip712Signer;
 import cz.polymarket.bot.domain.Timeframe;
+import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireUserTradeEvent;
 import cz.polymarket.bot.monitoring.OrderLatencyTracker;
 import cz.polymarket.bot.strategy.OrderCommand;
 import cz.polymarket.bot.strategy.OrderType;
@@ -180,15 +181,24 @@ class LiveOrderExecutionManagerTest {
                 )
         ));
 
+        // Order 1 explicitly canceled -> CANCELLED immediately; Order 2 ("already matched") -> held in AWAITING_WS_RESOLUTION
+        // (emitting NEITHER premature CANCELLED nor CANCEL_REJECTED!); Order 3 ("internal rate limit") -> CANCEL_REJECTED.
+        assertThat(reports).hasSize(2);
+        assertThat(reports).extracting(c -> c.report().clientOrderId() + ":" + c.report().status())
+                .containsExactly("pm5-u-1:CANCELLED", "pm5-u-3:CANCEL_REJECTED");
+        assertThat(mgr.getProtocolCoordinator().getAmbiguousCancelCount()).isEqualTo(1L);
+
+        // Late /ws/user TRADE for Order 2 arrives -> resolves AWAITING_WS_RESOLUTION into FILLED (zero orphaned shares!)
+        assertThat(mgr.onUserTradeEvent(new ClobWireUserTradeEvent(
+                "tr-u2", clobIds.get(1), TEST_TOKEN_UP, true, true, 0.48, 6.0, 0, "MATCHED", t0 + 350L))).isTrue();
         assertThat(reports).hasSize(3);
         assertThat(reports).extracting(c -> c.report().clientOrderId() + ":" + c.report().status())
-                .containsExactly("pm5-u-1:CANCELLED", "pm5-u-2:CANCELLED", "pm5-u-3:CANCEL_REJECTED");
+                .containsExactly("pm5-u-1:CANCELLED", "pm5-u-3:CANCEL_REJECTED", "pm5-u-2:FILLED");
 
-        // Deliver /ws/user CANCELLATION acks so OrderLatencyTracker finalizes all 3 MAKER_CANCEL samples immediately
+        // Deliver /ws/user acks so OrderLatencyTracker finalizes all 3 MAKER_CANCEL samples immediately
         long wsNs = System.nanoTime();
-        for (String id : clobIds) {
-            tracker.onUserWsEvent(id, "CANCELLATION", wsNs);
-        }
+        tracker.onUserWsEvent(clobIds.get(0), "CANCELLATION", wsNs);
+        tracker.onUserWsEvent(clobIds.get(1), "TRADE", wsNs);
         int recordedMakerCancels = tracker.query(0L, System.currentTimeMillis() + 5_000L, "LIVE_ORDER", "5m", "RAW", 0, false, 10)
                 .summary().get("MAKER_CANCEL").count();
         assertThat(recordedMakerCancels).isEqualTo(3);
@@ -303,8 +313,8 @@ class LiveOrderExecutionManagerTest {
         assertThat(restClient.batchCancelCalls).isEmpty();
         assertThat(reports).extracting(c -> c.report().clientOrderId() + ":" + c.report().status())
                 .containsExactly("pm5-m-3:NEW");
-        assertThat(mgr.resolveOwner(m2PreId)).isNull();
-        assertThat(mgr.resolveOwner(m3PreId)).isNotNull();
+        assertThat(mgr.getProtocolCoordinator().resolveActiveOwner(m2PreId)).isNull();
+        assertThat(mgr.getProtocolCoordinator().resolveActiveOwner(m3PreId)).isNotNull();
     }
 
     @Test
@@ -383,8 +393,10 @@ class LiveOrderExecutionManagerTest {
             workerMgr.stop();
         }
 
-        // Only 1 envelope (pm5-pre-2) was sent in POST /orders; pm5-pre-1 never hit HTTP POST or HTTP DELETE!
-        assertThat(restClient.lastSubmittedBatchEnvelopes).hasSize(1);
+        // Only 1 envelope (pm5-pre-2) survived pre-send short-circuit and was dispatched via single POST /order;
+        // pm5-pre-1 never hit HTTP POST or HTTP DELETE!
+        assertThat(restClient.lastSubmittedBatchEnvelopes).isEmpty();
+        assertThat(restClient.lastSubmittedSingleEnvelope).isNotNull();
         assertThat(restClient.singleCancelIds).isEmpty();
         assertThat(restClient.batchCancelCalls).isEmpty();
         assertThat(reports).extracting(c -> c.report().clientOrderId() + ":" + c.report().status())
@@ -448,7 +460,8 @@ class LiveOrderExecutionManagerTest {
         assertThat(restClient.singleCancelIds).containsExactly(raceLivePreId);
         assertThat(reports).extracting(c -> c.report().clientOrderId() + ":" + c.report().status())
                 .containsExactly("pm5-race-live:NEW", "pm5-race-live:CANCELLED", "pm5-race-timeout:REJECTED");
-        assertThat(mgr.resolveOwner(raceLivePreId)).isNull();
+        assertThat(mgr.getProtocolCoordinator().resolveActiveOwner(raceLivePreId)).isNull();
+        assertThat(mgr.getProtocolCoordinator().resolveOwner(raceLivePreId)).isNotNull();
 
         // (C) Race 2 (Inverted network arrival): POST completes "live" WHILE early DELETE is still in flight,
         //     and THEN early DELETE returns "order can't be found" -> completeEarlyCancelItem triggers backstop!
@@ -523,7 +536,8 @@ class LiveOrderExecutionManagerTest {
         backstopDelete.complete(new ClobCancelResponse(List.of(inv1PreId), Map.of()));
         assertThat(reports).extracting(c -> c.report().clientOrderId() + ":" + c.report().status())
                 .contains("pm5-inv-1:NEW", "pm5-inv-2:NEW", "pm5-inv-2:CANCELLED", "pm5-inv-1:CANCELLED");
-        assertThat(mgr.resolveOwner(inv1PreId)).isNull();
+        assertThat(mgr.getProtocolCoordinator().resolveActiveOwner(inv1PreId)).isNull();
+        assertThat(mgr.getProtocolCoordinator().resolveOwner(inv1PreId)).isNotNull();
     }
 
     @Test
@@ -573,7 +587,8 @@ class LiveOrderExecutionManagerTest {
         assertThat(reports).extracting(c -> c.report().clientOrderId() + ":" + c.report().status())
                 .containsExactly("gtc-partial-1:PARTIALLY_FILLED", "gtc-partial-1:CANCELLED");
         assertThat(restClient.singleCancelIds).containsExactly(gtcPreId);
-        assertThat(mgr.resolveOwner(gtcPreId)).isNull();
+        assertThat(mgr.getProtocolCoordinator().resolveActiveOwner(gtcPreId)).isNull();
+        assertThat(mgr.getProtocolCoordinator().resolveOwner(gtcPreId)).isNotNull();
 
         // 2. Non-resting OrderType.FAK in flight: cancelling after POST dispatch must NOT send overlapped HTTP DELETE!
         reports.clear();
@@ -630,7 +645,7 @@ class LiveOrderExecutionManagerTest {
         tombPost.complete(tombResp);
         assertThat(reports).extracting(c -> c.report().clientOrderId() + ":" + c.report().status())
                 .containsExactly("pm5-tomb-1:CANCELLED");
-        assertThat(mgr.resolveOwner(tombPreId)).isNull();
+        assertThat(mgr.getProtocolCoordinator().resolveActiveOwner(tombPreId)).isNull();
 
         //    (b) Fail-fast guard: if cancel was NEVER requested by us, an unexpected "Already canceled." still emits REJECTED!
         reports.clear();

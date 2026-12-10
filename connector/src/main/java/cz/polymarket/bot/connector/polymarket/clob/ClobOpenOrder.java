@@ -5,7 +5,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
 /**
- * Immutable snapshot of an open order returned by Polymarket CLOB {@code GET /data/orders}.
+ * Immutable snapshot of an order returned by Polymarket CLOB {@code GET /data/orders} or {@code GET /data/order/{id}}.
  *
  * @param orderId CLOB order identifier
  * @param market condition / market identifier

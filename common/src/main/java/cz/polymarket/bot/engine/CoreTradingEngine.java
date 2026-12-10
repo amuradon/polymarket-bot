@@ -187,6 +187,33 @@ public class CoreTradingEngine implements
         }
     }
 
+    private static final class ClosedOrderRecord {
+        final OrderCommand command;
+        final TradeDirection side;
+        final boolean isBuy;
+        final long candleStartSec;
+        final String clobTokenId;
+        final double modelProbSide;
+        final double marketAskAtSubmit;
+        String clobOrderId;
+        double remainingUnfilledShares;
+
+        ClosedOrderRecord(TrackedOrder tracked, String resolvedClobTokenId) {
+            this.command = tracked.command;
+            this.side = tracked.side;
+            this.isBuy = tracked.isBuy;
+            this.candleStartSec = tracked.candleStartSec;
+            this.clobTokenId = resolvedClobTokenId != null ? resolvedClobTokenId : "";
+            this.modelProbSide = tracked.modelProbSide;
+            this.marketAskAtSubmit = tracked.marketAskAtSubmit;
+            this.clobOrderId = tracked.clobOrderId != null ? tracked.clobOrderId : "";
+            this.remainingUnfilledShares = tracked.remainingShares;
+        }
+    }
+
+    private static final int MAX_RECENTLY_CLOSED_ORDERS = 4_096;
+    private static final int MAX_RECENT_SETTLED_OUTCOMES = 64;
+
     private final PolymarketOrderBook orderBook;
     private final List<Indicator<?>> indicators;
     private final SpotFeedIndicator<?>[] spotFeedIndicators;
@@ -245,6 +272,18 @@ public class CoreTradingEngine implements
     private double openDownShares = 0.0;
     private double openDownCostUsd = 0.0;
     private final Map<String, TrackedOrder> activeOrders = new LinkedHashMap<>(8);
+    private final Map<String, ClosedOrderRecord> recentlyClosedOrders = new LinkedHashMap<>(64, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, ClosedOrderRecord> eldest) {
+            return size() > MAX_RECENTLY_CLOSED_ORDERS;
+        }
+    };
+    private final Map<Long, TradeDirection> recentSettledOutcomes = new LinkedHashMap<>(16, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Long, TradeDirection> eldest) {
+            return size() > MAX_RECENT_SETTLED_OUTCOMES;
+        }
+    };
     private List<OpenOrder> cachedOpenOrdersSnapshot = List.of();
     private boolean openOrdersSnapshotDirty = false;
     private final PolymarketOrderBook.OwnDepthLookup liveOwnUpDepthLookup = this::sumLiveOwnRestingSharesOnUpBook;
@@ -259,6 +298,7 @@ public class CoreTradingEngine implements
     private long ordersFilled = 0L;
     private long ordersCancelled = 0L;
     private long ordersRejected = 0L;
+    private long latePostCancelFills = 0L;
     private long lastOrderRttMs = 0L;
     private long maxOrderRttMs = 0L;
 
@@ -580,6 +620,8 @@ public class CoreTradingEngine implements
         this.mergeInFlight = false;
         clearOpenPositions();
         clearActiveOrdersMap();
+        this.recentlyClosedOrders.clear();
+        this.recentSettledOutcomes.clear();
         this.completedTradesHistory.clear();
         invalidateLatestDispatchedQuote();
         if (resetIndicators) {
@@ -2053,10 +2095,132 @@ public class CoreTradingEngine implements
                 activeOrders.remove(report.clientOrderId());
                 openOrdersSnapshotDirty = true;
             }
+        } else if (isFill && executedShares > EPS && executedPrice > 0.0) {
+            ClosedOrderRecord closed = report.clientOrderId() != null
+                    ? recentlyClosedOrders.get(report.clientOrderId())
+                    : null;
+            if (closed != null && closed.remainingUnfilledShares > EPS) {
+                double fillShares = Math.min(executedShares, closed.remainingUnfilledShares);
+                if (fillShares > EPS) {
+                    closed.remainingUnfilledShares = Math.max(0.0, closed.remainingUnfilledShares - fillShares);
+                    if (report.exchangeOrderId() != null && !report.exchangeOrderId().isBlank()
+                            && closed.clobOrderId.isEmpty()) {
+                        closed.clobOrderId = report.exchangeOrderId();
+                    }
+                    ordersFilled++;
+                    latePostCancelFills++;
+                    double appliedFeeRate = report.makerFill() ? makerFeeRate : takerFeeRate;
+                    long entryTsMs = reportTimestampMs > 0L ? reportTimestampMs : currentClockMs;
+                    if (closed.isBuy) {
+                        double sizeUsd = fillShares * executedPrice;
+                        double entryFee = PolymarketFeeSchedule.computeFeeUsd(fillShares, executedPrice, appliedFeeRate);
+                        double totalCostUsd = sizeUsd + entryFee;
+                        cashBalanceUsd = Math.max(0.0, cashBalanceUsd - totalCostUsd);
+                        if (collateralReservationGuard != null && collateralInstanceId != null) {
+                            collateralReservationGuard.onBuyFillSettled(collateralInstanceId, totalCostUsd);
+                        }
+                        double edge = Math.max(0.0, closed.modelProbSide - executedPrice);
+                        String clobTokenId = !closed.clobTokenId.isEmpty()
+                                ? closed.clobTokenId
+                                : (closed.side == TradeDirection.UP
+                                ? orderBook.getUpTokenId()
+                                : orderBook.getDownTokenId());
+                        Position pos = new Position(
+                                closed.command.clientOrderId(),
+                                !closed.clobOrderId.isEmpty() ? closed.clobOrderId : "",
+                                closed.side,
+                                executedPrice,
+                                fillShares,
+                                sizeUsd,
+                                entryFee,
+                                entryTsMs,
+                                closed.candleStartSec,
+                                closed.command.token(),
+                                clobTokenId,
+                                closed.modelProbSide,
+                                closed.marketAskAtSubmit > 0.0 ? closed.marketAskAtSubmit : executedPrice,
+                                edge,
+                                executedPrice,
+                                false
+                        );
+                        TradeDirection settledOutcome = recentSettledOutcomes.get(closed.candleStartSec);
+                        if (settledOutcome != null) {
+                            if (tradeLifecycleListener != null && !warmupMode) {
+                                tradeLifecycleListener.onPositionOpened(pos, rttMs);
+                            }
+                            double exitPrice = (pos.side() == settledOutcome) ? 1.00 : 0.00;
+                            double payout = pos.shares() * exitPrice;
+                            double netPnl = payout - pos.sizeUsd() - pos.entryFee();
+                            realizedEquityUsd += netPnl;
+                            boolean isWin = netPnl > 0.0;
+                            TradeRecord record = new TradeRecord(
+                                    Instant.ofEpochMilli(pos.entryTimestampMs()).toString(),
+                                    pos.intervalStartSec(),
+                                    pos.side(),
+                                    pos.entryPrice(),
+                                    exitPrice,
+                                    pos.sizeUsd(),
+                                    pos.shares(),
+                                    pos.entryFee(),
+                                    netPnl,
+                                    "Resolution (Late /ws/user Fill)",
+                                    pos.modelProbability(),
+                                    pos.marketPrice(),
+                                    pos.edge(),
+                                    isWin,
+                                    realizedEquityUsd
+                            );
+                            completedTradesHistory.add(record);
+                            if (tradeLifecycleListener != null && !warmupMode) {
+                                tradeLifecycleListener.onTradeClosed(record);
+                            }
+                            if (payout > EPS) {
+                                if (executionGateway != null && executionGateway.supportsLivePositionSettlement() && !warmupMode) {
+                                    livePendingRedeemUsd += payout;
+                                    executionGateway.scheduleRedeemPositions(closed.candleStartSec, payout, entryTsMs);
+                                } else {
+                                    enqueueOrReleaseProceeds(entryTsMs, redeemSettlementDelayMs, payout);
+                                }
+                            }
+                        } else {
+                            addOpenPosition(pos);
+                            if (tradeLifecycleListener != null && !warmupMode) {
+                                tradeLifecycleListener.onPositionOpened(pos, rttMs);
+                            }
+                        }
+                    } else {
+                        TradeDirection settledOutcome = recentSettledOutcomes.get(closed.candleStartSec);
+                        if (settledOutcome == null && closed.candleStartSec == activeCandleStartSec) {
+                            closeOpenPositionsFifo(closed.side, fillShares, executedPrice, appliedFeeRate);
+                        } else if (settledOutcome != null) {
+                            double sellFee = PolymarketFeeSchedule.computeFeeUsd(fillShares, executedPrice, appliedFeeRate);
+                            double netProceeds = fillShares * executedPrice - sellFee;
+                            double settledExit = (closed.side == settledOutcome) ? 1.00 : 0.00;
+                            cashBalanceUsd = Math.max(0.0, cashBalanceUsd + netProceeds);
+                            realizedEquityUsd += (netProceeds - fillShares * settledExit);
+                        }
+                    }
+                    if (closed.remainingUnfilledShares <= EPS && !"FILLED".equalsIgnoreCase(status)) {
+                        effectiveReport = new ExecutionReport(
+                                report.clientOrderId(),
+                                !closed.clobOrderId.isEmpty() ? closed.clobOrderId : report.exchangeOrderId(),
+                                "FILLED",
+                                report.executedPrice(),
+                                BigDecimal.valueOf(fillShares),
+                                report.timestampMs(),
+                                report.message(),
+                                report.makerFill()
+                        );
+                    }
+                }
+            }
         } else if ("CANCELLED".equalsIgnoreCase(status)
                 || "REJECTED".equalsIgnoreCase(status)
                 || "EXPIRED".equalsIgnoreCase(status)) {
             if (tracked != null) {
+                if (!"REJECTED".equalsIgnoreCase(status)) {
+                    archiveClosedOrderForLateFills(tracked);
+                }
                 releaseTrackedOrderReservations(tracked);
                 activeOrders.remove(report.clientOrderId());
                 openOrdersSnapshotDirty = true;
@@ -2096,6 +2260,9 @@ public class CoreTradingEngine implements
                 : actualOutcome;
 
         double modelProbUpBeforeReset = estimateCurrentModelProbUp();
+        if (activeCandleStartSec > 0L) {
+            recentSettledOutcomes.put(activeCandleStartSec, resolvedOutcome);
+        }
         // Cancel/clear any stranded active orders & reservations at expiry
         clearAndCancelActiveOrdersAtBoundary(settlementTimeMs);
 
@@ -2295,6 +2462,11 @@ public class CoreTradingEngine implements
     /** Returns total count of rejected orders. */
     public long getOrdersRejected() {
         return ordersRejected;
+    }
+
+    /** Returns total count of late maker fills booked after prior cancellation or candle rollover. */
+    public long getLatePostCancelFills() {
+        return latePostCancelFills;
     }
 
     /** Returns most recent order round-trip latency in milliseconds. */
@@ -2498,6 +2670,7 @@ public class CoreTradingEngine implements
                 List<String> clientOrderIds = new ArrayList<>(activeOrders.size());
                 List<String> clobOrderIds = new ArrayList<>(activeOrders.size());
                 for (TrackedOrder tracked : activeOrders.values()) {
+                    archiveClosedOrderForLateFills(tracked);
                     clientOrderIds.add(tracked.command.clientOrderId());
                     if (!tracked.clobOrderId.isEmpty()) {
                         clobOrderIds.add(tracked.clobOrderId);
@@ -2507,6 +2680,10 @@ public class CoreTradingEngine implements
                         Collections.unmodifiableList(clientOrderIds),
                         Collections.unmodifiableList(clobOrderIds),
                         boundaryTimestampMs);
+            } else {
+                for (TrackedOrder tracked : activeOrders.values()) {
+                    archiveClosedOrderForLateFills(tracked);
+                }
             }
             clearActiveOrdersMap();
         }
@@ -2538,6 +2715,20 @@ public class CoreTradingEngine implements
             clearOpenPositions();
         }
         activeStrategy.onCandleResolution(TradeDirection.NO_TRADE);
+    }
+
+    private void archiveClosedOrderForLateFills(TrackedOrder tracked) {
+        if (tracked == null || tracked.remainingShares <= EPS || tracked.command == null) {
+            return;
+        }
+        String cid = tracked.command.clientOrderId();
+        if (cid == null || cid.isBlank()) {
+            return;
+        }
+        String clobTokenId = tracked.side == TradeDirection.UP
+                ? orderBook.getUpTokenId()
+                : orderBook.getDownTokenId();
+        recentlyClosedOrders.put(cid, new ClosedOrderRecord(tracked, clobTokenId));
     }
 
     private void clearActiveOrdersMap() {

@@ -246,7 +246,7 @@ class PolymarketClobRestClientContractTest {
         PolymarketClobRestClient client = createClient(port);
 
         ClobCancelResponse cancelResp = client.cancelOrder(targetOrderId);
-        assertThat(cancelResp.isCanceled(targetOrderId)).isTrue();
+        assertThat(cancelResp.isExplicitlyCanceled(targetOrderId)).isTrue();
         assertThat(cancelResp.canceled()).containsExactly(targetOrderId);
 
         ClobCancelResponse cancelAllResp = client.cancelAllOrders();
@@ -254,9 +254,13 @@ class PolymarketClobRestClientContractTest {
 
         long microShares = client.getConditionalTokenBalanceMicroShares(TEST_TOKEN_ID_NO);
         assertThat(microShares).isEqualTo(5_000_000L);
+        assertThat(client.getConditionalTokenBalanceMicroSharesAsync(TEST_TOKEN_ID_NO).get(5, TimeUnit.SECONDS))
+                .isEqualTo(5_000_000L);
 
         long v2MicroShares = client.getConditionalTokenBalanceMicroShares(TEST_V2_POSITION_ID_UP);
         assertThat(v2MicroShares).isEqualTo(9_000_000L);
+        assertThat(client.getConditionalTokenBalanceMicroSharesAsync(TEST_V2_POSITION_ID_UP).get(5, TimeUnit.SECONDS))
+                .isEqualTo(9_000_000L);
 
         assertThat(client.updateBalanceAllowanceAsync("COLLATERAL", null).get(5, TimeUnit.SECONDS)).isTrue();
 
@@ -517,6 +521,51 @@ class PolymarketClobRestClientContractTest {
         ClobOrderResponse resp = client.submitOrderAsync(env).get(5, TimeUnit.SECONDS);
         assertThat(resp.success()).isFalse();
         assertThat(resp.isAlreadyCanceledRejection()).isTrue();
+    }
+
+    @Test
+    void getOrderAsyncQueriesSignedSingleOrderEndpointAndMaps404ToEmpty() throws Exception {
+        server = vertx.createHttpServer()
+                .requestHandler(req -> req.bodyHandler(buf -> {
+                    String method = req.method().name();
+                    String path = req.path();
+                    byte[] bodyBytes = buf.getBytes();
+                    assertThat(method).isEqualTo("GET");
+                    assertThat(verifyL2Hmac(method, path, req.getHeader("POLY_TIMESTAMP"),
+                            req.getHeader("POLY_SIGNATURE"), bodyBytes)).isTrue();
+                    if ("/data/order/0xmatched-123".equals(path)) {
+                        req.response().putHeader("Content-Type", "application/json").end("""
+                                {
+                                  "id": "0xmatched-123",
+                                  "status": "MATCHED",
+                                  "asset_id": "987654",
+                                  "side": "BUY",
+                                  "price": "0.80",
+                                  "original_size": "10.0",
+                                  "size_matched": "10.0",
+                                  "order_type": "GTC"
+                                }
+                                """);
+                    } else if ("/data/order/0xnull-body".equals(path)) {
+                        req.response().putHeader("Content-Type", "application/json").end("null");
+                    } else {
+                        req.response().setStatusCode(404).end("{\"error\":\"order not found\"}");
+                    }
+                }));
+
+        int port = server.listen(0).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS).actualPort();
+        PolymarketClobRestClient client = createClient(port);
+
+        Optional<ClobOpenOrder> matched = client.getOrderAsync("0xmatched-123").get(5, TimeUnit.SECONDS);
+        assertThat(matched).isPresent();
+        assertThat(matched.get().orderId()).isEqualTo("0xmatched-123");
+        assertThat(matched.get().status()).isEqualTo("MATCHED");
+        assertThat(matched.get().originalSize()).isEqualTo("10.0");
+        assertThat(matched.get().sizeMatched()).isEqualTo("10.0");
+        assertThat(matched.get().price()).isEqualTo("0.80");
+
+        assertThat(client.getOrderAsync("0xnull-body").get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(client.getOrderAsync("0xmissing-999").get(5, TimeUnit.SECONDS)).isEmpty();
     }
 
     private PolymarketClobRestClient createClient(int port) {

@@ -121,6 +121,8 @@ class StrategyTradingEngineUserWsMakerTest {
     private final List<String> batchOrderBodies = new CopyOnWriteArrayList<>();
     private final List<String> relayerSubmitBodies = new CopyOnWriteArrayList<>();
     private final List<String> balanceAllowanceUpdateQueries = new CopyOnWriteArrayList<>();
+    private final AtomicReference<String> mockSingleOrderResponseJson = new AtomicReference<>("404");
+    private final AtomicLong mockStrandedWinBalanceMicro = new AtomicLong(0L);
     private final AtomicBoolean mockV2ApprovalsConfirmed = new AtomicBoolean(true);
     private final AtomicBoolean mockV2MergedYet = new AtomicBoolean(false);
     private final AtomicInteger relayerFailuresRemaining = new AtomicInteger(0);
@@ -132,6 +134,8 @@ class StrategyTradingEngineUserWsMakerTest {
         batchOrderBodies.clear();
         relayerSubmitBodies.clear();
         balanceAllowanceUpdateQueries.clear();
+        mockSingleOrderResponseJson.set("404");
+        mockStrandedWinBalanceMicro.set(0L);
         mockV2ApprovalsConfirmed.set(true);
         mockV2MergedYet.set(false);
         relayerFailuresRemaining.set(0);
@@ -159,6 +163,50 @@ class StrategyTradingEngineUserWsMakerTest {
 
         Router router = Router.router(vertx);
         router.route().handler(BodyHandler.create());
+
+        router.get("/markets").handler(ctx -> {
+            String query = ctx.request().query() != null ? ctx.request().query() : "";
+            if (query.contains("slug=btc-updown-5m-1796850900")) {
+                ctx.response().putHeader("Content-Type", "application/json").end("""
+                        [
+                          {
+                            "id": "850900",
+                            "slug": "btc-updown-5m-1796850900",
+                            "conditionId": "0x8509008509008509008509008509008509008509008509008509008509008509",
+                            "clobTokenIds": "[\\"85090011111111111111\\", \\"85090022222222222222\\"]",
+                            "outcomes": "[\\"Up\\", \\"Down\\"]",
+                            "outcomePrices": "[\\"1\\", \\"0\\"]",
+                            "closed": true
+                          }
+                        ]
+                        """);
+            } else {
+                ctx.response().putHeader("Content-Type", "application/json").end("[]");
+            }
+        });
+
+        router.get("/data/order/:id").handler(ctx -> {
+            String resp = mockSingleOrderResponseJson.get();
+            if ("404".equals(resp)) {
+                ctx.response().setStatusCode(404).end("{\"error\":\"not found\"}");
+            } else {
+                ctx.response().putHeader("Content-Type", "application/json").end(resp);
+            }
+        });
+
+        router.get("/balance-allowance").handler(ctx -> {
+            String q = ctx.request().query() != null ? ctx.request().query() : "";
+            if (q.contains("token_id=85090011111111111111")) {
+                ctx.response().putHeader("Content-Type", "application/json")
+                        .end("{\"balance\":\"" + mockStrandedWinBalanceMicro.get() + "\",\"allowances\":{}}");
+            } else if (q.contains("asset_type=COLLATERAL")) {
+                ctx.response().putHeader("Content-Type", "application/json")
+                        .end("{\"balance\":\"210000000\",\"allowances\":{}}");
+            } else {
+                ctx.response().putHeader("Content-Type", "application/json")
+                        .end("{\"balance\":\"0\",\"allowances\":{}}");
+            }
+        });
 
         router.get("/markets/slug/:slug").handler(ctx -> {
             String slug = ctx.pathParam("slug");
@@ -669,12 +717,114 @@ class StrategyTradingEngineUserWsMakerTest {
                 .untilAsserted(() -> assertThat(core.getOpenOrders().getFirst().status())
                         .isEqualTo(OpenOrder.OrderStatus.OPEN));
 
-        // 2. Retry cancel with not_canceled "already canceled or matched" -> cleans up maps and releases collateral!
+        // 2. Retry cancel with not_canceled "already canceled or matched" -> holds in PENDING_CANCEL (AWAITING_WS_RESOLUTION)
+        //    preserving collateral reservation until /ws/user CANCELLATION (or TRADE / GET /data/order fallback) arrives!
         customCancelResponseMode.set("ALREADY_GONE");
         core.cancelOrder("cancel-recover-1");
+        String orderId = lastComputedServerOrderId.get();
+        Awaitility.await().atMost(Duration.ofSeconds(2))
+                .untilAsserted(() -> assertThat(core.getOpenOrders().getFirst().status())
+                        .isEqualTo(OpenOrder.OrderStatus.PENDING_CANCEL));
+        assertThat(core.getReservedBuyCollateralUsd()).isGreaterThan(0.0);
+
+        // /ws/user CANCELLATION confirms the order was actually cancelled (not matched) -> releases slot and collateral!
+        engine.onRawUserFrame("""
+                {"event_type":"order","type":"CANCELLATION","id":"%s","status":"CANCELED"}
+                """.formatted(orderId), System.currentTimeMillis());
         Awaitility.await().atMost(Duration.ofSeconds(2))
                 .untilAsserted(() -> assertThat(core.getOpenOrders()).isEmpty());
         assertThat(core.getReservedBuyCollateralUsd()).isCloseTo(0.0, within(1e-6));
+    }
+
+    @Test
+    void shouldBookLateMakerFillAfterAmbiguousCancelAndSweepStrandedWinningTokensFrom1796850900() throws Exception {
+        mockStrandedWinBalanceMicro.set(10_000_000L); // 10.00 stranded winning UP shares ($10.00) on btc-updown-5m-1796850900
+        StrategyTradingEngine engine = createEngine();
+        engine.initializeCredentialsAndSigner();
+        engine.syncAccountBalance(200.0);
+
+        StrategyInstanceStatusDto dto5m = engine.createInstance(new StrategyInstanceRequestDto(
+                null, "Probe-Live-5m", "ProbeStrategy", "5m", "LIVE", 200.0,
+                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+        ));
+        String instId = dto5m.config().instanceId();
+        engine.discoverAndRotateMarket(Timeframe.FIVE_MINUTES, 1_796_851_201L);
+        long tBook = System.currentTimeMillis();
+        engine.onRawClobFrame(Timeframe.FIVE_MINUTES, """
+                [
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.48","size":"100"}],"asks":[{"price":"0.52","size":"100"}]},
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.48","size":"100"}],"asks":[{"price":"0.52","size":"100"}]}
+                ]
+                """.formatted(TOKEN_UP_C1, tBook, TOKEN_DOWN_C1, tBook), tBook);
+
+        CoreTradingEngine core = engine.getCoreEngine(instId);
+        core.submitOrder(new OrderCommand(
+                "ambig-fill-1", "mkt-5m", "BTC-UP", Timeframe.FIVE_MINUTES,
+                "BUY", BigDecimal.valueOf(0.80), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY));
+        Awaitility.await().atMost(Duration.ofSeconds(2))
+                .untilAsserted(() -> assertThat(core.getOpenOrders())
+                        .anyMatch(o -> o.status() == OpenOrder.OrderStatus.OPEN));
+        String clobId = lastComputedServerOrderId.get();
+
+        // Fast DELETE returns "already canceled or matched" BEFORE /ws/user TRADE arrives!
+        customCancelResponseMode.set("ALREADY_GONE");
+        core.cancelOrder("ambig-fill-1");
+        Thread.sleep(60L);
+        // Must NOT drop the slot or free collateral prematurely
+        assertThat(core.getOpenOrders()).hasSize(1);
+        assertThat(core.getOpenShares(TradeDirection.UP)).isZero();
+
+        // Late /ws/user TRADE arrives -> books all 10.0 shares into CoreTradingEngine (zero orphans!)
+        engine.onRawUserFrame("""
+                {
+                  "event_type": "trade",
+                  "id": "tx-ambig-late-1",
+                  "status": "MATCHED",
+                  "maker_orders": [{
+                    "order_id": "%s",
+                    "maker_address": "%s",
+                    "matched_amount": "10",
+                    "price": "0.80",
+                    "fee_rate_bps": "0",
+                    "side": "BUY"
+                  }]
+                }
+                """.formatted(clobId, TEST_MAKER_ADDRESS), System.currentTimeMillis());
+        Awaitility.await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> {
+            assertThat(core.getOpenOrders()).isEmpty();
+            assertThat(core.getOpenShares(TradeDirection.UP)).isCloseTo(10.0, within(1e-6));
+        });
+
+        // Also verify 2,000ms GET /data/order/{id} fallback when /ws/user frame is dropped on reconnect!
+        customCancelResponseMode.set("ALREADY_GONE");
+        core.submitOrder(new OrderCommand(
+                "ambig-rest-fallback-1", "mkt-5m", "BTC-UP", Timeframe.FIVE_MINUTES,
+                "BUY", BigDecimal.valueOf(0.75), BigDecimal.valueOf(5.0), OrderType.GTC_POST_ONLY));
+        Awaitility.await().atMost(Duration.ofSeconds(2))
+                .untilAsserted(() -> assertThat(core.getOpenOrders())
+                        .anyMatch(o -> o.status() == OpenOrder.OrderStatus.OPEN));
+        String fbOrderId = lastComputedServerOrderId.get();
+        mockSingleOrderResponseJson.set("""
+                {"id":"%s","status":"MATCHED","original_size":"5","size_matched":"5","price":"0.75"}
+                """.formatted(fbOrderId));
+        core.cancelOrder("ambig-rest-fallback-1");
+        Thread.sleep(60L);
+        assertThat(core.getOpenOrders()).hasSize(1);
+        // Simulate /ws/user disconnect triggering immediate GET /data/order/{id} resync!
+        engine.onStreamUnexpectedDisconnect(new cz.polymarket.bot.connector.ws.WebSocketStreamTelemetry(
+                "POLYMARKET-CLOB-USER", cz.polymarket.bot.connector.ws.ConnectionState.RECONNECTING,
+                "127.0.0.1", 0, 0, 0L, 0L, 0L, 0L, 0L, 0L, 1L, 0L, 1006, "error(-104)"));
+        Awaitility.await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> {
+            assertThat(core.getOpenOrders()).isEmpty();
+            assertThat(core.getOpenShares(TradeDirection.UP)).isCloseTo(15.0, within(1e-6));
+        });
+
+        // Historical stranded winning token sweep automatically finds & redeems btc-updown-5m-1796850900 ($10.00)!
+        int swept = engine.sweepHistoricalStrandedWinningTokens(1_796_851_500L, 3_600L);
+        assertThat(swept).isEqualTo(1);
+        Awaitility.await().atMost(Duration.ofSeconds(2))
+                .untilAsserted(() -> assertThat(relayerSubmitBodies).hasSize(1));
+        assertThat(engine.sweepHistoricalStrandedWinningTokens(1_796_851_500L, 3_600L)).isZero();
     }
 
     @Test

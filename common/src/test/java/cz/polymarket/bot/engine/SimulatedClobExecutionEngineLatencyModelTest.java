@@ -347,7 +347,8 @@ class SimulatedClobExecutionEngineLatencyModelTest {
         }
         assertThat(sim.getRestingOrderCount()).isZero();
         assertThat(reports).extracting(r -> r.clientOrderId() + ":" + r.status())
-                .contains("cid-1:FILLED", "cid-1:CANCEL_REJECTED", "cid-2:CANCELLED", "cid-3:CANCELLED", "cid-4:CANCELLED");
+                .contains("cid-1:FILLED", "cid-2:CANCELLED", "cid-3:CANCELLED", "cid-4:CANCELLED")
+                .doesNotContain("cid-1:CANCELLED", "cid-1:CANCEL_REJECTED");
         // Overlapped early batch cancel removed in-flight cid-4 without firing a second post-ack cancel!
         assertThat(cancelSampleCalls[0]).isEqualTo(1);
     }
@@ -428,7 +429,8 @@ class SimulatedClobExecutionEngineLatencyModelTest {
 
         // 2. Early cancel arrives BEFORE slow POST (tOrderArrive = t0 + 2000 + 1515 = t0 + 3515ms,
         //    tCancelArrive = t0 + 2100 + 215 = t0 + 2315ms < tOrderArrive):
-        //    No premature CANCEL_REJECTED at t0 + 2330ms; backstop auto-cancel fires at tOrderAck (t0 + 3530ms) and closes order!
+        //    Server pre-tombstones the deterministic orderId so delayed POST returns HTTP 400 "Already canceled."
+        //    at tOrderAck (t0 + 3530ms) and transitions directly to CANCELLED with zero resting book exposure!
         reports.clear();
         reportTimestamps.clear();
         nextPlaceClobMs[0] = 1_500L;
@@ -449,7 +451,7 @@ class SimulatedClobExecutionEngineLatencyModelTest {
         }
         assertThat(sim.getRestingOrderCount()).isZero();
         assertThat(reports).extracting(r -> r.clientOrderId() + ":" + r.status())
-                .containsExactly("cid-backstop:NEW", "cid-backstop:CANCELLED");
-        assertThat(reportTimestamps.get(1)).isEqualTo(t0 + 3_530L + 215L + 15L);
+                .containsExactly("cid-backstop:CANCELLED");
+        assertThat(reportTimestamps.getFirst()).isEqualTo(t0 + 3_530L);
     }
 }

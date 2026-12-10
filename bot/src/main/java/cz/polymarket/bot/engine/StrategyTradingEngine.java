@@ -38,7 +38,8 @@ import cz.polymarket.bot.engine.LiveOrderExecutionManager.CompletedExecution;
 import cz.polymarket.bot.engine.LiveOrderExecutionManager.LiveExecutionTask;
 import cz.polymarket.bot.engine.LiveOrderExecutionManager.LiveMarketTelemetryContext;
 import cz.polymarket.bot.engine.LiveOrderExecutionManager.LocalRestFill;
-import cz.polymarket.bot.engine.LiveOrderExecutionManager.OrderOwner;
+import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireUserOrderEvent;
+import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireUserTradeEvent;
 import cz.polymarket.bot.monitoring.OrderLatencyTracker;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor.MonitoredThreadSpec;
@@ -193,21 +194,17 @@ public class StrategyTradingEngine {
     private final AtomicLong userWorkerBusyNs = new AtomicLong(0L);
     private final AtomicLong marketStrategyWorkerBusyNs = new AtomicLong(0L);
 
-    private record AppliedMakerFillRecord(
-            String instanceId,
-            String clientOrderId,
-            String clobOrderId,
-            double shares,
-            double price
-    ) {
-    }
+    private static final long STRANDED_REDEEM_STARTUP_LOOKBACK_SEC = 48L * 3_600L;
+    private static final int STRANDED_GAMMA_SLUG_BATCH_SIZE = 50;
+    private static final int MAX_REDEEMED_CONDITION_KEYS = 4_096;
 
-    private final Map<String, AppliedMakerFillRecord> appliedMakerFills = new LinkedHashMap<>(256, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<String, AppliedMakerFillRecord> eldest) {
-            return size() > MAX_TRACKED_USER_TRADES;
-        }
-    };
+    private final Set<String> redeemedConditionKeys = Collections.synchronizedSet(
+            Collections.newSetFromMap(new LinkedHashMap<>(256, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > MAX_REDEEMED_CONDITION_KEYS;
+                }
+            }));
     private final Map<String, Double> appliedUserTradeDeltas = new LinkedHashMap<>(128, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Double> eldest) {
@@ -539,6 +536,9 @@ public class StrategyTradingEngine {
             tryInitializeCredentialsForProbes();
         }
         reconcileWorkersAndStreams(nowEpochSec);
+        if (hasAnyLiveInstance() && streamsEnabled && relayerClient.isConfigured()) {
+            launchStartupStrandedTokenSweepAsync(nowEpochSec);
+        }
         Log.infof("Initialized StrategyTradingEngine (symbol=%s, totalInstances=%d, active=%d, live=%d, paper=%d)",
                 symbol, instances.size(), countActiveInstances(), countLiveInstances(), countPaperInstances());
     }
@@ -1450,6 +1450,7 @@ public class StrategyTradingEngine {
         long lastTelemetrySampleNs = 0L;
         long lastHistoryRecordNs = 0L;
         long lastOrderHeartbeatNs = 0L;
+        long lastAmbiguousCancelSweepNs = 0L;
 
         while (workersRunning.get()) {
             if (balanceSyncRequested.compareAndSet(true, false)) {
@@ -1473,6 +1474,10 @@ public class StrategyTradingEngine {
             }
 
             long nowNs = System.nanoTime();
+            if (nowNs - lastAmbiguousCancelSweepNs >= 500_000_000L) {
+                lastAmbiguousCancelSweepNs = nowNs;
+                liveOrderExecutionManager.sweepExpiredAmbiguousCancels(System.currentTimeMillis(), false);
+            }
             if (nowNs - lastOrderHeartbeatNs >= 5_000_000_000L) {
                 lastOrderHeartbeatNs = nowNs;
                 sendLiveOrderHeartbeatIfNeeded();
@@ -1512,6 +1517,7 @@ public class StrategyTradingEngine {
         PolymarketCredentials creds = this.credentials;
         String ownMaker = creds != null ? creds.makerAddress() : "";
         String ownApiKey = creds != null ? creds.apiKey() : "";
+        long ts = recvTimestampMs > 0L ? recvTimestampMs : System.currentTimeMillis();
         List<PolymarketUserTradeEvent> tradeEvents =
                 streamParser.parseUserTradeEvents(rawJson, ownMaker, ownApiKey);
         for (PolymarketUserTradeEvent event : tradeEvents) {
@@ -1523,49 +1529,30 @@ public class StrategyTradingEngine {
                     continue;
                 }
             }
-            if (event.isMaker()) {
-                String status = event.status() != null ? event.status().trim() : "";
-                String tradeId = event.tradeId() != null ? event.tradeId().trim() : "";
-                String dedupKey = (!tradeId.isEmpty() ? tradeId : (event.size() + "@" + event.price())) + ":" + normOrderId;
-                if ("FAILED".equalsIgnoreCase(status)) {
-                    AppliedMakerFillRecord reverted = removeAppliedMakerFill(dedupKey);
-                    if (reverted != null) {
-                        long ts = recvTimestampMs > 0L ? recvTimestampMs : System.currentTimeMillis();
-                        deliverLiveExecutionReport(reverted.instanceId(), new ExecutionReport(
-                                reverted.clientOrderId(),
-                                reverted.clobOrderId(),
-                                "MAKER_FILL_REVERTED",
-                                BigDecimal.valueOf(reverted.price()),
-                                BigDecimal.valueOf(reverted.shares()),
-                                ts,
-                                "Maker fill reverted on-chain via /ws/user (FAILED)",
-                                true
-                        ), 0L);
-                    } else {
-                        applyUserTradeEvent(event);
-                    }
-                    continue;
-                }
-                if (hasAppliedMakerFill(dedupKey)) {
-                    continue;
-                }
-                OrderOwner owner = !normOrderId.isEmpty() ? liveOrderExecutionManager.resolveOwner(normOrderId) : null;
-                if (owner != null) {
-                    applyTrackedMakerUserTradeEvent(owner, rawOrderId, normOrderId, event, recvTimestampMs);
-                } else {
-                    applyUserTradeEvent(event);
-                }
-            } else {
-                // Taker trade event: deduplicate against local REST fill without double-counting in CoreTradingEngine (Bug 3e)
+            boolean isBuy = "BUY".equalsIgnoreCase(event.side());
+            boolean handledTrackedMaker = liveOrderExecutionManager.onUserTradeEvent(new ClobWireUserTradeEvent(
+                    event.tradeId(),
+                    rawOrderId,
+                    event.assetId(),
+                    isBuy,
+                    event.isMaker(),
+                    event.price(),
+                    event.size(),
+                    event.feeRateBps(),
+                    event.status(),
+                    ts));
+            if (!handledTrackedMaker) {
                 applyUserTradeEvent(event);
             }
         }
         List<PolymarketUserOrderEvent> orderEvents = streamParser.parseUserOrderEvents(rawJson);
         for (PolymarketUserOrderEvent orderEv : orderEvents) {
-            boolean isCancellation = "CANCELLATION".equalsIgnoreCase(orderEv.eventSubType())
-                    || "CANCELED".equalsIgnoreCase(orderEv.status())
-                    || "CANCELLED".equalsIgnoreCase(orderEv.status())
-                    || (orderEv.status() != null && orderEv.status().toUpperCase(Locale.ROOT).startsWith("CANCELED_"));
+            ClobWireUserOrderEvent wireOrderEv = new ClobWireUserOrderEvent(
+                    orderEv.orderId(),
+                    orderEv.eventSubType(),
+                    orderEv.status(),
+                    ts);
+            boolean isCancellation = wireOrderEv.isCancellation();
             if (orderEv.orderId() != null && !orderEv.orderId().isBlank()) {
                 String canonicalSubType = isCancellation ? "CANCELLATION" : orderEv.eventSubType();
                 latencyTracker.onUserWsEvent(orderEv.orderId(), canonicalSubType, recvNs);
@@ -1574,73 +1561,9 @@ public class StrategyTradingEngine {
                 }
             }
             if (isCancellation) {
-                OrderOwner owner = liveOrderExecutionManager.resolveOwner(orderEv.orderId());
-                if (owner != null) {
-                    liveOrderExecutionManager.markOrderTerminatedViaWs(owner.clientOrderId(), orderEv.orderId());
-                    deliverLiveExecutionReport(owner.instanceId(), new ExecutionReport(
-                            owner.clientOrderId(),
-                            orderEv.orderId(),
-                            "CANCELLED",
-                            BigDecimal.ZERO,
-                            BigDecimal.ZERO,
-                            recvTimestampMs > 0L ? recvTimestampMs : System.currentTimeMillis(),
-                            "Order cancelled via /ws/user",
-                            false
-                    ), 0L);
-                }
+                liveOrderExecutionManager.onUserOrderEvent(wireOrderEv);
             }
         }
-    }
-
-    private void applyTrackedMakerUserTradeEvent(
-            OrderOwner owner,
-            String rawClobOrderId,
-            String normClobOrderId,
-            PolymarketUserTradeEvent event,
-            long recvTimestampMs) {
-        String status = event.status() != null ? event.status().trim() : "";
-        String tradeId = event.tradeId() != null ? event.tradeId().trim() : "";
-        if ("FAILED".equalsIgnoreCase(status) || "RETRYING".equalsIgnoreCase(status)) {
-            return;
-        }
-        double size = event.size();
-        double price = event.price();
-        if (size <= 0.0 || price <= 0.0) {
-            return;
-        }
-        String dedupKey = (!tradeId.isEmpty() ? tradeId : (size + "@" + price)) + ":" + normClobOrderId;
-        AppliedMakerFillRecord record = new AppliedMakerFillRecord(
-                owner.instanceId(), owner.clientOrderId(), rawClobOrderId, size, price);
-        if (!recordAppliedMakerFillIfAbsent(dedupKey, record)) {
-            return;
-        }
-        long ts = recvTimestampMs > 0L ? recvTimestampMs : System.currentTimeMillis();
-        deliverLiveExecutionReport(owner.instanceId(), new ExecutionReport(
-                owner.clientOrderId(),
-                rawClobOrderId,
-                "PARTIALLY_FILLED",
-                BigDecimal.valueOf(price),
-                BigDecimal.valueOf(size),
-                ts,
-                "Maker fill via /ws/user (" + status + ")",
-                true
-        ), 0L);
-    }
-
-    private synchronized boolean hasAppliedMakerFill(String key) {
-        return appliedMakerFills.containsKey(key);
-    }
-
-    private synchronized boolean recordAppliedMakerFillIfAbsent(String key, AppliedMakerFillRecord record) {
-        if (appliedMakerFills.containsKey(key)) {
-            return false;
-        }
-        appliedMakerFills.put(key, record);
-        return true;
-    }
-
-    private synchronized AppliedMakerFillRecord removeAppliedMakerFill(String key) {
-        return appliedMakerFills.remove(key);
     }
 
     /**
@@ -2693,6 +2616,9 @@ public class StrategyTradingEngine {
         if (streamSnap == null) {
             return;
         }
+        if ("POLYMARKET-CLOB-USER".equals(streamSnap.streamName())) {
+            liveOrderExecutionManager.sweepExpiredAmbiguousCancels(System.currentTimeMillis(), true);
+        }
         SystemTelemetrySnapshot sys = telemetryMonitor.getLatestOrSample(buildMonitoredThreadSpecs());
         double ioReaderCpu = extractThreadCpuPct(sys.threads(), 1);
         double strategyCpu = extractThreadCpuPct(sys.threads(), 2);
@@ -3376,18 +3302,6 @@ public class StrategyTradingEngine {
         }
     }
 
-    private void deliverLiveExecutionReport(String instanceId, ExecutionReport report, long rttMs) {
-        long ts = report.timestampMs() > 0L ? report.timestampMs() : System.currentTimeMillis();
-        CompletedExecution completed = new CompletedExecution(instanceId, report, ts, rttMs);
-        Thread stratWorker = this.marketStrategyThread;
-        if (workersRunning.get() && stratWorker != null && Thread.currentThread() != stratWorker) {
-            executionReportQueue.offer(completed);
-            LockSupport.unpark(stratWorker);
-        } else {
-            deliverExecutionToInstanceLockedSafe(completed);
-        }
-    }
-
     private void onFastClobLatencyObserved(
             String timeframe,
             long timestampMs,
@@ -3739,6 +3653,7 @@ public class StrategyTradingEngine {
                 return;
             }
             long initialDelayMs = streamsEnabled ? 20_000L : 50L;
+            redeemedConditionKeys.add(conditionKey(condId, yesId));
             scheduleRedeemAttempt(inst, condId, yesId, noId, expectedPayoutUsd, initialDelayMs, 0);
         }
 
@@ -3850,6 +3765,7 @@ public class StrategyTradingEngine {
                         scheduleRedeemAttempt(
                                 inst, conditionId, yesAssetId, noAssetId, expectedPayoutUsd, retryDelay, attempt + 1);
                     } else {
+                        redeemedConditionKeys.remove(conditionKey(conditionId, yesAssetId));
                         Log.warnf("[%s] Live REDEEM exhausted retries for condition %s: %s",
                                 inst.config.instanceId(), conditionId,
                                 ex != null ? ex.getMessage() : (res != null ? res.errorMessage() : "unknown"));
@@ -3858,6 +3774,197 @@ public class StrategyTradingEngine {
                     }
                 });
 
+        if (vertx != null && delayMs > 0L) {
+            vertx.setTimer(delayMs, id -> trigger.run());
+        } else {
+            trigger.run();
+        }
+    }
+
+    private static String conditionKey(String conditionId, String yesAssetId) {
+        String c = conditionId != null ? conditionId.trim().toLowerCase(Locale.ROOT) : "";
+        return !c.isEmpty() ? c : (yesAssetId != null ? yesAssetId.trim().toLowerCase(Locale.ROOT) : "");
+    }
+
+    private void launchStartupStrandedTokenSweepAsync(long nowEpochSec) {
+        Thread.ofPlatform()
+                .daemon(true)
+                .priority(Thread.MIN_PRIORITY)
+                .name("polymarket-stranded-ctf-sweep")
+                .start(() -> {
+                    try {
+                        int redeemed = sweepHistoricalStrandedWinningTokens(
+                                nowEpochSec, STRANDED_REDEEM_STARTUP_LOOKBACK_SEC);
+                        if (redeemed > 0) {
+                            Log.infof("Startup stranded CTF sweep triggered %d automatic REDEEM operation(s)", redeemed);
+                        }
+                    } catch (Throwable t) {
+                        Log.warnf("Startup stranded CTF sweep terminated with warning: %s", t.getMessage());
+                    }
+                });
+    }
+
+    /**
+     * Scans recently closed Polymarket binary markets across active {@code LIVE} timeframes over the trailing
+     * {@code lookbackSeconds} window and automatically schedules Relayer {@code REDEEM} transactions for any
+     * unredeemed winning conditional tokens found on the account (e.g. fills orphaned prior to upgrade or during
+     * unexpected restarts).
+     *
+     * @param nowEpochSec     current epoch timestamp in seconds
+     * @param lookbackSeconds historical lookback window in seconds
+     * @return number of stranded winning markets scheduled for redemption
+     */
+    int sweepHistoricalStrandedWinningTokens(long nowEpochSec, long lookbackSeconds) {
+        if (!relayerClient.isConfigured() || lookbackSeconds <= 0L) {
+            return 0;
+        }
+        PolymarketCredentials creds = this.credentials;
+        if (creds == null || !creds.hasL2Credentials()) {
+            return 0;
+        }
+        Set<Timeframe> liveTimeframes = new LinkedHashSet<>();
+        synchronized (strategyLock) {
+            for (ManagedStrategyInstance inst : instances.values()) {
+                if (inst.config.mode() == StrategyMode.LIVE) {
+                    liveTimeframes.add(inst.config.timeframe());
+                }
+            }
+        }
+        if (liveTimeframes.isEmpty()) {
+            return 0;
+        }
+
+        int scheduledCount = 0;
+        for (Timeframe tf : liveTimeframes) {
+            long durSec = tf.getDurationSeconds();
+            long latestClosedStart = PolymarketMarketInfo.alignCycleStart(nowEpochSec, durSec) - durSec;
+            long earliestStart = Math.max(0L, latestClosedStart - lookbackSeconds);
+            List<String> slugBatch = new ArrayList<>(STRANDED_GAMMA_SLUG_BATCH_SIZE);
+            for (long s = latestClosedStart; s >= earliestStart; s -= durSec) {
+                slugBatch.add(PolymarketMarketInfo.buildMarketSlug(symbol, tf.getCode(), s));
+                if (slugBatch.size() >= STRANDED_GAMMA_SLUG_BATCH_SIZE || s - durSec < earliestStart) {
+                    scheduledCount += inspectClosedGammaBatchForStrandedWins(slugBatch, durSec);
+                    slugBatch.clear();
+                }
+            }
+        }
+        return scheduledCount;
+    }
+
+    private int inspectClosedGammaBatchForStrandedWins(List<String> slugBatch, long durSec) {
+        List<PolymarketMarketInfo> closedMarkets = gammaClient.fetchClosedMarketsBySlugs(slugBatch, durSec);
+        int scheduled = 0;
+        for (PolymarketMarketInfo info : closedMarkets) {
+            String condId = info.conditionId() != null ? info.conditionId().trim() : "";
+            String yesId = info.yesTokenId();
+            String noId = info.noTokenId();
+            String condKey = conditionKey(condId, yesId);
+            if (condKey.isEmpty() || redeemedConditionKeys.contains(condKey)) {
+                continue;
+            }
+            boolean hasIdentifiers = PolymarketRelayerClient.isProtocolV2Market(condId, yesId, noId) || !condId.isEmpty();
+            if (!hasIdentifiers) {
+                continue;
+            }
+            Optional<Integer> winIdxOpt = gammaClient.resolveWinningOutcomeIndex(info);
+            if (winIdxOpt.isEmpty()) {
+                continue;
+            }
+            String winningTokenId = winIdxOpt.get() == 1 ? noId : yesId;
+            if (winningTokenId == null || winningTokenId.isBlank()) {
+                continue;
+            }
+            try {
+                long microShares = clobRestClient.getConditionalTokenBalanceMicroSharesAsync(winningTokenId).join();
+                if (microShares > 0L && redeemedConditionKeys.add(condKey)) {
+                    double sharesUsd = microShares / 1_000_000.0;
+                    Log.warnf("Stranded CTF sweep found %.2f unredeemed winning shares ($%.2f) on %s (condition=%s); scheduling automatic REDEEM",
+                            sharesUsd, sharesUsd, info.slug(), condId);
+                    scheduleStandaloneStrandedRedeemAttempt(condId, yesId, noId, info.slug(), sharesUsd, 0L, 0);
+                    scheduled++;
+                }
+                if (streamsEnabled) {
+                    LockSupport.parkNanos(15_000_000L);
+                }
+            } catch (Exception e) {
+                Log.debugf("Skipping stranded CTF balance check for %s: %s", info.slug(), e.getMessage());
+            }
+        }
+        return scheduled;
+    }
+
+    private void schedulePostCandleStrandedTokenCheck(PolymarketMarketInfo info, TradeDirection outcome) {
+        if (info == null || outcome == null || !relayerClient.isConfigured()) {
+            return;
+        }
+        String condId = info.conditionId() != null ? info.conditionId().trim() : "";
+        String yesId = info.yesTokenId();
+        String noId = info.noTokenId();
+        String condKey = conditionKey(condId, yesId);
+        if (condKey.isEmpty() || redeemedConditionKeys.contains(condKey)) {
+            return;
+        }
+        boolean hasIdentifiers = PolymarketRelayerClient.isProtocolV2Market(condId, yesId, noId) || !condId.isEmpty();
+        String winningTokenId = outcome == TradeDirection.DOWN ? noId : yesId;
+        if (!hasIdentifiers || winningTokenId == null || winningTokenId.isBlank()) {
+            return;
+        }
+        long checkDelayMs = streamsEnabled ? 25_000L : 80L;
+        Runnable checkAction = () -> {
+            if (redeemedConditionKeys.contains(condKey)) {
+                return;
+            }
+            PolymarketCredentials creds = this.credentials;
+            if (creds == null || !creds.hasL2Credentials()) {
+                return;
+            }
+            clobRestClient.getConditionalTokenBalanceMicroSharesAsync(winningTokenId)
+                    .whenComplete((microShares, ex) -> {
+                        if (ex != null || microShares == null || microShares <= 0L) {
+                            return;
+                        }
+                        if (redeemedConditionKeys.add(condKey)) {
+                            double sharesUsd = microShares / 1_000_000.0;
+                            Log.warnf("Post-candle CTF check detected %.2f unredeemed winning shares ($%.2f) on %s; scheduling automatic REDEEM",
+                                    sharesUsd, sharesUsd, info.slug());
+                            scheduleStandaloneStrandedRedeemAttempt(condId, yesId, noId, info.slug(), sharesUsd, 0L, 0);
+                        }
+                    });
+        };
+        if (vertx != null && checkDelayMs > 0L) {
+            vertx.setTimer(checkDelayMs, id -> checkAction.run());
+        } else {
+            checkAction.run();
+        }
+    }
+
+    private void scheduleStandaloneStrandedRedeemAttempt(
+            String conditionId,
+            String yesAssetId,
+            String noAssetId,
+            String marketSlug,
+            double expectedPayoutUsd,
+            long delayMs,
+            int attempt) {
+        int maxRetries = streamsEnabled ? 12 : 4;
+        Runnable trigger = () -> relayerClient.redeemPositionsAsync(conditionId, yesAssetId, noAssetId)
+                .whenComplete((res, ex) -> {
+                    boolean ok = ex == null && res != null && res.confirmed();
+                    if (ok) {
+                        Log.infof("Stranded CTF REDEEM confirmed on %s ($%.2f pUSD, condition=%s, tx=%s)",
+                                marketSlug, expectedPayoutUsd, conditionId, res.transactionHash());
+                        refreshAccountBalance();
+                    } else if (attempt < maxRetries) {
+                        long retryDelay = streamsEnabled ? 15_000L : 50L;
+                        scheduleStandaloneStrandedRedeemAttempt(
+                                conditionId, yesAssetId, noAssetId, marketSlug, expectedPayoutUsd, retryDelay, attempt + 1);
+                    } else {
+                        redeemedConditionKeys.remove(conditionKey(conditionId, yesAssetId));
+                        Log.warnf("Stranded CTF REDEEM exhausted retries on %s (condition=%s): %s",
+                                marketSlug, conditionId,
+                                ex != null ? ex.getMessage() : (res != null ? res.errorMessage() : "unknown"));
+                    }
+                });
         if (vertx != null && delayMs > 0L) {
             vertx.setTimer(delayMs, id -> trigger.run());
         } else {
@@ -3910,6 +4017,11 @@ public class StrategyTradingEngine {
                 double modelProbUpBeforeReset) {
             if (inst.paperExecutionEngine != null) {
                 inst.paperExecutionEngine.clearAllRestingOrders();
+            }
+            if (inst.config.mode() == StrategyMode.LIVE) {
+                PolymarketMarketInfo info = resolveMarketInfoForCandle(
+                        timeframeContexts.get(inst.config.timeframe()), candleStartSec);
+                schedulePostCandleStrandedTokenCheck(info, outcome);
             }
         }
 

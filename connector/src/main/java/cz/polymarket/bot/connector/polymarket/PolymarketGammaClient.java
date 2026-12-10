@@ -101,6 +101,120 @@ public class PolymarketGammaClient {
         return Optional.empty();
     }
 
+    /**
+     * Queries the Gamma API ({@code GET /markets?slug=...&closed=true&limit=...}) for a batch of market slugs,
+     * returning parsed {@link PolymarketMarketInfo} records for all closed markets returned by Gamma.
+     *
+     * @param slugs           batch of market slugs to query
+     * @param durationSeconds market interval duration in seconds
+     * @return list of closed {@link PolymarketMarketInfo} records
+     */
+    public List<PolymarketMarketInfo> fetchClosedMarketsBySlugs(List<String> slugs, long durationSeconds) {
+        if (slugs == null || slugs.isEmpty()) {
+            return List.of();
+        }
+        StringBuilder query = new StringBuilder(slugs.size() * 36 + 32);
+        query.append("/markets?");
+        int added = 0;
+        for (String slug : slugs) {
+            if (slug == null || slug.isBlank()) {
+                continue;
+            }
+            if (added > 0) {
+                query.append('&');
+            }
+            query.append("slug=").append(URLEncoder.encode(slug.trim(), StandardCharsets.UTF_8));
+            added++;
+        }
+        if (added == 0) {
+            return List.of();
+        }
+        query.append("&closed=true&limit=").append(Math.max(100, added));
+        String url = baseUrl + query;
+        try {
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(Duration.ofSeconds(15))
+                    .header("User-Agent", "polymarket-bot")
+                    .header("Accept", "application/json")
+                    .GET()
+                    .build();
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200 || response.body() == null || response.body().isBlank()) {
+                return List.of();
+            }
+            JsonNode root = objectMapper.readTree(response.body());
+            JsonNode arr = root != null && root.isArray() ? root : (root != null ? root.path("markets") : null);
+            if (arr == null || !arr.isArray()) {
+                return List.of();
+            }
+            List<PolymarketMarketInfo> out = new ArrayList<>(arr.size());
+            for (JsonNode item : arr) {
+                parseMarketNode(item, durationSeconds).ifPresent(out::add);
+            }
+            return List.copyOf(out);
+        } catch (Exception e) {
+            Log.warnf("Failed to fetch closed Gamma markets batch (%d slugs): %s", added, e.getMessage());
+            return List.of();
+        }
+    }
+
+    /**
+     * Resolves the settled winning binary outcome index ({@code 0} = Up/YES, {@code 1} = Down/NO) from a closed
+     * Gamma market JSON payload, checking {@code outcomePrices} ({@code ["1","0"]} or {@code ["0","1"]}) first and
+     * falling back to {@code eventMetadata.finalPrice >= priceToBeat}.
+     *
+     * @param info Gamma market metadata
+     * @return {@link Optional} containing {@code 0} (Up/YES) or {@code 1} (Down/NO) when definitively resolved
+     */
+    public Optional<Integer> resolveWinningOutcomeIndex(PolymarketMarketInfo info) {
+        if (info == null || !info.closed() || info.rawJson() == null || info.rawJson().isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            JsonNode root = objectMapper.readTree(info.rawJson());
+            List<String> prices = parseStringListField(root.get("outcomePrices"));
+            if (prices.size() >= 2) {
+                try {
+                    double p0 = Double.parseDouble(prices.get(0).trim());
+                    double p1 = Double.parseDouble(prices.get(1).trim());
+                    if (p0 >= 0.99 && p1 <= 0.01) {
+                        return Optional.of(0);
+                    }
+                    if (p1 >= 0.99 && p0 <= 0.01) {
+                        return Optional.of(1);
+                    }
+                } catch (NumberFormatException numEx) {
+                    Log.debugf("Non-numeric outcomePrices on Gamma market %s (%s); falling back to finalPrice",
+                            info.slug(), numEx.getMessage());
+                }
+            }
+            double pOpen = info.priceToBeat();
+            double pClose = extractFinalPrice(root);
+            if (pOpen > 0.0 && pClose > 0.0) {
+                return Optional.of(pClose >= pOpen ? 0 : 1);
+            }
+        } catch (Exception e) {
+            Log.debugf("Failed to resolve winning outcome index for Gamma market %s: %s", info.slug(), e.getMessage());
+        }
+        return Optional.empty();
+    }
+
+    private static double extractFinalPrice(JsonNode item) {
+        JsonNode eventsNode = item.path("events");
+        if (eventsNode.isArray() && !eventsNode.isEmpty()) {
+            double fromEvent = parsePositivePrice(eventsNode.get(0).path("eventMetadata").path("finalPrice"));
+            if (fromEvent > 0.0) {
+                return fromEvent;
+            }
+        }
+        double fromItemMeta = parsePositivePrice(item.path("eventMetadata").path("finalPrice"));
+        if (fromItemMeta > 0.0) {
+            return fromItemMeta;
+        }
+        return parsePositivePrice(item.path("finalPrice"));
+    }
+
     private Optional<PolymarketMarketInfo> parseMarketNode(JsonNode item, long durationSeconds) {
         if (item == null || !item.isObject()) {
             return Optional.empty();
