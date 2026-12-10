@@ -99,7 +99,9 @@ class DashboardResourceTest {
                     .body("instances.size()", equalTo(2))
                     .body("markets.'5m'", notNullValue())
                     .body("markets.'15m'", notNullValue())
-                    .body("collector.lookaheadCount", equalTo(1));
+                    .body("collector.lookaheadCount", equalTo(1))
+                    .body("collector.binanceSpotBookTickerEnabled", equalTo(true))
+                    .body("collector.binanceFuturesBookTickerEnabled", equalTo(true));
 
             given()
                     .when().get("/api/health")

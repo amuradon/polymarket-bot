@@ -62,11 +62,11 @@ class ClobClientProtocolCoordinatorTest {
         book.setMarketTokenIds("UP-TOK", "DOWN-TOK");
         ParameciumMakerStrategyConfig cfg = new ParameciumMakerStrategyConfig(
                 "5m", 5_000L, 298_000L, 5_000L, 200L,
-                0.02, 0.98, 0.012, 0.004, 0.030, 1.0, 0.50,
+                0.02, 0.98, 0.012, 0.004, 0.030, 1.0, 0.0,
                 0.075, 0.030, 0.0, 6,
                 10, 4, 1, 40,
-                0.28, 48.0, 0.75, 0.65, 1.0, 0.0,
-                false, 80.0, 0.85, 12.0,
+                0.28, 40.0, 0.75, 0.65, 1.0, 0.0,
+                false,
                 "pm-updown", "UP-TOK", "DOWN-TOK");
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
 

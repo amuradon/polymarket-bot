@@ -11,7 +11,7 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
  * Models a two-sided {@code BUY}-only {@code GTC_POST_ONLY} binary market maker with a 1-cent order ladder,
  * 60-second Chainlink TWAP fair-value pricing, real-time de-biased {@code Binance Spot aggTrades} lead and worst-of
  * defensive cancellation, Gamma-adaptive {@code best_bid} anchoring and fair-value edge cushion, conditional fast-spot
- * impulse BBO improvement, L2 peer-exodus and stranded-quote protection, asymmetric inventory price skew,
+ * impulse BBO improvement, stranded-quote protection, asymmetric inventory price skew,
  * queue-preserving hysteresis, and a hard net directional inventory imbalance ceiling
  * ({@code |Q_Up - Q_Down| <= maxNetImbalanceShares}).
  */
@@ -48,9 +48,6 @@ public class ParameciumMakerStrategyConfig {
     private final double binanceCancelLeadWeight;
     private final double toxicFlowEdgeSkew;
     private final boolean cancelStrandedAbovePeerBid;
-    private final double peerExodusMinPeakShares;
-    private final double peerExodusDropRatio;
-    private final double peerExodusMinRemainingShares;
     private final String defaultMarketId;
     private final String upToken;
     private final String downToken;
@@ -69,7 +66,7 @@ public class ParameciumMakerStrategyConfig {
      * @param keepEdgeMargin          wing/baseline fair-value cushion {@code P_fair - restingBid} to retain queue priority (default {@code 0.004})
      * @param gammaEdgeMargin         additional fair-value cushion added at peak ATM binary Gamma {@code 4*p*(1-p) = 1} (default {@code 0.030})
      * @param bboGammaOffsetCents     passive depth offset below {@code bestBid} in cents at peak ATM binary Gamma (default {@code 1.0})
-     * @param impulseStepSigmaMult    2-second favorable fast-spot move in multiples of {@code sigma_1s} allowing {@code +1c} BBO step-up (default {@code 0.50})
+     * @param impulseStepSigmaMult    2-second favorable fast-spot move in multiples of {@code sigma_1s} allowing {@code +1c} BBO step-up, {@code 0.0} = disabled (default {@code 2.5})
      * @param overweightEdgeSkew      extra fair-value margin added at full overweight net imbalance {@code u = +1.0} (default {@code 0.075})
      * @param underweightEdgeSkew     fair-value margin reduction applied at full underweight net imbalance {@code u = -1.0} (default {@code 0.030})
      * @param inventoryBboSkewCents   linear {@code bestBid} offset shift in cents at full net imbalance {@code |u| = 1.0} (default {@code 0.0})
@@ -79,15 +76,12 @@ public class ParameciumMakerStrategyConfig {
      * @param ladderStepCents         price spacing between consecutive ladder rungs in cents (default {@code 1})
      * @param maxNetImbalanceShares   hard cap on net directional exposure {@code |Q_Up - Q_Down|} in shares (default {@code 100})
      * @param minSigma1sBps           floor on 1-second spot volatility in basis points (default {@code 0.28})
-     * @param twapEffectiveLagSec     effective variance lag subtracted from remaining candle seconds {@code tau} for {@code tau >= 60s} (default {@code 48.0})
+     * @param twapEffectiveLagSec     effective variance lag subtracted from remaining candle seconds {@code tau} for {@code tau >= 60s}, analytically continuous at {@code 40.0} (default {@code 40.0})
      * @param sigmaFloorTwapUsd       residual basis/oracle uncertainty floor inside final 60s TWAP window in USD (default {@code 0.75})
      * @param binanceQuoteLeadWeight       weight in {@code [0.0, 1.0]} applied to de-biased Binance Spot {@code crossVenueLeadUsd} for symmetric fair-value quoting (default {@code 0.65})
      * @param binanceCancelLeadWeight      weight in {@code [0.0, 1.5]} applied to adverse de-biased Binance Spot {@code crossVenueLeadUsd} for worst-of defensive cancellation (default {@code 1.00})
      * @param toxicFlowEdgeSkew            extra fair-value margin demanded per unit of adverse 1s-vs-60s {@code signedToxicSurge} in {@code [0.0, 0.20]} (default {@code 0.0})
      * @param cancelStrandedAbovePeerBid   whether to immediately cancel resting quotes stranded above {@code peerBestBid} after peer evacuation (default {@code false})
-     * @param peerExodusMinPeakShares      minimum observed peer share depth on a slot's price tick required to arm queue-depletion exodus cancellation, {@code 0.0} = disabled (default {@code 80.0})
-     * @param peerExodusDropRatio          fractional drop in peer share depth from peak in {@code [0.50, 0.99]} required to trigger peer-exodus cancellation (default {@code 0.85})
-     * @param peerExodusMinRemainingShares maximum remaining peer share depth at or below which a depleted level triggers peer-exodus cancellation (default {@code 12.0})
      * @param defaultMarketId              logical fallback market identifier (default {@code "pm-updown"})
      * @param upToken                 logical UP outcome token identifier (default {@code "UP"})
      * @param downToken               logical DOWN outcome token identifier (default {@code "DOWN"})
@@ -116,7 +110,7 @@ public class ParameciumMakerStrategyConfig {
             double gammaEdgeMargin,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.bbo-gamma-offset-cents", defaultValue = "1.0")
             double bboGammaOffsetCents,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.impulse-step-sigma-mult", defaultValue = "0.50")
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.impulse-step-sigma-mult", defaultValue = "2.5")
             double impulseStepSigmaMult,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.overweight-edge-skew", defaultValue = "0.075")
             double overweightEdgeSkew,
@@ -136,7 +130,7 @@ public class ParameciumMakerStrategyConfig {
             int maxNetImbalanceShares,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.min-sigma-1s-bps", defaultValue = "0.28")
             double minSigma1sBps,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.twap-effective-lag-sec", defaultValue = "48.0")
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.twap-effective-lag-sec", defaultValue = "40.0")
             double twapEffectiveLagSec,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.sigma-floor-twap-usd", defaultValue = "0.75")
             double sigmaFloorTwapUsd,
@@ -148,12 +142,6 @@ public class ParameciumMakerStrategyConfig {
             double toxicFlowEdgeSkew,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.cancel-stranded-above-peer-bid", defaultValue = "false")
             boolean cancelStrandedAbovePeerBid,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.peer-exodus-min-peak-shares", defaultValue = "80.0")
-            double peerExodusMinPeakShares,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.peer-exodus-drop-ratio", defaultValue = "0.85")
-            double peerExodusDropRatio,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.peer-exodus-min-remaining-shares", defaultValue = "12.0")
-            double peerExodusMinRemainingShares,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.default-market-id", defaultValue = "pm-updown")
             String defaultMarketId,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.up-token", defaultValue = "UP")
@@ -193,8 +181,12 @@ public class ParameciumMakerStrategyConfig {
         if (!Double.isFinite(bboGammaOffsetCents) || bboGammaOffsetCents < 0.0 || bboGammaOffsetCents > 10.0) {
             throw new IllegalArgumentException("bboGammaOffsetCents must be in [0.0, 10.0], got " + bboGammaOffsetCents);
         }
-        if (!Double.isFinite(impulseStepSigmaMult) || impulseStepSigmaMult < 0.1 || impulseStepSigmaMult > 100.0) {
-            throw new IllegalArgumentException("impulseStepSigmaMult must be in [0.1, 100.0], got " + impulseStepSigmaMult);
+        if (!Double.isFinite(impulseStepSigmaMult)
+                || impulseStepSigmaMult < 0.0
+                || (impulseStepSigmaMult > 0.0 && impulseStepSigmaMult < 0.1)
+                || impulseStepSigmaMult > 100.0) {
+            throw new IllegalArgumentException(
+                    "impulseStepSigmaMult must be 0.0 (disabled) or in [0.1, 100.0], got " + impulseStepSigmaMult);
         }
         if (!Double.isFinite(overweightEdgeSkew) || overweightEdgeSkew < 0.0 || overweightEdgeSkew > 0.20) {
             throw new IllegalArgumentException("overweightEdgeSkew must be in [0.0, 0.20], got " + overweightEdgeSkew);
@@ -242,24 +234,6 @@ public class ParameciumMakerStrategyConfig {
             throw new IllegalArgumentException(
                     "toxicFlowEdgeSkew must be in [0.0, 0.20], got " + toxicFlowEdgeSkew);
         }
-        if (!Double.isFinite(peerExodusMinPeakShares)
-                || peerExodusMinPeakShares < 0.0
-                || peerExodusMinPeakShares > 100_000.0) {
-            throw new IllegalArgumentException(
-                    "peerExodusMinPeakShares must be in [0.0, 100000.0], got " + peerExodusMinPeakShares);
-        }
-        if (!Double.isFinite(peerExodusDropRatio)
-                || peerExodusDropRatio < 0.50
-                || peerExodusDropRatio > 0.99) {
-            throw new IllegalArgumentException(
-                    "peerExodusDropRatio must be in [0.50, 0.99], got " + peerExodusDropRatio);
-        }
-        if (!Double.isFinite(peerExodusMinRemainingShares)
-                || peerExodusMinRemainingShares < 0.0
-                || peerExodusMinRemainingShares > 10_000.0) {
-            throw new IllegalArgumentException(
-                    "peerExodusMinRemainingShares must be in [0.0, 10000.0], got " + peerExodusMinRemainingShares);
-        }
         if (defaultMarketId == null || defaultMarketId.isBlank()) {
             throw new IllegalArgumentException("defaultMarketId cannot be null or blank");
         }
@@ -297,9 +271,6 @@ public class ParameciumMakerStrategyConfig {
         this.binanceCancelLeadWeight = binanceCancelLeadWeight;
         this.toxicFlowEdgeSkew = toxicFlowEdgeSkew;
         this.cancelStrandedAbovePeerBid = cancelStrandedAbovePeerBid;
-        this.peerExodusMinPeakShares = peerExodusMinPeakShares;
-        this.peerExodusDropRatio = peerExodusDropRatio;
-        this.peerExodusMinRemainingShares = peerExodusMinRemainingShares;
         this.defaultMarketId = defaultMarketId.trim();
         this.upToken = upToken.trim();
         this.downToken = downToken.trim();
@@ -323,7 +294,7 @@ public class ParameciumMakerStrategyConfig {
                 0.004,
                 0.030,
                 1.0,
-                0.50,
+                2.5,
                 0.075,
                 0.030,
                 0.0,
@@ -333,15 +304,12 @@ public class ParameciumMakerStrategyConfig {
                 1,
                 100,
                 0.28,
-                48.0,
+                40.0,
                 0.75,
                 0.65,
                 1.00,
                 0.0,
                 false,
-                80.0,
-                0.85,
-                12.0,
                 "pm-updown",
                 "UP",
                 "DOWN"
@@ -390,9 +358,6 @@ public class ParameciumMakerStrategyConfig {
                 config.binanceCancelLeadWeight(),
                 config.toxicFlowEdgeSkew(),
                 config.cancelStrandedAbovePeerBid(),
-                config.peerExodusMinPeakShares(),
-                config.peerExodusDropRatio(),
-                config.peerExodusMinRemainingShares(),
                 config.defaultMarketId(),
                 config.upToken(),
                 config.downToken()
@@ -537,21 +502,6 @@ public class ParameciumMakerStrategyConfig {
     /** Returns whether resting quotes stranded above {@code peerBestBid} after peer evacuation are cancelled immediately. */
     public boolean cancelStrandedAbovePeerBid() {
         return cancelStrandedAbovePeerBid;
-    }
-
-    /** Returns the minimum observed peer share depth on a slot's price tick required to arm peer-exodus cancellation ({@code 0.0} = disabled). */
-    public double peerExodusMinPeakShares() {
-        return peerExodusMinPeakShares;
-    }
-
-    /** Returns the fractional peer depth drop from peak in {@code [0.50, 0.99]} required to trigger peer-exodus cancellation. */
-    public double peerExodusDropRatio() {
-        return peerExodusDropRatio;
-    }
-
-    /** Returns the maximum remaining peer share depth at or below which a depleted level triggers peer-exodus cancellation. */
-    public double peerExodusMinRemainingShares() {
-        return peerExodusMinRemainingShares;
     }
 
     /** Returns the fallback logical market ID. */

@@ -74,7 +74,7 @@ class ParameciumMakerStrategyTest {
         assertThat(meta.parameters()).anyMatch(p -> "bboGammaOffsetCents".equals(p.name())
                 && Double.valueOf(1.0).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "impulseStepSigmaMult".equals(p.name())
-                && Double.valueOf(0.50).equals(p.defaultValue()) && p.keyParam());
+                && Double.valueOf(2.5).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "overweightEdgeSkew".equals(p.name())
                 && Double.valueOf(0.075).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "underweightEdgeSkew".equals(p.name())
@@ -84,7 +84,7 @@ class ParameciumMakerStrategyTest {
         assertThat(meta.parameters()).anyMatch(p -> "minSigma1sBps".equals(p.name())
                 && Double.valueOf(0.28).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "twapEffectiveLagSec".equals(p.name())
-                && Double.valueOf(48.0).equals(p.defaultValue()) && p.keyParam());
+                && Double.valueOf(40.0).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "sigmaFloorTwapUsd".equals(p.name())
                 && Double.valueOf(0.75).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "binanceQuoteLeadWeight".equals(p.name())
@@ -95,21 +95,15 @@ class ParameciumMakerStrategyTest {
                 && Double.valueOf(0.0).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "cancelStrandedAbovePeerBid".equals(p.name())
                 && Boolean.FALSE.equals(p.defaultValue()) && p.keyParam());
-        assertThat(meta.parameters()).anyMatch(p -> "peerExodusMinPeakShares".equals(p.name())
-                && Double.valueOf(80.0).equals(p.defaultValue()) && p.keyParam());
-        assertThat(meta.parameters()).anyMatch(p -> "peerExodusDropRatio".equals(p.name())
-                && Double.valueOf(0.85).equals(p.defaultValue()) && p.keyParam());
-        assertThat(meta.parameters()).anyMatch(p -> "peerExodusMinRemainingShares".equals(p.name())
-                && Double.valueOf(12.0).equals(p.defaultValue()) && p.keyParam());
-        assertThat(defaultStrategy.requiresAllBookMutations()).isTrue();
+        assertThat(meta.parameters()).noneMatch(p -> p.name().startsWith("peerExodus"));
+        assertThat(defaultStrategy.requiresAllBookMutations()).isFalse();
 
         ParameciumMakerStrategy zeroFlowStrategy = (ParameciumMakerStrategy) paramService.instantiateStrategy(
                 "ParameciumMakerStrategy",
                 Map.of(
                         "binanceQuoteLeadWeight", 0.0,
                         "binanceCancelLeadWeight", 0.0,
-                        "toxicFlowEdgeSkew", 0.0,
-                        "peerExodusMinPeakShares", 0.0)).strategy();
+                        "toxicFlowEdgeSkew", 0.0)).strategy();
         assertThat(zeroFlowStrategy.usesIndicatorListener(SpotFlowToxicityListener.class)).isFalse();
         assertThat(zeroFlowStrategy.requiresAllBookMutations()).isFalse();
 
@@ -168,6 +162,8 @@ class ParameciumMakerStrategyTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("bboGammaOffsetCents", -0.5)))
                 .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("impulseStepSigmaMult", -0.1)))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("impulseStepSigmaMult", 0.05)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("ladderLevels", 0)))
@@ -193,14 +189,6 @@ class ParameciumMakerStrategyTest {
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("toxicFlowEdgeSkew", -0.001)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("toxicFlowEdgeSkew", 0.25)))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("peerExodusMinPeakShares", -1.0)))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("peerExodusDropRatio", 0.40)))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("peerExodusDropRatio", 0.995)))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("peerExodusMinRemainingShares", -0.1)))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -379,7 +367,7 @@ class ParameciumMakerStrategyTest {
                 0.0, 0.0, 0.0,
                 6, 25, 2, 1, 150, 0.65, 40.0, 0.50,
                 0.0, 0.0, 0.0,
-                true, 0.0, 0.80, 12.0,
+                true,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
         EngineFixture fx = createImmediateFixture(book, strategy, 10_000.0);
@@ -484,7 +472,7 @@ class ParameciumMakerStrategyTest {
                 6, 25, 2, 1, 150,
                 0.65, 40.0, 0.50,
                 0.0, 0.0, 0.0,
-                true, 0.0, 0.80, 12.0,
+                true,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
         EngineFixture fx = createImmediateFixture(book, strategy, 10_000.0);
@@ -564,7 +552,7 @@ class ParameciumMakerStrategyTest {
                 6, 25, 2, 1, 100,
                 0.65, 40.0, 0.50,
                 0.0, 0.0, 0.0,
-                true, 0.0, 0.80, 12.0,
+                true,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
         EngineFixture fx = createImmediateFixture(book, strategy, 10_000.0);
@@ -656,16 +644,16 @@ class ParameciumMakerStrategyTest {
         // and wider TWAP lag (20s -> tauEff=140s) vs sharper TWAP lag (45s -> tauEff=115s) when spot is -20 USD below strike.
         ParameciumMakerStrategy highFloor = new ParameciumMakerStrategy(new ParameciumMakerStrategyConfig(
                 "5m", 5_000L, 298_000L, 5_000L, 200L, 0.02, 0.98,
-                0.012, 0.004, 0.030, 1.0, 0.50, 0.075, 0.030, 0.0,
-                6, 25, 2, 1, 100, 0.65, 40.0, 0.50, 0.0, 0.0, 0.0, true, 0.0, 0.80, 12.0, "pm-updown", UP_TOKEN, DOWN_TOKEN));
+                0.012, 0.004, 0.030, 1.0, 0.0, 0.075, 0.030, 0.0,
+                6, 25, 2, 1, 100, 0.65, 40.0, 0.50, 0.0, 0.0, 0.0, true, "pm-updown", UP_TOKEN, DOWN_TOKEN));
         ParameciumMakerStrategy lowFloorLag40 = new ParameciumMakerStrategy(new ParameciumMakerStrategyConfig(
                 "5m", 5_000L, 298_000L, 5_000L, 200L, 0.02, 0.98,
-                0.012, 0.004, 0.030, 1.0, 0.50, 0.075, 0.030, 0.0,
-                6, 25, 2, 1, 100, 0.28, 40.0, 0.50, 0.0, 0.0, 0.0, true, 0.0, 0.80, 12.0, "pm-updown", UP_TOKEN, DOWN_TOKEN));
+                0.012, 0.004, 0.030, 1.0, 0.0, 0.075, 0.030, 0.0,
+                6, 25, 2, 1, 100, 0.28, 40.0, 0.50, 0.0, 0.0, 0.0, true, "pm-updown", UP_TOKEN, DOWN_TOKEN));
         ParameciumMakerStrategy lowFloorLag20 = new ParameciumMakerStrategy(new ParameciumMakerStrategyConfig(
                 "5m", 5_000L, 298_000L, 5_000L, 200L, 0.02, 0.98,
-                0.012, 0.004, 0.030, 1.0, 0.50, 0.075, 0.030, 0.0,
-                6, 25, 2, 1, 100, 0.28, 20.0, 0.50, 0.0, 0.0, 0.0, true, 0.0, 0.80, 12.0, "pm-updown", UP_TOKEN, DOWN_TOKEN));
+                0.012, 0.004, 0.030, 1.0, 0.0, 0.075, 0.030, 0.0,
+                6, 25, 2, 1, 100, 0.28, 20.0, 0.50, 0.0, 0.0, 0.0, true, "pm-updown", UP_TOKEN, DOWN_TOKEN));
 
         for (ParameciumMakerStrategy s : List.of(highFloor, lowFloorLag40, lowFloorLag20)) {
             PolymarketOrderBook b = new PolymarketOrderBook();
@@ -708,9 +696,9 @@ class ParameciumMakerStrategyTest {
                 0.020, 1.0, 0.50,
                 0.075, 0.030, 0.0,
                 6, 10, 2, 1, 40,
-                0.28, 48.0, 0.75,
+                0.28, 40.0, 0.75,
                 0.0, 0.0, 0.0,
-                false, 0.0, 0.80, 12.0,
+                false,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
 
@@ -952,7 +940,7 @@ class ParameciumMakerStrategyTest {
         assertThat(singleCancelCalls[0]).isZero();
         assertThat(batchCancelCalls).isEmpty();
 
-        // 1. Sharp downward spot shock invalidates all 4 UP rungs AND rolls all 4 DOWN rungs up +2c in ONE atomic 8-order batch cancel!
+        // 1. Sharp downward spot shock (-150 USD >> 2.5*sig1s) invalidates all 4 UP rungs AND rolls all 4 DOWN rungs up in ONE atomic 8-order batch cancel
         long tShockMs = cStartMs + 5_000L;
         engine.onCoinbaseUsdTrade(tShockMs, 49_850.0, 2.0, false);
         assertThat(singleCancelCalls[0]).isZero();
@@ -982,9 +970,9 @@ class ParameciumMakerStrategyTest {
                 0.030, 1.0, 0.50,
                 0.075, 0.030, 0.0,
                 6, 10, 4, 1, 100,
-                0.28, 48.0, 0.75,
+                0.28, 40.0, 0.75,
                 0.50, 1.00, 0.010,
-                true, 0.0, 0.80, 12.0,
+                true,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
 
@@ -1177,23 +1165,82 @@ class ParameciumMakerStrategyTest {
     }
 
     @Test
-    void shouldEvacuateOnPeerExodusBeforeToxicSweepAndCancelStrandedQuotesInBothLiveAndBacktest() {
+    void shouldMaintainAnalyticalVarianceContinuityAt60sBoundaryAndSuppressImpulseJumpWhenDisabled() {
+        long cStartSec = 1_796_521_200L;
+        long cStartMs = cStartSec * 1_000L;
+        long cEndSec = cStartSec + 300L;
+        long cEndMs = cEndSec * 1_000L;
+
+        // (A) Exact analytical continuity across tau = 60.01s vs 59.99s with default twapEffectiveLagSec = 40.0s
+        PolymarketOrderBook contBook = new PolymarketOrderBook();
+        ParameciumMakerStrategy contStrategy = new ParameciumMakerStrategy(ParameciumMakerStrategyConfig.defaults());
+        CoreTradingEngine contEngine = createImmediateFixture(contBook, contStrategy, 2_500.0).engine();
+        contEngine.beginCandleCycle(cStartSec, cEndSec, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        contEngine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+
+        long tPre60 = cEndMs - 60_001L;  // tau = 60.001s
+        long tPost60 = cEndMs - 59_999L; // tau = 59.999s
+        contStrategy.onSpotVolatility(tPre60, "BTCUSDT", 4.0, 20.0, 8.0);
+        contStrategy.onPolymarketCryptoPrice(tPre60, "btcusd", "chainlink", 49_985.0, tPre60);
+        contStrategy.onFastSpotMicro(tPre60, "BTCUSDT", 49_985.0, 0.0, 0.0);
+        double pBefore60 = contStrategy.getLastModelProbabilityUp();
+
+        contStrategy.onFastSpotMicro(tPost60, "BTCUSDT", 49_985.0, 0.0, 0.0);
+        double pAfter60 = contStrategy.getLastModelProbabilityUp();
+
+        assertThat(pBefore60).isBetween(0.15, 0.45);
+        assertThat(Math.abs(pAfter60 - pBefore60)).isLessThan(1e-4);
+
+        // (B) With impulseStepSigmaMult = 0.0 (disabled), a sharp +40 USD 2s bounce MUST NOT step +1c above peerBestBid
+        PolymarketOrderBook impBook = new PolymarketOrderBook();
+        ParameciumMakerStrategyConfig passiveCfg = new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 200L,
+                0.02, 0.98, 0.012, 0.004, 0.030, 1.0, 0.0,
+                0.075, 0.030, 0.0, 6, 25, 4, 1, 100,
+                0.28, 40.0, 0.75, 0.65, 1.00, 0.0, false,
+                "pm-updown", UP_TOKEN, DOWN_TOKEN);
+        ParameciumMakerStrategy passiveStrategy = new ParameciumMakerStrategy(passiveCfg);
+        CoreTradingEngine impEngine = createImmediateFixture(impBook, passiveStrategy, 10_000.0).engine();
+        impEngine.beginCandleCycle(cStartSec, cEndSec, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        impEngine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+
+        long t10s = cStartMs + 10_000L;
+        impEngine.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 50_000.0, t10s);
+        impEngine.onCoinbaseUsdTrade(t10s, 50_000.0, 0.5, true);
+        setBook(impBook, t10s, 5200, 6200, 3800, 4800);
+        impEngine.onOrderBookUpdated(t10s);
+
+        long t11s = cStartMs + 11_000L;
+        impEngine.onPolyBoltCryptoPrice(t11s, "btcusd", "chainlink", 50_040.0, t11s);
+        impEngine.onCoinbaseUsdTrade(t11s, 50_040.0, 1.0, true);
+        setBook(impBook, t11s, 5200, 6200, 3800, 4800);
+        impEngine.onOrderBookUpdated(t11s);
+
+        List<Long> upCents = impEngine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList();
+        assertThat(upCents).isNotEmpty().allMatch(c -> c <= 52L);
+    }
+
+    @Test
+    void shouldCancelStrandedQuotesAbovePeerBidInLiveWithoutPeerExodusBookChurn() {
         ParameciumMakerStrategyConfig cfg = new ParameciumMakerStrategyConfig(
                 "5m", 5_000L, 298_000L, 5_000L, 200L,
                 0.02, 0.98,
                 0.012, 0.004,
-                0.010, 0.0, 1.50,
+                0.010, 0.0, 0.0,
                 0.075, 0.030, 0.0,
                 6, 6, 2, 1, 25,
-                0.28, 48.0, 0.75,
+                0.28, 40.0, 0.75,
                 0.65, 1.00, 0.0,
-                true, 50.0, 0.80, 12.0,
+                true,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
 
-        // (A) LIVE gateway (isSimulated() == false) where /ws/market includes our own 6 resting shares!
         PolymarketOrderBook liveBook = new PolymarketOrderBook();
         liveBook.setMarketTokenIds(UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy liveStrategy = new ParameciumMakerStrategy(cfg);
+        assertThat(liveStrategy.requiresAllBookMutations()).isFalse();
+
         SpotTwapIndicator twap = new SpotTwapIndicator();
         FastSpotMicroIndicator fastMicro = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
         SpotVolatilityIndicator spotVol = new SpotVolatilityIndicator(SpotVolatilityIndicatorConfig.defaults(), fastMicro);
@@ -1267,14 +1314,11 @@ class ParameciumMakerStrategyTest {
         liveEngine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
         liveEngine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
 
-        // Seed 300 peer shares at UP 47c (mirrored at DOWN ask 53c), 250 at UP 46c, 250 at UP 45c; DOWN bid at 47c (mirrored at UP ask 53c)
         long t10s = cStartMs + 10_000L;
         liveBook.applyTickDelta(true, true, 4700, 300.0, t10s);
         liveBook.applyTickDelta(false, false, 5300, 300.0, t10s);
         liveBook.applyTickDelta(true, true, 4600, 250.0, t10s);
         liveBook.applyTickDelta(false, false, 5400, 250.0, t10s);
-        liveBook.applyTickDelta(true, true, 4500, 250.0, t10s);
-        liveBook.applyTickDelta(false, false, 5500, 250.0, t10s);
         liveBook.applyTickDelta(true, false, 5300, 300.0, t10s);
         liveBook.applyTickDelta(false, true, 4700, 300.0, t10s);
         liveEngine.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 50_000.0, t10s);
@@ -1285,37 +1329,22 @@ class ParameciumMakerStrategyTest {
                 .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
                 .containsExactlyInAnyOrder(47L, 46L);
 
-        // 1. Peer exodus at UP 47c: 290 of 300 peer shares cancel! Public /ws/market raw depth at 47c (and mirrored DOWN ask 53c)
-        //    is now 16.0 (10 peer + our own 6 sh), so getPeerRestingDepthAtTick == 10.0 (<= 12.0, 96.7% drop from 300 peak >= 80%).
-        //    Strategy MUST pull 47c immediately BEFORE peerBestBid even drops below 47c, AND step down to [46c, 45c]
-        //    without re-submitting onto the depleted 47c level!
+        // Partial depth depletion at UP 47c (FIFO peer fills ahead of us, 10 peer sh remain) MUST NOT self-cancel!
         long t10_3s = t10s + 300L;
         liveBook.applyTickDelta(true, true, 4700, 16.0, t10_3s);
         liveBook.applyTickDelta(false, false, 5300, 16.0, t10_3s);
         liveEngine.onOrderBookUpdated(t10_3s);
-
-        assertThat(liveEngine.getPeerBestBid(TradeDirection.UP)).isCloseTo(0.47, within(1e-9));
         assertThat(liveEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)
                 .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
-                .containsExactlyInAnyOrder(46L, 45L);
+                .containsExactlyInAnyOrder(47L, 46L);
 
-        // 2a. Early peer replenishment (< 2,000ms cooldown) immediately lifts the exodus ceiling at UP 47c!
-        long t11_1s = t10s + 1_100L; // 800ms after t10_3s (< 2,000ms PEER_EXODUS_COOLDOWN_MS)
-        liveBook.applyTickDelta(true, true, 4700, 80.0, t11_1s);
-        liveBook.applyTickDelta(false, false, 5300, 80.0, t11_1s);
-        liveEngine.onOrderBookUpdated(t11_1s);
-        assertThat(liveEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)
-                .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
-                .contains(47L);
-
-        // 2b. Stranded-above-peer-bid evacuation: drop DOWN 47c entirely to 0 peer shares (leaving only our own 6 sh
-        //     on raw /ws/market at DOWN 47c & mirrored UP ask 53c, peerBestBid(DOWN) = 45c).
+        // Stranded-above-peer-bid evacuation: DOWN 47c drops to 0 peer shares (only our own 6 sh remain, peerBestBid=45c)
         long t12_6s = t10s + 2_600L;
         liveBook.applyTickDelta(false, true, 4500, 100.0, t12_6s);
         liveBook.applyTickDelta(true, false, 5500, 100.0, t12_6s);
         liveBook.applyTickDelta(false, true, 4600, 0.0, t12_6s);
         liveBook.applyTickDelta(true, false, 5400, 0.0, t12_6s);
-        liveBook.applyTickDelta(false, true, 4700, 6.0, t12_6s); // only our own 6 shares remain at DOWN 47c!
+        liveBook.applyTickDelta(false, true, 4700, 6.0, t12_6s);
         liveBook.applyTickDelta(true, false, 5300, 6.0, t12_6s);
         liveEngine.onOrderBookUpdated(t12_6s);
 
@@ -1323,46 +1352,6 @@ class ParameciumMakerStrategyTest {
                 .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
                 .doesNotContain(47L)
                 .allMatch(c -> c <= 45L);
-
-        // (B) BACKTEST parity (SimulatedClobExecutionEngine): UP 47c and 46c suffer 300 -> 8 peer exodus ->
-        //     strategy evacuates to <= 45c BEFORE toxic taker sell sweep hits 47c & 46c!
-        PolymarketOrderBook simBook = new PolymarketOrderBook();
-        ParameciumMakerStrategy simStrategy = new ParameciumMakerStrategy(cfg);
-        EngineFixture fx = createImmediateFixture(simBook, simStrategy, 2_500.0);
-        CoreTradingEngine simEngine = fx.engine();
-        SimulatedClobExecutionEngine sim = fx.sim();
-
-        simEngine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
-        simEngine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
-        setBook(simBook, t10s, 4700, 5300, 4700, 5300);
-        simBook.applyTickDelta(true, true, 4700, 300.0, t10s);
-        simBook.applyTickDelta(false, false, 5300, 300.0, t10s);
-        simBook.applyTickDelta(true, true, 4600, 300.0, t10s);
-        simBook.applyTickDelta(false, false, 5400, 300.0, t10s);
-        simBook.applyTickDelta(true, true, 4500, 250.0, t10s);
-        simBook.applyTickDelta(false, false, 5500, 250.0, t10s);
-        simEngine.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 50_000.0, t10s);
-        simEngine.onCoinbaseUsdTrade(t10s, 50_000.0, 0.5, true);
-        simEngine.onOrderBookUpdated(t10s);
-
-        assertThat(simEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)
-                .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
-                .containsExactlyInAnyOrder(47L, 46L);
-
-        simBook.applyTickDelta(true, true, 4700, 8.0, t10_3s);
-        simBook.applyTickDelta(false, false, 5300, 8.0, t10_3s);
-        simBook.applyTickDelta(true, true, 4600, 8.0, t10_3s);
-        simBook.applyTickDelta(false, false, 5400, 8.0, t10_3s);
-        simEngine.onOrderBookUpdated(t10_3s);
-
-        assertThat(simEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)
-                .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
-                .allMatch(c -> c <= 45L);
-
-        // Toxic taker sell sweeps UP 47c and 46c -> ZERO adverse fills on our strategy!
-        sim.onLastTrade(true, false, 4700, 50.0, t10_3s + 20L);
-        sim.onLastTrade(true, false, 4600, 50.0, t10_3s + 25L);
-        assertThat(simEngine.getOpenShares(TradeDirection.UP)).isZero();
     }
 
     private static EngineFixture createImmediateFixture(

@@ -69,8 +69,8 @@ public class DataCollectorService {
      * @param symbol                          configured trading symbol (default BTCUSDT)
      * @param timeframes                      configured Polymarket market timeframes (default {@code ["15m", "5m"]})
      * @param streamsEnabled                  whether collector streams are enabled (default true)
-     * @param binanceSpotBookTickerEnabled    whether to connect and persist Binance Spot {@code bookTicker} (default false)
-     * @param binanceFuturesBookTickerEnabled whether to connect and persist Binance USD-M Futures {@code bookTicker} (default false)
+     * @param binanceSpotBookTickerEnabled    whether to connect and persist Binance Spot {@code bookTicker} (default true)
+     * @param binanceFuturesBookTickerEnabled whether to connect and persist Binance USD-M Futures {@code bookTicker} (default true)
      */
     @Inject
     public DataCollectorService(
@@ -87,9 +87,9 @@ public class DataCollectorService {
             List<String> timeframes,
             @ConfigProperty(name = "polymarket.collector.streams-enabled", defaultValue = "true")
             boolean streamsEnabled,
-            @ConfigProperty(name = "polymarket.collector.binance.spot-book-ticker-enabled", defaultValue = "false")
+            @ConfigProperty(name = "polymarket.collector.binance.spot-book-ticker-enabled", defaultValue = "true")
             boolean binanceSpotBookTickerEnabled,
-            @ConfigProperty(name = "polymarket.collector.binance.futures-book-ticker-enabled", defaultValue = "false")
+            @ConfigProperty(name = "polymarket.collector.binance.futures-book-ticker-enabled", defaultValue = "true")
             boolean binanceFuturesBookTickerEnabled) {
         this.binanceConnector = binanceConnector;
         this.binanceStorage = binanceStorage;

@@ -25,17 +25,19 @@ import java.util.List;
  *       symmetric fair-value quoting and worst-of ("fastest venue wins") defensive ladder cancellation, and continuous
  *       cross-candle 1-second realized volatility from {@link SpotVolatilityIndicatorListener}.</li>
  *   <li><b>60-Second Chainlink TWAP Binary Fair Value</b>: Evaluates {@code P_fair(UP)} against the candle's
- *       opening 60s TWAP strike {@code K} using calibrated effective TWAP variance {@code max(1, tau - twapEffectiveLagSec)s}
- *       and realized volatility floor {@code minSigma1sBps} for {@code tau >= 60s}, and progressively locks in observed
- *       Chainlink {@code price_crypto} ticks inside {@code [tEnd - 60s, t]} with analytic remaining variance
- *       {@code sigma_1s^2 * tau^3 / 10_800} for {@code tau < 60s}.</li>
+ *       opening 60s TWAP strike {@code K} using analytically continuous effective TWAP variance
+ *       {@code sigma_1s^2 * max(1, tau - twapEffectiveLagSec) + sigmaFloorTwapUsd^2} (joining smoothly at
+ *       {@code tau = 60s} when {@code twapEffectiveLagSec = 40s}) and realized volatility floor {@code minSigma1sBps}
+ *       for {@code tau >= 60s}, and progressively locks in observed Chainlink {@code price_crypto} ticks inside
+ *       {@code [tEnd - 60s, t]} with analytic remaining variance {@code sigma_1s^2 * tau^3 / 10_800} for {@code tau < 60s}.</li>
  *   <li><b>Gamma-Adaptive Peer-Only {@code best_bid} Anchoring &amp; Fair-Value Cushion</b>: Scales both entry and keep
  *       fair-value margins by binary Gamma {@code 4 * P_fair * (1 - P_fair)} and anchors passive ladders
  *       {@code round(bboGammaOffsetCents * 4 * P_fair * (1 - P_fair))} cents below peer-only {@code best_bid}
  *       (excluding own {@code LIVE} resting quotes via {@link StrategyContext#getPeerBestBid(TradeDirection)} so
  *       {@code LIVE}, {@code PAPER}, and {@code BACKTEST} share identical BBO anchoring without self-stepping, while
- *       retaining raw {@code best_ask} for CTF complement {@code POST_ONLY} non-crossing safety), stepping {@code +1c}
- *       above peer {@code best_bid} only on a fresh favorable 2-second fast-spot impulse.</li>
+ *       retaining raw {@code best_ask} for CTF complement {@code POST_ONLY} non-crossing safety), optionally stepping
+ *       {@code +1c} above peer {@code best_bid} when {@code impulseStepSigmaMult > 0} and a fresh favorable 2-second
+ *       fast-spot impulse occurs.</li>
  *   <li><b>Asymmetric Inventory Price Skew</b>: Shifts both fair-value margins and {@code best_bid} anchoring offsets
  *       linearly with normalized net directional imbalance {@code u_side = clamp((Q_same - Q_opp) / maxNetImbalanceShares, -1, +1)}
  *       — demanding deeper edge and passive BBO offset on the overweight side ({@code u_side > 0}) while relaxing
@@ -67,7 +69,6 @@ public class ParameciumMakerStrategy
     private static final long IMPULSE_MAX_STALE_MS = 2_500L;
     private static final long FLOW_TOXICITY_MAX_STALE_MS = 2_500L;
     private static final long PROACTIVE_CEX_EVAL_INTERVAL_MS = 100L;
-    private static final long PEER_EXODUS_COOLDOWN_MS = 2_000L;
     private static final long CANCEL_WATCHDOG_MS = 15_000L;
     private static final double BASIS_EMA_ALPHA = 0.12;
     private static final double PROACTIVE_CEX_MOVE_SIGMA_MULT = 0.35;
@@ -122,10 +123,6 @@ public class ParameciumMakerStrategy
     private final double toxicFlowEdgeSkew;
     private final boolean flowToxicityEnabled;
     private final boolean cancelStrandedAbovePeerBid;
-    private final double peerExodusMinPeakShares;
-    private final double peerExodusKeepFraction;
-    private final double peerExodusMinRemainingShares;
-    private final boolean peerExodusEnabled;
     private final String defaultMarketId;
     private final String upToken;
     private final String downToken;
@@ -144,7 +141,6 @@ public class ParameciumMakerStrategy
     private final int[] restingUpShares = new int[MAX_LADDER_SLOTS];
     private final boolean[] cancelPendingUp = new boolean[MAX_LADDER_SLOTS];
     private final long[] cancelReqUpMs = new long[MAX_LADDER_SLOTS];
-    private final double[] slotPeakPeerUpShares = new double[MAX_LADDER_SLOTS];
     private final int[] slotMaxPeerBidUpCents = new int[MAX_LADDER_SLOTS];
     private long lastSubmitUpMs = -60_000L;
 
@@ -153,7 +149,6 @@ public class ParameciumMakerStrategy
     private final int[] restingDownShares = new int[MAX_LADDER_SLOTS];
     private final boolean[] cancelPendingDown = new boolean[MAX_LADDER_SLOTS];
     private final long[] cancelReqDownMs = new long[MAX_LADDER_SLOTS];
-    private final double[] slotPeakPeerDownShares = new double[MAX_LADDER_SLOTS];
     private final int[] slotMaxPeerBidDownCents = new int[MAX_LADDER_SLOTS];
     private long lastSubmitDownMs = -60_000L;
 
@@ -187,11 +182,6 @@ public class ParameciumMakerStrategy
     private double lastProactiveEvalCancelUpUsd = Double.NaN;
     private double lastProactiveEvalCancelDownUsd = Double.NaN;
     private double lastProactiveEvalToxicSigned = 0.0;
-
-    private int exodusCeilingCentUp = MAX_CENT + 1;
-    private long exodusCeilingTsUpMs = 0L;
-    private int exodusCeilingCentDown = MAX_CENT + 1;
-    private long exodusCeilingTsDownMs = 0L;
 
     private double relBasisEma = 0.0;
     private boolean hasBasisSample = false;
@@ -254,10 +244,6 @@ public class ParameciumMakerStrategy
                 || this.binanceCancelLeadWeight > 0.0
                 || this.toxicFlowEdgeSkew > 0.0;
         this.cancelStrandedAbovePeerBid = unwrapped.cancelStrandedAbovePeerBid();
-        this.peerExodusMinPeakShares = unwrapped.peerExodusMinPeakShares();
-        this.peerExodusKeepFraction = Math.clamp(1.0 - unwrapped.peerExodusDropRatio(), 0.0, 1.0);
-        this.peerExodusMinRemainingShares = unwrapped.peerExodusMinRemainingShares();
-        this.peerExodusEnabled = this.peerExodusMinPeakShares > 0.0;
         this.defaultMarketId = unwrapped.defaultMarketId();
         this.upToken = unwrapped.upToken();
         this.downToken = unwrapped.downToken();
@@ -289,11 +275,6 @@ public class ParameciumMakerStrategy
     }
 
     @Override
-    public boolean requiresAllBookMutations() {
-        return peerExodusEnabled;
-    }
-
-    @Override
     public boolean usesIndicatorListener(Class<?> listenerType) {
         return listenerType == FastSpotMicroListener.class
                 || listenerType == SpotVolatilityIndicatorListener.class
@@ -307,7 +288,7 @@ public class ParameciumMakerStrategy
         }
         this.context = context;
         if (Log.isInfoEnabled()) {
-            Log.infof("Initialized %s (tf=%s, tau=[%d..%d ms], price=[%.2f..%.2f], edge=%.3f/%.3f+gamma=%.3f, bboGammaOff=%.2fc, impSig=%.2f, invSkew=+%.3f/-%.3f/%.2fc, bnLead=%.2f/%.2f, toxSkew=%.4f, peerGuard=%s/%.0f/%.2f/%.0f, minSig=%.2fbps, twapLag=%.1fs, twapFlr=%.2f, ladder=%dx%dc @ %d sh, maxNetImb=%d sh)",
+            Log.infof("Initialized %s (tf=%s, tau=[%d..%d ms], price=[%.2f..%.2f], edge=%.3f/%.3f+gamma=%.3f, bboGammaOff=%.2fc, impSig=%.2f, invSkew=+%.3f/-%.3f/%.2fc, bnLead=%.2f/%.2f, toxSkew=%.4f, strandedGuard=%s, minSig=%.2fbps, twapLag=%.1fs, twapFlr=%.2f, ladder=%dx%dc @ %d sh, maxNetImb=%d sh)",
                     getName(),
                     config.timeframe().getCode(),
                     minTauMs,
@@ -326,9 +307,6 @@ public class ParameciumMakerStrategy
                     binanceCancelLeadWeight,
                     toxicFlowEdgeSkew,
                     cancelStrandedAbovePeerBid,
-                    peerExodusMinPeakShares,
-                    config.peerExodusDropRatio(),
-                    peerExodusMinRemainingShares,
                     config.minSigma1sBps(),
                     twapEffectiveLagSec,
                     sigmaFloorTwapUsd,
@@ -364,10 +342,6 @@ public class ParameciumMakerStrategy
         lastProactiveEvalCancelUpUsd = Double.NaN;
         lastProactiveEvalCancelDownUsd = Double.NaN;
         lastProactiveEvalToxicSigned = 0.0;
-        exodusCeilingCentUp = MAX_CENT + 1;
-        exodusCeilingTsUpMs = 0L;
-        exodusCeilingCentDown = MAX_CENT + 1;
-        exodusCeilingTsDownMs = 0L;
         relBasisEma = 0.0;
         hasBasisSample = false;
         lastPbReceiptMs = 0L;
@@ -602,12 +576,12 @@ public class ParameciumMakerStrategy
         boolean matched = updateSlotOnReport(
                 cid, status, reportTs, isPartialFill, isTerminal, execShares,
                 restingUpIds, restingUpCents, restingUpShares, cancelPendingUp, cancelReqUpMs,
-                slotPeakPeerUpShares, slotMaxPeerBidUpCents);
+                slotMaxPeerBidUpCents);
         if (!matched) {
             updateSlotOnReport(
                     cid, status, reportTs, isPartialFill, isTerminal, execShares,
                     restingDownIds, restingDownCents, restingDownShares, cancelPendingDown, cancelReqDownMs,
-                    slotPeakPeerDownShares, slotMaxPeerBidDownCents);
+                    slotMaxPeerBidDownCents);
         }
 
         if ((isFill || isCancelled)
@@ -621,10 +595,6 @@ public class ParameciumMakerStrategy
 
     @Override
     public void onCandleResolution(TradeDirection actualOutcome) {
-        exodusCeilingCentUp = MAX_CENT + 1;
-        exodusCeilingTsUpMs = 0L;
-        exodusCeilingCentDown = MAX_CENT + 1;
-        exodusCeilingTsDownMs = 0L;
         clearAllLocalSlots();
     }
 
@@ -666,7 +636,6 @@ public class ParameciumMakerStrategy
             int[] shares,
             boolean[] cancelPending,
             long[] cancelReqMs,
-            double[] peakPeerShares,
             int[] maxPeerBidCents) {
         for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
             if (cid.equals(ids[s])) {
@@ -676,7 +645,6 @@ public class ParameciumMakerStrategy
                     shares[s] = 0;
                     cancelPending[s] = false;
                     cancelReqMs[s] = 0L;
-                    peakPeerShares[s] = 0.0;
                     maxPeerBidCents[s] = 0;
                 } else if (isPartialFill && execShares > 0) {
                     shares[s] = Math.max(0, shares[s] - execShares);
@@ -729,10 +697,6 @@ public class ParameciumMakerStrategy
             lastBestAskUp = Double.NaN;
             lastBestBidDown = Double.NaN;
             lastBestAskDown = Double.NaN;
-            exodusCeilingCentUp = MAX_CENT + 1;
-            exodusCeilingTsUpMs = 0L;
-            exodusCeilingCentDown = MAX_CENT + 1;
-            exodusCeilingTsDownMs = 0L;
             clearAllLocalSlots();
         }
     }
@@ -782,7 +746,8 @@ public class ParameciumMakerStrategy
 
         if (tauSec >= 60.0) {
             double tauEff = Math.max(1.0, tauSec - twapEffectiveLagSec);
-            double invDenom = 1.0 / Math.max(1e-6, sig1s * Math.sqrt(tauEff));
+            double remVar = sig1s * sig1s * tauEff + sigmaFloorTwapUsd * sigmaFloorTwapUsd;
+            double invDenom = 1.0 / Math.max(1e-6, Math.sqrt(remVar));
             double pQuoteUp = Math.clamp(normCdf((sQuoteHat - targetTwapOpenUsd) * invDenom), 0.001, 0.999);
             lastModelProbUp = pQuoteUp;
             lastCancelProbUp = (sCancelUpHat == sQuoteHat)
@@ -885,16 +850,16 @@ public class ParameciumMakerStrategy
         int peerBidCentDown = 0;
         int upBboCapCent = MAX_CENT;
         int downBboCapCent = MAX_CENT;
-        int upExodusCeilingCent = MAX_CENT + 1;
-        int downExodusCeilingCent = MAX_CENT + 1;
         if (bookFresh) {
-            double refSpotUsd = (!Double.isNaN(lastEffectiveFastSpotUsd) && lastEffectiveFastSpotUsd > 0.0)
-                    ? lastEffectiveFastSpotUsd
-                    : (targetTwapOpenUsd > 0.0 ? targetTwapOpenUsd : 50_000.0);
-            double impulseThreshUsd = impulseStepSigmaMult * effectiveSig1sUsd(refSpotUsd);
-            double impulse2sUsd = computeFastSpotImpulse2sUsd(nowMs);
-            upFavorableImpulse = impulse2sUsd >= impulseThreshUsd;
-            downFavorableImpulse = (-impulse2sUsd) >= impulseThreshUsd;
+            if (impulseStepSigmaMult > 0.0) {
+                double refSpotUsd = (!Double.isNaN(lastEffectiveFastSpotUsd) && lastEffectiveFastSpotUsd > 0.0)
+                        ? lastEffectiveFastSpotUsd
+                        : (targetTwapOpenUsd > 0.0 ? targetTwapOpenUsd : 50_000.0);
+                double impulseThreshUsd = impulseStepSigmaMult * effectiveSig1sUsd(refSpotUsd);
+                double impulse2sUsd = computeFastSpotImpulse2sUsd(nowMs);
+                upFavorableImpulse = impulse2sUsd >= impulseThreshUsd;
+                downFavorableImpulse = (-impulse2sUsd) >= impulseThreshUsd;
+            }
 
             double peerBidUp = resolvePeerBestBid(TradeDirection.UP, lastBestBidUp);
             double peerBidDown = resolvePeerBestBid(TradeDirection.DOWN, lastBestBidDown);
@@ -905,16 +870,16 @@ public class ParameciumMakerStrategy
             double pUpForBbo = Double.isFinite(pQuoteUp) ? pQuoteUp : 0.50;
             upBboCapCent = computeBboCapCent(pUpForBbo, uUp, peerBidCentUp, upFavorableImpulse);
             downBboCapCent = computeBboCapCent(1.0 - pUpForBbo, uDown, peerBidCentDown, downFavorableImpulse);
-            upExodusCeilingCent = updateSidePeerExodusState(true, nowMs, peerBidCentUp);
-            downExodusCeilingCent = updateSidePeerExodusState(false, nowMs, peerBidCentDown);
+            updateSlotMaxPeerBids(true, peerBidCentUp);
+            updateSlotMaxPeerBids(false, peerBidCentDown);
         }
 
         cancelSideRiskViolations(
                 true, nowMs, pCancelUp, uUp, advToxicUp, lastBestAskUp, upMaxAddShares,
-                hasFreshPeerBidUp, peerBidCentUp, upBboCapCent, upExodusCeilingCent);
+                hasFreshPeerBidUp, peerBidCentUp, upBboCapCent);
         cancelSideRiskViolations(
                 false, nowMs, pCancelDown, uDown, advToxicDown, lastBestAskDown, downMaxAddShares,
-                hasFreshPeerBidDown, peerBidCentDown, downBboCapCent, downExodusCeilingCent);
+                hasFreshPeerBidDown, peerBidCentDown, downBboCapCent);
         flushPreparedCancels();
     }
 
@@ -928,8 +893,7 @@ public class ParameciumMakerStrategy
             int maxAddShares,
             boolean hasFreshPeerBid,
             int currentPeerBestBidCent,
-            int currentBboCapCent,
-            int exodusCeilingCent) {
+            int currentBboCapCent) {
         String[] ids = isUp ? restingUpIds : restingDownIds;
         int[] cents = isUp ? restingUpCents : restingDownCents;
         int[] shares = isUp ? restingUpShares : restingDownShares;
@@ -956,8 +920,7 @@ public class ParameciumMakerStrategy
             boolean crossedKnownAsk = hasAsk && slotCent > strictBelowAskCent;
             boolean strandedAbovePeerBid = isSlotStrandedAbovePeerBid(
                     slotCent, maxPeerBidCents[s], hasFreshPeerBid, currentPeerBestBidCent, currentBboCapCent);
-            boolean aboveExodusCeiling = slotCent > exodusCeilingCent;
-            if (capExceeded || edgeLost || crossedKnownAsk || strandedAbovePeerBid || aboveExodusCeiling) {
+            if (capExceeded || edgeLost || crossedKnownAsk || strandedAbovePeerBid) {
                 cancelSlot(isUp, s, nowMs);
             }
             keptShares += shares[s];
@@ -1031,37 +994,41 @@ public class ParameciumMakerStrategy
             double uUp = computeSideImbalanceRatio(openUp, openDown);
             double uDown = -uUp;
 
-            double refSpotUsd = (!Double.isNaN(lastEffectiveFastSpotUsd) && lastEffectiveFastSpotUsd > 0.0)
-                    ? lastEffectiveFastSpotUsd
-                    : targetTwapOpenUsd;
-            double impulseThreshUsd = impulseStepSigmaMult * effectiveSig1sUsd(refSpotUsd);
-            double impulse2sUsd = computeFastSpotImpulse2sUsd(nowMs);
-            boolean upFavorableImpulse = impulse2sUsd >= impulseThreshUsd;
-            boolean downFavorableImpulse = (-impulse2sUsd) >= impulseThreshUsd;
+            boolean upFavorableImpulse = false;
+            boolean downFavorableImpulse = false;
+            if (impulseStepSigmaMult > 0.0) {
+                double refSpotUsd = (!Double.isNaN(lastEffectiveFastSpotUsd) && lastEffectiveFastSpotUsd > 0.0)
+                        ? lastEffectiveFastSpotUsd
+                        : targetTwapOpenUsd;
+                double impulseThreshUsd = impulseStepSigmaMult * effectiveSig1sUsd(refSpotUsd);
+                double impulse2sUsd = computeFastSpotImpulse2sUsd(nowMs);
+                upFavorableImpulse = impulse2sUsd >= impulseThreshUsd;
+                downFavorableImpulse = (-impulse2sUsd) >= impulseThreshUsd;
+            }
 
             double peerBestBidUp = resolvePeerBestBid(TradeDirection.UP, lastBestBidUp);
             double peerBestBidDown = resolvePeerBestBid(TradeDirection.DOWN, lastBestBidDown);
             int peerBestBidCentUp = Double.isFinite(peerBestBidUp) ? (int) Math.floor(peerBestBidUp * 100.0 + 1e-6) : 0;
             int peerBestBidCentDown = Double.isFinite(peerBestBidDown) ? (int) Math.floor(peerBestBidDown * 100.0 + 1e-6) : 0;
-            int upExodusCeilingCent = updateSidePeerExodusState(true, nowMs, peerBestBidCentUp);
-            int downExodusCeilingCent = updateSidePeerExodusState(false, nowMs, peerBestBidCentDown);
+            updateSlotMaxPeerBids(true, peerBestBidCentUp);
+            updateSlotMaxPeerBids(false, peerBestBidCentDown);
 
             int upBboCapCent = computeBboCapCent(pUp, uUp, peerBestBidCentUp, upFavorableImpulse);
             int downBboCapCent = computeBboCapCent(pDown, uDown, peerBestBidCentDown, downFavorableImpulse);
 
             int upRungs = buildDesiredLadderCents(
                     pUp, pCancelUp, uUp, advToxicUp, peerBestBidUp, lastBestAskUp,
-                    upMaxAddShares, upBboCapCent, upExodusCeilingCent, desiredUpCents);
+                    upMaxAddShares, upBboCapCent, desiredUpCents);
             int downRungs = buildDesiredLadderCents(
                     pDown, pCancelDown, uDown, advToxicDown, peerBestBidDown, lastBestAskDown,
-                    downMaxAddShares, downBboCapCent, downExodusCeilingCent, desiredDownCents);
+                    downMaxAddShares, downBboCapCent, desiredDownCents);
 
             reconcileExistingSideSlots(
                     true, nowMs, pCancelUp, uUp, advToxicUp, peerBestBidUp, lastBestAskUp,
-                    upMaxAddShares, upBboCapCent, upExodusCeilingCent, upRungs, desiredUpCents, upRungMatched);
+                    upMaxAddShares, upBboCapCent, upRungs, desiredUpCents, upRungMatched);
             reconcileExistingSideSlots(
                     false, nowMs, pCancelDown, uDown, advToxicDown, peerBestBidDown, lastBestAskDown,
-                    downMaxAddShares, downBboCapCent, downExodusCeilingCent, downRungs, desiredDownCents, downRungMatched);
+                    downMaxAddShares, downBboCapCent, downRungs, desiredDownCents, downRungMatched);
             flushPreparedCancels();
 
             double remainingFreeUsd = context.getAccountBalanceUsd();
@@ -1136,10 +1103,9 @@ public class ParameciumMakerStrategy
 
     /**
      * Computes desired passive {@code BUY} ladder prices in integer cents for one side using Gamma-adaptive,
-     * inventory-skewed, and flow-toxicity-cushioned fair-value margin, {@code bboCapCent}, and any active L2
-     * {@code exodusCeilingCent}, bounded by the full {@code effectiveBaseEdgeMargin} under both {@code pFairSide}
-     * and {@code pCancelSide} so every newly submitted rung retains the full {@code hysteresisBand} cushion above
-     * the worst-of defensive {@code keepEdgeMargin}.
+     * inventory-skewed, and flow-toxicity-cushioned fair-value margin and {@code bboCapCent}, bounded by the full
+     * {@code effectiveBaseEdgeMargin} under both {@code pFairSide} and {@code pCancelSide} so every newly submitted
+     * rung retains the full {@code hysteresisBand} cushion above the worst-of defensive {@code keepEdgeMargin}.
      *
      * @param pFairSide         model quoting fair probability for this side
      * @param pCancelSide       worst-of defensive fair probability for this side
@@ -1149,7 +1115,6 @@ public class ParameciumMakerStrategy
      * @param bestAskSide       current CLOB best ask for this side
      * @param maxAddShares      remaining net directional share headroom on this side
      * @param bboCapCent        maximum BBO-anchored quote price in integer cents from {@link #computeBboCapCent}
-     * @param exodusCeilingCent active L2 peer-exodus price ceiling in integer cents ({@code MAX_CENT + 1} when inactive)
      * @param outCents          destination buffer receiving desired rung prices in descending order
      * @return number of valid ladder rungs populated into {@code outCents}
      */
@@ -1162,7 +1127,6 @@ public class ParameciumMakerStrategy
             double bestAskSide,
             int maxAddShares,
             int bboCapCent,
-            int exodusCeilingCent,
             int[] outCents) {
         for (int i = 0; i < MAX_LADDER_SLOTS; i++) {
             outCents[i] = 0;
@@ -1180,8 +1144,8 @@ public class ParameciumMakerStrategy
         }
         int bestBidCent = (int) Math.floor(bestBidSide * 100.0 + 1e-6);
         int topCent = Math.min(
-                exodusCeilingCent,
-                Math.min(strictBelowAskCent, Math.min(maxQuotePriceCent, Math.min(fairBidCent, bboCapCent))));
+                strictBelowAskCent,
+                Math.min(maxQuotePriceCent, Math.min(fairBidCent, bboCapCent)));
         int minAllowedCent = Math.max(minQuotePriceCent, bestBidCent - maxBidOffsetCents);
         if (topCent < minAllowedCent) {
             return 0;
@@ -1199,74 +1163,20 @@ public class ParameciumMakerStrategy
     }
 
     /**
-     * Updates per-slot observed peer depth peaks and observed peer BBO highs for {@code side}, and returns the active
-     * peer-exodus price ceiling in cents ({@code MAX_CENT + 1} when no level is currently suppressed).
+     * Updates per-slot observed peer BBO highs for {@code side} when {@code cancelStrandedAbovePeerBid} is enabled.
      */
-    private int updateSidePeerExodusState(boolean isUp, long nowMs, int currentPeerBestBidCent) {
-        TradeDirection side = isUp ? TradeDirection.UP : TradeDirection.DOWN;
-        String[] ids = isUp ? restingUpIds : restingDownIds;
-        int[] cents = isUp ? restingUpCents : restingDownCents;
-        boolean[] cancelPending = isUp ? cancelPendingUp : cancelPendingDown;
-        double[] peakPeer = isUp ? slotPeakPeerUpShares : slotPeakPeerDownShares;
-        int[] maxPeerBidCents = isUp ? slotMaxPeerBidUpCents : slotMaxPeerBidDownCents;
-
-        int ceilingCent = isUp ? exodusCeilingCentUp : exodusCeilingCentDown;
-        long ceilingTs = isUp ? exodusCeilingTsUpMs : exodusCeilingTsDownMs;
-        if (ceilingCent <= MAX_CENT) {
-            boolean expired = nowMs < ceilingTs || (nowMs - ceilingTs) > PEER_EXODUS_COOLDOWN_MS;
-            boolean replenished = false;
-            if (!expired && peerExodusEnabled && (ceilingCent + 1) <= MAX_CENT) {
-                double evacuatedLevelDepth = context.getPeerRestingDepthAtTick(side, true, (ceilingCent + 1) * 100);
-                replenished = Double.isFinite(evacuatedLevelDepth) && evacuatedLevelDepth >= peerExodusMinPeakShares;
-            }
-            if (expired || replenished) {
-                ceilingCent = MAX_CENT + 1;
-                ceilingTs = 0L;
-            }
+    private void updateSlotMaxPeerBids(boolean isUp, int currentPeerBestBidCent) {
+        if (!cancelStrandedAbovePeerBid || currentPeerBestBidCent <= 0) {
+            return;
         }
-
+        String[] ids = isUp ? restingUpIds : restingDownIds;
+        boolean[] cancelPending = isUp ? cancelPendingUp : cancelPendingDown;
+        int[] maxPeerBidCents = isUp ? slotMaxPeerBidUpCents : slotMaxPeerBidDownCents;
         for (int s = 0; s < ladderLevels; s++) {
-            if (ids[s].isEmpty() || cancelPending[s]) {
-                continue;
-            }
-            if (currentPeerBestBidCent > maxPeerBidCents[s]) {
+            if (!ids[s].isEmpty() && !cancelPending[s] && currentPeerBestBidCent > maxPeerBidCents[s]) {
                 maxPeerBidCents[s] = currentPeerBestBidCent;
             }
-            if (!peerExodusEnabled) {
-                continue;
-            }
-            int slotCent = cents[s];
-            if (slotCent <= 0) {
-                continue;
-            }
-            double peerDepth = context.getPeerRestingDepthAtTick(side, true, slotCent * 100);
-            if (!Double.isFinite(peerDepth) || peerDepth < 0.0) {
-                continue;
-            }
-            double peak = peakPeer[s];
-            if (peerDepth > peak) {
-                peak = peerDepth;
-                peakPeer[s] = peak;
-            }
-            if (peak >= peerExodusMinPeakShares
-                    && peerDepth <= (peak * peerExodusKeepFraction + 1e-6)
-                    && peerDepth <= (peerExodusMinRemainingShares + 1e-6)) {
-                int newCeiling = Math.max(0, slotCent - 1);
-                if (newCeiling < ceilingCent) {
-                    ceilingCent = newCeiling;
-                }
-                ceilingTs = nowMs;
-            }
         }
-
-        if (isUp) {
-            exodusCeilingCentUp = ceilingCent;
-            exodusCeilingTsUpMs = ceilingTs;
-        } else {
-            exodusCeilingCentDown = ceilingCent;
-            exodusCeilingTsDownMs = ceilingTs;
-        }
-        return ceilingCent;
     }
 
     private boolean isSlotStrandedAbovePeerBid(
@@ -1287,7 +1197,7 @@ public class ParameciumMakerStrategy
 
     /**
      * Reconciles existing resting slots on one side against desired ladder rungs in two deterministic passes
-     * (pass 1: risk/range/peer-exodus cancellations and exact rung matches; pass 2: roll-up or hysteresis FIFO retention).
+     * (pass 1: risk/range cancellations and exact rung matches; pass 2: roll-up or hysteresis FIFO retention).
      */
     private void reconcileExistingSideSlots(
             boolean isUp,
@@ -1299,7 +1209,6 @@ public class ParameciumMakerStrategy
             double bestAskSide,
             int maxAddShares,
             int currentBboCapCent,
-            int exodusCeilingCent,
             int rungCount,
             int[] targetCents,
             boolean[] rungMatched) {
@@ -1341,9 +1250,8 @@ public class ParameciumMakerStrategy
             boolean tooDeep = slotCent < (minAllowedCent - 1);
             boolean strandedAbovePeerBid = isSlotStrandedAbovePeerBid(
                     slotCent, maxPeerBidCents[s], hasPeerBid, bestBidCent, currentBboCapCent);
-            boolean aboveExodusCeiling = slotCent > exodusCeilingCent;
 
-            if (capExceeded || crossedOrAboveMax || edgeLost || tooDeep || strandedAbovePeerBid || aboveExodusCeiling) {
+            if (capExceeded || crossedOrAboveMax || edgeLost || tooDeep || strandedAbovePeerBid) {
                 cancelSlot(isUp, s, nowMs);
                 keptShares += shares[s];
                 slotPassHandledScratch[s] = true;
@@ -1400,13 +1308,11 @@ public class ParameciumMakerStrategy
         if (rungCount <= 0 || maxAddShares < MIN_CLOB_SHARES || availableUsd <= 0.0) {
             return cmdCount;
         }
-        TradeDirection side = isUp ? TradeDirection.UP : TradeDirection.DOWN;
         String[] ids = isUp ? restingUpIds : restingDownIds;
         int[] cents = isUp ? restingUpCents : restingDownCents;
         int[] shares = isUp ? restingUpShares : restingDownShares;
         boolean[] cancelPending = isUp ? cancelPendingUp : cancelPendingDown;
         long[] cancelReqMs = isUp ? cancelReqUpMs : cancelReqDownMs;
-        double[] peakPeerShares = isUp ? slotPeakPeerUpShares : slotPeakPeerDownShares;
         int[] maxPeerBidCents = isUp ? slotMaxPeerBidUpCents : slotMaxPeerBidDownCents;
         long lastSubmitMs = isUp ? lastSubmitUpMs : lastSubmitDownMs;
 
@@ -1457,10 +1363,6 @@ public class ParameciumMakerStrategy
             shares[freeSlot] = orderSh;
             cancelPending[freeSlot] = false;
             cancelReqMs[freeSlot] = 0L;
-            double initPeerDepth = peerExodusEnabled
-                    ? context.getPeerRestingDepthAtTick(side, true, priceCent * 100)
-                    : 0.0;
-            peakPeerShares[freeSlot] = (Double.isFinite(initPeerDepth) && initPeerDepth > 0.0) ? initPeerDepth : 0.0;
             maxPeerBidCents[freeSlot] = Math.max(0, currentPeerBestBidCent);
             if (isUp) {
                 lastSubmitUpMs = nowMs;
@@ -1606,10 +1508,10 @@ public class ParameciumMakerStrategy
         List<OpenOrder> openOrders = context.getOpenOrders();
         syncSideWithEngineOrders(
                 openOrders, restingUpIds, restingUpCents, restingUpShares, cancelPendingUp, cancelReqUpMs,
-                slotPeakPeerUpShares, slotMaxPeerBidUpCents);
+                slotMaxPeerBidUpCents);
         syncSideWithEngineOrders(
                 openOrders, restingDownIds, restingDownCents, restingDownShares, cancelPendingDown, cancelReqDownMs,
-                slotPeakPeerDownShares, slotMaxPeerBidDownCents);
+                slotMaxPeerBidDownCents);
     }
 
     private void syncSideWithEngineOrders(
@@ -1619,7 +1521,6 @@ public class ParameciumMakerStrategy
             int[] shares,
             boolean[] cancelPending,
             long[] cancelReqMs,
-            double[] peakPeerShares,
             int[] maxPeerBidCents) {
         for (int s = 0; s < ladderLevels; s++) {
             String cid = ids[s];
@@ -1641,7 +1542,6 @@ public class ParameciumMakerStrategy
                 shares[s] = 0;
                 cancelPending[s] = false;
                 cancelReqMs[s] = 0L;
-                peakPeerShares[s] = 0.0;
                 maxPeerBidCents[s] = 0;
             }
         }
@@ -1658,7 +1558,6 @@ public class ParameciumMakerStrategy
             restingUpShares[s] = 0;
             cancelPendingUp[s] = false;
             cancelReqUpMs[s] = 0L;
-            slotPeakPeerUpShares[s] = 0.0;
             slotMaxPeerBidUpCents[s] = 0;
 
             restingDownIds[s] = "";
@@ -1666,7 +1565,6 @@ public class ParameciumMakerStrategy
             restingDownShares[s] = 0;
             cancelPendingDown[s] = false;
             cancelReqDownMs[s] = 0L;
-            slotPeakPeerDownShares[s] = 0.0;
             slotMaxPeerBidDownCents[s] = 0;
         }
     }
