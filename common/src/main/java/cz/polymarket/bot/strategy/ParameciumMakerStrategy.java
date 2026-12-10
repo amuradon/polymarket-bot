@@ -74,6 +74,11 @@ public class ParameciumMakerStrategy
     private static final double PROACTIVE_CEX_MOVE_SIGMA_MULT = 0.35;
     private static final double PROACTIVE_TOXIC_EDGE_STEP = 0.005;
     private static final double MAX_TOXIC_EDGE_ADD = 0.15;
+    private static final double MAX_MARKET_MID_SPREAD = 0.12;
+    private static final int OBI_WINDOW_TICKS = 300;
+    private static final double OBI_DECAY_TICKS = 100.0;
+    private static final double OBI_PRIOR_SHARES = 25.0;
+    private static final double CEX_DELTA_EMA_TAU_MS = 2_000.0;
 
     private static final int FM_RING_CAP = 4_096;
     private static final int FM_RING_MASK = FM_RING_CAP - 1;
@@ -122,6 +127,10 @@ public class ParameciumMakerStrategy
     private final double binanceCancelLeadWeight;
     private final double toxicFlowEdgeSkew;
     private final boolean flowToxicityEnabled;
+    private final double marketMidWeight;
+    private final double maxOverMidMargin;
+    private final double obiMicropriceScale;
+    private final boolean marketAnchoringEnabled;
     private final boolean cancelStrandedAbovePeerBid;
     private final String defaultMarketId;
     private final String upToken;
@@ -142,6 +151,8 @@ public class ParameciumMakerStrategy
     private final boolean[] cancelPendingUp = new boolean[MAX_LADDER_SLOTS];
     private final long[] cancelReqUpMs = new long[MAX_LADDER_SLOTS];
     private final int[] slotMaxPeerBidUpCents = new int[MAX_LADDER_SLOTS];
+    private final double[] slotEntryModelProbUp = new double[MAX_LADDER_SLOTS];
+    private final double[] slotEntryEffProbUp = new double[MAX_LADDER_SLOTS];
     private long lastSubmitUpMs = -60_000L;
 
     private final String[] restingDownIds = new String[MAX_LADDER_SLOTS];
@@ -150,6 +161,8 @@ public class ParameciumMakerStrategy
     private final boolean[] cancelPendingDown = new boolean[MAX_LADDER_SLOTS];
     private final long[] cancelReqDownMs = new long[MAX_LADDER_SLOTS];
     private final int[] slotMaxPeerBidDownCents = new int[MAX_LADDER_SLOTS];
+    private final double[] slotEntryModelProbDown = new double[MAX_LADDER_SLOTS];
+    private final double[] slotEntryEffProbDown = new double[MAX_LADDER_SLOTS];
     private long lastSubmitDownMs = -60_000L;
 
     private final int[] desiredUpCents = new int[MAX_LADDER_SLOTS];
@@ -198,6 +211,11 @@ public class ParameciumMakerStrategy
     private double lastModelProbUp = Double.NaN;
     private double lastCancelProbUp = Double.NaN;
     private double lastCancelProbDown = Double.NaN;
+    private double cancelProbEmaUp = Double.NaN;
+    private double cancelProbEmaDown = Double.NaN;
+    private long lastCancelEmaTsMs = 0L;
+    private double mktProbEmaUp = Double.NaN;
+    private long lastMktEmaTsMs = 0L;
 
     private boolean evaluatingQuotes = false;
     private boolean shutdownRequested = false;
@@ -243,6 +261,10 @@ public class ParameciumMakerStrategy
         this.flowToxicityEnabled = this.binanceQuoteLeadWeight > 0.0
                 || this.binanceCancelLeadWeight > 0.0
                 || this.toxicFlowEdgeSkew > 0.0;
+        this.marketMidWeight = unwrapped.marketMidWeight();
+        this.maxOverMidMargin = unwrapped.maxOverMidMargin();
+        this.obiMicropriceScale = unwrapped.obiMicropriceScale();
+        this.marketAnchoringEnabled = this.marketMidWeight > 0.0 || this.maxOverMidMargin < 0.999;
         this.cancelStrandedAbovePeerBid = unwrapped.cancelStrandedAbovePeerBid();
         this.defaultMarketId = unwrapped.defaultMarketId();
         this.upToken = unwrapped.upToken();
@@ -288,7 +310,7 @@ public class ParameciumMakerStrategy
         }
         this.context = context;
         if (Log.isInfoEnabled()) {
-            Log.infof("Initialized %s (tf=%s, tau=[%d..%d ms], price=[%.2f..%.2f], edge=%.3f/%.3f+gamma=%.3f, bboGammaOff=%.2fc, impSig=%.2f, invSkew=+%.3f/-%.3f/%.2fc, bnLead=%.2f/%.2f, toxSkew=%.4f, strandedGuard=%s, minSig=%.2fbps, twapLag=%.1fs, twapFlr=%.2f, ladder=%dx%dc @ %d sh, maxNetImb=%d sh)",
+            Log.infof("Initialized %s (tf=%s, tau=[%d..%d ms], price=[%.2f..%.2f], edge=%.3f/%.3f+gamma=%.3f, bboGammaOff=%.2fc, impSig=%.2f, invSkew=+%.3f/-%.3f/%.2fc, bnLead=%.2f/%.2f, toxSkew=%.4f, mktAnchor=w%.2f/cap%.3f/obi%.3f, strandedGuard=%s, minSig=%.2fbps, twapLag=%.1fs, twapFlr=%.2f, ladder=%dx%dc @ %d sh, maxNetImb=%d sh)",
                     getName(),
                     config.timeframe().getCode(),
                     minTauMs,
@@ -306,6 +328,9 @@ public class ParameciumMakerStrategy
                     binanceQuoteLeadWeight,
                     binanceCancelLeadWeight,
                     toxicFlowEdgeSkew,
+                    marketMidWeight,
+                    maxOverMidMargin,
+                    obiMicropriceScale,
                     cancelStrandedAbovePeerBid,
                     config.minSigma1sBps(),
                     twapEffectiveLagSec,
@@ -356,6 +381,11 @@ public class ParameciumMakerStrategy
         lastModelProbUp = Double.NaN;
         lastCancelProbUp = Double.NaN;
         lastCancelProbDown = Double.NaN;
+        cancelProbEmaUp = Double.NaN;
+        cancelProbEmaDown = Double.NaN;
+        lastCancelEmaTsMs = 0L;
+        mktProbEmaUp = Double.NaN;
+        lastMktEmaTsMs = 0L;
         lastSubmitUpMs = -60_000L;
         lastSubmitDownMs = -60_000L;
         clearAllLocalSlots();
@@ -576,12 +606,12 @@ public class ParameciumMakerStrategy
         boolean matched = updateSlotOnReport(
                 cid, status, reportTs, isPartialFill, isTerminal, execShares,
                 restingUpIds, restingUpCents, restingUpShares, cancelPendingUp, cancelReqUpMs,
-                slotMaxPeerBidUpCents);
+                slotMaxPeerBidUpCents, slotEntryModelProbUp, slotEntryEffProbUp);
         if (!matched) {
             updateSlotOnReport(
                     cid, status, reportTs, isPartialFill, isTerminal, execShares,
                     restingDownIds, restingDownCents, restingDownShares, cancelPendingDown, cancelReqDownMs,
-                    slotMaxPeerBidDownCents);
+                    slotMaxPeerBidDownCents, slotEntryModelProbDown, slotEntryEffProbDown);
         }
 
         if ((isFill || isCancelled)
@@ -636,7 +666,9 @@ public class ParameciumMakerStrategy
             int[] shares,
             boolean[] cancelPending,
             long[] cancelReqMs,
-            int[] maxPeerBidCents) {
+            int[] maxPeerBidCents,
+            double[] entryModelProbs,
+            double[] entryEffProbs) {
         for (int s = 0; s < MAX_LADDER_SLOTS; s++) {
             if (cid.equals(ids[s])) {
                 if (isTerminal) {
@@ -646,6 +678,8 @@ public class ParameciumMakerStrategy
                     cancelPending[s] = false;
                     cancelReqMs[s] = 0L;
                     maxPeerBidCents[s] = 0;
+                    entryModelProbs[s] = Double.NaN;
+                    entryEffProbs[s] = Double.NaN;
                 } else if (isPartialFill && execShares > 0) {
                     shares[s] = Math.max(0, shares[s] - execShares);
                 } else if ("CANCEL_REJECTED".equalsIgnoreCase(status)) {
@@ -692,6 +726,11 @@ public class ParameciumMakerStrategy
             lastModelProbUp = Double.NaN;
             lastCancelProbUp = Double.NaN;
             lastCancelProbDown = Double.NaN;
+            cancelProbEmaUp = Double.NaN;
+            cancelProbEmaDown = Double.NaN;
+            lastCancelEmaTsMs = 0L;
+            mktProbEmaUp = Double.NaN;
+            lastMktEmaTsMs = 0L;
             lastQuoteTsMs = 0L;
             lastBestBidUp = Double.NaN;
             lastBestAskUp = Double.NaN;
@@ -796,6 +835,47 @@ public class ParameciumMakerStrategy
                 lastCancelProbDown = 1.0 - Math.clamp(normCdf((projCancelDown - targetTwapOpenUsd) * invRemStd), 0.001, 0.999);
             }
         }
+        updateCancelProbEmas(nowMs, lastCancelProbUp, lastCancelProbDown);
+    }
+
+    private void updateCancelProbEmas(long nowMs, double pCancelUp, double pCancelDown) {
+        if (!Double.isFinite(pCancelUp) || !Double.isFinite(pCancelDown) || nowMs <= 0L) {
+            return;
+        }
+        if (!Double.isFinite(mktProbEmaUp)
+                || !Double.isFinite(cancelProbEmaUp)
+                || !Double.isFinite(cancelProbEmaDown)
+                || lastCancelEmaTsMs <= 0L
+                || nowMs < lastCancelEmaTsMs) {
+            cancelProbEmaUp = pCancelUp;
+            cancelProbEmaDown = pCancelDown;
+            lastCancelEmaTsMs = nowMs;
+            return;
+        }
+        long dtMs = nowMs - lastCancelEmaTsMs;
+        if (dtMs > 0L) {
+            double alpha = 1.0 - Math.exp(-dtMs / CEX_DELTA_EMA_TAU_MS);
+            cancelProbEmaUp += alpha * (pCancelUp - cancelProbEmaUp);
+            cancelProbEmaDown += alpha * (pCancelDown - cancelProbEmaDown);
+            lastCancelEmaTsMs = nowMs;
+        }
+    }
+
+    private void updateMarketProbEma(long nowMs, double mktProbUp) {
+        if (!Double.isFinite(mktProbUp) || nowMs <= 0L) {
+            return;
+        }
+        if (!Double.isFinite(mktProbEmaUp) || lastMktEmaTsMs <= 0L || nowMs < lastMktEmaTsMs) {
+            mktProbEmaUp = mktProbUp;
+            lastMktEmaTsMs = nowMs;
+            return;
+        }
+        long dtMs = nowMs - lastMktEmaTsMs;
+        if (dtMs > 0L) {
+            double alpha = 1.0 - Math.exp(-dtMs / CEX_DELTA_EMA_TAU_MS);
+            mktProbEmaUp += alpha * (mktProbUp - mktProbEmaUp);
+            lastMktEmaTsMs = nowMs;
+        }
     }
 
     /**
@@ -829,8 +909,8 @@ public class ParameciumMakerStrategy
         double uDown = -uUp;
 
         double pQuoteUp = lastModelProbUp;
-        double pCancelUp = Double.isFinite(lastCancelProbUp) ? lastCancelProbUp : pQuoteUp;
-        double pCancelDown = Double.isFinite(lastCancelProbDown)
+        double pCancelModelUp = Double.isFinite(lastCancelProbUp) ? lastCancelProbUp : pQuoteUp;
+        double pCancelModelDown = Double.isFinite(lastCancelProbDown)
                 ? lastCancelProbDown
                 : (Double.isFinite(pQuoteUp) ? (1.0 - pQuoteUp) : Double.NaN);
         double freshToxic = resolveFreshSignedToxicSurge(nowMs);
@@ -850,6 +930,8 @@ public class ParameciumMakerStrategy
         int peerBidCentDown = 0;
         int upBboCapCent = MAX_CENT;
         int downBboCapCent = MAX_CENT;
+        double pCancelEffUp = pCancelModelUp;
+        double pCancelEffDown = pCancelModelDown;
         if (bookFresh) {
             if (impulseStepSigmaMult > 0.0) {
                 double refSpotUsd = (!Double.isNaN(lastEffectiveFastSpotUsd) && lastEffectiveFastSpotUsd > 0.0)
@@ -867,7 +949,25 @@ public class ParameciumMakerStrategy
             hasFreshPeerBidDown = Double.isFinite(peerBidDown);
             peerBidCentUp = hasFreshPeerBidUp ? (int) Math.floor(peerBidUp * 100.0 + 1e-6) : 0;
             peerBidCentDown = hasFreshPeerBidDown ? (int) Math.floor(peerBidDown * 100.0 + 1e-6) : 0;
-            double pUpForBbo = Double.isFinite(pQuoteUp) ? pQuoteUp : 0.50;
+
+            double pMktUp = resolvePeerMarketProbUp(peerBidUp, peerBidDown);
+            double pMktDown = Double.isFinite(pMktUp) ? (1.0 - pMktUp) : Double.NaN;
+            if (Double.isFinite(pMktUp)) {
+                updateMarketProbEma(nowMs, pMktUp);
+            }
+            if (Double.isFinite(pCancelModelUp)) {
+                pCancelEffUp = computeMarketAnchoredCancelProb(
+                        pCancelModelUp, cancelProbEmaUp, pMktUp, mktProbEmaUp);
+            }
+            if (Double.isFinite(pCancelModelDown)) {
+                double mktEmaDown = Double.isFinite(mktProbEmaUp) ? (1.0 - mktProbEmaUp) : Double.NaN;
+                pCancelEffDown = computeMarketAnchoredCancelProb(
+                        pCancelModelDown, cancelProbEmaDown, pMktDown, mktEmaDown);
+            }
+
+            double pUpForBbo = Double.isFinite(pQuoteUp)
+                    ? anchorProbToMarket(pQuoteUp, pMktUp)
+                    : (Double.isFinite(pMktUp) ? pMktUp : 0.50);
             upBboCapCent = computeBboCapCent(pUpForBbo, uUp, peerBidCentUp, upFavorableImpulse);
             downBboCapCent = computeBboCapCent(1.0 - pUpForBbo, uDown, peerBidCentDown, downFavorableImpulse);
             updateSlotMaxPeerBids(true, peerBidCentUp);
@@ -875,10 +975,10 @@ public class ParameciumMakerStrategy
         }
 
         cancelSideRiskViolations(
-                true, nowMs, pCancelUp, uUp, advToxicUp, lastBestAskUp, upMaxAddShares,
+                true, nowMs, pCancelEffUp, pCancelModelUp, uUp, advToxicUp, lastBestAskUp, upMaxAddShares,
                 hasFreshPeerBidUp, peerBidCentUp, upBboCapCent);
         cancelSideRiskViolations(
-                false, nowMs, pCancelDown, uDown, advToxicDown, lastBestAskDown, downMaxAddShares,
+                false, nowMs, pCancelEffDown, pCancelModelDown, uDown, advToxicDown, lastBestAskDown, downMaxAddShares,
                 hasFreshPeerBidDown, peerBidCentDown, downBboCapCent);
         flushPreparedCancels();
     }
@@ -886,7 +986,8 @@ public class ParameciumMakerStrategy
     private void cancelSideRiskViolations(
             boolean isUp,
             long nowMs,
-            double pCancelSide,
+            double pCancelAnchoredSide,
+            double pCancelModelSide,
             double uSide,
             double adverseToxicSide,
             double bestAskSide,
@@ -899,9 +1000,9 @@ public class ParameciumMakerStrategy
         int[] shares = isUp ? restingUpShares : restingDownShares;
         boolean[] cancelPending = isUp ? cancelPendingUp : cancelPendingDown;
         int[] maxPeerBidCents = isUp ? slotMaxPeerBidUpCents : slotMaxPeerBidDownCents;
+        double[] entryModelProbs = isUp ? slotEntryModelProbUp : slotEntryModelProbDown;
+        double[] entryEffProbs = isUp ? slotEntryEffProbUp : slotEntryEffProbDown;
 
-        boolean hasFair = Double.isFinite(pCancelSide);
-        double effectiveKeepEdge = hasFair ? effectiveKeepEdgeMargin(pCancelSide, uSide, adverseToxicSide) : keepEdgeMargin;
         boolean hasAsk = Double.isFinite(bestAskSide) && bestAskSide > 0.01;
         int strictBelowAskCent = hasAsk ? strictBelowAskCent(bestAskSide) : MAX_CENT;
 
@@ -915,8 +1016,14 @@ public class ParameciumMakerStrategy
                 continue;
             }
             int slotCent = cents[s];
+            double pCancelSlot = computeSlotCancelProb(
+                    pCancelAnchoredSide, pCancelModelSide, entryModelProbs[s], entryEffProbs[s]);
+            boolean hasFair = Double.isFinite(pCancelSlot);
+            double effectiveKeepEdge = hasFair
+                    ? effectiveKeepEdgeMargin(pCancelSlot, uSide, adverseToxicSide)
+                    : keepEdgeMargin;
             boolean capExceeded = maxAddShares < MIN_CLOB_SHARES || (keptShares + shares[s]) > maxAddShares;
-            boolean edgeLost = hasFair && (pCancelSide - (slotCent * 0.01)) < effectiveKeepEdge;
+            boolean edgeLost = hasFair && (pCancelSlot - (slotCent * 0.01)) < effectiveKeepEdge;
             boolean crossedKnownAsk = hasAsk && slotCent > strictBelowAskCent;
             boolean strandedAbovePeerBid = isSlotStrandedAbovePeerBid(
                     slotCent, maxPeerBidCents[s], hasFreshPeerBid, currentPeerBestBidCent, currentBboCapCent);
@@ -979,10 +1086,10 @@ public class ParameciumMakerStrategy
                 return;
             }
 
-            double pUp = lastModelProbUp;
-            double pDown = 1.0 - pUp;
-            double pCancelUp = Double.isFinite(lastCancelProbUp) ? lastCancelProbUp : pUp;
-            double pCancelDown = Double.isFinite(lastCancelProbDown) ? lastCancelProbDown : pDown;
+            double pModelUp = lastModelProbUp;
+            double pModelDown = 1.0 - pModelUp;
+            double pCancelModelUp = Double.isFinite(lastCancelProbUp) ? lastCancelProbUp : pModelUp;
+            double pCancelModelDown = Double.isFinite(lastCancelProbDown) ? lastCancelProbDown : pModelDown;
             double freshToxic = resolveFreshSignedToxicSurge(nowMs);
             double advToxicUp = Math.max(0.0, -freshToxic);
             double advToxicDown = Math.max(0.0, freshToxic);
@@ -1013,33 +1120,53 @@ public class ParameciumMakerStrategy
             updateSlotMaxPeerBids(true, peerBestBidCentUp);
             updateSlotMaxPeerBids(false, peerBestBidCentDown);
 
-            int upBboCapCent = computeBboCapCent(pUp, uUp, peerBestBidCentUp, upFavorableImpulse);
-            int downBboCapCent = computeBboCapCent(pDown, uDown, peerBestBidCentDown, downFavorableImpulse);
+            double pMktUp = resolvePeerMarketProbUp(peerBestBidUp, peerBestBidDown);
+            double pMktDown = Double.isFinite(pMktUp) ? (1.0 - pMktUp) : Double.NaN;
+            if (Double.isFinite(pMktUp)) {
+                updateMarketProbEma(nowMs, pMktUp);
+            }
+            double pFairEffUp = anchorProbToMarket(pModelUp, pMktUp);
+            double pFairEffDown = anchorProbToMarket(pModelDown, pMktDown);
+            double mktEmaDown = Double.isFinite(mktProbEmaUp) ? (1.0 - mktProbEmaUp) : Double.NaN;
+            double pCancelEffUp = computeMarketAnchoredCancelProb(
+                    pCancelModelUp, cancelProbEmaUp, pMktUp, mktProbEmaUp);
+            double pCancelEffDown = computeMarketAnchoredCancelProb(
+                    pCancelModelDown, cancelProbEmaDown, pMktDown, mktEmaDown);
+
+            int upBboCapCent = computeBboCapCent(pFairEffUp, uUp, peerBestBidCentUp, upFavorableImpulse);
+            int downBboCapCent = computeBboCapCent(pFairEffDown, uDown, peerBestBidCentDown, downFavorableImpulse);
 
             int upRungs = buildDesiredLadderCents(
-                    pUp, pCancelUp, uUp, advToxicUp, peerBestBidUp, lastBestAskUp,
+                    pFairEffUp, pCancelEffUp, uUp, advToxicUp, peerBestBidUp, lastBestAskUp,
                     upMaxAddShares, upBboCapCent, desiredUpCents);
             int downRungs = buildDesiredLadderCents(
-                    pDown, pCancelDown, uDown, advToxicDown, peerBestBidDown, lastBestAskDown,
+                    pFairEffDown, pCancelEffDown, uDown, advToxicDown, peerBestBidDown, lastBestAskDown,
                     downMaxAddShares, downBboCapCent, desiredDownCents);
 
             reconcileExistingSideSlots(
-                    true, nowMs, pCancelUp, uUp, advToxicUp, peerBestBidUp, lastBestAskUp,
+                    true, nowMs, pCancelEffUp, pCancelModelUp, uUp, advToxicUp, peerBestBidUp, lastBestAskUp,
                     upMaxAddShares, upBboCapCent, upRungs, desiredUpCents, upRungMatched);
             reconcileExistingSideSlots(
-                    false, nowMs, pCancelDown, uDown, advToxicDown, peerBestBidDown, lastBestAskDown,
+                    false, nowMs, pCancelEffDown, pCancelModelDown, uDown, advToxicDown, peerBestBidDown, lastBestAskDown,
                     downMaxAddShares, downBboCapCent, downRungs, desiredDownCents, downRungMatched);
             flushPreparedCancels();
+
+            double entryModelUp = Math.min(pModelUp, pCancelModelUp);
+            double entryEffUp = Math.min(pFairEffUp, pCancelEffUp);
+            double entryModelDown = Math.min(pModelDown, pCancelModelDown);
+            double entryEffDown = Math.min(pFairEffDown, pCancelEffDown);
 
             double remainingFreeUsd = context.getAccountBalanceUsd();
             int cmdCount = 0;
             cmdCount = appendNewSideOrders(
-                    true, nowMs, upMaxAddShares, peerBestBidCentUp, upRungs, desiredUpCents, upRungMatched, remainingFreeUsd, cmdCount);
+                    true, nowMs, upMaxAddShares, peerBestBidCentUp, entryModelUp, entryEffUp,
+                    upRungs, desiredUpCents, upRungMatched, remainingFreeUsd, cmdCount);
             double upBatchUsd = sumBatchUsd(cmdCount, 0);
             remainingFreeUsd = Math.max(0.0, remainingFreeUsd - upBatchUsd);
 
             cmdCount = appendNewSideOrders(
-                    false, nowMs, downMaxAddShares, peerBestBidCentDown, downRungs, desiredDownCents, downRungMatched, remainingFreeUsd, cmdCount);
+                    false, nowMs, downMaxAddShares, peerBestBidCentDown, entryModelDown, entryEffDown,
+                    downRungs, desiredDownCents, downRungMatched, remainingFreeUsd, cmdCount);
 
             dispatchPreparedBatch(cmdCount);
         } finally {
@@ -1202,7 +1329,8 @@ public class ParameciumMakerStrategy
     private void reconcileExistingSideSlots(
             boolean isUp,
             long nowMs,
-            double pCancelSide,
+            double pCancelAnchoredSide,
+            double pCancelModelSide,
             double uSide,
             double adverseToxicSide,
             double bestBidSide,
@@ -1221,13 +1349,14 @@ public class ParameciumMakerStrategy
         int[] shares = isUp ? restingUpShares : restingDownShares;
         boolean[] cancelPending = isUp ? cancelPendingUp : cancelPendingDown;
         int[] maxPeerBidCents = isUp ? slotMaxPeerBidUpCents : slotMaxPeerBidDownCents;
+        double[] entryModelProbs = isUp ? slotEntryModelProbUp : slotEntryModelProbDown;
+        double[] entryEffProbs = isUp ? slotEntryEffProbUp : slotEntryEffProbDown;
         long lastSubmitMs = isUp ? lastSubmitUpMs : lastSubmitDownMs;
 
         int strictBelowAskCent = strictBelowAskCent(bestAskSide);
         boolean hasPeerBid = Double.isFinite(bestBidSide);
         int bestBidCent = hasPeerBid ? (int) Math.floor(bestBidSide * 100.0 + 1e-6) : 0;
         int minAllowedCent = Math.max(minQuotePriceCent, bestBidCent - maxBidOffsetCents);
-        double effectiveKeepEdge = effectiveKeepEdgeMargin(pCancelSide, uSide, adverseToxicSide);
         boolean cooldownReady = (nowMs - lastSubmitMs) >= requoteCooldownMs;
 
         int keptShares = 0;
@@ -1244,9 +1373,12 @@ public class ParameciumMakerStrategy
 
             int slotCent = cents[s];
             double slotPx = slotCent * 0.01;
+            double pCancelSlot = computeSlotCancelProb(
+                    pCancelAnchoredSide, pCancelModelSide, entryModelProbs[s], entryEffProbs[s]);
+            double effectiveKeepEdge = effectiveKeepEdgeMargin(pCancelSlot, uSide, adverseToxicSide);
             boolean capExceeded = maxAddShares < MIN_CLOB_SHARES || (keptShares + shares[s]) > maxAddShares;
             boolean crossedOrAboveMax = slotCent > strictBelowAskCent || slotCent > maxQuotePriceCent;
-            boolean edgeLost = (pCancelSide - slotPx) < effectiveKeepEdge;
+            boolean edgeLost = (pCancelSlot - slotPx) < effectiveKeepEdge;
             boolean tooDeep = slotCent < (minAllowedCent - 1);
             boolean strandedAbovePeerBid = isSlotStrandedAbovePeerBid(
                     slotCent, maxPeerBidCents[s], hasPeerBid, bestBidCent, currentBboCapCent);
@@ -1300,6 +1432,8 @@ public class ParameciumMakerStrategy
             long nowMs,
             int maxAddShares,
             int currentPeerBestBidCent,
+            double entryModelProb,
+            double entryEffProb,
             int rungCount,
             int[] targetCents,
             boolean[] rungMatched,
@@ -1314,6 +1448,8 @@ public class ParameciumMakerStrategy
         boolean[] cancelPending = isUp ? cancelPendingUp : cancelPendingDown;
         long[] cancelReqMs = isUp ? cancelReqUpMs : cancelReqDownMs;
         int[] maxPeerBidCents = isUp ? slotMaxPeerBidUpCents : slotMaxPeerBidDownCents;
+        double[] entryModelProbs = isUp ? slotEntryModelProbUp : slotEntryModelProbDown;
+        double[] entryEffProbs = isUp ? slotEntryEffProbUp : slotEntryEffProbDown;
         long lastSubmitMs = isUp ? lastSubmitUpMs : lastSubmitDownMs;
 
         int occupiedShares = 0;
@@ -1364,6 +1500,8 @@ public class ParameciumMakerStrategy
             cancelPending[freeSlot] = false;
             cancelReqMs[freeSlot] = 0L;
             maxPeerBidCents[freeSlot] = Math.max(0, currentPeerBestBidCent);
+            entryModelProbs[freeSlot] = entryModelProb;
+            entryEffProbs[freeSlot] = entryEffProb;
             if (isUp) {
                 lastSubmitUpMs = nowMs;
             } else {
@@ -1508,10 +1646,10 @@ public class ParameciumMakerStrategy
         List<OpenOrder> openOrders = context.getOpenOrders();
         syncSideWithEngineOrders(
                 openOrders, restingUpIds, restingUpCents, restingUpShares, cancelPendingUp, cancelReqUpMs,
-                slotMaxPeerBidUpCents);
+                slotMaxPeerBidUpCents, slotEntryModelProbUp, slotEntryEffProbUp);
         syncSideWithEngineOrders(
                 openOrders, restingDownIds, restingDownCents, restingDownShares, cancelPendingDown, cancelReqDownMs,
-                slotMaxPeerBidDownCents);
+                slotMaxPeerBidDownCents, slotEntryModelProbDown, slotEntryEffProbDown);
     }
 
     private void syncSideWithEngineOrders(
@@ -1521,7 +1659,9 @@ public class ParameciumMakerStrategy
             int[] shares,
             boolean[] cancelPending,
             long[] cancelReqMs,
-            int[] maxPeerBidCents) {
+            int[] maxPeerBidCents,
+            double[] entryModelProbs,
+            double[] entryEffProbs) {
         for (int s = 0; s < ladderLevels; s++) {
             String cid = ids[s];
             if (cid.isEmpty()) {
@@ -1543,6 +1683,8 @@ public class ParameciumMakerStrategy
                 cancelPending[s] = false;
                 cancelReqMs[s] = 0L;
                 maxPeerBidCents[s] = 0;
+                entryModelProbs[s] = Double.NaN;
+                entryEffProbs[s] = Double.NaN;
             }
         }
     }
@@ -1559,6 +1701,8 @@ public class ParameciumMakerStrategy
             cancelPendingUp[s] = false;
             cancelReqUpMs[s] = 0L;
             slotMaxPeerBidUpCents[s] = 0;
+            slotEntryModelProbUp[s] = Double.NaN;
+            slotEntryEffProbUp[s] = Double.NaN;
 
             restingDownIds[s] = "";
             restingDownCents[s] = 0;
@@ -1566,6 +1710,8 @@ public class ParameciumMakerStrategy
             cancelPendingDown[s] = false;
             cancelReqDownMs[s] = 0L;
             slotMaxPeerBidDownCents[s] = 0;
+            slotEntryModelProbDown[s] = Double.NaN;
+            slotEntryEffProbDown[s] = Double.NaN;
         }
     }
 
@@ -1744,6 +1890,101 @@ public class ParameciumMakerStrategy
             }
         }
         return Double.NaN;
+    }
+
+    /**
+     * Synthesizes a manipulation-resistant peer-only Polymarket {@code UP} fair probability from peer-only
+     * best bids across both complementary tokens ({@code b_peer,Up = peerBidUp}, {@code a_peer,Up = 1 - peerBidDown}),
+     * optionally tilted by zero-allocation 3-cent decayed peer L2 orderbook imbalance ({@code OBI_300}).
+     * Returns {@link Double#NaN} when the peer spread is crossed or exceeds {@code MAX_MARKET_MID_SPREAD}.
+     */
+    private double resolvePeerMarketProbUp(double peerBidUp, double peerBidDown) {
+        if (!marketAnchoringEnabled || !Double.isFinite(peerBidUp) || !Double.isFinite(peerBidDown)) {
+            return Double.NaN;
+        }
+        double bUp = Math.clamp(peerBidUp, 0.0, 1.0);
+        double aUp = Math.clamp(1.0 - peerBidDown, 0.0, 1.0);
+        if (aUp <= bUp || (aUp - bUp) > MAX_MARKET_MID_SPREAD) {
+            return Double.NaN;
+        }
+        double midUp = 0.5 * (bUp + aUp);
+        if (obiMicropriceScale > 0.0 && context != null) {
+            double obiUp = context.computePeerBookImbalance(
+                    TradeDirection.UP, OBI_WINDOW_TICKS, OBI_DECAY_TICKS, OBI_PRIOR_SHARES);
+            if (Double.isFinite(obiUp)) {
+                midUp += obiMicropriceScale * obiUp;
+            }
+        }
+        return Math.clamp(midUp, 0.001, 0.999);
+    }
+
+    /**
+     * Conservatively anchors a Gaussian model probability downward toward peer-only Polymarket fair value via
+     * {@code min(pModel, (1 - w_mkt) * pModel + w_mkt * pMkt, pMkt + maxOverMidMargin)}.
+     * <p>
+     * Strictly one-sided ({@code pEff <= pModel}): when CEX ({@code pModel}) prices a side below a stale
+     * Polymarket L2 Mid, valuation is never pulled upward into adverse selection; when Polymarket L2 Mid is
+     * below {@code pModel}, effective fair value is conservatively pulled downward toward the market consensus.
+     */
+    private double anchorProbToMarket(double pModelSide, double pMktSide) {
+        if (!marketAnchoringEnabled || !Double.isFinite(pMktSide) || pModelSide <= pMktSide) {
+            return pModelSide;
+        }
+        double blended = (1.0 - marketMidWeight) * pModelSide + marketMidWeight * pMktSide;
+        double capped = Math.min(blended, pMktSide + maxOverMidMargin);
+        return Math.clamp(capped, 0.001, 0.999);
+    }
+
+    /**
+     * Computes the continuous worst-of defensive cancel probability combining downward market anchoring with
+     * any fresh sub-2s adverse CEX drop ({@code min(anchor(pCancel, pMkt), anchor(emaCancel, emaMkt) + min(0, dModel))}).
+     * Guarantees exact {@code 1.0x} instant reaction to unpriced CEX drops without {@code >1.0x} amplification
+     * or double-counting once the Polymarket L2 Mid catches up.
+     */
+    private double computeMarketAnchoredCancelProb(
+            double pCancelModelSide,
+            double cancelModelEmaSide,
+            double pMktSide,
+            double mktEmaSide) {
+        double anchored = anchorProbToMarket(pCancelModelSide, pMktSide);
+        if (!marketAnchoringEnabled
+                || !Double.isFinite(pCancelModelSide)
+                || !Double.isFinite(cancelModelEmaSide)
+                || !Double.isFinite(pMktSide)
+                || !Double.isFinite(mktEmaSide)) {
+            return anchored;
+        }
+        double dModel = pCancelModelSide - cancelModelEmaSide;
+        if (dModel >= 0.0) {
+            return anchored;
+        }
+        double baselineAnchored = anchorProbToMarket(cancelModelEmaSide, mktEmaSide);
+        double shockAdjusted = Math.clamp(baselineAnchored + dModel, 0.001, 0.999);
+        return Math.min(anchored, shockAdjusted);
+    }
+
+    /**
+     * Evaluates the Dual-Trigger worst-of defensive cancel probability for a resting slot: the minimum of the
+     * market-anchored cancel probability and the slot's entry effective probability minus any adverse CEX model
+     * drop since slot submission.
+     */
+    private double computeSlotCancelProb(
+            double pCancelAnchoredSide,
+            double pCancelModelSide,
+            double entryModelProb,
+            double entryEffProb) {
+        if (!Double.isFinite(pCancelAnchoredSide)) {
+            return pCancelModelSide;
+        }
+        if (!marketAnchoringEnabled
+                || !Double.isFinite(pCancelModelSide)
+                || !Double.isFinite(entryModelProb)
+                || !Double.isFinite(entryEffProb)) {
+            return pCancelAnchoredSide;
+        }
+        double modelDrop = Math.min(0.0, pCancelModelSide - entryModelProb);
+        double pCancelSlotShock = Math.clamp(entryEffProb + modelDrop, 0.001, 0.999);
+        return Math.min(pCancelAnchoredSide, pCancelSlotShock);
     }
 
     /**

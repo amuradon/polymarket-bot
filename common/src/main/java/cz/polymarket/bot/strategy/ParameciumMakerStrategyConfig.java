@@ -9,9 +9,10 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
  * Immutable configuration bean for {@link ParameciumMakerStrategy}.
  * <p>
  * Models a two-sided {@code BUY}-only {@code GTC_POST_ONLY} binary market maker with a 1-cent order ladder,
- * 60-second Chainlink TWAP fair-value pricing, real-time de-biased {@code Binance Spot aggTrades} lead and worst-of
- * defensive cancellation, Gamma-adaptive {@code best_bid} anchoring and fair-value edge cushion, conditional fast-spot
- * impulse BBO improvement, stranded-quote protection, asymmetric inventory price skew,
+ * peer-only Polymarket L2 mid &amp; orderbook-imbalance ({@code OBI_300}) fair-value anchoring, 60-second Chainlink
+ * TWAP Gaussian pricing with Dual-Trigger defensive cancellation (market-anchored + instant CEX shock delta),
+ * real-time de-biased {@code Binance Spot aggTrades} lead, Gamma-adaptive {@code best_bid} anchoring and fair-value
+ * edge cushion, optional fast-spot impulse BBO improvement, stranded-quote protection, asymmetric inventory price skew,
  * queue-preserving hysteresis, and a hard net directional inventory imbalance ceiling
  * ({@code |Q_Up - Q_Down| <= maxNetImbalanceShares}).
  */
@@ -47,6 +48,9 @@ public class ParameciumMakerStrategyConfig {
     private final double binanceQuoteLeadWeight;
     private final double binanceCancelLeadWeight;
     private final double toxicFlowEdgeSkew;
+    private final double marketMidWeight;
+    private final double maxOverMidMargin;
+    private final double obiMicropriceScale;
     private final boolean cancelStrandedAbovePeerBid;
     private final String defaultMarketId;
     private final String upToken;
@@ -81,6 +85,9 @@ public class ParameciumMakerStrategyConfig {
      * @param binanceQuoteLeadWeight       weight in {@code [0.0, 1.0]} applied to de-biased Binance Spot {@code crossVenueLeadUsd} for symmetric fair-value quoting (default {@code 0.65})
      * @param binanceCancelLeadWeight      weight in {@code [0.0, 1.5]} applied to adverse de-biased Binance Spot {@code crossVenueLeadUsd} for worst-of defensive cancellation (default {@code 1.00})
      * @param toxicFlowEdgeSkew            extra fair-value margin demanded per unit of adverse 1s-vs-60s {@code signedToxicSurge} in {@code [0.0, 0.20]} (default {@code 0.0})
+     * @param marketMidWeight              downward-only shrinkage weight in {@code [0.0, 1.0]} pulling {@code P_gauss} toward lower peer-only Polymarket L2 fair value (never pulls upward above {@code P_gauss}, default {@code 0.25})
+     * @param maxOverMidMargin             hard upper cap in {@code [0.005, 1.0]} on how far effective fair value may exceed peer-only Polymarket L2 fair value (default {@code 0.060})
+     * @param obiMicropriceScale           probability microprice tilt in {@code [0.0, 0.10]} applied per unit of 3-cent decayed peer L2 orderbook imbalance ({@code 0.0} = disabled, default {@code 0.050})
      * @param cancelStrandedAbovePeerBid   whether to immediately cancel resting quotes stranded above {@code peerBestBid} after peer evacuation (default {@code false})
      * @param defaultMarketId              logical fallback market identifier (default {@code "pm-updown"})
      * @param upToken                 logical UP outcome token identifier (default {@code "UP"})
@@ -140,6 +147,12 @@ public class ParameciumMakerStrategyConfig {
             double binanceCancelLeadWeight,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.toxic-flow-edge-skew", defaultValue = "0.0")
             double toxicFlowEdgeSkew,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.market-mid-weight", defaultValue = "0.25")
+            double marketMidWeight,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-over-mid-margin", defaultValue = "0.060")
+            double maxOverMidMargin,
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.obi-microprice-scale", defaultValue = "0.050")
+            double obiMicropriceScale,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.cancel-stranded-above-peer-bid", defaultValue = "false")
             boolean cancelStrandedAbovePeerBid,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.default-market-id", defaultValue = "pm-updown")
@@ -234,6 +247,18 @@ public class ParameciumMakerStrategyConfig {
             throw new IllegalArgumentException(
                     "toxicFlowEdgeSkew must be in [0.0, 0.20], got " + toxicFlowEdgeSkew);
         }
+        if (!Double.isFinite(marketMidWeight) || marketMidWeight < 0.0 || marketMidWeight > 1.0) {
+            throw new IllegalArgumentException(
+                    "marketMidWeight must be in [0.0, 1.0], got " + marketMidWeight);
+        }
+        if (!Double.isFinite(maxOverMidMargin) || maxOverMidMargin < 0.005 || maxOverMidMargin > 1.0) {
+            throw new IllegalArgumentException(
+                    "maxOverMidMargin must be in [0.005, 1.0], got " + maxOverMidMargin);
+        }
+        if (!Double.isFinite(obiMicropriceScale) || obiMicropriceScale < 0.0 || obiMicropriceScale > 0.10) {
+            throw new IllegalArgumentException(
+                    "obiMicropriceScale must be in [0.0, 0.10], got " + obiMicropriceScale);
+        }
         if (defaultMarketId == null || defaultMarketId.isBlank()) {
             throw new IllegalArgumentException("defaultMarketId cannot be null or blank");
         }
@@ -270,6 +295,9 @@ public class ParameciumMakerStrategyConfig {
         this.binanceQuoteLeadWeight = binanceQuoteLeadWeight;
         this.binanceCancelLeadWeight = binanceCancelLeadWeight;
         this.toxicFlowEdgeSkew = toxicFlowEdgeSkew;
+        this.marketMidWeight = marketMidWeight;
+        this.maxOverMidMargin = maxOverMidMargin;
+        this.obiMicropriceScale = obiMicropriceScale;
         this.cancelStrandedAbovePeerBid = cancelStrandedAbovePeerBid;
         this.defaultMarketId = defaultMarketId.trim();
         this.upToken = upToken.trim();
@@ -309,6 +337,9 @@ public class ParameciumMakerStrategyConfig {
                 0.65,
                 1.00,
                 0.0,
+                0.25,
+                0.060,
+                0.050,
                 false,
                 "pm-updown",
                 "UP",
@@ -357,6 +388,9 @@ public class ParameciumMakerStrategyConfig {
                 config.binanceQuoteLeadWeight(),
                 config.binanceCancelLeadWeight(),
                 config.toxicFlowEdgeSkew(),
+                config.marketMidWeight(),
+                config.maxOverMidMargin(),
+                config.obiMicropriceScale(),
                 config.cancelStrandedAbovePeerBid(),
                 config.defaultMarketId(),
                 config.upToken(),
@@ -497,6 +531,21 @@ public class ParameciumMakerStrategyConfig {
     /** Returns the extra fair-value margin demanded per unit of adverse 1s-vs-60s {@code signedToxicSurge} in {@code [0.0, 0.20]}. */
     public double toxicFlowEdgeSkew() {
         return toxicFlowEdgeSkew;
+    }
+
+    /** Returns the linear shrinkage weight in {@code [0.0, 1.0]} blending peer-only Polymarket L2 fair value with {@code P_gauss}. */
+    public double marketMidWeight() {
+        return marketMidWeight;
+    }
+
+    /** Returns the hard upper cap in {@code [0.005, 1.0]} on how far effective fair value may exceed peer-only Polymarket L2 fair value. */
+    public double maxOverMidMargin() {
+        return maxOverMidMargin;
+    }
+
+    /** Returns the probability microprice tilt in {@code [0.0, 0.10]} applied per unit of 3-cent decayed peer L2 orderbook imbalance. */
+    public double obiMicropriceScale() {
+        return obiMicropriceScale;
     }
 
     /** Returns whether resting quotes stranded above {@code peerBestBid} after peer evacuation are cancelled immediately. */

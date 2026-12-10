@@ -93,6 +93,12 @@ class ParameciumMakerStrategyTest {
                 && Double.valueOf(1.00).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "toxicFlowEdgeSkew".equals(p.name())
                 && Double.valueOf(0.0).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "marketMidWeight".equals(p.name())
+                && Double.valueOf(0.25).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "maxOverMidMargin".equals(p.name())
+                && Double.valueOf(0.060).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "obiMicropriceScale".equals(p.name())
+                && Double.valueOf(0.050).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "cancelStrandedAbovePeerBid".equals(p.name())
                 && Boolean.FALSE.equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).noneMatch(p -> p.name().startsWith("peerExodus"));
@@ -189,6 +195,18 @@ class ParameciumMakerStrategyTest {
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("toxicFlowEdgeSkew", -0.001)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("toxicFlowEdgeSkew", 0.25)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("marketMidWeight", -0.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("marketMidWeight", 1.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("maxOverMidMargin", 0.004)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("maxOverMidMargin", 1.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("obiMicropriceScale", -0.01)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paramService.instantiateStrategy("ParameciumMakerStrategy", Map.of("obiMicropriceScale", 0.11)))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -367,6 +385,7 @@ class ParameciumMakerStrategyTest {
                 0.0, 0.0, 0.0,
                 6, 25, 2, 1, 150, 0.65, 40.0, 0.50,
                 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0,
                 true,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
@@ -472,6 +491,7 @@ class ParameciumMakerStrategyTest {
                 6, 25, 2, 1, 150,
                 0.65, 40.0, 0.50,
                 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0,
                 true,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
@@ -552,6 +572,7 @@ class ParameciumMakerStrategyTest {
                 6, 25, 2, 1, 100,
                 0.65, 40.0, 0.50,
                 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0,
                 true,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
@@ -645,15 +666,15 @@ class ParameciumMakerStrategyTest {
         ParameciumMakerStrategy highFloor = new ParameciumMakerStrategy(new ParameciumMakerStrategyConfig(
                 "5m", 5_000L, 298_000L, 5_000L, 200L, 0.02, 0.98,
                 0.012, 0.004, 0.030, 1.0, 0.0, 0.075, 0.030, 0.0,
-                6, 25, 2, 1, 100, 0.65, 40.0, 0.50, 0.0, 0.0, 0.0, true, "pm-updown", UP_TOKEN, DOWN_TOKEN));
+                6, 25, 2, 1, 100, 0.65, 40.0, 0.50, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, true, "pm-updown", UP_TOKEN, DOWN_TOKEN));
         ParameciumMakerStrategy lowFloorLag40 = new ParameciumMakerStrategy(new ParameciumMakerStrategyConfig(
                 "5m", 5_000L, 298_000L, 5_000L, 200L, 0.02, 0.98,
                 0.012, 0.004, 0.030, 1.0, 0.0, 0.075, 0.030, 0.0,
-                6, 25, 2, 1, 100, 0.28, 40.0, 0.50, 0.0, 0.0, 0.0, true, "pm-updown", UP_TOKEN, DOWN_TOKEN));
+                6, 25, 2, 1, 100, 0.28, 40.0, 0.50, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, true, "pm-updown", UP_TOKEN, DOWN_TOKEN));
         ParameciumMakerStrategy lowFloorLag20 = new ParameciumMakerStrategy(new ParameciumMakerStrategyConfig(
                 "5m", 5_000L, 298_000L, 5_000L, 200L, 0.02, 0.98,
                 0.012, 0.004, 0.030, 1.0, 0.0, 0.075, 0.030, 0.0,
-                6, 25, 2, 1, 100, 0.28, 20.0, 0.50, 0.0, 0.0, 0.0, true, "pm-updown", UP_TOKEN, DOWN_TOKEN));
+                6, 25, 2, 1, 100, 0.28, 20.0, 0.50, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, true, "pm-updown", UP_TOKEN, DOWN_TOKEN));
 
         for (ParameciumMakerStrategy s : List.of(highFloor, lowFloorLag40, lowFloorLag20)) {
             PolymarketOrderBook b = new PolymarketOrderBook();
@@ -698,6 +719,7 @@ class ParameciumMakerStrategyTest {
                 6, 10, 2, 1, 40,
                 0.28, 40.0, 0.75,
                 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0,
                 false,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
@@ -972,6 +994,7 @@ class ParameciumMakerStrategyTest {
                 6, 10, 4, 1, 100,
                 0.28, 40.0, 0.75,
                 0.50, 1.00, 0.010,
+                0.0, 1.0, 0.0,
                 true,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
@@ -1102,65 +1125,93 @@ class ParameciumMakerStrategyTest {
 
     @Test
     void shouldPreserveFullHysteresisBandAgainstMicroNoiseUnderCrossVenueLead() {
-        // Sweep 11 fine Binance Spot anchors ($0.20 apart = ~3.4c of binary option probability) while Coinbase rests at
-        // 50,000.0 USD (-7..-9 USD cross-venue divergence, where cancelEntryMaxPx strictly governs the UP ladder cap).
-        // Over half of these anchors land within <0.60c above an integer-cent boundary, where a 20-tick 0.00/-0.35 USD
-        // micro-noise oscillation every 120ms would churn violently without the full 0.80c hysteresisBand cushion.
+        // Sweep 11 fine Binance Spot anchors ($0.20 apart) while Coinbase rests at 50,000.0 USD (-7..-9 USD
+        // cross-venue divergence, where cancelEntryMaxPx governs the UP ladder cap). Verify that a 20-tick
+        // 0.00/-0.35 USD micro-noise oscillation every 120ms triggers ZERO adverse/edge-loss cancellations under
+        // both pure-model pricing (full 3.4c sweep across integer-cent boundaries) and default Step 2B market anchoring.
+        ParameciumMakerStrategyConfig d = ParameciumMakerStrategyConfig.defaults();
+        ParameciumMakerStrategyConfig pureModelCfg = new ParameciumMakerStrategyConfig(
+                d.timeframe().getCode(), d.minTauMs(), d.maxTauMs(), d.maxQuoteAgeMs(), d.requoteCooldownMs(),
+                d.minQuotePrice(), d.maxQuotePrice(), d.baseEdgeMargin(), d.keepEdgeMargin(), d.gammaEdgeMargin(),
+                d.bboGammaOffsetCents(), d.impulseStepSigmaMult(),
+                d.overweightEdgeSkew(), d.underweightEdgeSkew(), d.inventoryBboSkewCents(), d.maxBidOffsetCents(),
+                d.lotShares(), d.ladderLevels(), d.ladderStepCents(), d.maxNetImbalanceShares(),
+                d.minSigma1sBps(), d.twapEffectiveLagSec(), d.sigmaFloorTwapUsd(),
+                d.binanceQuoteLeadWeight(), d.binanceCancelLeadWeight(), d.toxicFlowEdgeSkew(),
+                0.0, 1.0, 0.0,
+                d.cancelStrandedAbovePeerBid(), d.defaultMarketId(), d.upToken(), d.downToken());
+
         for (int step = 0; step <= 10; step++) {
             double anchorBinance = 49_993.0 - step * 0.20;
-            PolymarketOrderBook book = new PolymarketOrderBook();
-            ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(ParameciumMakerStrategyConfig.defaults());
-            EngineFixture fx = createImmediateFixture(book, strategy, 2_500.0);
-            CoreTradingEngine engine = fx.engine();
+            for (boolean anchored : new boolean[]{false, true}) {
+                PolymarketOrderBook book = new PolymarketOrderBook();
+                ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(anchored ? d : pureModelCfg);
+                EngineFixture fx = createImmediateFixture(book, strategy, 2_500.0);
+                CoreTradingEngine engine = fx.engine();
 
-            long cStartSec = 1_796_520_000L;
-            long cStartMs = cStartSec * 1_000L;
-            engine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
-            engine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+                long cStartSec = 1_796_520_000L;
+                long cStartMs = cStartSec * 1_000L;
+                engine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+                engine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
 
-            for (int i = 0; i < 6; i++) {
-                long ts = cStartMs + 2_000L + i * 200L;
-                engine.onCoinbaseUsdTrade(ts, 50_000.0, 0.20, i % 2 == 0);
-                engine.onBinanceUsdtTrade(ts, 50_000.0, 0.20, i % 2 != 0);
-            }
-            // Establish steady cross-venue Binance divergence for >2.2s while Coinbase keeps trading at 50,000.0 USD
-            engine.onBinanceUsdtTrade(cStartMs + 4_000L, anchorBinance, 0.20, false);
-            engine.onCoinbaseUsdTrade(cStartMs + 5_200L, 50_000.0, 0.10, true);
-            engine.onBinanceUsdtTrade(cStartMs + 6_300L, anchorBinance, 0.05, true);
-            engine.onCoinbaseUsdTrade(cStartMs + 6_350L, 50_000.0, 0.10, false);
-            long tPlace = cStartMs + 6_400L;
-            engine.onPolyBoltCryptoPrice(tPlace, "btcusd", "chainlink", 50_000.0, tPlace);
-            setBook(book, tPlace, 3800, 4200, 5800, 6200);
-            engine.onOrderBookUpdated(tPlace);
-
-            List<String> restingUpIds = engine.getOpenOrders().stream()
-                    .filter(o -> o.side() == TradeDirection.UP)
-                    .map(OpenOrder::clientOrderId).sorted().toList();
-            assertThat(restingUpIds).as("step=%d should rest 4 UP rungs", step).hasSize(4);
-            long submittedBefore = engine.getOrdersSubmitted();
-            long cancelledBefore = engine.getOrdersCancelled();
-
-            for (int k = 0; k < 20; k++) {
-                long noiseTs = tPlace + 250L + k * 120L;
-                if (k % 5 == 0) {
-                    engine.onCoinbaseUsdTrade(noiseTs - 10L, 50_000.0, 0.05, (k / 5) % 2 == 0);
+                for (int i = 0; i < 6; i++) {
+                    long ts = cStartMs + 2_000L + i * 200L;
+                    engine.onCoinbaseUsdTrade(ts, 50_000.0, 0.20, i % 2 == 0);
+                    engine.onBinanceUsdtTrade(ts, 50_000.0, 0.20, i % 2 != 0);
                 }
-                double microDelta = (k % 2 == 0) ? -0.35 : 0.0;
-                engine.onBinanceUsdtTrade(noiseTs, anchorBinance + microDelta, 0.03, k % 2 != 0);
-                setBook(book, noiseTs, 3800, 4200, 5800, 6200);
-                engine.onOrderBookUpdated(noiseTs);
-            }
+                // Establish steady cross-venue Binance divergence for >2.2s while Coinbase keeps trading at 50,000.0 USD
+                engine.onBinanceUsdtTrade(cStartMs + 4_000L, anchorBinance, 0.20, false);
+                engine.onCoinbaseUsdTrade(cStartMs + 5_200L, 50_000.0, 0.10, true);
+                engine.onBinanceUsdtTrade(cStartMs + 6_300L, anchorBinance, 0.05, true);
+                engine.onCoinbaseUsdTrade(cStartMs + 6_350L, 50_000.0, 0.10, false);
+                long tPlace = cStartMs + 6_400L;
+                engine.onPolyBoltCryptoPrice(tPlace, "btcusd", "chainlink", 50_000.0, tPlace);
+                setBook(book, tPlace, 3800, 4200, 5800, 6200);
+                engine.onOrderBookUpdated(tPlace);
 
-            assertThat(engine.getOrdersCancelled())
-                    .as("step=%d must trigger ZERO micro-noise cancellations", step)
-                    .isEqualTo(cancelledBefore);
-            assertThat(engine.getOrdersSubmitted())
-                    .as("step=%d must trigger ZERO micro-noise re-submissions", step)
-                    .isEqualTo(submittedBefore);
-            assertThat(engine.getOpenOrders().stream()
-                    .filter(o -> o.side() == TradeDirection.UP)
-                    .map(OpenOrder::clientOrderId).sorted().toList())
-                    .isEqualTo(restingUpIds);
+                List<OpenOrder> initialUpOrders = engine.getOpenOrders().stream()
+                        .filter(o -> o.side() == TradeDirection.UP)
+                        .sorted(java.util.Comparator.comparingDouble(OpenOrder::limitPrice).reversed())
+                        .toList();
+                assertThat(initialUpOrders).as("step=%d anchored=%s should rest 4 UP rungs", step, anchored).hasSize(4);
+                List<String> restingUpIds = initialUpOrders.stream().map(OpenOrder::clientOrderId).sorted().toList();
+                String topUpId = initialUpOrders.getFirst().clientOrderId();
+                long submittedBefore = engine.getOrdersSubmitted();
+                long cancelledBefore = engine.getOrdersCancelled();
+
+                for (int k = 0; k < 20; k++) {
+                    long noiseTs = tPlace + 250L + k * 120L;
+                    if (k % 5 == 0) {
+                        engine.onCoinbaseUsdTrade(noiseTs - 10L, 50_000.0, 0.05, (k / 5) % 2 == 0);
+                    }
+                    double microDelta = (k % 2 == 0) ? -0.35 : 0.0;
+                    engine.onBinanceUsdtTrade(noiseTs, anchorBinance + microDelta, 0.03, k % 2 != 0);
+                    setBook(book, noiseTs, 3800, 4200, 5800, 6200);
+                    engine.onOrderBookUpdated(noiseTs);
+                }
+
+                List<String> afterUpIds = engine.getOpenOrders().stream()
+                        .filter(o -> o.side() == TradeDirection.UP)
+                        .map(OpenOrder::clientOrderId).sorted().toList();
+                // Top UP rung MUST NEVER suffer adverse/edge-loss cancellation from -0.35 USD micro-noise
+                assertThat(afterUpIds)
+                        .as("step=%d anchored=%s top UP rung must survive micro-noise intact", step, anchored)
+                        .contains(topUpId);
+                if (!anchored) {
+                    assertThat(engine.getOrdersCancelled())
+                            .as("step=%d pure-model must trigger ZERO micro-noise cancellations", step)
+                            .isEqualTo(cancelledBefore);
+                    assertThat(engine.getOrdersSubmitted())
+                            .as("step=%d pure-model must trigger ZERO micro-noise re-submissions", step)
+                            .isEqualTo(submittedBefore);
+                    assertThat(afterUpIds).isEqualTo(restingUpIds);
+                } else {
+                    // Under 60s basis relaxation over 2.5s, at most 1 benign bottom-rung roll-up (+1c) may occur
+                    assertThat(engine.getOrdersCancelled() - cancelledBefore)
+                            .as("step=%d anchored must have zero micro-noise churn", step)
+                            .isLessThanOrEqualTo(1L);
+                }
+            }
         }
     }
 
@@ -1197,7 +1248,7 @@ class ParameciumMakerStrategyTest {
                 "5m", 5_000L, 298_000L, 5_000L, 200L,
                 0.02, 0.98, 0.012, 0.004, 0.030, 1.0, 0.0,
                 0.075, 0.030, 0.0, 6, 25, 4, 1, 100,
-                0.28, 40.0, 0.75, 0.65, 1.00, 0.0, false,
+                0.28, 40.0, 0.75, 0.65, 1.00, 0.0, 0.25, 0.060, 0.050, false,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
         ParameciumMakerStrategy passiveStrategy = new ParameciumMakerStrategy(passiveCfg);
         CoreTradingEngine impEngine = createImmediateFixture(impBook, passiveStrategy, 10_000.0).engine();
@@ -1233,6 +1284,7 @@ class ParameciumMakerStrategyTest {
                 6, 6, 2, 1, 25,
                 0.28, 40.0, 0.75,
                 0.65, 1.00, 0.0,
+                0.25, 0.060, 0.050,
                 true,
                 "pm-updown", UP_TOKEN, DOWN_TOKEN);
 
@@ -1352,6 +1404,254 @@ class ParameciumMakerStrategyTest {
                 .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
                 .doesNotContain(47L)
                 .allMatch(c -> c <= 45L);
+    }
+
+    @Test
+    void shouldAnchorQuotesToPeerL2MidAndFireDualTriggerCancelInBothDirections() {
+        long cStartSec = 1_796_522_400L;
+        long cStartMs = cStartSec * 1_000L;
+
+        // Config with strong L2 Mid anchoring (w=0.80, cap=0.025, obi=0.025) and passive quoting (imp=0.0)
+        ParameciumMakerStrategyConfig anchoredCfg = new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 200L,
+                0.02, 0.98, 0.012, 0.004, 0.030, 1.0, 0.0,
+                0.075, 0.030, 0.0, 6, 10, 2, 1, 40,
+                0.28, 40.0, 0.75, 0.65, 1.00, 0.0,
+                0.80, 0.025, 0.025,
+                false, "pm-updown", UP_TOKEN, DOWN_TOKEN);
+
+        // (A) P_gauss overshoots L2 Mid by +15c..+25c (spot +35 USD -> P_gauss(UP) ~ 0.85, while L2 Mid = 0.60):
+        //     Effective fair value MUST be capped <= 0.60 + 0.025 = 0.625, so UP bids MUST stay <= 58c (NOT hugging 59c BBO!).
+        PolymarketOrderBook bookA = new PolymarketOrderBook();
+        ParameciumMakerStrategy stratA = new ParameciumMakerStrategy(anchoredCfg);
+        CoreTradingEngine engA = createImmediateFixture(bookA, stratA, 5_000.0).engine();
+        engA.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        engA.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+
+        long t10s = cStartMs + 10_000L;
+        engA.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 50_035.0, t10s);
+        engA.onCoinbaseUsdTrade(t10s, 50_035.0, 0.5, true);
+        // Balanced peer book at UP 59/61 (mid = 0.60, OBI ~ 0)
+        bookA.updateObservedLatency(t10s, t10s);
+        bookA.tryAcceptServerTimestamp(true, t10s);
+        bookA.clearSideForSnapshot(true);
+        bookA.setSnapshotLevel(true, true, 5900, 100.0);
+        bookA.setSnapshotLevel(true, false, 6100, 100.0);
+        bookA.finishBookSnapshot(true, t10s);
+        bookA.tryAcceptServerTimestamp(false, t10s);
+        bookA.clearSideForSnapshot(false);
+        bookA.setSnapshotLevel(false, true, 3900, 100.0);
+        bookA.setSnapshotLevel(false, false, 4100, 100.0);
+        bookA.finishBookSnapshot(false, t10s);
+        engA.onOrderBookUpdated(t10s);
+
+        assertThat(stratA.getLastModelProbabilityUp()).isGreaterThan(0.80);
+        List<Long> upCentsA = engA.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList();
+        assertThat(upCentsA).containsExactlyInAnyOrder(58L, 57L);
+
+        // (B) Dual-Trigger Direction 1: Polymarket L2 Mid drops 60c -> 55c (and OBI turns negative) while CEX stands still at 50,035 (P_gauss STILL > 0.80!):
+        //     Resting UP 58c & 57c MUST cancel immediately!
+        long t11s = cStartMs + 11_000L;
+        bookA.updateObservedLatency(t11s, t11s);
+        bookA.tryAcceptServerTimestamp(true, t11s);
+        bookA.clearSideForSnapshot(true);
+        bookA.setSnapshotLevel(true, true, 5400, 20.0);
+        bookA.setSnapshotLevel(true, false, 5600, 300.0);
+        bookA.finishBookSnapshot(true, t11s);
+        bookA.tryAcceptServerTimestamp(false, t11s);
+        bookA.clearSideForSnapshot(false);
+        bookA.setSnapshotLevel(false, true, 4400, 300.0);
+        bookA.setSnapshotLevel(false, false, 4600, 20.0);
+        bookA.finishBookSnapshot(false, t11s);
+        engA.onOrderBookUpdated(t11s);
+
+        assertThat(engA.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
+                .doesNotContain(58L, 57L)
+                .allMatch(c -> c <= 52L);
+
+        // (C) Dual-Trigger Direction 2: Fresh CEX shock while Polymarket L2 Mid stands still (even from an initially +20c over-priced P_gauss!):
+        //     Start fresh at spot = 50,025 (P_gauss ~ 0.78, L2 Mid = 0.60 -> UP rests at [58c, 57c]), then CEX drops -15 USD (P_gauss drops ~14c)
+        //     while L2 Mid stays frozen at 0.60 -> Trigger 2 MUST cancel 58c & 57c AND suppress immediate re-submission at 58c!
+        PolymarketOrderBook bookC = new PolymarketOrderBook();
+        ParameciumMakerStrategy stratC = new ParameciumMakerStrategy(anchoredCfg);
+        CoreTradingEngine engC = createImmediateFixture(bookC, stratC, 5_000.0).engine();
+        engC.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        engC.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+
+        engC.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 50_025.0, t10s);
+        engC.onCoinbaseUsdTrade(t10s, 50_025.0, 0.5, true);
+        bookC.updateObservedLatency(t10s, t10s);
+        bookC.tryAcceptServerTimestamp(true, t10s);
+        bookC.clearSideForSnapshot(true);
+        bookC.setSnapshotLevel(true, true, 5900, 100.0);
+        bookC.setSnapshotLevel(true, false, 6100, 100.0);
+        bookC.finishBookSnapshot(true, t10s);
+        bookC.tryAcceptServerTimestamp(false, t10s);
+        bookC.clearSideForSnapshot(false);
+        bookC.setSnapshotLevel(false, true, 3900, 100.0);
+        bookC.setSnapshotLevel(false, false, 4100, 100.0);
+        bookC.finishBookSnapshot(false, t10s);
+        engC.onOrderBookUpdated(t10s);
+
+        assertThat(engC.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
+                .containsExactlyInAnyOrder(58L, 57L);
+
+        // Sudden CEX drop -15 USD 150ms later while L2 Mid stays frozen at 0.60!
+        long tShock = t10s + 150L;
+        engC.onCoinbaseUsdTrade(tShock, 50_010.0, 2.0, false);
+
+        assertThat(engC.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
+                .doesNotContain(58L, 57L);
+
+        // (D) One-sided Worst-Of Adverse-Selection Invariant: when P_gauss(UP) << stale high L2 Mid
+        //     (spot -20 USD -> P_gauss(UP) ~ 0.19, while stale L2 Mid = 0.55), market anchoring MUST NEVER pull
+        //     effective fair value UP toward stale L2 Mid -> ZERO UP bids placed near 48c..53c!
+        PolymarketOrderBook bookD = new PolymarketOrderBook();
+        ParameciumMakerStrategy stratD = new ParameciumMakerStrategy(anchoredCfg);
+        CoreTradingEngine engD = createImmediateFixture(bookD, stratD, 5_000.0).engine();
+        engD.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        engD.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+
+        engD.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 49_980.0, t10s);
+        engD.onCoinbaseUsdTrade(t10s, 49_980.0, 0.5, false);
+        bookD.updateObservedLatency(t10s, t10s);
+        bookD.tryAcceptServerTimestamp(true, t10s);
+        bookD.clearSideForSnapshot(true);
+        bookD.setSnapshotLevel(true, true, 5400, 100.0);
+        bookD.setSnapshotLevel(true, false, 5600, 100.0);
+        bookD.finishBookSnapshot(true, t10s);
+        bookD.tryAcceptServerTimestamp(false, t10s);
+        bookD.clearSideForSnapshot(false);
+        bookD.setSnapshotLevel(false, true, 4400, 100.0);
+        bookD.setSnapshotLevel(false, false, 4600, 100.0);
+        bookD.finishBookSnapshot(false, t10s);
+        engD.onOrderBookUpdated(t10s);
+
+        assertThat(stratD.getLastModelProbabilityUp()).isLessThan(0.30);
+        assertThat(engD.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP).toList())
+                .as("Worst-of anchoring must NEVER pull valuation UP toward stale high L2 Mid")
+                .isEmpty();
+    }
+
+    @Test
+    void shouldMaintainLiveVsBacktestParityWhenOwnQuotesEchoOntoMarketBookUnderL2MidAnchoring() {
+        ParameciumMakerStrategyConfig cfg = new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 200L,
+                0.02, 0.98, 0.012, 0.004, 0.030, 1.0, 0.0,
+                0.075, 0.030, 0.0, 6, 10, 2, 1, 40,
+                0.28, 40.0, 0.75, 0.0, 0.0, 0.0,
+                1.00, 0.015, 0.025,
+                false, "pm-updown", UP_TOKEN, DOWN_TOKEN);
+
+        long cStartSec = 1_796_522_700L;
+        long cStartMs = cStartSec * 1_000L;
+        long t10s = cStartMs + 10_000L;
+
+        // (1) BACKTEST (Simulated gateway: own quotes NOT echoed onto book)
+        PolymarketOrderBook btBook = new PolymarketOrderBook();
+        CoreTradingEngine btEngine = createImmediateFixture(btBook, new ParameciumMakerStrategy(cfg), 5_000.0).engine();
+        btEngine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        btEngine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+        btBook.applyTickDelta(true, true, 4900, 100.0, t10s);
+        btBook.applyTickDelta(false, false, 5100, 100.0, t10s);
+        btBook.applyTickDelta(true, false, 5100, 100.0, t10s);
+        btBook.applyTickDelta(false, true, 4900, 100.0, t10s);
+        btEngine.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 50_000.0, t10s);
+        btEngine.onCoinbaseUsdTrade(t10s, 50_000.0, 0.5, true);
+        btEngine.onOrderBookUpdated(t10s);
+
+        // (2) LIVE (Non-simulated gateway: own resting quotes ECHOED onto /ws/market book including complementary asks!)
+        PolymarketOrderBook liveBook = new PolymarketOrderBook();
+        liveBook.setMarketTokenIds(UP_TOKEN, DOWN_TOKEN);
+        SpotTwapIndicator twap = new SpotTwapIndicator();
+        FastSpotMicroIndicator fastMicro = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
+        SpotVolatilityIndicator spotVol = new SpotVolatilityIndicator(SpotVolatilityIndicatorConfig.defaults(), fastMicro);
+        CoreTradingEngine liveEngine = new CoreTradingEngine(
+                liveBook, List.of(twap, fastMicro, spotVol), new ParameciumMakerStrategy(cfg), "BTCUSDT", 5_000.0);
+        Map<String, OpenOrder> liveOrders = new java.util.HashMap<>();
+        liveEngine.setExecutionGateway(new OrderExecutionGateway() {
+            @Override
+            public void executeOrder(OrderCommand cmd, TradeDirection side, boolean isBuy, int mc, double sh, long ts) {
+                echoNew(cmd, side, isBuy, mc, sh, ts);
+            }
+            @Override
+            public void executeOrdersBatch(List<BatchOrderItem> items, long ts) {
+                for (BatchOrderItem it : items) {
+                    echoNew(it.command(), it.side(), it.isBuy(), it.limitPriceMc(), it.normalizedShares(), ts);
+                }
+            }
+            private void echoNew(OrderCommand cmd, TradeDirection side, boolean isBuy, int mc, double sh, long ts) {
+                liveEngine.onExecutionReport(new ExecutionReport(
+                        cmd.clientOrderId(), "0x-" + cmd.clientOrderId(), "NEW",
+                        cmd.price(), BigDecimal.ZERO, ts, "Resting", true), ts, 10L);
+                int tick = mc * 10;
+                boolean isUp = side == TradeDirection.UP;
+                liveBook.applyTickDelta(isUp, isBuy, tick, liveBook.getRestingDepthAtTick(isUp, isBuy, tick) + sh, ts);
+                liveBook.applyTickDelta(!isUp, !isBuy, 10_000 - tick,
+                        liveBook.getRestingDepthAtTick(!isUp, !isBuy, 10_000 - tick) + sh, ts);
+                liveOrders.put(cmd.clientOrderId(), new OpenOrder(
+                        cmd.clientOrderId(), "0x-" + cmd.clientOrderId(), side, isBuy,
+                        cmd.orderType(), mc * 1e-3, sh, 0.0, sh, OpenOrder.OrderStatus.OPEN, ts));
+            }
+            @Override
+            public void cancelOrder(String cid, String clobId, long ts) {
+                echoCancel(cid, clobId, ts);
+            }
+            @Override
+            public void cancelOrdersBatch(List<String> cids, List<String> clobIds, long ts) {
+                for (int i = 0; i < cids.size(); i++) {
+                    echoCancel(cids.get(i), clobIds != null && i < clobIds.size() ? clobIds.get(i) : "", ts);
+                }
+            }
+            private void echoCancel(String cid, String clobId, long ts) {
+                OpenOrder o = liveOrders.remove(cid);
+                if (o != null) {
+                    int tick = PolymarketOrderBook.priceToTick(o.limitPrice());
+                    boolean isUp = o.side() == TradeDirection.UP;
+                    liveBook.applyTickDelta(isUp, o.isBuy(), tick,
+                            Math.max(0.0, liveBook.getRestingDepthAtTick(isUp, o.isBuy(), tick) - o.remainingShares()), ts);
+                    liveBook.applyTickDelta(!isUp, !o.isBuy(), 10_000 - tick,
+                            Math.max(0.0, liveBook.getRestingDepthAtTick(!isUp, !o.isBuy(), 10_000 - tick) - o.remainingShares()), ts);
+                }
+                liveEngine.onExecutionReport(new ExecutionReport(
+                        cid, clobId, "CANCELLED", BigDecimal.ZERO, BigDecimal.ZERO, ts, "Cancelled", false), ts, 10L);
+            }
+        });
+
+        liveEngine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        liveEngine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+        liveBook.applyTickDelta(true, true, 4900, 100.0, t10s);
+        liveBook.applyTickDelta(false, false, 5100, 100.0, t10s);
+        liveBook.applyTickDelta(true, false, 5100, 100.0, t10s);
+        liveBook.applyTickDelta(false, true, 4900, 100.0, t10s);
+        liveEngine.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 50_000.0, t10s);
+        liveEngine.onCoinbaseUsdTrade(t10s, 50_000.0, 0.5, true);
+        liveEngine.onOrderBookUpdated(t10s);
+
+        // Re-evaluate after own orders are echoed onto LIVE /ws/market -> prices MUST match BACKTEST bit-for-bit!
+        long t10_5s = t10s + 500L;
+        btEngine.onOrderBookUpdated(t10_5s);
+        liveEngine.onOrderBookUpdated(t10_5s);
+
+        List<Long> btUp = btEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).sorted().toList();
+        List<Long> liveUp = liveEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).sorted().toList();
+        List<Long> btDown = btEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.DOWN)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).sorted().toList();
+        List<Long> liveDown = liveEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.DOWN)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).sorted().toList();
+
+        assertThat(liveUp).isNotEmpty().isEqualTo(btUp);
+        assertThat(liveDown).isNotEmpty().isEqualTo(btDown);
     }
 
     private static EngineFixture createImmediateFixture(

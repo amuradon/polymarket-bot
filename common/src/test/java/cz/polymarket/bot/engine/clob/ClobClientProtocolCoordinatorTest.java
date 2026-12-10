@@ -66,6 +66,7 @@ class ClobClientProtocolCoordinatorTest {
                 0.075, 0.030, 0.0, 6,
                 10, 4, 1, 40,
                 0.28, 40.0, 0.75, 0.65, 1.0, 0.0,
+                0.25, 0.060, 0.050,
                 false,
                 "pm-updown", "UP-TOK", "DOWN-TOK");
         ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
@@ -96,7 +97,7 @@ class ClobClientProtocolCoordinatorTest {
         engine.applyAuthoritativeTargetPrice(cStartSec, 100_000.0, cStartMs);
 
         long t0 = cStartMs + 10_000L;
-        setTwoSidedBook(book, t0, 4800, 5000, 10.0);
+        setTwoSidedBook(book, t0, 4800, 5200, 10.0);
         engine.onPolyBoltCryptoPrice(t0, "btcusd", "chainlink", 100_000.0, t0);
         engine.onCoinbaseUsdTrade(t0, 100_000.0, 0.4, true);
         engine.onBinanceUsdtTrade(t0, 100_000.0, 0.4, true);
@@ -534,14 +535,15 @@ class ClobClientProtocolCoordinatorTest {
         for (int r = 0; r < 5; r++) {
             book.setSnapshotLevel(true, true, upBidTick - r * 100, peerDepth);
         }
-        book.setSnapshotLevel(true, false, upAskTick, 100.0);
+        double askDepth = Math.max(10.0, peerDepth);
+        book.setSnapshotLevel(true, false, upAskTick, askDepth);
         book.finishBookSnapshot(true, tsMs);
 
         int downBidTick = 10_000 - upAskTick;
         int downAskTick = 10_000 - upBidTick;
         book.tryAcceptServerTimestamp(false, tsMs);
         book.clearSideForSnapshot(false);
-        book.setSnapshotLevel(false, true, downBidTick, 100.0);
+        book.setSnapshotLevel(false, true, downBidTick, askDepth);
         for (int r = 0; r < 5; r++) {
             book.setSnapshotLevel(false, false, downAskTick + r * 100, peerDepth);
         }
