@@ -14,7 +14,7 @@ import java.util.Optional;
  * Profile behavior:
  * <ul>
  *   <li><b>{@code prod} profile</b>: Credentials are loaded from AWS Secrets Manager
- *       ({@code polymarket-sniper/clob-credentials} in {@code eu-west-1}) via
+ *       ({@code polymarket-sniper/clob-credentials} in {@code AWS_REGION}, defaulting to {@code eu-west-2}) via
  *       {@code quarkus-amazon-secretsmanager} ({@code %prod.quarkus.secretsmanager.config.enabled=true}).</li>
  *   <li><b>{@code dev} and {@code test} profiles</b>: AWS Secrets Manager {@code ConfigSource} is disabled
  *       ({@code quarkus.secretsmanager.config.enabled=false}) and credentials are read from JVM arguments

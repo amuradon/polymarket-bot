@@ -8,10 +8,10 @@
 - Or via **AWS SSM Port Forwarding** from any authorized workstation (PowerShell):
 
 ```powershell
-$BotInstanceId = (aws cloudformation describe-stacks --stack-name polymarket-bot-ec2 --region eu-west-1 --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
+$BotInstanceId = (aws cloudformation describe-stacks --stack-name polymarket-bot-ec2 --region eu-west-2 --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
 aws ssm start-session `
   --target $BotInstanceId `
-  --region eu-west-1 `
+  --region eu-west-2 `
   --document-name AWS-StartPortForwardingSession `
   --parameters "portNumber=443,localPortNumber=8080"
 ```
@@ -21,7 +21,7 @@ aws ssm start-session `
 ## 2. CloudWatch Log Tailing (PowerShell)
 
 ```powershell
-aws logs tail "/polymarket-bot/polymarket-bot-base/bot" --region eu-west-1 --follow
+aws logs tail "/polymarket-bot/polymarket-bot-base/bot" --region eu-west-2 --follow
 ```
 
 ---
@@ -35,4 +35,7 @@ For full options and DuckDB Parquet conversion, load the `data-and-backtest-ops`
 
 # Download, verify byte sizes, and delete verified files from EC2 EBS (/mnt/ebs/polymarket-bot/collector):
 .\scripts\download-collector-data.ps1 -Date 2026-11-08
+
+# Download remaining collector files from legacy eu-west-1 host:
+.\scripts\download-collector-data.ps1 -Date 2026-11-08 -Region eu-west-1
 ```

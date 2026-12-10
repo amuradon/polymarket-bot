@@ -1,7 +1,7 @@
 # Collector Download & DuckDB Parquet Conversion (Ubuntu Bash)
 
 ## 1. Download Data from EC2 Collector (`./scripts/download-collector-data.sh`)
-Streams daily `.jsonl.zst` archives (Polymarket PolyBolt + optional Binance `bookTicker`) and per-market Polymarket CLOB files from `/mnt/ebs/polymarket-bot/collector` on the unified Polymarket Bot EC2 instance (`polymarket-bot-ec2` in `eu-west-1`) to local disk (default `/data/polymarket/collector`, symlinked to `/mnt/t7/Crypto/data/Polymarket/collector`), verifies byte sizes, and deletes verified remote files unless `-k` / `--keep-remote-files` is passed.
+Streams daily `.jsonl.zst` archives (Polymarket PolyBolt + optional Binance `bookTicker`) and per-market Polymarket CLOB files from `/mnt/ebs/polymarket-bot/collector` on the unified Polymarket Bot EC2 instance (`polymarket-bot-ec2` in `eu-west-2`, or `--aws-region eu-west-1` for Dublin) to local disk (default `/data/polymarket/collector`, symlinked to `/mnt/t7/Crypto/data/Polymarket/collector`), verifies byte sizes, and deletes verified remote files unless `-k` / `--keep-remote-files` is passed.
 
 ```bash
 # Preview matched files on EC2 without downloading or deleting:

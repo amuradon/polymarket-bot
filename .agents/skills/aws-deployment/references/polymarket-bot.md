@@ -16,27 +16,35 @@
 
 ---
 
-## Step 1: Provision Base Stack (`infra/polymarket-bot-base.yaml`)
-Creates encrypted `PolymarketBotArtifactBucket` (S3), CloudWatch Log Group `/polymarket-bot/polymarket-bot-base/bot`, IAM role (SSM/S3/SecretsManager/Logs/EBS), Security Group (`443` and `22` from `178.17.13.13/32`), and persistent **100 GiB `gp3` EBS volume** (or reuses `ExistingEbsVolumeId` when specified).
+## Step 1 & 2: Provision Base + Compute Stacks (`infra/deploy-infra.ps1` / `.sh`)
+Prefer `infra/deploy-infra.ps1` (or `infra/deploy-infra.sh`), which dynamically queries AWS EC2 APIs for `AvailabilityZoneId` (`euw2-az2` default in `eu-west-2`, or `euw1-az2` in `eu-west-1`), resolves the matching VPC and public Subnet, verifies `polymarket-sniper/clob-credentials` metadata, validates templates, and deploys both `polymarket-bot-base` and `polymarket-bot-ec2` with a clean `100 GiB` `gp3` EBS volume:
+
+```powershell
+# Default eu-west-2 (London) in ZoneId euw2-az2:
+.\infra\deploy-infra.ps1
+
+# Dry-run verification without stack changes:
+.\infra\deploy-infra.ps1 -DryRun
+
+# Optional fallback deployment to eu-west-1 (Dublin) in ZoneId euw1-az2:
+.\infra\deploy-infra.ps1 -Region eu-west-1 -ZoneId euw1-az2
+```
+
+Or invoke CloudFormation directly (`polymarket-bot-base.yaml` + `polymarket-bot-ec2.yaml`):
 
 ```powershell
 aws cloudformation deploy `
-  --region eu-west-1 `
+  --region eu-west-2 `
   --stack-name polymarket-bot-base `
   --template-file infra/polymarket-bot-base.yaml `
   --capabilities CAPABILITY_NAMED_IAM `
-  --parameter-overrides EbsVolumeSizeGb=100 AllowedInboundCidr="178.17.13.13/32"
-```
+  --parameter-overrides AvailabilityZoneId="euw2-az2" EbsVolumeSizeGb=100 AllowedInboundCidr="178.17.13.13/32"
 
-## Step 2: Provision Compute Stack (`infra/polymarket-bot-ec2.yaml`)
-Creates the 24/7 `c8gn.xlarge` EC2 host, mounts the 100 GiB EBS volume without reformatting existing XFS data, installs ARM64 Temurin 25, applies HFT `sysctl` and ENA IRQ pinning, configures CloudWatch Agent, and registers `polymarket-bot.service`.
-
-```powershell
 aws cloudformation deploy `
-  --region eu-west-1 `
+  --region eu-west-2 `
   --stack-name polymarket-bot-ec2 `
   --template-file infra/polymarket-bot-ec2.yaml `
-  --parameter-overrides BaseStackName="polymarket-bot-base" InstanceType="c8gn.xlarge" StrategyMode="LIVE"
+  --parameter-overrides BaseStackName="polymarket-bot-base" InstanceType="c8gn.xlarge" AvailabilityZoneId="euw2-az2"
 ```
 
 ## Step 3: Build Release & Deploy with Auto-Rollback (`infra/deploy-bot.ps1`)

@@ -55,5 +55,5 @@ Only the internal dependencies listed under **Allowed Internal Deps** are permit
 
 ## 4. AWS Guardrails
 
-- **Region & IaC**: Deploy regional resources strictly in `eu-west-1` (Dublin) via CloudFormation (`infra/`) and prefer the AWS MCP Server.
+- **Region & IaC**: Deploy regional resources in `eu-west-2` (London) by default (with parameterized `eu-west-1` Dublin fallback) using explicit `AvailabilityZoneId` (`euw2-az2` default) via CloudFormation (`infra/`) and prefer the AWS MCP Server.
 - **Secrets**: Never fetch or expose raw secrets in context (`get-secret-value` is forbidden); use dynamic runtime resolution (`{{resolve:secretsmanager:...}}` / `asm-exec`). Load `aws-deployment` before any AWS work.

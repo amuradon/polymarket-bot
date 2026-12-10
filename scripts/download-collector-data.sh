@@ -49,7 +49,8 @@ Options:
   -o, --destination-dir <path>  Local root directory for collector data.
                                 (Default: /data/polymarket/collector)
   -h, --ec2-host <host>         EC2 public IP, hostname, or SSH host alias (with optional user@).
-                                (Default: PublicIp resolved from stack polymarket-bot-ec2 in eu-west-1)
+                                (Default: PublicIp resolved from stack polymarket-bot-ec2 in --aws-region)
+      --aws-region <region>     AWS Region used to resolve PublicIp when --ec2-host is omitted (default: eu-west-2)
   -u, --ssh-user <user>         SSH username for IP/hostname without user@ prefix. (Default: ec2-user)
   -i, --identity-file <path>    Optional SSH private key path. (Default: ~/.ssh/id_ed25519 if present)
   -r, --remote-base-dir <path>  Root directory of collector data on EC2.
@@ -73,6 +74,7 @@ STREAM_FILTER=""
 CLEAN_ALREADY_DOWNLOADED=false
 DESTINATION_DIR=""
 EC2_HOST=""
+AWS_REGION="eu-west-2"
 SSH_USER="ec2-user"
 IDENTITY_FILE=""
 REMOTE_BASE_DIR="/mnt/ebs/polymarket-bot/collector"
@@ -103,6 +105,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         -h|--ec2-host)
             EC2_HOST="$2"
+            shift 2
+            ;;
+        --aws-region)
+            AWS_REGION="$2"
             shift 2
             ;;
         -u|--ssh-user)
@@ -147,7 +153,7 @@ if [ -z "$EC2_HOST" ]; then
     if command -v aws >/dev/null 2>&1; then
         EC2_HOST=$(aws cloudformation describe-stacks \
             --stack-name "polymarket-bot-ec2" \
-            --region "eu-west-1" \
+            --region "${AWS_REGION}" \
             --query "Stacks[0].Outputs[?OutputKey=='PublicIp'].OutputValue" \
             --output text 2>/dev/null || true)
         if [ "$EC2_HOST" = "None" ]; then
@@ -155,7 +161,7 @@ if [ -z "$EC2_HOST" ]; then
         fi
     fi
     if [ -z "$EC2_HOST" ]; then
-        log_error "Could not resolve EC2 PublicIp from stack 'polymarket-bot-ec2' in eu-west-1. Specify -h|--ec2-host explicitly."
+        log_error "Could not resolve EC2 PublicIp from stack 'polymarket-bot-ec2' in ${AWS_REGION}. Specify -h|--ec2-host explicitly."
         exit 1
     fi
 fi

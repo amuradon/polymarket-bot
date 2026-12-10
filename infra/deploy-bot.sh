@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Packages the unified Quarkus Polymarket Bot fast-jar archive, uploads it to
-# Amazon S3, and deploys it as a Bare-OS systemd service on AWS EC2 in eu-west-1
+# Amazon S3, and deploys it as a Bare-OS systemd service on AWS EC2 (default: eu-west-2)
 # with runtime-state preservation, /api/health verification, and auto-rollback.
 #
 # Resolves the release version {x.y.z} from:
@@ -15,7 +15,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-REGION="eu-west-1"
+REGION="eu-west-2"
 BASE_STACK_NAME="polymarket-bot-base"
 EC2_STACK_NAME="polymarket-bot-ec2"
 ARTIFACT_BUCKET=""
@@ -28,7 +28,7 @@ usage() {
 Usage: $(basename "$0") [OPTIONS]
 
 Options:
-  -r, --region <region>            AWS Region (default: eu-west-1)
+  -r, --region <region>            AWS Region (default: eu-west-2, supports eu-west-1)
   -b, --base-stack <name>          Base Infrastructure Stack Name (default: polymarket-bot-base)
   -e, --ec2-stack <name>           EC2 Compute Stack Name (default: polymarket-bot-ec2)
   -a, --artifact-bucket <bucket>   Amazon S3 artifact bucket name override

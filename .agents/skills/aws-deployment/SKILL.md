@@ -1,20 +1,20 @@
 ---
 name: aws-deployment
 description: >-
-  AWS eu-west-1 (Dublin) infrastructure, CloudFormation templates in infra/
-  (polymarket-bot-base.yaml, polymarket-bot-ec2.yaml),
-  Maven SemVer release workflow, Bare-OS systemd EC2 deployments with
-  runtime-state preservation and automatic health-check rollback via SSM,
-  Secrets Manager safety, and CloudWatch/EBS operations. Use when deploying
-  releases, modifying CloudFormation stacks or infra scripts, inspecting
-  production logs or telemetry, or working with AWS resources.
+  AWS eu-west-2 (London) default infrastructure with parameterized eu-west-1 (Dublin)
+  fallback, explicit AvailabilityZoneId placement, CloudFormation templates in infra/
+  (polymarket-bot-base.yaml, polymarket-bot-ec2.yaml, deploy-infra.sh/.ps1),
+  Maven SemVer release workflow, Bare-OS systemd EC2 deployments with runtime-state
+  preservation and automatic health-check rollback via SSM, Secrets Manager safety,
+  and CloudWatch/EBS operations. Use when deploying releases, modifying CloudFormation
+  stacks or infra scripts, inspecting production logs or telemetry, or working with AWS resources.
 ---
 
-# AWS Deployment & Infrastructure Guide (`eu-west-1`)
+# AWS Deployment & Infrastructure Guide (`eu-west-2` default / `eu-west-1` fallback)
 
 ## 1. AWS Governance & Constraints
 
-- **Assigned Region**: All regional resources MUST be deployed in **`eu-west-1` (Ireland / Dublin)** (~5-8 ms backbone RTT to Polymarket CLOB in `eu-west-2` London). Never create regional resources (EC2, EBS, Lambda, S3, ECR) in other regions, and do not use cross-region StackSets, cross-region replication, or Lambda@Edge.
+- **Assigned Region & ZoneId**: All regional resources default to **`eu-west-2` (London)** with explicit **`AvailabilityZoneId`** placement (**`euw2-az2`** default, corresponding to `eu-west-2a` on account `943563765293`), while remaining parameterized for **`eu-west-1` (Dublin)** fallback (`euw1-az2`). Always resolve VPC/Subnet dynamically by `availability-zone-id` via `infra/deploy-infra.sh` / `infra/deploy-infra.ps1` rather than assuming static AZ-letter mappings. Never use cross-region StackSets, cross-region replication, or Lambda@Edge.
 - **Tooling & IaC**:
   - Prefer the **AWS MCP Server** and specialized `aws-*` skills over ad-hoc CLI commands; verify unfamiliar AWS parameters/limits against documentation.
   - **AWS CloudFormation** (`infra/*.yaml`) is the mandatory standard for all production infrastructure. Use hyphens (never em dashes) in AWS resource names and descriptions.
@@ -49,6 +49,8 @@ Schedule deployments near the start of a new 15m interval; never recreate EC2 in
 
 # 2. Package bot-{x.y.z}.tar.gz, upload to S3 artifact bucket, deploy via SSM, verify /api/health (or auto-rollback):
 .\infra\deploy-bot.ps1
+# Optional fallback to eu-west-1:
+.\infra\deploy-bot.ps1 -Region eu-west-1
 ```
 
 ---

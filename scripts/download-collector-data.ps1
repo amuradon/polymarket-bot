@@ -21,7 +21,10 @@
     Local root directory for collector data. Defaults to 'D:\Crypto\data\Polymarket\collector'.
 
 .PARAMETER Ec2Host
-    EC2 public IP, hostname, or SSH host alias (with optional user@ prefix). If omitted, PublicIp is resolved dynamically from CloudFormation stack 'polymarket-bot-ec2' in eu-west-1.
+    EC2 public IP, hostname, or SSH host alias (with optional user@ prefix). If omitted, PublicIp is resolved dynamically from CloudFormation stack 'polymarket-bot-ec2' in the target -Region.
+
+.PARAMETER Region
+    AWS Region used to resolve PublicIp from CloudFormation stack 'polymarket-bot-ec2' when -Ec2Host is omitted (default: eu-west-2; pass eu-west-1 for legacy Dublin host).
 
 .PARAMETER SshUser
     SSH username used when connecting to an IP/hostname without an explicit user@ prefix. Defaults to 'ec2-user'.
@@ -66,6 +69,9 @@ param(
     [string]$Ec2Host = "",
 
     [Parameter()]
+    [string]$Region = "eu-west-2",
+
+    [Parameter()]
     [string]$SshUser = "ec2-user",
 
     [Parameter()]
@@ -88,7 +94,7 @@ if ([string]::IsNullOrWhiteSpace($Ec2Host)) {
     try {
         $resolvedIp = (aws cloudformation describe-stacks `
             --stack-name "polymarket-bot-ec2" `
-            --region "eu-west-1" `
+            --region $Region `
             --query "Stacks[0].Outputs[?OutputKey=='PublicIp'].OutputValue" `
             --output text 2>$null)
         if ($resolvedIp -and $resolvedIp.Trim() -ne "None") {
@@ -98,7 +104,7 @@ if ([string]::IsNullOrWhiteSpace($Ec2Host)) {
         $Ec2Host = ""
     }
     if ([string]::IsNullOrWhiteSpace($Ec2Host)) {
-        throw "Could not resolve EC2 PublicIp from stack 'polymarket-bot-ec2' in eu-west-1. Specify -Ec2Host explicitly."
+        throw "Could not resolve EC2 PublicIp from stack 'polymarket-bot-ec2' in $Region. Specify -Ec2Host explicitly."
     }
 }
 

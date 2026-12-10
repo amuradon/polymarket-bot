@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Read-only 7-layer OS, ENA, TCP, CPU/thread-affinity, ZGC, and app telemetry snapshot
-# Execute on the target EC2 instance in eu-west-1 via AWS SSM (AWS-RunShellScript).
+# Execute on the target EC2 instance in eu-west-2 (or eu-west-1 fallback) via AWS SSM (AWS-RunShellScript).
 set -uo pipefail
 
 echo "=== 1. HOST, UPTIME, MEMORY & DISK ==="

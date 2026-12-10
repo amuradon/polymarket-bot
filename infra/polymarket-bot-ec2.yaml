@@ -1,15 +1,32 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  Polymarket Bot Compute Infrastructure in eu-west-1 (Dublin). Provisions a 24/7 c8gn.xlarge EC2 instance
-  (4 vCPU Graviton4 ARM64, 30 Gbps Enhanced Networking) running the unified Polymarket Bot (Multi-Strategy
-  Engine + continuous Zstandard Data Collector) directly on Amazon Linux 2023 via systemd
-  (Bare-OS, zero Docker/NAT overhead), with Temurin Java 25, persistent 100 GiB gp3 EBS XFS auto-mounting,
-  multi-strategy runtime-state.json persistence & cooperative restart handshake across upgrades, automatic
-  rollback on failed health check, HFT kernel TCP/busy-poll tuning, ENA IRQ isolation on CPU 0, and IMDSv2.
+  Polymarket Bot Compute Infrastructure (default eu-west-2 London, supports eu-west-1 fallback). Provisions a 24/7
+  c8gn.xlarge EC2 instance (4 vCPU Graviton4 ARM64, 30 Gbps Enhanced Networking) in an explicit AvailabilityZoneId
+  running the unified Polymarket Bot (Multi-Strategy Engine + continuous Zstandard Data Collector) directly on Amazon
+  Linux 2023 via systemd (Bare-OS, zero Docker/NAT overhead), with Temurin Java 25, persistent 100 GiB gp3 EBS XFS
+  auto-mounting, multi-strategy runtime-state.json persistence & cooperative restart handshake across upgrades,
+  automatic rollback on failed health check, HFT kernel TCP/busy-poll tuning, ENA IRQ isolation on CPU 0, and IMDSv2.
 
 Metadata:
   AWSToolsMetrics:
     AWSAgentToolkit: aws-cloudformation@3
+
+Mappings:
+  ZoneSubnetDefaults:
+    euw2-az1:
+      SubnetId: subnet-029975ab55c2d8118
+    euw2-az2:
+      SubnetId: subnet-0bccb84e4eed0a5aa
+    euw2-az3:
+      SubnetId: subnet-09a4e7d19fa38b258
+    euw2-az4:
+      SubnetId: subnet-0cc3eba9803893ccc
+    euw1-az1:
+      SubnetId: subnet-01412db116c18e40b
+    euw1-az2:
+      SubnetId: subnet-0b1537e6f83a86b05
+    euw1-az3:
+      SubnetId: subnet-0ff405490e4960002
 
 Parameters:
   BaseStackName:
@@ -27,28 +44,54 @@ Parameters:
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
     Description: Latest Amazon Linux 2023 arm64 AMI ID from SSM Parameter Store.
 
+  AvailabilityZoneId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(|[a-z0-9]+-az[0-9]+)$"
+    Description: >
+      Optional physical AWS Availability Zone ID override (for example euw2-az2). Leave empty to import AvailabilityZoneId
+      from BaseStackName so compute placement strictly matches the EBS volume.
+
   SubnetId:
-    Type: AWS::EC2::Subnet::Id
-    Default: subnet-0b1537e6f83a86b05
-    Description: Public subnet ID in eu-west-1a for the Polymarket Bot EC2 instance.
+    Type: String
+    Default: ""
+    AllowedPattern: "^(|subnet-[0-9a-f]+)$"
+    Description: Public subnet ID matching the selected AvailabilityZoneId (leave empty to resolve from ZoneSubnetDefaults / RegionDefaults).
 
   PolymarketSecretId:
     Type: String
     Default: polymarket-sniper/clob-credentials
     Description: AWS Secrets Manager secret ID storing Polymarket CLOB L2, PolyBolt, and EIP-712 signing credentials.
 
+Conditions:
+  HasExplicitZoneId: !Not [!Equals [!Ref AvailabilityZoneId, ""]]
+  HasExplicitSubnetId: !Not [!Equals [!Ref SubnetId, ""]]
+
 Resources:
   PolymarketBotInstance:
     Type: AWS::EC2::Instance
     Metadata:
       com.aws.cloudformation.Context:
-        why: 24/7 c8gn.xlarge EC2 host in eu-west-1 running the unified 4-Core Quarkus Polymarket Bot (Strategy + Data Collector) via systemd on Temurin JDK 25 with persistent 100 GiB EBS volume at /mnt/ebs/polymarket-bot, HFT sysctl tuning, and CloudWatch Agent log shipping.
+        why: 24/7 c8gn.xlarge EC2 host in the target region (default eu-west-2 London) running the unified 4-Core Quarkus Polymarket Bot (Strategy + Data Collector) via systemd on Temurin JDK 25 with persistent 100 GiB EBS volume at /mnt/ebs/polymarket-bot, HFT sysctl tuning, and CloudWatch Agent log shipping.
         must: Enforce IMDSv2 (HttpTokens required, HttpPutResponseHopLimit 1), preserve existing XFS data on the attached EBS volume without reformatting, and automatically roll back failed deployments to .previous.
     Properties:
       InstanceType: !Ref InstanceType
       ImageId: !Ref LatestAmiId
-      AvailabilityZone: !Sub "${AWS::Region}a"
-      SubnetId: !Ref SubnetId
+      AvailabilityZoneId: !If
+        - HasExplicitZoneId
+        - !Ref AvailabilityZoneId
+        - Fn::ImportValue: !Sub "${BaseStackName}-AvailabilityZoneId"
+      SubnetId: !If
+        - HasExplicitSubnetId
+        - !Ref SubnetId
+        - !If
+          - HasExplicitZoneId
+          - Fn::FindInMap:
+              - ZoneSubnetDefaults
+              - !Ref AvailabilityZoneId
+              - SubnetId
+              - DefaultValue: ""
+          - Fn::ImportValue: !Sub "${BaseStackName}-DefaultSubnetId"
       IamInstanceProfile:
         Fn::ImportValue: !Sub "${BaseStackName}-InstanceProfileName"
       SecurityGroupIds:
@@ -541,3 +584,11 @@ Outputs:
     Value: !GetAtt PolymarketBotInstance.PublicIp
     Export:
       Name: !Sub "${AWS::StackName}-PublicIp"
+  AvailabilityZoneId:
+    Description: Physical AWS Availability Zone ID where the Polymarket Bot EC2 instance runs
+    Value: !If
+      - HasExplicitZoneId
+      - !Ref AvailabilityZoneId
+      - Fn::ImportValue: !Sub "${BaseStackName}-AvailabilityZoneId"
+    Export:
+      Name: !Sub "${AWS::StackName}-AvailabilityZoneId"

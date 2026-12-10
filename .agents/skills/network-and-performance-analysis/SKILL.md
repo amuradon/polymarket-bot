@@ -5,7 +5,7 @@ description: >-
   (ss -tinp, /proc/net/tcp, nstat, softnet_stat, sysctl BBR/rmem), WebSocket
   disconnect root-cause analysis, 4-core Graviton CPU affinity and thread
   context-switch profiling, ZGC/OS memory headroom, and EBS/Zstd capacity
-  evaluation on polymarket-bot EC2 instances in eu-west-1. Use when diagnosing
+  evaluation on polymarket-bot EC2 instances in eu-west-2 (or eu-west-1 fallback). Use when diagnosing
   connection drops, slow-consumer (1013) closes, high latency, packet reordering,
   context-switching overhead, telemetry anomalies, or sizing EC2 capacity.
 ---
@@ -14,7 +14,7 @@ description: >-
 
 ## 1. Scope & Guardrails
 
-- **AWS Region & Access**: Production runs in **`eu-west-1` (Dublin)** (`c8gn.xlarge`, Amazon Linux 2023 ARM64, `polymarket-bot.service`). Public SSH (`:22`) is closed; collect all host diagnostics non-interactively via **AWS MCP Server** (`aws___run_script` calling `ssm:SendCommand` with `AWS-RunShellScript`).
+- **AWS Region & Access**: Production runs in **`eu-west-2` (London)** by default (with parameterized `eu-west-1` Dublin fallback; `c8gn.xlarge`, Amazon Linux 2023 ARM64, `polymarket-bot.service`). Public SSH (`:22`) is closed; collect all host diagnostics non-interactively via **AWS MCP Server** (`aws___run_script` calling `ssm:SendCommand` with `AWS-RunShellScript`).
 - **Secret Safety**: NEVER run `secretsmanager get-secret-value`, dump `/proc/$PID/environ`, or print private keys/API credentials during diagnostics.
 - **Evidence Before Hypotheses**: Never assume WebSocket disconnects or scary `ss -tinp` flags mean host overload. Execute the **7-layer bottom-up sweep** first, separate **upstream CDN behavior & measurement artifacts** from **local OS/JVM/code bottlenecks**, and quantify every claim with counters and 5-second deltas.
 
@@ -23,7 +23,7 @@ description: >-
 ## 2. Step-by-Step Diagnostic Workflow (5 Steps)
 
 ### Step 1 — Collect Coherent Host & Application Snapshot (via SSM)
-Run [scripts/collect-host-diagnostics.sh](scripts/collect-host-diagnostics.sh) on the target EC2 instance via `ssm:SendCommand` (`eu-west-1`) alongside `ec2:DescribeInstances` / `DescribeInstanceStatus`. Always sample **two points 5 seconds apart** (`t0` and `t0 + 5s`) so cumulative boot-time counters are never confused with active degradation.
+Run [scripts/collect-host-diagnostics.sh](scripts/collect-host-diagnostics.sh) on the target EC2 instance via `ssm:SendCommand` (`eu-west-2` default, or `eu-west-1`) alongside `ec2:DescribeInstances` / `DescribeInstanceStatus`. Always sample **two points 5 seconds apart** (`t0` and `t0 + 5s`) so cumulative boot-time counters are never confused with active degradation.
 
 ### Step 2 — Evaluate the 7-Layer Health & Telemetry Matrix
 

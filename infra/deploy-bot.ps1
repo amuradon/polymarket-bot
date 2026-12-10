@@ -1,16 +1,16 @@
 <#
 .SYNOPSIS
-    Packages the unified Quarkus Polymarket Bot fast-jar archive, uploads it to Amazon S3, and deploys it as a Bare-OS systemd service on AWS EC2 in eu-west-1 with health verification and automatic rollback.
+    Packages the unified Quarkus Polymarket Bot fast-jar archive, uploads it to Amazon S3, and deploys it as a Bare-OS systemd service on AWS EC2 (default region: eu-west-2) with health verification and automatic rollback.
 
 .DESCRIPTION
     1. Determines the release version {x.y.z} from .\bot\target\quarkus-app\app\bot-{x.y.z}.jar.
     2. Verifies Quarkus CDI bean entries inside .\bot\target\quarkus-app\quarkus\generated-bytecode.jar.
-    3. Resolves the S3 Artifact Bucket name from the Base Infrastructure stack in eu-west-1 (default: polymarket-bot-base).
+    3. Resolves the S3 Artifact Bucket name from the Base Infrastructure stack in the target region (default: polymarket-bot-base in eu-west-2).
     4. Packages .\bot\target\quarkus-app into .\bot\target\bot-{x.y.z}.tar.gz and uploads it alongside infra\deploy-polymarket-bot.sh under s3://<ArtifactBucketName>/releases/.
     5. Atomically syncs /usr/local/bin/deploy-polymarket-bot.sh via AWS Systems Manager (SSM) and executes it (-DrainTimeoutSec / -Force), preserving runtime-state.json, verifying /api/health, and automatically rolling back to .previous on failure.
 
 .PARAMETER Region
-    Target AWS Region (default: eu-west-1).
+    Target AWS Region (default: eu-west-2). Supports eu-west-1 fallback.
 
 .PARAMETER BaseStackName
     Name of the Polymarket Bot Base Infrastructure stack (default: polymarket-bot-base).
@@ -31,7 +31,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]
-    [string]$Region = "eu-west-1",
+    [string]$Region = "eu-west-2",
 
     [Parameter(Mandatory = $false)]
     [string]$BaseStackName = "polymarket-bot-base",

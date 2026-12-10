@@ -3,7 +3,7 @@
 # measure-exchange-ws-latency.sh
 #
 # Measures one-way WebSocket network latency from Binance Spot, Coinbase Spot, Kraken Spot,
-# Bitstamp Spot, Gemini Spot, LMAX Digital, and Crypto.com to an AWS EC2 instance (eu-west-1 Dublin).
+# Bitstamp Spot, Gemini Spot, LMAX Digital, and Crypto.com to an AWS EC2 instance (default eu-west-2 London).
 #
 
 set -euo pipefail
@@ -36,8 +36,9 @@ Usage:
   $(basename "$0") [options]
 
 Options:
-  -h, --ec2-host <alias>        EC2 SSH host alias configured in ~/.ssh/config.
-                                (Default: i-0e826b5eb507d87be)
+  -h, --ec2-host <alias>        EC2 SSH host alias or instance ID.
+                                (Default: InstanceId resolved from stack polymarket-bot-ec2 in --aws-region)
+      --aws-region <region>     AWS Region used to resolve InstanceId when --ec2-host is omitted (default: eu-west-2)
   -s, --symbol <sym>            Cryptocurrency symbol to benchmark (e.g. BTC, ETH, SOL, BTCUSDT).
                                 (Default: BTC)
   -c, --sample-count <num>      Target trade event samples per exchange (5-5000, Default: 100).
@@ -60,7 +61,8 @@ EOF
 }
 
 # Defaults
-EC2_HOST="i-0e826b5eb507d87be"
+EC2_HOST=""
+AWS_REGION="eu-west-2"
 SYMBOL="BTC"
 SAMPLE_COUNT=100
 DURATION_SECONDS=60
@@ -72,6 +74,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--ec2-host)
             EC2_HOST="$2"
+            shift 2
+            ;;
+        --aws-region)
+            AWS_REGION="$2"
             shift 2
             ;;
         -s|--symbol)
@@ -115,6 +121,23 @@ for bin in ssh scp python3; do
         exit 1
     fi
 done
+
+if [ -z "$EC2_HOST" ]; then
+    if command -v aws >/dev/null 2>&1; then
+        EC2_HOST=$(aws cloudformation describe-stacks \
+            --stack-name "polymarket-bot-ec2" \
+            --region "${AWS_REGION}" \
+            --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" \
+            --output text 2>/dev/null || true)
+        if [ "$EC2_HOST" = "None" ]; then
+            EC2_HOST=""
+        fi
+    fi
+    if [ -z "$EC2_HOST" ]; then
+        log_error "Could not resolve EC2 InstanceId from stack 'polymarket-bot-ec2' in ${AWS_REGION}. Specify -h|--ec2-host explicitly."
+        exit 1
+    fi
+fi
 
 # Normalize symbol
 CLEAN_SYMBOL=$(echo "$SYMBOL" | tr '[:lower:]' '[:upper:]' | tr -d -- '-/')
@@ -485,7 +508,7 @@ table_str = "\n".join(lines)
 log_content = f"""===========================================================================================================
  Polymarket Bot - WebSocket One-Way Latency Benchmark (Linux)
  Timestamp          : $(date -u +"%Y-%m-%d %H:%M:%S UTC")
- EC2 Instance Host  : $EC2_HOST (AWS eu-west-1 Dublin)
+ EC2 Instance Host  : $EC2_HOST (AWS $AWS_REGION)
  Base Symbol        : $BASE_SYMBOL
  Target Samples     : $SAMPLE_COUNT per exchange
  Execution Duration : ${BENCH_DURATION}s
@@ -498,7 +521,7 @@ log_content = f"""==============================================================
 
 print("\n===========================================================================================================")
 print(" Benchmark Results: One-Way WebSocket Latency (t_recv - t_event)")
-print(" EC2 Region: AWS eu-west-1 (Dublin) | Execution Time: ${BENCH_DURATION}s")
+print(" EC2 Region: AWS $AWS_REGION | Execution Time: ${BENCH_DURATION}s")
 print("===========================================================================================================")
 print(table_str)
 

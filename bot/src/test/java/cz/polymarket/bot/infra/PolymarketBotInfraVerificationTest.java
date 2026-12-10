@@ -29,6 +29,13 @@ class PolymarketBotInfraVerificationTest {
         String ec2Yaml = Files.readString(repoRoot.resolve("infra/polymarket-bot-ec2.yaml"));
         String deploySh = Files.readString(repoRoot.resolve("infra/deploy-bot.sh"));
         String deployPs1 = Files.readString(repoRoot.resolve("infra/deploy-bot.ps1"));
+        String deployInfraSh = Files.readString(repoRoot.resolve("infra/deploy-infra.sh"));
+        String deployInfraPs1 = Files.readString(repoRoot.resolve("infra/deploy-infra.ps1"));
+        String downloadSh = Files.readString(repoRoot.resolve("scripts/download-collector-data.sh"));
+        String downloadPs1 = Files.readString(repoRoot.resolve("scripts/download-collector-data.ps1"));
+        String latencySh = Files.readString(repoRoot.resolve("scripts/measure-exchange-ws-latency.sh"));
+        String latencyPs1 = Files.readString(repoRoot.resolve("scripts/measure-exchange-ws-latency.ps1"));
+        String appProps = Files.readString(repoRoot.resolve("bot/src/main/resources/application.properties"));
 
         assertThat(baseYaml)
                 .contains("EbsVolumeSizeGb:")
@@ -36,27 +43,78 @@ class PolymarketBotInfraVerificationTest {
                 .contains("VolumeType: gp3")
                 .contains("Encrypted: true")
                 .contains("DeletionPolicy: Retain")
+                .contains("AvailabilityZoneId:")
+                .contains("RegionDefaults:")
+                .contains("ZoneSubnetDefaults:")
+                .contains("DefaultSubnetId:")
+                .contains("DefaultValue: \"\"")
+                .contains("euw2-az2")
+                .contains("euw2-az4")
+                .contains("euw1-az2")
+                .doesNotContain("AvailabilityZone: !Sub \"${AWS::Region}a\"")
+                .doesNotContain("Type: AWS::EC2::VPC::Id")
                 .contains("/polymarket-bot/${AWS::StackName}/bot")
                 .contains("${PolymarketBotArtifactBucket.Arn}/releases/*")
                 .contains("LogGroupName:")
                 .contains("LogGroupArn:");
 
-        // Verify both deploy wrappers sync deploy-polymarket-bot.sh under the IAM-authorized releases/ prefix
-        // and forward AWS_REGION across sudo env_reset
+        // Verify both deploy wrappers sync deploy-polymarket-bot.sh under the IAM-authorized releases/ prefix,
+        // forward AWS_REGION across sudo env_reset, and default to eu-west-2
         assertThat(deploySh)
+                .contains("REGION=\"eu-west-2\"")
                 .contains("releases/deploy-polymarket-bot.sh")
                 .doesNotContain("scripts/deploy-polymarket-bot.sh")
                 .contains("sudo AWS_REGION=")
                 .contains("sudo install -m 0755 -o root -g root");
         assertThat(deployPs1)
+                .contains("$Region = \"eu-west-2\"")
                 .contains("releases/deploy-polymarket-bot.sh")
                 .doesNotContain("scripts/deploy-polymarket-bot.sh")
                 .contains("sudo AWS_REGION=")
                 .contains("sudo install -m 0755 -o root -g root");
 
+        assertThat(deployInfraSh)
+                .contains("REGION=\"eu-west-2\"")
+                .contains("euw2-az2")
+                .contains("euw1-az2")
+                .contains("describe-availability-zones")
+                .contains("availability-zone-id")
+                .doesNotContain("get-secret-value");
+        assertThat(deployInfraPs1)
+                .contains("$Region = \"eu-west-2\"")
+                .contains("euw2-az2")
+                .contains("euw1-az2")
+                .contains("Invoke-AwsText")
+                .contains("describe-availability-zones")
+                .contains("availability-zone-id")
+                .contains("ActualVpcId -ne $VpcId")
+                .contains("AvailabilityZoneId=$ZoneId")
+                .contains("SubnetId=$SubnetId")
+                .doesNotContain("get-secret-value");
+
+        assertThat(downloadSh).contains("AWS_REGION=\"eu-west-2\"");
+        assertThat(downloadPs1).contains("$Region = \"eu-west-2\"");
+        assertThat(latencySh)
+                .contains("AWS_REGION=\"eu-west-2\"")
+                .doesNotContain("i-0e826b5eb507d87be");
+        assertThat(latencyPs1)
+                .contains("$Region = \"eu-west-2\"")
+                .doesNotContain("i-0e826b5eb507d87be");
+        assertThat(appProps).contains("%prod.quarkus.secretsmanager.aws.region=${AWS_REGION:eu-west-2}");
+
         assertThat(ec2Yaml)
                 .contains("Default: polymarket-bot-base")
                 .contains("Default: c8gn.xlarge")
+                .contains("AvailabilityZoneId:")
+                .contains("ZoneSubnetDefaults:")
+                .contains("DefaultSubnetId")
+                .contains("DefaultValue: \"\"")
+                .contains("euw2-az2")
+                .contains("euw2-az4")
+                .contains("euw1-az2")
+                .doesNotContain("RegionDefaults:")
+                .doesNotContain("AvailabilityZone: !Sub \"${AWS::Region}a\"")
+                .doesNotContain("Type: AWS::EC2::Subnet::Id")
                 .doesNotContain("StrategyMode:")
                 .doesNotContain("POLYMARKET_STRATEGY_MODE")
                 .doesNotContain("POLYMARKET_STRATEGY_NAME")
@@ -108,7 +166,7 @@ class PolymarketBotInfraVerificationTest {
         String renderedCfnScript = Pattern.compile("\\$\\{!([^}]+)\\}")
                 .matcher(unindentedCfn)
                 .replaceAll(mr -> Matcher.quoteReplacement("${" + mr.group(1) + "}"))
-                .replace("${AWS::Region}", "eu-west-1")
+                .replace("${AWS::Region}", "eu-west-2")
                 .trim();
 
         assertThat(renderedCfnScript)
@@ -189,6 +247,138 @@ class PolymarketBotInfraVerificationTest {
         assertThat(stderr).contains("ROLLBACK SUCCESSFUL");
         assertThat(Files.readString(appDir.resolve("version.txt")).trim()).isEqualTo("1.0.0");
         assertThat(Files.readString(tempDir.resolve("opt/polymarket-bot.failed/version.txt")).trim()).isEqualTo("1.0.1-broken");
+    }
+
+    @Test
+    void shouldVerifyDeployInfraScriptResolvesLiveZoneIdAndFailsFastOnMismatch() throws Exception {
+        Path repoRoot = resolveRepoRoot();
+        Path deployInfra = repoRoot.resolve("infra/deploy-infra.sh");
+        Path binDir = tempDir.resolve("infra-bin");
+        Files.createDirectories(binDir);
+        Path awsLog = tempDir.resolve("aws-calls.log");
+
+        Files.writeString(binDir.resolve("aws"), """
+                #!/bin/bash
+                echo "$*" >> "%s"
+                ARGS="$*"
+                if [[ "$ARGS" == *"describe-availability-zones"* ]]; then
+                  if [[ "$ARGS" == *"eu-west-1"* ]]; then
+                    echo -e "eu-west-1a\\tavailable"
+                  else
+                    echo -e "eu-west-2a\\tavailable"
+                  fi
+                  exit 0
+                fi
+                if [[ "$ARGS" == *"describe-vpcs"* ]]; then
+                  if [[ "$ARGS" == *"eu-west-1"* ]]; then
+                    echo "vpc-mock-w1"
+                  else
+                    echo "vpc-mock-w2"
+                  fi
+                  exit 0
+                fi
+                if [[ "$ARGS" == *"describe-subnets"* && "$ARGS" == *"--subnet-ids subnet-wrong-az"* ]]; then
+                  echo -e "euw2-az3\\tvpc-mock-w2"
+                  exit 0
+                fi
+                if [[ "$ARGS" == *"describe-subnets"* && "$ARGS" == *"--subnet-ids subnet-wrong-vpc"* ]]; then
+                  echo -e "euw2-az2\\tvpc-other"
+                  exit 0
+                fi
+                if [[ "$ARGS" == *"describe-subnets"* ]]; then
+                  if [[ "$ARGS" == *"eu-west-1"* ]]; then
+                    echo "subnet-mock-w1-az2"
+                  else
+                    echo "subnet-mock-az2"
+                  fi
+                  exit 0
+                fi
+                if [[ "$ARGS" == *"describe-secret"* ]]; then
+                  if [[ "${MOCK_MISSING_SECRET:-false}" == "true" ]]; then
+                    exit 254
+                  fi
+                  echo "arn:aws:secretsmanager:eu-west-2:123456789012:secret:polymarket-sniper/clob-credentials-xxxxxx"
+                  exit 0
+                fi
+                if [[ "$ARGS" == *"validate-template"* ]]; then
+                  echo "{}"
+                  exit 0
+                fi
+                exit 0
+                """.formatted(toBashPath(awsLog)), StandardCharsets.UTF_8);
+        makeExecutableIfSupported(binDir.resolve("aws"));
+
+        // 1. Default eu-west-2 dry-run
+        ProcessBuilder dryRunPb = new ProcessBuilder("bash", toBashPath(deployInfra), "--dry-run");
+        dryRunPb.environment().put("PATH", toBashPath(binDir) + ":" + System.getenv("PATH"));
+        Process dryRunProc = dryRunPb.start();
+        assertThat(dryRunProc.waitFor(15, TimeUnit.SECONDS)).isTrue();
+        assertThat(dryRunProc.exitValue()).isZero();
+        String calls = Files.readString(awsLog);
+        assertThat(calls)
+                .contains("ec2 describe-availability-zones --region eu-west-2 --zone-ids euw2-az2")
+                .contains("availability-zone-id,Values=euw2-az2")
+                .contains("secretsmanager describe-secret --region eu-west-2")
+                .contains("cloudformation validate-template --region eu-west-2");
+
+        // 2. eu-west-1 fallback dry-run resolves euw1-az2
+        Files.writeString(awsLog, "", StandardCharsets.UTF_8);
+        ProcessBuilder fallbackPb = new ProcessBuilder("bash", toBashPath(deployInfra), "--region", "eu-west-1", "--dry-run");
+        fallbackPb.environment().put("PATH", toBashPath(binDir) + ":" + System.getenv("PATH"));
+        Process fallbackProc = fallbackPb.start();
+        assertThat(fallbackProc.waitFor(15, TimeUnit.SECONDS)).isTrue();
+        assertThat(fallbackProc.exitValue()).isZero();
+        assertThat(Files.readString(awsLog))
+                .contains("ec2 describe-availability-zones --region eu-west-1 --zone-ids euw1-az2")
+                .contains("availability-zone-id,Values=euw1-az2");
+
+        // 3. Non-dry-run deploy passes resolved ZoneId, VpcId, and SubnetId to CloudFormation
+        Files.writeString(awsLog, "", StandardCharsets.UTF_8);
+        ProcessBuilder deployPb = new ProcessBuilder("bash", toBashPath(deployInfra));
+        deployPb.environment().put("PATH", toBashPath(binDir) + ":" + System.getenv("PATH"));
+        Process deployProc = deployPb.start();
+        assertThat(deployProc.waitFor(15, TimeUnit.SECONDS)).isTrue();
+        assertThat(deployProc.exitValue()).isZero();
+        String deployCalls = Files.readString(awsLog);
+        assertThat(deployCalls)
+                .contains("cloudformation deploy --region eu-west-2 --stack-name polymarket-bot-base")
+                .contains("AvailabilityZoneId=euw2-az2")
+                .contains("VpcId=vpc-mock-w2")
+                .contains("cloudformation deploy --region eu-west-2 --stack-name polymarket-bot-ec2")
+                .contains("SubnetId=subnet-mock-az2");
+
+        // 4. Mismatched subnet ZoneId or VPC must fail fast
+        for (String badSubnet : new String[]{"subnet-wrong-az", "subnet-wrong-vpc"}) {
+            ProcessBuilder badSubnetPb = new ProcessBuilder(
+                    "bash", toBashPath(deployInfra), "--dry-run", "--subnet-id", badSubnet);
+            badSubnetPb.environment().put("PATH", toBashPath(binDir) + ":" + System.getenv("PATH"));
+            Process badSubnetProc = badSubnetPb.start();
+            assertThat(badSubnetProc.waitFor(15, TimeUnit.SECONDS)).isTrue();
+            assertThat(badSubnetProc.exitValue()).isEqualTo(1);
+        }
+
+        // 5. Missing Secrets Manager secret must fail fast
+        ProcessBuilder missingSecretPb = new ProcessBuilder("bash", toBashPath(deployInfra), "--dry-run");
+        missingSecretPb.environment().put("PATH", toBashPath(binDir) + ":" + System.getenv("PATH"));
+        missingSecretPb.environment().put("MOCK_MISSING_SECRET", "true");
+        Process missingSecretProc = missingSecretPb.start();
+        assertThat(missingSecretProc.waitFor(15, TimeUnit.SECONDS)).isTrue();
+        assertThat(missingSecretProc.exitValue()).isEqualTo(1);
+
+        // 6. Missing option argument & unknown region without --zone-id must fail fast cleanly
+        ProcessBuilder missingArgPb = new ProcessBuilder("bash", toBashPath(deployInfra), "--zone-id");
+        Process missingArgProc = missingArgPb.start();
+        assertThat(missingArgProc.waitFor(15, TimeUnit.SECONDS)).isTrue();
+        assertThat(missingArgProc.exitValue()).isEqualTo(1);
+        String missingArgErr = new String(missingArgProc.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertThat(missingArgErr).contains("Missing value for option '--zone-id'");
+
+        ProcessBuilder badRegionPb = new ProcessBuilder(
+                "bash", toBashPath(deployInfra), "--dry-run", "--region", "us-east-1");
+        badRegionPb.environment().put("PATH", toBashPath(binDir) + ":" + System.getenv("PATH"));
+        Process badRegionProc = badRegionPb.start();
+        assertThat(badRegionProc.waitFor(15, TimeUnit.SECONDS)).isTrue();
+        assertThat(badRegionProc.exitValue()).isEqualTo(1);
     }
 
     private Path buildReleaseTarball(String version) throws Exception {

@@ -1,7 +1,7 @@
 # Exchange Latency Benchmark, Historical Trade Downloaders & Backtest CLI (Ubuntu Bash)
 
 ## 1. Exchange WebSocket Latency Benchmark (`./scripts/measure-exchange-ws-latency.sh`)
-Verifies `chrony` (AWS Time Sync Service) on the `eu-west-1` EC2 host and measures one-way WebSocket latency (`t_recv - t_exchange_event`) across 7 exchanges (`binance`, `coinbase`, `kraken`, `bitstamp`, `gemini`, `lmax`, `cryptocom`), outputting P50/P90/P95/P99 statistics and logs to `./logs/latency`.
+Verifies `chrony` (AWS Time Sync Service) on the `eu-west-2` (or `--aws-region eu-west-1`) EC2 host and measures one-way WebSocket latency (`t_recv - t_exchange_event`) across 7 exchanges (`binance`, `coinbase`, `kraken`, `bitstamp`, `gemini`, `lmax`, `cryptocom`), outputting P50/P90/P95/P99 statistics and logs to `./logs/latency`.
 
 ```bash
 # Benchmark all 7 exchanges for BTC (default 100 samples, 60s timeout):

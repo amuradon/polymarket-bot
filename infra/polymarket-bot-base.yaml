@@ -1,14 +1,40 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  Polymarket Bot Base Infrastructure in eu-west-1 (Dublin). Provisions an encrypted private S3 release
-  artifact bucket, CloudWatch Logs group, least-privilege IAM role with SSM Session Manager, S3 artifact
-  read, Secrets Manager, and EBS volume attachment access, a persistent 100 GiB gp3 encrypted EBS volume
-  (or references an existing retained EBS volume), and a security group restricting inbound HTTPS (port 443)
-  and SSH (port 22) strictly to authorized management IP (178.17.13.13/32).
+  Polymarket Bot Base Infrastructure (default eu-west-2 London, supports eu-west-1 fallback). Provisions an encrypted
+  private S3 release artifact bucket, CloudWatch Logs group, least-privilege IAM role with SSM Session Manager,
+  S3 artifact read, Secrets Manager, and EBS volume attachment access, a persistent 100 GiB gp3 encrypted EBS volume
+  in an explicit AvailabilityZoneId (or references an existing retained EBS volume), and a security group restricting
+  inbound HTTPS (port 443) and SSH (port 22) strictly to authorized management IP (178.17.13.13/32).
 
 Metadata:
   AWSToolsMetrics:
     AWSAgentToolkit: aws-cloudformation@3
+
+Mappings:
+  RegionDefaults:
+    eu-west-2:
+      ZoneId: euw2-az2
+      VpcId: vpc-0128278c950a358bd
+      SubnetId: subnet-0bccb84e4eed0a5aa
+    eu-west-1:
+      ZoneId: euw1-az2
+      VpcId: vpc-0ebc7d75fbfa0bf7f
+      SubnetId: subnet-0b1537e6f83a86b05
+  ZoneSubnetDefaults:
+    euw2-az1:
+      SubnetId: subnet-029975ab55c2d8118
+    euw2-az2:
+      SubnetId: subnet-0bccb84e4eed0a5aa
+    euw2-az3:
+      SubnetId: subnet-09a4e7d19fa38b258
+    euw2-az4:
+      SubnetId: subnet-0cc3eba9803893ccc
+    euw1-az1:
+      SubnetId: subnet-01412db116c18e40b
+    euw1-az2:
+      SubnetId: subnet-0b1537e6f83a86b05
+    euw1-az3:
+      SubnetId: subnet-0ff405490e4960002
 
 Parameters:
   PolymarketSecretId:
@@ -20,7 +46,15 @@ Parameters:
     Type: String
     Default: ""
     Description: >
-      Existing persistent gp3 EBS Volume ID in eu-west-1a to reuse (leave empty to provision a new 100 GiB gp3 EBS volume).
+      Existing persistent gp3 EBS Volume ID in the target AvailabilityZoneId to reuse (leave empty to provision a new 100 GiB gp3 EBS volume).
+
+  AvailabilityZoneId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(|[a-z0-9]+-az[0-9]+)$"
+    Description: >
+      Explicit physical AWS Availability Zone ID for the EBS volume (for example euw2-az2 in eu-west-2 or euw1-az2 in eu-west-1).
+      Leave empty to resolve the region default from RegionDefaults (euw2-az2 for eu-west-2, euw1-az2 for eu-west-1).
 
   EbsVolumeSizeGb:
     Type: Number
@@ -36,9 +70,10 @@ Parameters:
     Description: Retention period in days for the CloudWatch Logs log group.
 
   VpcId:
-    Type: AWS::EC2::VPC::Id
-    Default: vpc-0ebc7d75fbfa0bf7f
-    Description: VPC ID in eu-west-1 for the Polymarket Bot security group.
+    Type: String
+    Default: ""
+    AllowedPattern: "^(|vpc-[0-9a-f]+)$"
+    Description: VPC ID in the target AWS region for the Polymarket Bot security group (leave empty to use RegionDefaults).
 
   AllowedInboundCidr:
     Type: String
@@ -47,6 +82,8 @@ Parameters:
 
 Conditions:
   CreateNewEbsVolume: !Equals [!Ref ExistingEbsVolumeId, ""]
+  UseDefaultZoneId: !Equals [!Ref AvailabilityZoneId, ""]
+  UseDefaultVpc: !Equals [!Ref VpcId, ""]
 
 Resources:
   PolymarketBotArtifactBucket:
@@ -117,7 +154,14 @@ Resources:
         must: Allow inbound HTTPS (443) and SSH (22) strictly from AllowedInboundCidr (178.17.13.13/32); allow outbound traffic for market feeds and AWS control plane.
     Properties:
       GroupDescription: Security group for Polymarket Bot EC2 instance with restricted inbound HTTPS
-      VpcId: !Ref VpcId
+      VpcId: !If
+        - UseDefaultVpc
+        - Fn::FindInMap:
+            - RegionDefaults
+            - !Ref AWS::Region
+            - VpcId
+            - DefaultValue: ""
+        - !Ref VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 443
@@ -139,7 +183,7 @@ Resources:
     Metadata:
       com.aws.cloudformation.Context:
         why: Allows the EC2 instance to be managed via SSM Session Manager/Run Command, stream logs to CloudWatch, download release archives from S3, attach the persistent 100 GiB EBS volume, and read credentials from Secrets Manager.
-        must: Scope Secrets Manager GetSecretValue permission strictly to PolymarketSecretId prefix in eu-west-1.
+        must: Scope Secrets Manager GetSecretValue permission strictly to PolymarketSecretId prefix in the deployed AWS region.
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -208,10 +252,17 @@ Resources:
     Metadata:
       com.aws.cloudformation.Context:
         why: Dedicated persistent 100 GiB gp3 EBS volume storing compressed .jsonl.zst market archives, paper trade logs, and runtime-state.json separately from the root OS volume.
-        must: Must be encrypted, gp3, 100 GiB by default, retained on stack deletion, and created in eu-west-1a.
+        must: Must be encrypted, gp3, 100 GiB by default, retained on stack deletion, and created in the selected AvailabilityZoneId.
         mutability: immutable
     Properties:
-      AvailabilityZone: !Sub "${AWS::Region}a"
+      AvailabilityZoneId: !If
+        - UseDefaultZoneId
+        - Fn::FindInMap:
+            - RegionDefaults
+            - !Ref AWS::Region
+            - ZoneId
+            - DefaultValue: ""
+        - !Ref AvailabilityZoneId
       VolumeType: gp3
       Size: !Ref EbsVolumeSizeGb
       Encrypted: true
@@ -255,3 +306,43 @@ Outputs:
     Value: !If [CreateNewEbsVolume, !Ref PolymarketBotEbsVolume, !Ref ExistingEbsVolumeId]
     Export:
       Name: !Sub "${AWS::StackName}-EbsVolumeId"
+  AvailabilityZoneId:
+    Description: Physical AWS Availability Zone ID of the persistent EBS volume and compute placement
+    Value: !If
+      - UseDefaultZoneId
+      - Fn::FindInMap:
+          - RegionDefaults
+          - !Ref AWS::Region
+          - ZoneId
+          - DefaultValue: ""
+      - !Ref AvailabilityZoneId
+    Export:
+      Name: !Sub "${AWS::StackName}-AvailabilityZoneId"
+  VpcId:
+    Description: VPC ID used by the Polymarket Bot base security group
+    Value: !If
+      - UseDefaultVpc
+      - Fn::FindInMap:
+          - RegionDefaults
+          - !Ref AWS::Region
+          - VpcId
+          - DefaultValue: ""
+      - !Ref VpcId
+    Export:
+      Name: !Sub "${AWS::StackName}-VpcId"
+  DefaultSubnetId:
+    Description: Default public Subnet ID matching AvailabilityZoneId (empty when outside built-in account mappings)
+    Value: !If
+      - UseDefaultZoneId
+      - Fn::FindInMap:
+          - RegionDefaults
+          - !Ref AWS::Region
+          - SubnetId
+          - DefaultValue: ""
+      - Fn::FindInMap:
+          - ZoneSubnetDefaults
+          - !Ref AvailabilityZoneId
+          - SubnetId
+          - DefaultValue: ""
+    Export:
+      Name: !Sub "${AWS::StackName}-DefaultSubnetId"

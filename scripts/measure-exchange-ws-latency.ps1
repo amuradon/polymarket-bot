@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Measures one-way WebSocket network latency from Binance Spot, Coinbase Spot, Kraken Spot,
-    Bitstamp Spot, Gemini Spot, LMAX Digital, and Crypto.com to an AWS EC2 instance (eu-west-1 Dublin).
+    Bitstamp Spot, Gemini Spot, LMAX Digital, and Crypto.com to an AWS EC2 instance (default eu-west-2 London).
 
 .DESCRIPTION
     Connects to the specified AWS EC2 instance (configured via SSH/SSM tunnel), verifies system
@@ -15,7 +15,10 @@
     to the designated log directory.
 
 .PARAMETER Ec2Host
-    EC2 SSH host alias configured in ~/.ssh/config. Defaults to 'i-0e826b5eb507d87be'.
+    EC2 SSH host alias or instance ID. If omitted, InstanceId is resolved dynamically from CloudFormation stack 'polymarket-bot-ec2' in -Region.
+
+.PARAMETER Region
+    AWS Region used to resolve InstanceId when -Ec2Host is omitted (default: eu-west-2).
 
 .PARAMETER Symbol
     Cryptocurrency symbol to benchmark (e.g. 'BTC', 'ETH', 'SOL', or 'BTCUSDT'). Defaults to 'BTC'.
@@ -51,7 +54,10 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [string]$Ec2Host = "i-0e826b5eb507d87be",
+    [string]$Ec2Host = "",
+
+    [Parameter()]
+    [string]$Region = "eu-west-2",
 
     [Parameter(Position = 1)]
     [string]$Symbol = "BTC",
@@ -108,6 +114,24 @@ if ((Test-Path -LiteralPath $pluginBin) -and ($env:PATH -notlike "*$pluginBin*")
 $sshCmd = Get-Command "ssh" -ErrorAction SilentlyContinue
 if (-not $sshCmd) {
     throw "SSH executable was not found on PATH. Please ensure OpenSSH client is installed."
+}
+
+if ([string]::IsNullOrWhiteSpace($Ec2Host)) {
+    try {
+        $resolvedId = (aws cloudformation describe-stacks `
+            --stack-name "polymarket-bot-ec2" `
+            --region $Region `
+            --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" `
+            --output text 2>$null)
+        if ($resolvedId -and $resolvedId.Trim() -ne "None") {
+            $Ec2Host = $resolvedId.Trim()
+        }
+    } catch {
+        $Ec2Host = ""
+    }
+    if ([string]::IsNullOrWhiteSpace($Ec2Host)) {
+        throw "Could not resolve EC2 InstanceId from stack 'polymarket-bot-ec2' in $Region. Specify -Ec2Host explicitly."
+    }
 }
 
 # Normalize symbol for each exchange
@@ -441,7 +465,7 @@ try {
 # Format and display results
 Write-Host "`n===========================================================================================================" -ForegroundColor Cyan
 Write-Host " Benchmark Results: One-Way WebSocket Latency (t_recv - t_event)" -ForegroundColor Green
-Write-Host " EC2 Region: AWS eu-west-1 (Dublin) | Execution Time: $($sw.Elapsed.ToString('hh\:mm\:ss'))" -ForegroundColor White
+Write-Host " EC2 Region: AWS $Region | Execution Time: $($sw.Elapsed.ToString('hh\:mm\:ss'))" -ForegroundColor White
 Write-Host "===========================================================================================================" -ForegroundColor Cyan
 
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
@@ -519,7 +543,7 @@ $logContent = @"
 ===========================================================================================================
  Polymarket Bot - WebSocket One-Way Latency Benchmark (Ticket #44)
  Timestamp          : $(Get-Date -Format "yyyy-MM-dd HH:mm:ss UTCzz")
- EC2 Instance Host  : $Ec2Host (AWS eu-west-1 Dublin)
+ EC2 Instance Host  : $Ec2Host (AWS $Region)
  Base Symbol        : $($symbols.Base)
  Target Samples     : $SampleCount per exchange
  Execution Duration : $($sw.Elapsed.ToString('hh\:mm\:ss\.fff'))
