@@ -124,7 +124,10 @@ class PolymarketBotInfraVerificationTest {
                 .contains("-Xms4g")
                 .contains("-Xmx4g")
                 .contains("polymarket-bot.service")
-                .contains("/usr/local/bin/deploy-polymarket-bot.sh")
+                .doesNotContain("/usr/local/bin/deploy-polymarket-bot.sh");
+
+        String canonicalScript = Files.readString(repoRoot.resolve("infra/deploy-polymarket-bot.sh"));
+        assertThat(canonicalScript)
                 .contains("/api/deploy/prepare-restart")
                 .contains("/api/deploy/restart-status")
                 .contains("/api/deploy/cancel-restart")
@@ -144,35 +147,38 @@ class PolymarketBotInfraVerificationTest {
     }
 
     @Test
-    void shouldVerifyExtractedDeployScriptSucceedsWhenHealthyAndRollsBackToPreviousReleaseWhenHealthCheckFails() throws Exception {
+    void shouldEnforceEc2UserDataSizeUnder16KbAndVerifyDeployScriptSuccessAndRollback() throws Exception {
         Path repoRoot = resolveRepoRoot();
         String ec2Yaml = Files.readString(repoRoot.resolve("infra/polymarket-bot-ec2.yaml"));
         String canonicalScript = Files.readString(repoRoot.resolve("infra/deploy-polymarket-bot.sh"))
                 .replace("\r\n", "\n")
                 .trim();
 
-        Pattern scriptPattern = Pattern.compile(
-                "cat << 'EOF' > /usr/local/bin/deploy-polymarket-bot\\.sh\\R(.*?)\\R\\s*EOF",
+        Pattern userDataPattern = Pattern.compile(
+                "UserData:\\R\\s+Fn::Base64:\\R\\s+Fn::Sub:\\R\\s+- \\|\\R(.*?)\\R\\s+- LogGroupName:",
                 Pattern.DOTALL
         );
-        Matcher matcher = scriptPattern.matcher(ec2Yaml);
-        assertThat(matcher.find()).isTrue();
-
-        // Simulate strict single-brace CloudFormation Fn::Sub (stops at the first '}', catching nested ${!...${...}} bugs)
-        String unindentedCfn = matcher.group(1).replaceAll("(?m)^ {14}", "").replace("\r\n", "\n");
-        assertThat(unindentedCfn)
+        Matcher userDataMatcher = userDataPattern.matcher(ec2Yaml);
+        assertThat(userDataMatcher.find()).isTrue();
+        String unindentedUserData = userDataMatcher.group(1)
+                .replaceAll("(?m)^ {14}", "")
+                .replace("\r\n", "\n");
+        assertThat(unindentedUserData)
                 .as("Fn::Sub ${!...} literal blocks must never contain nested ${...} substitutions")
                 .doesNotContainPattern("\\$\\{![^}]*\\$\\{");
-        String renderedCfnScript = Pattern.compile("\\$\\{!([^}]+)\\}")
-                .matcher(unindentedCfn)
+        String renderedUserData = Pattern.compile("\\$\\{!([^}]+)\\}")
+                .matcher(unindentedUserData)
                 .replaceAll(mr -> Matcher.quoteReplacement("${" + mr.group(1) + "}"))
                 .replace("${AWS::Region}", "eu-west-2")
-                .trim();
-
-        assertThat(renderedCfnScript)
+                .replace("${PolymarketSecretId}", "polymarket-sniper/clob-credentials")
+                .replace("${LogGroupName}", "/polymarket-bot/polymarket-bot-base/bot")
+                .replace("${EbsVolumeId}", "vol-0123456789abcdef0");
+        assertThat(renderedUserData)
                 .doesNotContain("${!")
-                .doesNotContain("${AWS::")
-                .isEqualTo(canonicalScript);
+                .doesNotContain("${AWS::");
+        assertThat(renderedUserData.getBytes(StandardCharsets.UTF_8).length)
+                .as("EC2 UserData must stay strictly under AWS 16,384-byte limit with safety headroom")
+                .isLessThan(14_000);
 
         if (!isBashWithJqAndTarAvailable()) {
             assertThat(canonicalScript).contains("mv \"$PREVIOUS_DIR\" \"$APP_DIR\"");
@@ -379,6 +385,27 @@ class PolymarketBotInfraVerificationTest {
         Process badRegionProc = badRegionPb.start();
         assertThat(badRegionProc.waitFor(15, TimeUnit.SECONDS)).isTrue();
         assertThat(badRegionProc.exitValue()).isEqualTo(1);
+
+        // 7. ROLLBACK_COMPLETE EC2 stack is deleted cleanly before redeploy
+        Files.writeString(binDir.resolve("aws"), """
+                #!/bin/bash
+                echo "$*" >> "%s"
+                ARGS="$*"
+                if [[ "$ARGS" == *"describe-availability-zones"* ]]; then echo -e "eu-west-2a\\tavailable"; exit 0; fi
+                if [[ "$ARGS" == *"describe-vpcs"* ]]; then echo "vpc-mock-w2"; exit 0; fi
+                if [[ "$ARGS" == *"describe-subnets"* ]]; then echo "subnet-mock-az2"; exit 0; fi
+                if [[ "$ARGS" == *"describe-secret"* ]]; then echo "arn:secret"; exit 0; fi
+                if [[ "$ARGS" == *"describe-stacks"* && "$ARGS" == *"polymarket-bot-ec2"* ]]; then echo "ROLLBACK_COMPLETE"; exit 0; fi
+                exit 0
+                """.formatted(toBashPath(awsLog)), StandardCharsets.UTF_8);
+        makeExecutableIfSupported(binDir.resolve("aws"));
+        Files.writeString(awsLog, "", StandardCharsets.UTF_8);
+        Process rollbackProc = deployPb.start();
+        assertThat(rollbackProc.waitFor(15, TimeUnit.SECONDS)).isTrue();
+        assertThat(rollbackProc.exitValue()).isZero();
+        assertThat(Files.readString(awsLog))
+                .contains("cloudformation delete-stack --region eu-west-2 --stack-name polymarket-bot-ec2")
+                .contains("cloudformation wait stack-delete-complete --region eu-west-2 --stack-name polymarket-bot-ec2");
     }
 
     private Path buildReleaseTarball(String version) throws Exception {

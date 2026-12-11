@@ -252,6 +252,17 @@ fi
 
 # 5. Deploy Base and Compute CloudFormation stacks
 echo "[5/5] Deploying CloudFormation stacks '${BASE_STACK_NAME}' and '${EC2_STACK_NAME}'..."
+EC2_STACK_STATUS=$(aws cloudformation describe-stacks \
+    --region "${REGION}" \
+    --stack-name "${EC2_STACK_NAME}" \
+    --query "Stacks[0].StackStatus" \
+    --output text 2>/dev/null || true)
+if [ "$EC2_STACK_STATUS" = "ROLLBACK_COMPLETE" ]; then
+    echo "      Stack '${EC2_STACK_NAME}' is in ROLLBACK_COMPLETE; deleting before redeploy..."
+    aws cloudformation delete-stack --region "${REGION}" --stack-name "${EC2_STACK_NAME}"
+    aws cloudformation wait stack-delete-complete --region "${REGION}" --stack-name "${EC2_STACK_NAME}"
+fi
+
 aws cloudformation deploy \
     --region "${REGION}" \
     --stack-name "${BASE_STACK_NAME}" \

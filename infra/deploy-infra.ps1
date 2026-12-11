@@ -229,6 +229,27 @@ if ($DryRun.IsPresent) {
 
 # 5. Deploy Base and Compute CloudFormation stacks
 Write-Host "[5/5] Deploying CloudFormation stacks '$BaseStackName' and '$Ec2StackName'..." -ForegroundColor Yellow
+$Ec2StackStatus = ""
+try {
+    $rawEc2Status = & aws cloudformation describe-stacks `
+        --region $Region `
+        --stack-name $Ec2StackName `
+        --query "Stacks[0].StackStatus" `
+        --output text 2>$null
+    if ($LASTEXITCODE -eq 0 -and $null -ne $rawEc2Status) {
+        $Ec2StackStatus = ([string]$rawEc2Status).Trim()
+    }
+} catch {
+    $Ec2StackStatus = ""
+}
+if ($Ec2StackStatus -eq "ROLLBACK_COMPLETE") {
+    Write-Host "      Stack '$Ec2StackName' is in ROLLBACK_COMPLETE; deleting before redeploy..." -ForegroundColor Yellow
+    aws cloudformation delete-stack --region $Region --stack-name $Ec2StackName
+    if ($LASTEXITCODE -ne 0) { throw "Failed deleting ROLLBACK_COMPLETE stack '$Ec2StackName'." }
+    aws cloudformation wait stack-delete-complete --region $Region --stack-name $Ec2StackName
+    if ($LASTEXITCODE -ne 0) { throw "Timed out waiting for '$Ec2StackName' deletion." }
+}
+
 aws cloudformation deploy `
     --region $Region `
     --stack-name $BaseStackName `
