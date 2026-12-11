@@ -75,10 +75,10 @@ public class ParameciumMakerStrategyConfig {
      * @param underweightEdgeSkew     fair-value margin reduction applied at full underweight net imbalance {@code u = -1.0} in deep wings, weighted by {@code (1 - gamma)} so ATM edge is never slashed (default {@code 0.030})
      * @param inventoryBboSkewCents   linear {@code bestBid} offset shift in cents at full net imbalance {@code |u| = 1.0}, clamped so passive offset is never negative (default {@code 0.0})
      * @param maxBidOffsetCents       maximum allowed distance below current {@code bestBid} in cents (default {@code 6})
-     * @param lotShares               order size per ladder level in whole shares, {@code >= 5} (default {@code 25})
+     * @param lotShares               order size per ladder level in whole shares, {@code >= 5} (default {@code 15})
      * @param ladderLevels            number of resting ladder rungs per side in {@code [1, 4]} (default {@code 4})
      * @param ladderStepCents         price spacing between consecutive ladder rungs in cents (default {@code 1})
-     * @param maxNetImbalanceShares   hard cap on net directional exposure {@code |Q_Up - Q_Down|} in shares (default {@code 100})
+     * @param maxNetImbalanceShares   hard cap on net directional exposure {@code |Q_Up - Q_Down|} in shares (default {@code 60})
      * @param minSigma1sBps           floor on 1-second spot volatility in basis points (default {@code 0.28})
      * @param twapEffectiveLagSec     effective variance lag subtracted from remaining candle seconds {@code tau} for {@code tau >= 60s}, analytically continuous at {@code 40.0} (default {@code 40.0})
      * @param sigmaFloorTwapUsd       residual basis/oracle uncertainty floor inside final 60s TWAP window in USD (default {@code 0.75})
@@ -127,13 +127,13 @@ public class ParameciumMakerStrategyConfig {
             double inventoryBboSkewCents,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-bid-offset-cents", defaultValue = "6")
             int maxBidOffsetCents,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.lot-shares", defaultValue = "25")
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.lot-shares", defaultValue = "15")
             int lotShares,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.ladder-levels", defaultValue = "4")
             int ladderLevels,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.ladder-step-cents", defaultValue = "1")
             int ladderStepCents,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-net-imbalance-shares", defaultValue = "100")
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-net-imbalance-shares", defaultValue = "60")
             int maxNetImbalanceShares,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.min-sigma-1s-bps", defaultValue = "0.28")
             double minSigma1sBps,
@@ -327,10 +327,10 @@ public class ParameciumMakerStrategyConfig {
                 0.030,
                 0.0,
                 6,
-                25,
+                15,
                 4,
                 1,
-                100,
+                60,
                 0.28,
                 40.0,
                 0.75,

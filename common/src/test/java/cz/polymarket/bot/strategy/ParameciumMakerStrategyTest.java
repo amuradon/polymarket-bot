@@ -62,11 +62,11 @@ class ParameciumMakerStrategyTest {
         assertThat(meta.name()).isEqualTo("ParameciumMakerStrategy");
         assertThat(meta.timeframe()).isEqualTo("5m");
         assertThat(meta.parameters()).anyMatch(p -> "lotShares".equals(p.name())
-                && Integer.valueOf(25).equals(p.defaultValue()) && p.keyParam());
+                && Integer.valueOf(15).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "ladderLevels".equals(p.name())
                 && Integer.valueOf(4).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "maxNetImbalanceShares".equals(p.name())
-                && Integer.valueOf(100).equals(p.defaultValue()) && p.keyParam());
+                && Integer.valueOf(60).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "baseEdgeMargin".equals(p.name())
                 && Double.valueOf(0.012).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "gammaEdgeMargin".equals(p.name())
@@ -120,7 +120,7 @@ class ParameciumMakerStrategyTest {
         StrategyParameterService.ConfiguredStrategy custom = paramService.instantiateStrategy(
                 "ParameciumMakerStrategy",
                 Map.of(
-                        "lotShares", 15,
+                        "lotShares", 20,
                         "ladderLevels", 3,
                         "maxNetImbalanceShares", 120,
                         "gammaEdgeMargin", 0.025,
@@ -131,7 +131,7 @@ class ParameciumMakerStrategyTest {
                         "inventoryBboSkewCents", 1.5,
                         "twapEffectiveLagSec", 32.5));
         ParameciumMakerStrategy customInst = (ParameciumMakerStrategy) custom.strategy();
-        assertThat(customInst.getConfig().lotShares()).isEqualTo(15);
+        assertThat(customInst.getConfig().lotShares()).isEqualTo(20);
         assertThat(customInst.getConfig().ladderLevels()).isEqualTo(3);
         assertThat(customInst.getConfig().maxNetImbalanceShares()).isEqualTo(120);
         assertThat(customInst.getConfig().gammaEdgeMargin()).isEqualTo(0.025);
