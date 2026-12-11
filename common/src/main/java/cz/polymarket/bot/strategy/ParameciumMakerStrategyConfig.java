@@ -64,16 +64,16 @@ public class ParameciumMakerStrategyConfig {
      * @param maxTauMs                maximum remaining candle time in ms to begin quoting after target lock (default {@code 298000})
      * @param maxQuoteAgeMs           maximum acceptable CLOB quote age in ms (default {@code 5000})
      * @param requoteCooldownMs       minimum interval between upward ladder repricings per side in ms (default {@code 200})
-     * @param minQuotePrice           minimum passive quote price in {@code [0.01, 0.90]} (default {@code 0.02})
-     * @param maxQuotePrice           maximum passive quote price in {@code (minQuotePrice, 0.99]} (default {@code 0.98})
+     * @param minQuotePrice           minimum passive quote price in {@code [0.01, 0.90]} (default {@code 0.01})
+     * @param maxQuotePrice           maximum passive quote price in {@code (minQuotePrice, 0.99]} (default {@code 0.99})
      * @param baseEdgeMargin          wing/baseline fair-value cushion {@code P_fair - bid} when binary Gamma is zero (default {@code 0.012})
      * @param keepEdgeMargin          wing/baseline fair-value cushion {@code P_fair - restingBid} to retain queue priority (default {@code 0.004})
      * @param gammaEdgeMargin         additional fair-value cushion added at peak ATM binary Gamma {@code 4*p*(1-p) = 1} (default {@code 0.030})
      * @param bboGammaOffsetCents     passive depth offset below {@code bestBid} in cents at peak ATM binary Gamma (default {@code 1.0})
      * @param impulseStepSigmaMult    2-second favorable fast-spot move in multiples of {@code sigma_1s} allowing {@code +1c} BBO step-up, {@code 0.0} = disabled (default {@code 2.5})
-     * @param overweightEdgeSkew      extra fair-value margin added at full overweight net imbalance {@code u = +1.0} (default {@code 0.075})
-     * @param underweightEdgeSkew     fair-value margin reduction applied at full underweight net imbalance {@code u = -1.0} (default {@code 0.030})
-     * @param inventoryBboSkewCents   linear {@code bestBid} offset shift in cents at full net imbalance {@code |u| = 1.0} (default {@code 0.0})
+     * @param overweightEdgeSkew      extra fair-value margin added at full overweight net imbalance {@code u = +1.0} in ATM, tapering with binary Gamma down to {@code 0.15x} in deep wings (default {@code 0.075})
+     * @param underweightEdgeSkew     fair-value margin reduction applied at full underweight net imbalance {@code u = -1.0} in deep wings, weighted by {@code (1 - gamma)} so ATM edge is never slashed (default {@code 0.030})
+     * @param inventoryBboSkewCents   linear {@code bestBid} offset shift in cents at full net imbalance {@code |u| = 1.0}, clamped so passive offset is never negative (default {@code 0.0})
      * @param maxBidOffsetCents       maximum allowed distance below current {@code bestBid} in cents (default {@code 6})
      * @param lotShares               order size per ladder level in whole shares, {@code >= 5} (default {@code 25})
      * @param ladderLevels            number of resting ladder rungs per side in {@code [1, 4]} (default {@code 4})
@@ -105,9 +105,9 @@ public class ParameciumMakerStrategyConfig {
             long maxQuoteAgeMs,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.requote-cooldown-ms", defaultValue = "200")
             long requoteCooldownMs,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.min-quote-price", defaultValue = "0.02")
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.min-quote-price", defaultValue = "0.01")
             double minQuotePrice,
-            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-quote-price", defaultValue = "0.98")
+            @ConfigProperty(name = "polymarket.strategy.paramecium-maker.max-quote-price", defaultValue = "0.99")
             double maxQuotePrice,
             @ConfigProperty(name = "polymarket.strategy.paramecium-maker.base-edge-margin", defaultValue = "0.012")
             double baseEdgeMargin,
@@ -316,8 +316,8 @@ public class ParameciumMakerStrategyConfig {
                 298_000L,
                 5_000L,
                 200L,
-                0.02,
-                0.98,
+                0.01,
+                0.99,
                 0.012,
                 0.004,
                 0.030,

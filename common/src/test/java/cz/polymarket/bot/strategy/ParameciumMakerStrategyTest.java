@@ -93,6 +93,10 @@ class ParameciumMakerStrategyTest {
                 && Double.valueOf(1.00).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "toxicFlowEdgeSkew".equals(p.name())
                 && Double.valueOf(0.0).equals(p.defaultValue()) && p.keyParam());
+        assertThat(meta.parameters()).anyMatch(p -> "minQuotePrice".equals(p.name())
+                && Double.valueOf(0.01).equals(p.defaultValue()));
+        assertThat(meta.parameters()).anyMatch(p -> "maxQuotePrice".equals(p.name())
+                && Double.valueOf(0.99).equals(p.defaultValue()));
         assertThat(meta.parameters()).anyMatch(p -> "marketMidWeight".equals(p.name())
                 && Double.valueOf(0.25).equals(p.defaultValue()) && p.keyParam());
         assertThat(meta.parameters()).anyMatch(p -> "maxOverMidMargin".equals(p.name())
@@ -606,9 +610,9 @@ class ParameciumMakerStrategyTest {
         engine.onCoinbaseUsdTrade(t11s, 50_000.0, 0.5, true);
         setBook(book, t11s, 4800, 5200, 4800, 5200);
         engine.onOrderBookUpdated(t11s);
-        // At u_Up = +0.50: UP effectiveBaseEdge = 0.042 + 0.020 = 0.062 -> fairBidCent = 43c (pushed down 2c from 45c!),
-        // At u_Down = -0.50: DOWN effectiveBaseEdge = 0.042 - 0.015 = 0.027 -> fairBidCent = 47c,
-        //                    DOWN bboOffset = round(1.0 * 1.0 + 2.0 * (-0.50)) = 0c -> bboCapCent = 48c -> DOWN rolls UP to [47c, 46c]!
+        // At u_Up = +0.50 (ATM gamma = 1.0): UP effectiveBaseEdge = 0.042 + 0.020 = 0.062 -> fairBidCent = 43c (pushed down 2c from 45c!).
+        // At u_Down = -0.50 (ATM gamma = 1.0): Step 2C weights underweightEdgeSkew by (1 - gamma) = 0.0 so ATM edge is NEVER
+        //                    slashed below 0.042 (preventing falling-knife fills), keeping DOWN safely at [45c, 44c]!
         List<Long> skewedUpCents = engine.getOpenOrders().stream()
                 .filter(o -> o.side() == TradeDirection.UP)
                 .map(o -> Math.round(o.limitPrice() * 100.0)).toList();
@@ -616,7 +620,7 @@ class ParameciumMakerStrategyTest {
                 .filter(o -> o.side() == TradeDirection.DOWN)
                 .map(o -> Math.round(o.limitPrice() * 100.0)).toList();
         assertThat(skewedUpCents).allMatch(c -> c <= 43L);
-        assertThat(skewedDownCents).contains(47L);
+        assertThat(skewedDownCents).containsExactlyInAnyOrder(45L, 44L);
 
         // 2b. On a favorable upward 2s spot impulse (+30 USD) while UP is overweight (u_Up = +0.50, inventoryBboSkewCents = 2.0),
         //     overweightPenaltyCent = round(2.0 * 0.50) = 1c suppresses the +1c BBO step-up so UP stays <= bestBid (52c)!
@@ -1652,6 +1656,222 @@ class ParameciumMakerStrategyTest {
 
         assertThat(liveUp).isNotEmpty().isEqualTo(btUp);
         assertThat(liveDown).isNotEmpty().isEqualTo(btDown);
+    }
+
+    @Test
+    void shouldEnforceNonNegativeUnderweightKeepEdgePreventAtmFallingKnivesAndUnlockWingQuotesAt01And99Cents() {
+        long cStartSec = 1_796_523_000L;
+        long cStartMs = cStartSec * 1_000L;
+
+        // Config with [0.01, 0.99] wings, strong overweight skew (0.075), underweight skew (0.015), inventoryBboSkewCents=3.0
+        ParameciumMakerStrategyConfig cfg = new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 200L,
+                0.01, 0.99, 0.008, 0.004, 0.030, 1.0, 0.0,
+                0.075, 0.015, 3.0, 6, 20, 2, 1, 40,
+                0.28, 40.0, 0.75, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0,
+                false, "pm-updown", UP_TOKEN, DOWN_TOKEN);
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
+        EngineFixture fx = createImmediateFixture(book, strategy, 5_000.0);
+        CoreTradingEngine engine = fx.engine();
+        SimulatedClobExecutionEngine sim = fx.sim();
+
+        engine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        engine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+
+        // 1. Seed 20 UP shares so u_Up = +0.50 (OVERWEIGHT) and u_Down = -0.50 (UNDERWEIGHT).
+        long t10s = cStartMs + 10_000L;
+        engine.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 50_000.0, t10s);
+        engine.onCoinbaseUsdTrade(t10s, 50_000.0, 0.5, true);
+        setBook(book, t10s, 4800, 5200, 4800, 5200);
+        engine.onOrderBookUpdated(t10s);
+        sim.onLastTrade(true, false, 4600, 30.0, t10s + 50L);
+        assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(20.0, within(1e-6));
+
+        // 2. Verify passiveOffsetCent is floored at 0 when u_Down = -0.50 (even with inventoryBboSkewCents = 3.0,
+        //    which previously produced round(1.0*0.04 + 3.0*(-0.50)) = -1c and jumped ABOVE peerBestBid!).
+        //    Also verify UNDERWEIGHT in a deep wing relaxes edge via (1 - gamma) while keeping keepEdge >= 0.0!
+        long t250s = cStartMs + 250_000L;
+        engine.onPolyBoltCryptoPrice(t250s, "btcusd", "chainlink", 49_950.0, t250s);
+        engine.onCoinbaseUsdTrade(t250s, 49_950.0, 0.5, false);
+        setBook(book, t250s, 200, 500, 9500, 9800);
+        engine.onOrderBookUpdated(t250s);
+        List<Long> uwDownCents = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.DOWN)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList();
+        assertThat(uwDownCents).isNotEmpty().contains(95L).allMatch(c -> c <= 95L);
+
+        // 3. Verify non-negative effectiveKeepEdgeMargin: push P_gauss(DOWN) below resting 95c bid ->
+        //    resting UNDERWEIGHT 95c bid MUST cancel immediately (previously negative keepEdge kept negative-EV bids!).
+        long t251s = cStartMs + 251_000L;
+        engine.onPolyBoltCryptoPrice(t251s, "btcusd", "chainlink", 49_985.0, t251s);
+        engine.onCoinbaseUsdTrade(t251s, 49_985.0, 0.5, true);
+        setBook(book, t251s, 500, 700, 9300, 9500);
+        engine.onOrderBookUpdated(t251s);
+        assertThat(strategy.getLastModelProbabilityUp()).isGreaterThan(0.06); // P_DOWN < 0.94 < 0.95
+        assertThat(engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.DOWN)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
+                .doesNotContain(95L);
+
+        // 4. Verify Gamma-scaled overweightEdgeSkew + [0.01, 0.99] unlocks 96-99c wing quotes even while OVERWEIGHT!
+        //    With u_Up = +0.50 and inventoryBboSkewCents = 3.0: bboCapCent = 98 - round(1.5) = 96c;
+        //    old unscaled overweightEdgeSkew (+3.75c) capped fairBidCent at 95c (blocking 96-99c completely),
+        //    whereas Gamma-scaled overweightEdgeSkew (+0.57c) allows fairBidCent = 98c -> quotes 96c (bboCap)!
+        long t260s = cStartMs + 260_000L;
+        engine.onPolyBoltCryptoPrice(t260s, "btcusd", "chainlink", 50_150.0, t260s);
+        engine.onCoinbaseUsdTrade(t260s, 50_150.0, 0.5, true);
+        setBook(book, t260s, 9800, 9950, 100, 200);
+        engine.onOrderBookUpdated(t260s);
+        List<Long> owUpWingCents = engine.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList();
+        assertThat(owUpWingCents).as("Gamma-scaled overweightEdgeSkew must unlock 96c+ wing quote while OVERWEIGHT")
+                .contains(96L);
+
+        // Also verify 0.01 (1c) and 0.99 (99c) boundaries are unlocked when flat (u = 0)
+        // (For 99c post-only BUY UP to be non-crossing under CTF complementarity, DOWN bid must be empty so bestAskUp = 0.999.)
+        long t30s = cStartMs + 30_000L;
+        PolymarketOrderBook flatBook = new PolymarketOrderBook();
+        CoreTradingEngine flatEng = createImmediateFixture(flatBook, new ParameciumMakerStrategy(cfg), 5_000.0).engine();
+        flatEng.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        flatEng.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+        flatEng.onPolyBoltCryptoPrice(t30s, "btcusd", "chainlink", 50_140.0, t30s);
+        flatEng.onCoinbaseUsdTrade(t30s, 50_140.0, 0.5, true);
+        flatBook.updateObservedLatency(t30s, t30s);
+        flatBook.tryAcceptServerTimestamp(true, t30s);
+        flatBook.clearSideForSnapshot(true);
+        flatBook.setSnapshotLevel(true, true, 9900, 100.0);
+        flatBook.setSnapshotLevel(true, false, 9990, 100.0);
+        flatBook.finishBookSnapshot(true, t30s);
+        flatBook.tryAcceptServerTimestamp(false, t30s);
+        flatBook.clearSideForSnapshot(false);
+        flatBook.setSnapshotLevel(false, false, 100, 100.0);
+        flatBook.finishBookSnapshot(false, t30s);
+        flatEng.onOrderBookUpdated(t30s);
+        assertThat(flatEng.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.UP)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
+                .as("maxQuotePrice = 0.99 must allow 99c wing bid when P_fair = 0.999 and baseEdge = 0.008")
+                .contains(99L);
+
+        // Verify 1c bid unlocked when P_fair(DOWN) ~ 0.025 (spot +45 USD), peerBestBid(DOWN) = 1c, and lot >= 100 sh ($1.00 CLOB min notional)
+        ParameciumMakerStrategyConfig lowCfg = new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 200L,
+                0.01, 0.99, 0.008, 0.004, 0.030, 1.0, 0.0,
+                0.075, 0.015, 0.0, 6, 100, 2, 1, 200,
+                0.28, 40.0, 0.75, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0,
+                false, "pm-updown", UP_TOKEN, DOWN_TOKEN);
+        PolymarketOrderBook lowBook = new PolymarketOrderBook();
+        CoreTradingEngine lowEng = createImmediateFixture(lowBook, new ParameciumMakerStrategy(lowCfg), 5_000.0).engine();
+        lowEng.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        lowEng.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+        lowEng.onPolyBoltCryptoPrice(t30s, "btcusd", "chainlink", 50_040.0, t30s);
+        lowEng.onCoinbaseUsdTrade(t30s, 50_040.0, 0.5, true);
+        setBook(lowBook, t30s, 9700, 9900, 100, 300);
+        lowEng.onOrderBookUpdated(t30s);
+        assertThat(lowEng.getOpenOrders().stream()
+                .filter(o -> o.side() == TradeDirection.DOWN)
+                .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
+                .as("minQuotePrice = 0.01 must allow 1c wing bid")
+                .contains(1L);
+
+        // 5. Verify resolvePeerMarketProbUp half-empty peer book guard (peerBidDown <= 0.0 || peerBidUp <= 0.0) in LIVE:
+        //    When our own resting LIVE quote (50 sh @ 2c) is the sole bid on weakSide (so raw bestBid/bestAsk are finite
+        //    and bookFresh=true, but context.getPeerBestBid(weakSide) == 0.0), resolvePeerMarketProbUp MUST return NaN
+        //    instead of synthesizing a bogus 0.5*(0.89 + 1.00) = 0.945 mid (which with baseEdge = 0.060 & w = 1.00 would
+        //    cap strongSide fairBid at 88c < 89c). With the guard, it falls back cleanly to P_gauss = 0.960 -> quotes 89c!
+        ParameciumMakerStrategyConfig halfBookCfg = new ParameciumMakerStrategyConfig(
+                "5m", 5_000L, 298_000L, 5_000L, 200L,
+                0.01, 0.99, 0.066, 0.004, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 6, 50, 1, 1, 100,
+                0.28, 40.0, 0.75, 0.0, 0.0, 0.0,
+                1.00, 0.005, 0.0,
+                false, "pm-updown", UP_TOKEN, DOWN_TOKEN);
+        for (boolean testEmptyDownPeer : new boolean[]{true, false}) {
+            PolymarketOrderBook liveHalfBook = new PolymarketOrderBook();
+            liveHalfBook.setMarketTokenIds(UP_TOKEN, DOWN_TOKEN);
+            SpotTwapIndicator twap = new SpotTwapIndicator();
+            FastSpotMicroIndicator fm = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
+            CoreTradingEngine liveHalfEng = new CoreTradingEngine(
+                    liveHalfBook, List.of(twap, fm), new ParameciumMakerStrategy(halfBookCfg), "BTCUSDT", 5_000.0);
+            // Non-simulated LIVE gateway so getPeerBestBid subtracts our own resting LIVE quote from the book
+            liveHalfEng.setExecutionGateway(new OrderExecutionGateway() {
+                @Override
+                public void executeOrder(OrderCommand cmd, TradeDirection side, boolean isBuy, int mc, double sh, long ts) {
+                    liveHalfEng.onExecutionReport(new ExecutionReport(
+                            cmd.clientOrderId(), "0x-" + cmd.clientOrderId(), "NEW",
+                            cmd.price(), BigDecimal.ZERO, ts, "Resting", true), ts, 10L);
+                }
+
+                @Override
+                public void cancelOrder(String cid, String clobId, long ts) {
+                    liveHalfEng.onExecutionReport(new ExecutionReport(
+                            cid, clobId, "CANCELLED", BigDecimal.ZERO, BigDecimal.ZERO, ts, "Cancelled", false), ts, 10L);
+                }
+            });
+            liveHalfEng.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+            liveHalfEng.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+
+            // Step A: Seed a sole resting 50sh LIVE order on weakSide at 2-3c ($1.00-$1.50 >= $1.00 CLOB min notional)
+            long tSeed = cStartMs + 10_000L;
+            double seedSpot = testEmptyDownPeer ? 50_029.0 : 49_971.0; // P(weak) ~ 0.097 -> 0.097 - 0.066 = 3c
+            liveHalfEng.onPolyBoltCryptoPrice(tSeed, "btcusd", "chainlink", seedSpot, tSeed);
+            liveHalfEng.onCoinbaseUsdTrade(tSeed, seedSpot, 0.5, testEmptyDownPeer);
+            if (testEmptyDownPeer) {
+                setBook(liveHalfBook, tSeed, 8400, 9700, 300, 1600);
+            } else {
+                setBook(liveHalfBook, tSeed, 300, 1600, 8400, 9700);
+            }
+            liveHalfEng.onOrderBookUpdated(tSeed);
+            TradeDirection weakSide = testEmptyDownPeer ? TradeDirection.DOWN : TradeDirection.UP;
+            TradeDirection strongSide = testEmptyDownPeer ? TradeDirection.UP : TradeDirection.DOWN;
+            OpenOrder soleWeakBid = liveHalfEng.getOpenOrders().stream()
+                    .filter(o -> o.side() == weakSide).findFirst().orElseThrow();
+            int weakTick = PolymarketOrderBook.priceToTick(soleWeakBid.limitPrice());
+            double weakSh = soleWeakBid.remainingShares();
+
+            // Step B: Drift gently over 10s so cancelProbEma relaxes and soleWeakBid stays open (keepEdge = 0.004),
+            //         then peers evacuate weakSide completely while bidding 89c on strongSide (P_gauss(strongSide) ~ 0.958)!
+            long tMid = tSeed + 5_000L;
+            double midSpot = testEmptyDownPeer ? 50_034.0 : 49_966.0;
+            liveHalfEng.onPolyBoltCryptoPrice(tMid, "btcusd", "chainlink", midSpot, tMid);
+            liveHalfEng.onCoinbaseUsdTrade(tMid, midSpot, 0.5, testEmptyDownPeer);
+
+            long tHalf = tSeed + 10_000L;
+            double strongSpot = testEmptyDownPeer ? 50_040.0 : 49_960.0;
+            liveHalfEng.onPolyBoltCryptoPrice(tHalf, "btcusd", "chainlink", strongSpot, tHalf);
+            liveHalfEng.onCoinbaseUsdTrade(tHalf, strongSpot, 0.5, testEmptyDownPeer);
+            assertThat(liveHalfEng.getOpenOrders()).anyMatch(o -> o.clientOrderId().equals(soleWeakBid.clientOrderId()));
+            liveHalfBook.updateObservedLatency(tHalf, tHalf);
+            liveHalfBook.tryAcceptServerTimestamp(true, tHalf);
+            liveHalfBook.clearSideForSnapshot(true);
+            liveHalfBook.tryAcceptServerTimestamp(false, tHalf);
+            liveHalfBook.clearSideForSnapshot(false);
+            if (testEmptyDownPeer) {
+                liveHalfBook.setSnapshotLevel(true, true, 8900, 100.0);
+                liveHalfBook.setSnapshotLevel(true, false, 10_000 - weakTick, weakSh);
+                liveHalfBook.setSnapshotLevel(false, true, weakTick, weakSh);
+                liveHalfBook.setSnapshotLevel(false, false, 1100, 100.0);
+            } else {
+                liveHalfBook.setSnapshotLevel(true, true, weakTick, weakSh);
+                liveHalfBook.setSnapshotLevel(true, false, 1100, 100.0);
+                liveHalfBook.setSnapshotLevel(false, true, 8900, 100.0);
+                liveHalfBook.setSnapshotLevel(false, false, 10_000 - weakTick, weakSh);
+            }
+            liveHalfBook.finishBookSnapshot(true, tHalf);
+            liveHalfBook.finishBookSnapshot(false, tHalf);
+            liveHalfEng.onOrderBookUpdated(tHalf);
+
+            assertThat(liveHalfEng.getOpenOrders().stream()
+                    .filter(o -> o.side() == strongSide)
+                    .map(o -> Math.round(o.limitPrice() * 100.0)).toList())
+                    .as("Half-empty %s peer bid book must bypass bogus L2 Mid (94.5c->87c) and fall back to P_gauss (quoting 89c)",
+                            weakSide)
+                    .contains(89L);
+        }
     }
 
     private static EngineFixture createImmediateFixture(

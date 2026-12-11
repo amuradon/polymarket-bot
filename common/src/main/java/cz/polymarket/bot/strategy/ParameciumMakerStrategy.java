@@ -30,19 +30,27 @@ import java.util.List;
  *       {@code tau = 60s} when {@code twapEffectiveLagSec = 40s}) and realized volatility floor {@code minSigma1sBps}
  *       for {@code tau >= 60s}, and progressively locks in observed Chainlink {@code price_crypto} ticks inside
  *       {@code [tEnd - 60s, t]} with analytic remaining variance {@code sigma_1s^2 * tau^3 / 10_800} for {@code tau < 60s}.</li>
+ *   <li><b>Peer-Only Polymarket L2 Mid &amp; {@code OBI_300} Downward-Only Anchoring + Dual-Trigger Cancel</b>:
+ *       Synthesizes manipulation-resistant peer-only Polymarket fair value from both complementary peer best bids
+ *       ({@code b_peer,Up = peerBidUp}, {@code a_peer,Up = 1 - peerBidDown}) tilted by 3-cent decayed peer orderbook
+ *       imbalance ({@code OBI_300}) and applies strictly one-sided worst-of downward anchoring
+ *       ({@code min(P_model, (1 - w_mkt) * P_model + w_mkt * P_mkt, P_mkt + maxOverMidMargin)} &mdash; never pulling
+ *       valuation upward above {@code P_gauss} into stale books). Defensive cancellation uses a continuous Dual-Trigger
+ *       minimum of market-anchored fair value, 2-second unpriced CEX-drop EMA, and per-slot entry CEX shock.</li>
  *   <li><b>Gamma-Adaptive Peer-Only {@code best_bid} Anchoring &amp; Fair-Value Cushion</b>: Scales both entry and keep
  *       fair-value margins by binary Gamma {@code 4 * P_fair * (1 - P_fair)} and anchors passive ladders
- *       {@code round(bboGammaOffsetCents * 4 * P_fair * (1 - P_fair))} cents below peer-only {@code best_bid}
- *       (excluding own {@code LIVE} resting quotes via {@link StrategyContext#getPeerBestBid(TradeDirection)} so
- *       {@code LIVE}, {@code PAPER}, and {@code BACKTEST} share identical BBO anchoring without self-stepping, while
- *       retaining raw {@code best_ask} for CTF complement {@code POST_ONLY} non-crossing safety), optionally stepping
- *       {@code +1c} above peer {@code best_bid} when {@code impulseStepSigmaMult > 0} and a fresh favorable 2-second
- *       fast-spot impulse occurs.</li>
- *   <li><b>Asymmetric Inventory Price Skew</b>: Shifts both fair-value margins and {@code best_bid} anchoring offsets
- *       linearly with normalized net directional imbalance {@code u_side = clamp((Q_same - Q_opp) / maxNetImbalanceShares, -1, +1)}
- *       — demanding deeper edge and passive BBO offset on the overweight side ({@code u_side > 0}) while relaxing
- *       required edge (floored at {@code 0.0}) and stepping closer to or inside the spread on the underweight pairing
- *       side ({@code u_side < 0}).</li>
+ *       {@code max(0, round(bboGammaOffsetCents * 4 * P_fair * (1 - P_fair) + inventoryBboSkewCents * u_side))} cents
+ *       below peer-only {@code best_bid} (excluding own {@code LIVE} resting quotes via
+ *       {@link StrategyContext#getPeerBestBid(TradeDirection)} so {@code LIVE}, {@code PAPER}, and {@code BACKTEST}
+ *       share identical BBO anchoring without self-stepping, while retaining raw {@code best_ask} for CTF complement
+ *       {@code POST_ONLY} non-crossing safety), optionally stepping {@code +1c} above peer {@code best_bid} when
+ *       {@code impulseStepSigmaMult > 0} and a fresh favorable 2-second fast-spot impulse occurs.</li>
+ *   <li><b>Gamma-Scaled Asymmetric Inventory Price Skew</b>: Shifts fair-value margins with normalized net directional
+ *       imbalance {@code u_side = clamp((Q_same - Q_opp) / maxNetImbalanceShares, -1, +1)} &mdash; demanding full
+ *       {@code overweightEdgeSkew} in high-Gamma ATM zones while tapering down toward {@code 0.15 * overweightEdgeSkew}
+ *       in deep wings ({@code 0.01..0.14} / {@code 0.86..0.99}) to unlock wing liquidity, weighting
+ *       {@code underweightEdgeSkew} by {@code (1 - gamma)} so ATM falling knives never slash required edge, clamping
+ *       {@code effectiveKeepEdgeMargin >= 0.0}, and preventing negative passive BBO offsets when underweight.</li>
  *   <li><b>Two-Sided {@code BUY}-Only 1-Cent Post-Only Ladder, Hysteresis &amp; Net Directional Imbalance Cap</b>:
  *       Simultaneously quotes {@code OrderType.GTC_POST_ONLY} {@code BUY} ladders on both {@code UP} and {@code DOWN}
  *       with zero {@code SELL} or Taker orders (100% held to {@code Expiry Settlement}), preserves FIFO queue priority
@@ -79,6 +87,7 @@ public class ParameciumMakerStrategy
     private static final double OBI_DECAY_TICKS = 100.0;
     private static final double OBI_PRIOR_SHARES = 25.0;
     private static final double CEX_DELTA_EMA_TAU_MS = 2_000.0;
+    private static final double WING_OVERWEIGHT_INV_FLOOR = 0.15;
 
     private static final int FM_RING_CAP = 4_096;
     private static final int FM_RING_MASK = FM_RING_CAP - 1;
@@ -1213,8 +1222,8 @@ public class ParameciumMakerStrategy
      * @return maximum BBO-anchored quote price in integer cents
      */
     private int computeBboCapCent(double pFairSide, double uSide, int bestBidCent, boolean favorableImpulse) {
-        int passiveOffsetCent = (int) Math.round(
-                bboGammaOffsetCents * binaryGammaFactor(pFairSide) + inventoryBboSkewCents * uSide);
+        int passiveOffsetCent = Math.max(0, (int) Math.round(
+                bboGammaOffsetCents * binaryGammaFactor(pFairSide) + inventoryBboSkewCents * uSide));
         int passiveCapCent = bestBidCent >= minQuotePriceCent
                 ? Math.max(minQuotePriceCent, bestBidCent - passiveOffsetCent)
                 : bestBidCent;
@@ -1816,13 +1825,20 @@ public class ParameciumMakerStrategy
     }
 
     private double effectiveBaseEdgeMargin(double pFairSide, double uSide, double adverseToxicSide) {
-        double invShift = uSide >= 0.0 ? (overweightEdgeSkew * uSide) : (underweightEdgeSkew * uSide);
+        double gamma = binaryGammaFactor(pFairSide);
+        double invShift;
+        if (uSide >= 0.0) {
+            double gammaScale = WING_OVERWEIGHT_INV_FLOOR + (1.0 - WING_OVERWEIGHT_INV_FLOOR) * gamma;
+            invShift = overweightEdgeSkew * uSide * gammaScale;
+        } else {
+            invShift = underweightEdgeSkew * uSide * (1.0 - gamma);
+        }
         double toxicAdd = adverseToxicSide > 0.0 ? Math.min(MAX_TOXIC_EDGE_ADD, toxicFlowEdgeSkew * adverseToxicSide) : 0.0;
-        return Math.max(0.0, baseEdgeMargin + gammaEdgeMargin * binaryGammaFactor(pFairSide) + invShift + toxicAdd);
+        return Math.max(0.0, baseEdgeMargin + gammaEdgeMargin * gamma + invShift + toxicAdd);
     }
 
     private double effectiveKeepEdgeMargin(double pFairSide, double uSide, double adverseToxicSide) {
-        return effectiveBaseEdgeMargin(pFairSide, uSide, adverseToxicSide) - hysteresisBand;
+        return Math.max(0.0, effectiveBaseEdgeMargin(pFairSide, uSide, adverseToxicSide) - hysteresisBand);
     }
 
     private double resolveFreshCrossVenueLeadUsd(long nowMs) {
@@ -1899,7 +1915,9 @@ public class ParameciumMakerStrategy
      * Returns {@link Double#NaN} when the peer spread is crossed or exceeds {@code MAX_MARKET_MID_SPREAD}.
      */
     private double resolvePeerMarketProbUp(double peerBidUp, double peerBidDown) {
-        if (!marketAnchoringEnabled || !Double.isFinite(peerBidUp) || !Double.isFinite(peerBidDown)) {
+        if (!marketAnchoringEnabled
+                || !Double.isFinite(peerBidUp) || !Double.isFinite(peerBidDown)
+                || peerBidUp <= 0.0 || peerBidDown <= 0.0) {
             return Double.NaN;
         }
         double bUp = Math.clamp(peerBidUp, 0.0, 1.0);
