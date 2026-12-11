@@ -1,0 +1,5 @@
+{
+  "summary": "Aktualizovaný forenzní audit ParameciumMakerStrategy vs. Utter-Paramecium doplněný o: (1) empirický CEX markout kolem ostrých fillů a 5 ověřitelných hypotéz (H1–H5) vysvětlujících informační předstih takerů před našimi spotovými trade streamy, a (2) analýzu architektonické mezery mezi LIVE a BACKTEST/PAPER a přechod na jednotný klientský protokol v common nad Polymarket CLOB Server Stubem.",
+  "updatedAt": "2026-12-10T11:24:13.799111984Z",
+  "userFacing": true
+}
