@@ -43,8 +43,9 @@ and full bias checklists, load
      cross-through without untyped `event_code = 3` correlation, or conservative
      FIFO queue penalties), not only optimistic touch/trade-correlated fills.
    - Replay realistic `LIVE_ORDER` latency distributions (including burst
-     congestion, `ALREADY_CANCELED`, and timeouts), not just quiet `PROBE`
-     medians.
+     congestion, intra-candle open-minute latency spikes, `ALREADY_CANCELED`,
+     and 4s timeouts), not just quiet `PROBE` medians — high-churn strategies
+     degrade their own P90 latency far beyond quiet probe baselines.
    - Always report **Gross PnL** separately from **Fees / Maker Rebates**.
 3. **Too-Good-To-Be-True Alarm**: Treat extreme backtest Sharpe (`> 5–10`
    annualized on daily returns), near-zero drawdown, or edge concentrated in
@@ -83,11 +84,18 @@ and full bias checklists, load
 
 ## Gate 4: Latency Stress, PnL Attribution & Built-In Risk Guardrails
 
-1. **Latency & Congestion Stress Test**: Run every candidate at `1×`, `2×`, and
-   `3×` latency. If edge collapses under realistic latency spikes (`+250 ms` to
-   `+1,000 ms`), the strategy is a fragile latency-arb — redesign for deeper,
-   lower-churn quoting rather than BBO cancel-races.
-2. **Mandatory Multi-Dimensional Attribution**: Never judge by a single net PnL
+1. **Latency, Churn & Congestion Stress Test**: Run every candidate at `1×`,
+   `2×`, and `3×` latency. If edge collapses under realistic latency spikes
+   (`+250 ms` to `+1,000 ms`), the strategy is a fragile latency-arb — redesign
+   for deeper, lower-churn quoting rather than BBO cancel-races.
+2. **Order-Churn & Cancel-to-Fill Discipline**: High request frequency and
+   excessive cancel-to-fill ratios trigger per-signer token-bucket queuing,
+   gateway/Cloudflare silent delay throttling, and `2–3×` P90 latency / timeout
+   amplification (and risk exchange anti-spam penalties). Design explicitly for
+   low requests-per-filled-share (wider cooldowns/hysteresis, fewer ladder
+   rungs, bulk cancels) and account for intra-candle congestion cycles (e.g.
+   heavy `5m` open-minute CLOB load).
+3. **Mandatory Multi-Dimensional Attribution**: Never judge by a single net PnL
    figure. Always inspect:
    - **Gross PnL vs. Maker Rebates / Fees**
    - **Paired (`PairPnL`, `Pair Cost`) vs. Directional (`DirPnL`)**
@@ -95,10 +103,11 @@ and full bias checklists, load
      **Market-regime slices** (high-vol trend, low-vol chop, crash, rebound)
    - **Post-Fill Markout** (`+1 s`, `+5 s`, `+30 s`, expiry) to quantify adverse
      selection directly.
-3. **Mandatory Day-1 Guardrails**: Every live candidate must include an
-   order-churn rate limiter (anti-self-congestion), latency-spike widening or
-   pause, hard net-inventory cap, stale-feed/disconnect guard, and a rolling
-   drawdown / daily-loss throttle (lot step-down or kill-switch).
+4. **Mandatory Day-1 Guardrails**: Every live candidate must include an
+   order-churn rate limiter and cancel-to-fill budget (anti-self-congestion),
+   latency-spike widening or pause, hard net-inventory cap, stale-feed/disconnect
+   guard, and a rolling drawdown / daily-loss throttle (lot step-down or
+   kill-switch).
 
 ## Gate 5: Micro-Live Validation & Staged Scaling
 
@@ -106,9 +115,11 @@ and full bias checklists, load
    `lotShares = 5`) over a pre-committed sample (`500+` markets or `5–7`
    continuous days). Do not manually stop early due to normal variance unless an
    automated kill-switch trips.
-2. **Primary Micro-Live KPI Is Parity, Not Dollars**: Verify that live
-   `Gross Edge (¢/sh)`, win rate by price bucket, `Pair Cost`, post-fill
-   markout, and `LIVE_ORDER` RTT match the calibrated backtest.
+2. **Primary Micro-Live KPI Is Parity & Execution Health, Not Dollars**: Verify
+   that live `Gross Edge (¢/sh)`, win rate by price bucket, `Pair Cost`,
+   post-fill markout, cancel-to-fill ratio, timeout/miss rates, and
+   `LIVE_ORDER` vs. `PROBE` median/P90 RTT match expectations and show no
+   self-inflicted congestion or per-address throttling.
 3. **Staged Scaling & One-Hypothesis Iteration**: Scale size incrementally
    (`5 → 10 → 15 → ...`) while monitoring queue-priority decay and market impact
    (fractional Kelly / risk-of-ruin sizing). After launch, change at most **one

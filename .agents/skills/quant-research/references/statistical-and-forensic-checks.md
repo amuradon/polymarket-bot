@@ -60,10 +60,29 @@ Audit every strategy and backtest pipeline against these 7 failure modes:
    during adverse sweeps when smarter peers cancel first. Always compare
    `TRADE_CORRELATED_FIFO` against `CONSERVATIVE_LOWER_BOUND` (strict L2
    cross-through ignoring untyped `event_code = 3` timestamps).
-4. **Self-Inflicted Latency / Rate-Limit Congestion**: High-frequency ladder
-   churn (`> 1–2` REST calls/sec sustained) degrades `LIVE_ORDER` RTT far beyond
-   quiet `PROBE` latency, causing `ALREADY_CANCELED`, `EARLY_MISS`, and timeout
-   cascades. Measure requests-per-filled-share and cap churn.
+4. **Self-Inflicted Latency, High Cancel-to-Fill Churn & Intra-Candle Congestion**:
+   - *Mechanism*: Sustained high order/cancel frequency (e.g. `> 1–2` REST
+     calls/sec, bursty multi-rung ladders, or cancel-to-fill ratios `> 20–30:1`)
+     triggers per-signer token-bucket queuing, Cloudflare/gateway silent delay
+     throttling, burst collisions, and potential exchange anti-spam penalties.
+     Empirically, high-churn quoting amplifies same-address `P90` RTT by `2–3×`
+     (multi-second tails and 4s `REJECTED` timeouts) and causes `ALREADY_CANCELED`,
+     `EARLY_MISS`, and `AMBIGUOUS_GONE` cascades far worse than quiet `PROBE`
+     baselines or low-churn strategies on the same market.
+   - *Intra-Candle Congestion Cycles*: Short-duration CLOB markets (especially
+     `5m`) experience severe periodic congestion during opening minutes
+     (`tau = 180–300 s`, often `200–1,500+ ms`) before clearing in the final
+     minute (`tau = 0–60 s`, `~30–40 ms`). Never assume stationary latency across
+     a candle; account for opening-minute congestion in both quote design and
+     latency replay.
+   - *Design & Monitoring Controls*: Budget and log **cancel-to-fill ratio** and
+     **requests per filled share**; prefer deeper passive offsets, fewer rungs,
+     longer `requoteCooldownMs`, and bulk cancel endpoints over BBO cancel-races.
+     In live monitoring, compare `LIVE_ORDER` vs. `PROBE` median/P90 RTT
+     **conditioned by `tau` minute** and **paired within `±2 s`**; if live churn
+     degrades `PROBE` P90 or spikes timeout rates, throttle request rate
+     immediately (and optionally run a short A/B `PROBE` from a clean address to
+     separate global CLOB congestion from per-address throttling).
 5. **Selection Bias in Fill-Only Data**: Analyzing external wallets or live CSV
    fills without resting-order logs only observes conditioned executions (filled
    orders), which biases apparent win rate and price offsets.
