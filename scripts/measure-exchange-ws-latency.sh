@@ -36,9 +36,11 @@ Usage:
   $(basename "$0") [options]
 
 Options:
-  -h, --ec2-host <alias>        EC2 SSH host alias or instance ID.
+  -h, --ec2-host <alias>        EC2 SSH host alias, IP, or instance ID (with optional user@).
                                 (Default: InstanceId resolved from stack polymarket-bot-ec2 in --aws-region)
-      --aws-region <region>     AWS Region used to resolve InstanceId when --ec2-host is omitted (default: eu-west-2)
+      --aws-region <region>     AWS Region used to resolve InstanceId/SSM when --ec2-host is omitted or an instance ID (default: eu-west-2)
+  -u, --ssh-user <user>         SSH username when --ec2-host is an instance ID or IP without user@. (Default: ec2-user)
+  -i, --identity-file <path>    Optional SSH private key path. (Default: ~/.ssh/id_ed25519 if present)
   -s, --symbol <sym>            Cryptocurrency symbol to benchmark (e.g. BTC, ETH, SOL, BTCUSDT).
                                 (Default: BTC)
   -c, --sample-count <num>      Target trade event samples per exchange (5-5000, Default: 100).
@@ -63,6 +65,10 @@ EOF
 # Defaults
 EC2_HOST=""
 AWS_REGION="eu-west-2"
+SSH_USER="ec2-user"
+SSH_USER_EXPLICIT=false
+IDENTITY_FILE=""
+IDENTITY_FILE_EXPLICIT=false
 SYMBOL="BTC"
 SAMPLE_COUNT=100
 DURATION_SECONDS=60
@@ -70,33 +76,59 @@ EXCHANGES_ARG="binance,coinbase,kraken,bitstamp,gemini,lmax,cryptocom"
 LOG_DIR="./logs/latency"
 CLEAN_REMOTE_ENV=false
 
+require_arg() {
+    if [[ $# -lt 2 || -z "$2" ]]; then
+        log_error "Missing value for option '$1'."
+        exit 1
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--ec2-host)
+            require_arg "$1" "${2:-}"
             EC2_HOST="$2"
             shift 2
             ;;
         --aws-region)
+            require_arg "$1" "${2:-}"
             AWS_REGION="$2"
             shift 2
             ;;
+        -u|--ssh-user)
+            require_arg "$1" "${2:-}"
+            SSH_USER="$2"
+            SSH_USER_EXPLICIT=true
+            shift 2
+            ;;
+        -i|--identity-file)
+            require_arg "$1" "${2:-}"
+            IDENTITY_FILE="$2"
+            IDENTITY_FILE_EXPLICIT=true
+            shift 2
+            ;;
         -s|--symbol)
+            require_arg "$1" "${2:-}"
             SYMBOL="$2"
             shift 2
             ;;
         -c|--sample-count)
+            require_arg "$1" "${2:-}"
             SAMPLE_COUNT="$2"
             shift 2
             ;;
         -d|--duration)
+            require_arg "$1" "${2:-}"
             DURATION_SECONDS="$2"
             shift 2
             ;;
         -e|--exchanges)
+            require_arg "$1" "${2:-}"
             EXCHANGES_ARG="$2"
             shift 2
             ;;
         -l|--log-dir)
+            require_arg "$1" "${2:-}"
             LOG_DIR="$2"
             shift 2
             ;;
@@ -122,6 +154,21 @@ for bin in ssh scp python3; do
     fi
 done
 
+if [[ ! "$AWS_REGION" =~ ^[a-z0-9-]+$ ]]; then
+    log_error "Invalid AWS region '$AWS_REGION'."
+    exit 1
+fi
+
+if [[ "$SSH_USER" =~ [[:space:]@] ]]; then
+    log_error "Invalid SSH username '$SSH_USER'."
+    exit 1
+fi
+
+if [ "$IDENTITY_FILE_EXPLICIT" = true ] && [ ! -f "$IDENTITY_FILE" ]; then
+    log_error "SSH identity file '$IDENTITY_FILE' does not exist."
+    exit 1
+fi
+
 if [ -z "$EC2_HOST" ]; then
     if command -v aws >/dev/null 2>&1; then
         EC2_HOST=$(aws cloudformation describe-stacks \
@@ -137,6 +184,50 @@ if [ -z "$EC2_HOST" ]; then
         log_error "Could not resolve EC2 InstanceId from stack 'polymarket-bot-ec2' in ${AWS_REGION}. Specify -h|--ec2-host explicitly."
         exit 1
     fi
+fi
+
+if [[ "$EC2_HOST" == -* ]] || [[ "$EC2_HOST" =~ [[:space:]] ]]; then
+    log_error "Invalid EC2 host '$EC2_HOST'."
+    exit 1
+fi
+
+HOST_PART="${EC2_HOST#*@}"
+if [[ "$EC2_HOST" == *@* ]]; then
+    if [[ -z "${EC2_HOST%%@*}" || -z "$HOST_PART" ]]; then
+        log_error "Invalid EC2 host '$EC2_HOST'."
+        exit 1
+    fi
+    SSH_TARGET="$EC2_HOST"
+elif [[ "$EC2_HOST" =~ ^(i|mi)-[0-9a-f]+$ ]] || [[ "$EC2_HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "$SSH_USER_EXPLICIT" = true ]; then
+    SSH_TARGET="${SSH_USER}@${EC2_HOST}"
+else
+    SSH_TARGET="$EC2_HOST"
+fi
+
+if [ "$IDENTITY_FILE_EXPLICIT" = false ] && [ -f "$HOME/.ssh/id_ed25519" ]; then
+    IDENTITY_FILE="$HOME/.ssh/id_ed25519"
+fi
+
+SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+if [ -n "$IDENTITY_FILE" ]; then
+    SSH_OPTS+=(-i "$IDENTITY_FILE")
+fi
+
+if ! SSH_CONFIG_OUT=$(ssh -G "${SSH_OPTS[@]}" -- "$SSH_TARGET" 2>&1); then
+    log_error "Invalid SSH target '$SSH_TARGET' or SSH configuration error:\n$SSH_CONFIG_OUT"
+    exit 1
+fi
+
+RESOLVED_HOSTNAME=$(printf '%s\n' "$SSH_CONFIG_OUT" | awk '$1 == "hostname" { print $2; exit }')
+TARGET_HOST_FOR_SSM="${RESOLVED_HOSTNAME:-$HOST_PART}"
+if [[ "$TARGET_HOST_FOR_SSM" =~ ^(i|mi)-[0-9a-f]+$ ]] && ! printf '%s\n' "$SSH_CONFIG_OUT" | grep -qE '^proxy(command|jump) '; then
+    for bin in aws session-manager-plugin; do
+        if ! command -v "$bin" >/dev/null 2>&1; then
+            log_error "EC2 instance ID target '$TARGET_HOST_FOR_SSM' requires '$bin' in PATH for AWS SSM SSH tunneling (or configure ProxyCommand in ~/.ssh/config)."
+            exit 1
+        fi
+    done
+    SSH_OPTS+=(-o "ProxyCommand=aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p --region ${AWS_REGION}")
 fi
 
 # Normalize symbol
@@ -204,7 +295,7 @@ log_info "================================================================="
 
 # Step 1: Chrony clock verification
 log_info "[1/3] Connecting to EC2 host and verifying time synchronization..."
-CHRONY_RAW=$(ssh -o BatchMode=yes "$EC2_HOST" "chronyc tracking 2>&1")
+CHRONY_RAW=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "chronyc tracking 2>&1")
 REF_ID=$(echo "$CHRONY_RAW" | grep -E "Reference ID" | awk -F': ' '{print $2}' || echo "Unknown")
 LAST_OFFSET=$(echo "$CHRONY_RAW" | grep -E "Last offset" | awk -F': ' '{print $2}' || echo "Unknown")
 RMS_OFFSET=$(echo "$CHRONY_RAW" | grep -E "RMS offset" | awk -F': ' '{print $2}' || echo "Unknown")
@@ -215,10 +306,12 @@ log_success "      Chrony RMS Offset  : $RMS_OFFSET"
 
 # Step 2: Ensure remote environment on EC2
 log_info "[2/3] Preparing remote benchmarking environment on EC2..."
-ssh -o BatchMode=yes "$EC2_HOST" '
-if [ ! -d "$HOME/.ws_bench_env" ]; then
-    python3 -m venv "$HOME/.ws_bench_env" >/dev/null 2>&1
-    "$HOME/.ws_bench_env/bin/pip" install websockets >/dev/null 2>&1
+ssh "${SSH_OPTS[@]}" "$SSH_TARGET" '
+if [ ! -x "$HOME/.ws_bench_env/bin/python" ] || [ ! -x "$HOME/.ws_bench_env/bin/pip" ]; then
+    python3 -m venv "$HOME/.ws_bench_env" >/dev/null
+fi
+if ! "$HOME/.ws_bench_env/bin/python" -c "import websockets" 2>/dev/null; then
+    "$HOME/.ws_bench_env/bin/pip" install -q --disable-pip-version-check websockets >/dev/null
 fi
 '
 log_success "      Remote environment ~/.ws_bench_env ready."
@@ -228,7 +321,11 @@ log_info "[3/3] Running concurrent WebSocket latency measurement on EC2..."
 
 TEMP_REMOTE_SCRIPT="/tmp/ws_bench_$(date +%s)_$$.py"
 TEMP_LOCAL_SCRIPT=$(mktemp /tmp/ws_bench_local_XXXXXX.py)
-trap 'rm -f "$TEMP_LOCAL_SCRIPT"; ssh -o BatchMode=yes "$EC2_HOST" "rm -f $TEMP_REMOTE_SCRIPT" 2>/dev/null || true' EXIT
+cleanup() {
+    rm -f "$TEMP_LOCAL_SCRIPT"
+    ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -f '$TEMP_REMOTE_SCRIPT'" 2>/dev/null || true
+}
+trap cleanup EXIT
 
 cat << EOF > "$TEMP_LOCAL_SCRIPT"
 import asyncio
@@ -454,10 +551,10 @@ async def main():
 asyncio.run(main())
 EOF
 
-scp -q "$TEMP_LOCAL_SCRIPT" "${EC2_HOST}:${TEMP_REMOTE_SCRIPT}"
+scp -q "${SSH_OPTS[@]}" "$TEMP_LOCAL_SCRIPT" "${SSH_TARGET}:${TEMP_REMOTE_SCRIPT}"
 
 START_BENCH=$(date +%s)
-BENCH_OUTPUT=$(ssh -o BatchMode=yes "$EC2_HOST" "~/.ws_bench_env/bin/python '$TEMP_REMOTE_SCRIPT'")
+BENCH_OUTPUT=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "~/.ws_bench_env/bin/python '$TEMP_REMOTE_SCRIPT'")
 END_BENCH=$(date +%s)
 BENCH_DURATION=$(( END_BENCH - START_BENCH ))
 
@@ -469,7 +566,7 @@ if [ -z "$JSON_PAYLOAD" ]; then
 fi
 
 if [ "$CLEAN_REMOTE_ENV" = true ]; then
-    ssh -o BatchMode=yes "$EC2_HOST" "rm -rf ~/.ws_bench_env" 2>/dev/null || true
+    ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -rf ~/.ws_bench_env" 2>/dev/null || true
 fi
 
 # Format output and write logs using Python formatter
