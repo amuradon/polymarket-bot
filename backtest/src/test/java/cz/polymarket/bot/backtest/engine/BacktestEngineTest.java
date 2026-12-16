@@ -246,7 +246,8 @@ class BacktestEngineTest {
                 0.0,
                 100L,
                 50L,
-                50L
+                50L,
+                0L
         );
     }
 
@@ -474,7 +475,8 @@ class BacktestEngineTest {
                         0.0,
                         100L,
                         50L,
-                        50L
+                        50L,
+                        0L
                 );
 
                 BacktestResult windowedRes = engine.runBacktest(null, new BacktestRunRequest(
@@ -642,7 +644,8 @@ class BacktestEngineTest {
                         0.0,
                         100L,
                         50L,
-                        50L
+                        50L,
+                        0L
                 );
 
                 localEngine.runBacktest(null, new BacktestRunRequest(
@@ -762,7 +765,8 @@ class BacktestEngineTest {
                         0.0,
                         100L,
                         50L,
-                        50L
+                        50L,
+                        0L
                 );
 
                 BacktestResult res = engine.runBacktest(null, new BacktestRunRequest(
@@ -1087,7 +1091,8 @@ class BacktestEngineTest {
                         0.0,
                         100L,
                         50L,
-                        50L
+                        50L,
+                        0L
                 );
 
                 BacktestResult btResult = btEngine.runBacktest(null, new BacktestRunRequest(
@@ -1185,84 +1190,84 @@ class BacktestEngineTest {
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, null, fmCfg, svCfg, sftCfg,
                 "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
-                10L, 0L, 0.0, 100L, 50L, 50L))
+                10L, 0L, 0.0, 100L, 50L, 50L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("spotTwapIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, null, svCfg, sftCfg,
                 "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
-                10L, 0L, 0.0, 100L, 50L, 50L))
+                10L, 0L, 0.0, 100L, 50L, 50L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("fastSpotMicroIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, null, sftCfg,
                 "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
-                10L, 0L, 0.0, 100L, 50L, 50L))
+                10L, 0L, 0.0, 100L, 50L, 50L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("spotVolatilityIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, null,
                 "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
-                10L, 0L, 0.0, 100L, 50L, 50L))
+                10L, 0L, 0.0, 100L, 50L, 50L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("spotFlowToxicityIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "AlmachMakerStrategy", "2026-08-01", 10000.0, -1L, 190L, 0L,
-                10L, 0L, 0.0, 100L, 50L, 50L))
+                10L, 0L, 0.0, 100L, 50L, 50L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultNetworkLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, -1L, 0L,
-                10L, 0L, 0.0, 100L, 50L, 50L))
+                10L, 0L, 0.0, 100L, 50L, 50L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultTakerClobLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, -1L,
-                10L, 0L, 0.0, 100L, 50L, 50L))
+                10L, 0L, 0.0, 100L, 50L, 50L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultMaxTakerClobLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
-                -1L, 0L, 0.0, 100L, 50L, 50L))
+                -1L, 0L, 0.0, 100L, 50L, 50L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultMakerClobLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
-                10L, -1L, 0.0, 100L, 50L, 50L))
+                10L, -1L, 0.0, 100L, 50L, 50L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultUserWsLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
-                10L, 0L, 0.0, -1L, 50L, 50L))
+                10L, 0L, 0.0, -1L, 50L, 50L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("binanceDelayMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
-                10L, 0L, 0.0, 100L, -1L, 50L))
+                10L, 0L, 0.0, 100L, -1L, 50L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("krakenDelayMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
                 "AlmachMakerStrategy", "2026-08-01", 10000.0, 15L, 190L, 0L,
-                10L, 0L, 0.0, 100L, 50L, -1L))
+                10L, 0L, 0.0, 100L, 50L, -1L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("coinbaseDelayMs");
     }
@@ -1493,7 +1498,8 @@ class BacktestEngineTest {
                         -0.02,
                         100L,
                         50L,
-                        50L
+                        50L,
+                        0L
                 );
 
                 BacktestResult result = makerEngine.runBacktest(null, new BacktestRunRequest(
@@ -1693,6 +1699,7 @@ class BacktestEngineTest {
                         0.0,
                         0L,
                         0L,
+                        0L,
                         0L);
                 BacktestEngine customEngine = new BacktestEngine(
                         localDataset,
@@ -1714,6 +1721,7 @@ class BacktestEngineTest {
                         10L,
                         0L,
                         0.0,
+                        0L,
                         0L,
                         0L,
                         0L);
@@ -1887,6 +1895,7 @@ class BacktestEngineTest {
                         0.0,
                         0L,
                         0L,
+                        0L,
                         0L);
 
                 // Step 1: Run Day 1 alone (400 sh @ $0.50 -> REDEEM $1.00 -> finalBalance grows above $1,000)
@@ -2050,6 +2059,7 @@ class BacktestEngineTest {
                         0.0,
                         0L,
                         0L,
+                        0L,
                         0L);
 
                 BacktestResult res = localEngine.runBacktest(null, new BacktestRunRequest(
@@ -2089,6 +2099,7 @@ class BacktestEngineTest {
                         0L,
                         0L,
                         0.0,
+                        0L,
                         0L,
                         0L,
                         0L);
@@ -2260,6 +2271,7 @@ class BacktestEngineTest {
                         0.0,
                         0L,
                         0L,
+                        0L,
                         0L);
 
                 // Out-of-range makerFeeRate fails fast identically to bot StrategyInstanceConfig
@@ -2293,6 +2305,160 @@ class BacktestEngineTest {
                 assertThat(res.marketPoints().get(1).tradesCount()).isEqualTo(1);
                 assertThat(res.marketPoints().get(1).netPnl()).isCloseTo(-9.0, within(1e-6));
                 assertThat(res.metrics().totalNetPnl()).isCloseTo(2.0, within(1e-6));
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Should replay recorded price_to_beat_confirmed (event_code=5) at exact timestamp and fall back to Gamma metadata at +25s only on outage")
+    void shouldReplayRecordedPriceToBeatConfirmedAtExactTimestampAndFallbackAt25sOnOutage(@TempDir Path tempDir) throws Exception {
+        try (DuckDbSessionManager localDuckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
+            Path collectorDir = tempDir.resolve("collector_ptb");
+            CollectorParquetDatasetService localDataset =
+                    new CollectorParquetDatasetService(collectorDir.toString(), localDuckDb);
+
+            String curDate = "2026-08-01";
+            long c1Start = BASE_START;
+            long c1End = c1Start + 300L;
+            long c2Start = c1End;
+            long c2End = c2Start + 300L;
+            long c1StartMs = c1Start * 1_000L;
+            long c2StartMs = c2Start * 1_000L;
+
+            Path pm5File1 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, c1Start);
+            Path pm5File2 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, c2Start);
+            Files.createDirectories(pm5File1.getParent());
+
+            try (Connection conn = localDuckDb.openSession();
+                 Statement stmt = conn.createStatement()) {
+                // Candle 1: has recorded event_code=5 at +16s with priceToBeat=60_012.34 (metadata has 60_099.00 -> must NOT overwrite at +25s!)
+                TypedClobParquetTestHelper.writeParquet(stmt, pm5File1, List.of(
+                        ClobRow.discovered(c1StartMs - 2_000L, "up-ptb-1", "dn-ptb-1"),
+                        ClobRow.bookLevel(c1StartMs + 5_000L, c1StartMs + 4_990L, 1, true, true, 4900, 100.0),
+                        ClobRow.bookLevel(c1StartMs + 5_000L, c1StartMs + 4_990L, 1, true, false, 5100, 100.0),
+                        ClobRow.priceToBeatConfirmed(c1StartMs + 16_000L, c1Start, 2, 60_012.34),
+                        ClobRow.priceChange(c1StartMs + 20_000L, c1StartMs + 19_990L, 3, true, true, 4900, 110.0),
+                        ClobRow.priceChange(c1StartMs + 30_000L, c1StartMs + 29_990L, 4, true, true, 4900, 120.0)
+                ));
+                // Candle 2: NO event_code=5 (simulated Gamma/collector outage) -> must wait until +25s fallback to apply metadata 60_250.00!
+                TypedClobParquetTestHelper.writeParquet(stmt, pm5File2, List.of(
+                        ClobRow.discovered(c2StartMs - 2_000L, "up-ptb-2", "dn-ptb-2"),
+                        ClobRow.bookLevel(c2StartMs + 5_000L, c2StartMs + 4_990L, 1, true, true, 4900, 100.0),
+                        ClobRow.bookLevel(c2StartMs + 5_000L, c2StartMs + 4_990L, 1, true, false, 5100, 100.0),
+                        ClobRow.priceChange(c2StartMs + 20_000L, c2StartMs + 19_990L, 2, true, true, 4900, 110.0),
+                        ClobRow.priceChange(c2StartMs + 30_000L, c2StartMs + 29_990L, 3, true, true, 4900, 120.0)
+                ));
+
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        localDataset,
+                        "BTCUSDT",
+                        Timeframe.FIVE_MINUTES,
+                        curDate,
+                        (c1Start - 7_200L) * 1_000L,
+                        60_000.0,
+                        List.of(
+                                GammaMetadataRow.of("BTCUSDT", c1Start, 300L, "up-ptb-1", "dn-ptb-1", 60_099.00, 60_150.0),
+                                GammaMetadataRow.of("BTCUSDT", c2Start, 300L, "up-ptb-2", "dn-ptb-2", 60_250.00, 60_300.0)
+                        )
+                );
+            }
+
+            Map<Long, Double> targetPriceAtQuoteTs = new java.util.LinkedHashMap<>();
+            List<double[]> targetCallbacks = new ArrayList<>();
+            TradingStrategy probeStrategy = new TradingStrategy() {
+                private double observedTargetPrice = 0.0;
+
+                @Override
+                public String getName() {
+                    return "PriceToBeatTimingProbeStrategy";
+                }
+
+                @Override
+                public Timeframe getTimeframe() {
+                    return Timeframe.FIVE_MINUTES;
+                }
+
+                @Override
+                public void init(StrategyContext context) {
+                }
+
+                @Override
+                public void onPolymarketCryptoTwap60s(
+                        long timestampMs,
+                        String symbol,
+                        String source,
+                        double twapPrice,
+                        int windowSeconds,
+                        long twapTimestampMs) {
+                    if ("gamma-api".equals(source)) {
+                        observedTargetPrice = twapPrice;
+                        targetCallbacks.add(new double[]{timestampMs, twapPrice});
+                    }
+                }
+
+                @Override
+                public void onCandleResolution(TradeDirection actualOutcome) {
+                    observedTargetPrice = 0.0;
+                }
+
+                @Override
+                public void onOrderBookQuote(OrderBookQuote quote) {
+                    targetPriceAtQuoteTs.put(quote.timestampMs(), observedTargetPrice);
+                }
+
+                @Override
+                public void onExecutionReport(ExecutionReport report) {
+                }
+            };
+
+            PerformanceMetricsCalculator calc = new PerformanceMetricsCalculator();
+            try (BacktestHistoryRepository localHistory = new BacktestHistoryRepository(
+                    tempDir.resolve("history_ptb.duckdb"), new ObjectMapper(), calc)) {
+                BacktestEngine ptbEngine = new BacktestEngine(
+                        localDataset,
+                        new StrategyParameterService(new StrategyRegistry(Map.of(probeStrategy.getName(), probeStrategy))),
+                        calc,
+                        localHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
+                        probeStrategy.getName(),
+                        curDate,
+                        1_000.0,
+                        0L,
+                        0L,
+                        0L,
+                        0L,
+                        0L,
+                        0.0,
+                        0L,
+                        0L,
+                        0L,
+                        25L);
+
+                BacktestResult res = ptbEngine.runBacktest(null, new BacktestRunRequest(
+                        "PTB Replay Run", probeStrategy.getName(), "BTCUSDT", "5m", null, null,
+                        true, 1_000.0, 0L, 0L, null, 0L, 0L, "STATIC", null, null, 0.0, 0L, 0L, 0L, null, false, false),
+                        BacktestProgressListener.NOOP);
+
+                assertThat(res.marketPoints()).hasSize(2);
+                // Candle 1: at +5s no target price yet; at +16s event_code=5 confirms 60_012.34; +25s fallback suppressed!
+                assertThat(targetPriceAtQuoteTs.get(c1StartMs + 5_000L)).isCloseTo(0.0, within(1e-9));
+                assertThat(targetPriceAtQuoteTs.get(c1StartMs + 20_000L)).isCloseTo(60_012.34, within(1e-6));
+                assertThat(targetPriceAtQuoteTs.get(c1StartMs + 30_000L)).isCloseTo(60_012.34, within(1e-6));
+
+                // Candle 2: no event_code=5 -> at +5s and +20s still 0.0; at +25s metadata fallback applies 60_250.00!
+                assertThat(targetPriceAtQuoteTs.get(c2StartMs + 5_000L)).isCloseTo(0.0, within(1e-9));
+                assertThat(targetPriceAtQuoteTs.get(c2StartMs + 20_000L)).isCloseTo(0.0, within(1e-9));
+                assertThat(targetPriceAtQuoteTs.get(c2StartMs + 30_000L)).isCloseTo(60_250.00, within(1e-6));
+
+                assertThat(targetCallbacks).hasSize(2);
+                assertThat((long) targetCallbacks.get(0)[0]).isEqualTo(c1StartMs + 16_000L);
+                assertThat(targetCallbacks.get(0)[1]).isCloseTo(60_012.34, within(1e-6));
+                assertThat((long) targetCallbacks.get(1)[0]).isEqualTo(c2StartMs + 25_000L);
+                assertThat(targetCallbacks.get(1)[1]).isCloseTo(60_250.00, within(1e-6));
             }
         }
     }

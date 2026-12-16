@@ -669,7 +669,9 @@ public class ChronologicalEventStreamer implements AutoCloseable {
 
             String sql = "SELECT ts, server_ts, frame_id, event_code, is_up, is_bid, tick, size "
                     + "FROM read_parquet('" + normPath + "') "
-                    + "WHERE ts >= " + seedStartTs + " AND ts <= " + tEndMs + " AND event_code > 0";
+                    + "WHERE ((ts >= " + seedStartTs + " AND event_code > 0) "
+                    + "OR (event_code = " + BacktestEvent.PolymarketClobFrameEvent.EVENT_PRICE_TO_BEAT_CONFIRMED
+                    + " AND ts >= " + tStartMs + ")) AND ts <= " + tEndMs;
 
             this.activeClobFile = marketFile;
             this.clobSeq = 0L;
@@ -810,8 +812,10 @@ public class ChronologicalEventStreamer implements AutoCloseable {
                         || eventCode == BacktestEvent.PolymarketClobFrameEvent.EVENT_PRICE_CHANGE
                         || eventCode == BacktestEvent.PolymarketClobFrameEvent.EVENT_BBO_HINT);
                 boolean isTradeEvent = (eventCode == BacktestEvent.PolymarketClobFrameEvent.EVENT_LAST_TRADE);
+                boolean isPriceToBeatEvent = (eventCode == BacktestEvent.PolymarketClobFrameEvent.EVENT_PRICE_TO_BEAT_CONFIRMED);
                 if ((isLevelEvent && !laIsUpNull && !laIsBidNull && !laTickNull && !laSizeNull)
-                        || (isTradeEvent && !laIsUpNull && !laTickNull && !laSizeNull)) {
+                        || (isTradeEvent && !laIsUpNull && !laTickNull && !laSizeNull)
+                        || (isPriceToBeatEvent && !laSizeNull && Double.isFinite(laSize) && laSize > 0.0)) {
                     if (levelCount >= slotTick.length) {
                         ensureRingSlotCapacity(slot, levelCount + 1);
                         slotUp = ringUpFlags[slot];
@@ -819,9 +823,9 @@ public class ChronologicalEventStreamer implements AutoCloseable {
                         slotTick = ringTicks[slot];
                         slotSize = ringSizes[slot];
                     }
-                    slotUp[levelCount] = laIsUp;
+                    slotUp[levelCount] = !laIsUpNull && laIsUp;
                     slotBid[levelCount] = !laIsBidNull && laIsBid;
-                    slotTick[levelCount] = laTick;
+                    slotTick[levelCount] = !laTickNull ? laTick : 0;
                     slotSize[levelCount] = laSize;
                     levelCount++;
                 }

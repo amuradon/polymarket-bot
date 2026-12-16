@@ -2,6 +2,7 @@ package cz.polymarket.bot.stream;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cz.polymarket.bot.connector.binance.BinanceStreamType;
+import cz.polymarket.bot.connector.spot.SpotHistoryBackfillClient;
 import cz.polymarket.bot.connector.ws.TimestampedFrame;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
@@ -110,20 +111,60 @@ class SpotTwapProcessorTest {
     }
 
     @Test
-    void shouldProcessBinanceFrameBatchAndInvokeListenersOncePerBatch() {
+    void shouldProcessBinanceFrameBatchPerTradeWithZeroCoalescenceAndUpdateClocks() {
         List<double[]> callbacks = new ArrayList<>();
+        List<Long> clockUpdates = new ArrayList<>();
         indicator.addListener((timestampMs, symbol, spotPrice, twap60sPrice) ->
                 callbacks.add(new double[]{timestampMs, spotPrice, twap60sPrice}));
 
         List<TimestampedFrame> batch = List.of(
-                new TimestampedFrame("{\"e\":\"aggTrade\",\"a\":101,\"p\":\"85000.00\",\"q\":\"1.0\"}".getBytes(StandardCharsets.UTF_8), 10_000L),
-                new TimestampedFrame("{\"e\":\"aggTrade\",\"a\":102,\"p\":\"85010.00\",\"q\":\"1.0\"}".getBytes(StandardCharsets.UTF_8), 10_005L),
-                new TimestampedFrame("{\"e\":\"aggTrade\",\"a\":103,\"p\":\"85030.00\",\"q\":\"2.0\"}".getBytes(StandardCharsets.UTF_8), 10_010L)
+                new TimestampedFrame("{\"e\":\"aggTrade\",\"E\":9940,\"T\":9935,\"a\":101,\"p\":\"85000.00\",\"q\":\"1.0\",\"m\":false}".getBytes(StandardCharsets.UTF_8), 10_000L),
+                new TimestampedFrame("{\"e\":\"aggTrade\",\"E\":9945,\"T\":9940,\"a\":102,\"p\":\"85010.00\",\"q\":\"1.0\",\"m\":false}".getBytes(StandardCharsets.UTF_8), 10_005L),
+                new TimestampedFrame("{\"e\":\"aggTrade\",\"E\":9950,\"T\":9945,\"a\":103,\"p\":\"85030.00\",\"q\":\"2.0\",\"m\":false}".getBytes(StandardCharsets.UTF_8), 10_010L)
         );
 
-        processor.processBinanceFrameBatch(batch);
-        assertThat(callbacks).hasSize(1);
-        assertThat((long) callbacks.getFirst()[0]).isEqualTo(10_010L);
+        processor.requestLatencySamples();
+        processor.processBinanceFrameBatch(batch, clockUpdates::add);
+        assertThat(callbacks).hasSize(3);
+        assertThat(clockUpdates).containsExactly(10_000L, 10_005L, 10_010L);
+        assertThat((long) callbacks.getFirst()[0]).isEqualTo(10_000L);
+        assertThat((long) callbacks.getLast()[0]).isEqualTo(10_010L);
+        // EMA stays untouched on CPU #2 hot path until off-hot-path CPU #0 processes captured sample!
+        assertThat(processor.getBinanceOneWayLatencyEmaMs()).isLessThan(0.0);
+        processor.processPendingLatencySamples();
+        assertThat(processor.getBinanceOneWayLatencyEmaMs()).isCloseTo(65.0, within(1e-6));
+    }
+
+    @Test
+    void shouldNotifyPerTradeForMultiTradeKrakenFrameAndReplayWarmupHistory() {
+        List<Double> prices = new ArrayList<>();
+        indicator.addListener((ts, sym, spotUsd, twap60sUsd) -> prices.add(spotUsd));
+
+        processor.requestLatencySamples();
+        processor.processKrakenFrame("BTCUSD",
+                """
+                {"channel":"trade","type":"update","data":[
+                    {"symbol":"BTC/USD","side":"buy","price":80000.0,"qty":0.5,"timestamp":"2026-11-28T12:00:00.000Z"},
+                    {"symbol":"BTC/USD","side":"sell","price":80025.0,"qty":0.8,"timestamp":"2026-11-28T12:00:00.010Z"}
+                ]}
+                """,
+                1_795_867_200_050L);
+
+        assertThat(prices).hasSize(2);
+        processor.processPendingLatencySamples();
+        assertThat(processor.getKrakenOneWayLatencyEmaMs()).isCloseTo(40.0, within(1e-6));
+
+        // Warm-up replay populates BOTH primary and derived SpotVolatilityIndicator even with ZERO listeners attached!
+        indicator.clearListeners();
+        processor.reset();
+        int replayed = processor.replayWarmupTrades(List.of(
+                new SpotHistoryBackfillClient.HistoricalSpotTrade(1_000L, SpotHistoryBackfillClient.VENUE_KRAKEN_USDT_USD, 1.0, 100.0, true),
+                new SpotHistoryBackfillClient.HistoricalSpotTrade(2_000L, SpotHistoryBackfillClient.VENUE_BINANCE_USDT, 85_000.0, 1.0, true),
+                new SpotHistoryBackfillClient.HistoricalSpotTrade(4_000L, SpotHistoryBackfillClient.VENUE_COINBASE_USD, 85_020.0, 1.0, false)
+        ));
+        assertThat(replayed).isEqualTo(3);
+        assertThat(indicator.getLastSpotPriceUsd()).isFinite().isGreaterThan(80_000.0);
+        assertThat(volIndicator.getLastSigma1sUsd()).isFinite().isPositive();
     }
 
     @Test

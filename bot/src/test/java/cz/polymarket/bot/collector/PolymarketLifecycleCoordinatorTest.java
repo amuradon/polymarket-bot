@@ -286,4 +286,50 @@ class PolymarketLifecycleCoordinatorTest {
         assertThat(ZstdJsonlWriterTest.readAllZstdLines(file15m)).anyMatch(l -> l.contains("\"tf\":\"15m\""));
         assertThat(ZstdJsonlWriterTest.readAllZstdLines(file5m)).anyMatch(l -> l.contains("\"tf\":\"5m\""));
     }
+
+    @Test
+    void shouldRecordSyntheticPriceToBeatConfirmedOncePerMarketInCollectorArchive() throws Exception {
+        PolymarketGammaClient gammaClient = mock(PolymarketGammaClient.class);
+        PolymarketClobClient clobClient = mock(PolymarketClobClient.class);
+
+        long baseStartSec = 1789041600L; // 2026-09-10T12:00:00Z
+        String slug0 = "btc-updown-5m-" + baseStartSec;
+        String slug1 = "btc-updown-5m-" + (baseStartSec + 300L);
+        when(gammaClient.fetchMarketBySlug(eq(slug0), eq(300L)))
+                .thenReturn(Optional.of(new PolymarketMarketInfo(
+                        slug0, "c0", baseStartSec, baseStartSec + 300L, List.of("up0", "dn0"), false, 0.0,
+                        "{\"slug\":\"" + slug0 + "\"}")))
+                .thenReturn(Optional.of(new PolymarketMarketInfo(
+                        slug0, "c0", baseStartSec, baseStartSec + 300L, List.of("up0", "dn0"), false, 84_321.50,
+                        "{\"slug\":\"" + slug0 + "\",\"priceToBeat\":84321.50}")));
+        when(gammaClient.fetchMarketBySlug(eq(slug1), eq(300L)))
+                .thenReturn(Optional.of(new PolymarketMarketInfo(
+                        slug1, "c1", baseStartSec + 300L, baseStartSec + 600L, List.of("up1", "dn1"), false, 0.0,
+                        "{\"slug\":\"" + slug1 + "\"}")));
+
+        PolymarketMarketStorageManager storage = new PolymarketMarketStorageManager(tempDir.toString());
+        PolymarketLifecycleCoordinator coordinator = new PolymarketLifecycleCoordinator(
+                gammaClient, clobClient, storage, "BTCUSDT", List.of("5m"), 1);
+
+        coordinator.start(baseStartSec + 2L);
+        // Too early (elapsed 5s < delay 15s) -> skips polling
+        coordinator.pollPriceToBeatForActiveMarkets(baseStartSec + 5L, 15L);
+        // Elapsed 16s >= delay 15s -> polls Gamma and writes price_to_beat_confirmed once
+        coordinator.pollPriceToBeatForActiveMarkets(baseStartSec + 16L, 15L);
+        // Second call or explicit strategy callback is deduplicated
+        assertThat(coordinator.recordPriceToBeatConfirmed(slug0, baseStartSec, 84_321.50, (baseStartSec + 18L) * 1_000L))
+                .isFalse();
+
+        coordinator.stop();
+        storage.closeAll();
+
+        Path archiveFile = tempDir.resolve("polymarket/btc-updown-5m/2026-09-10/" + slug0 + ".jsonl.zst");
+        List<String> lines = ZstdJsonlWriterTest.readAllZstdLines(archiveFile);
+        List<String> confirmedLines = lines.stream()
+                .filter(l -> l.contains("\"type\":\"price_to_beat_confirmed\""))
+                .toList();
+        assertThat(confirmedLines).hasSize(1);
+        assertThat(confirmedLines.getFirst()).contains("\"priceToBeat\":84321.50000000");
+        assertThat(confirmedLines.getFirst()).contains("\"candleStartSec\":" + baseStartSec);
+    }
 }

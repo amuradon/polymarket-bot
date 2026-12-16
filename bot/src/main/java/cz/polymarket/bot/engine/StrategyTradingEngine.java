@@ -1,12 +1,14 @@
 package cz.polymarket.bot.engine;
 
 import cz.polymarket.bot.calculator.PerformanceMetrics;
+import cz.polymarket.bot.collector.PolymarketLifecycleCoordinator;
 import cz.polymarket.bot.connector.binance.BinanceStreamConnector;
 import cz.polymarket.bot.connector.coinbase.CoinbaseStreamConnector;
 import cz.polymarket.bot.connector.coinbase.CoinbaseStreamListener;
 import cz.polymarket.bot.connector.kraken.KrakenStreamConnector;
 import cz.polymarket.bot.connector.kraken.KrakenStreamListener;
 import cz.polymarket.bot.connector.os.LinuxCpuAffinity;
+import cz.polymarket.bot.connector.spot.SpotHistoryBackfillClient;
 import cz.polymarket.bot.connector.polymarket.PolymarketClobClient;
 import cz.polymarket.bot.connector.polymarket.PolymarketGammaClient;
 import cz.polymarket.bot.connector.polymarket.PolymarketMarketInfo;
@@ -119,6 +121,12 @@ public class StrategyTradingEngine {
     private static final long MARKET_PREFETCH_LOOKAHEAD_SEC = 60L;
     private static final long MAX_BOUNDARY_TWAP_OFFSET_MS = 10_000L;
     private static final double GAMMA_PRICE_TO_BEAT_WARN_DIFF_USD = 0.01;
+    private static final long BOUNDARY_ROTATION_TIMER_OFFSET_MS = 50L;
+    private static final long GAMMA_OUTCOME_CHECK_INITIAL_DELAY_MS = 45_000L;
+    private static final long GAMMA_OUTCOME_CHECK_RETRY_DELAY_MS = 15_000L;
+    private static final int GAMMA_OUTCOME_CHECK_MAX_ATTEMPTS = 20;
+    private static final int MAX_TRACKED_GAMMA_OUTCOME_CHECKS = 256;
+    private static final long CEX_LATENCY_LOG_INTERVAL_NS = 300_000_000_000L;
 
     private final StrategyParameterService strategyParameterService;
     private final PolymarketSecretsResolver secretsResolver;
@@ -130,6 +138,8 @@ public class StrategyTradingEngine {
     private final BinanceStreamConnector binanceConnector;
     private final KrakenStreamConnector krakenConnector;
     private final CoinbaseStreamConnector coinbaseConnector;
+    private final SpotHistoryBackfillClient spotHistoryBackfillClient;
+    private final PolymarketLifecycleCoordinator polymarketLifecycleCoordinator;
     private final PolymarketStreamParser streamParser;
     private final SpotTwapProcessor spotStreamProcessor;
     private final PaperTradeRepository paperRepository;
@@ -140,7 +150,10 @@ public class StrategyTradingEngine {
 
     private final String symbol;
     private final boolean streamsEnabled;
+    private final boolean spotWarmupEnabled;
+    private final int spotWarmupMinutes;
     private final AtomicBoolean latencyProbeEnabled;
+    private final AtomicBoolean spotWarmupCompleted = new AtomicBoolean(false);
     private final double defaultMakerFeeRate;
     private final long defaultMaxQuoteAgeMs;
     private final double defaultPaperCapital;
@@ -211,6 +224,13 @@ public class StrategyTradingEngine {
                     return size() > MAX_REDEEMED_CONDITION_KEYS;
                 }
             }));
+    private final Set<String> scheduledGammaOutcomeChecks = Collections.synchronizedSet(
+            Collections.newSetFromMap(new LinkedHashMap<>(64, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > MAX_TRACKED_GAMMA_OUTCOME_CHECKS;
+                }
+            }));
     private final Map<String, Double> appliedUserTradeDeltas = new LinkedHashMap<>(128, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Double> eldest) {
@@ -240,6 +260,8 @@ public class StrategyTradingEngine {
             BinanceStreamConnector binanceConnector,
             KrakenStreamConnector krakenConnector,
             CoinbaseStreamConnector coinbaseConnector,
+            SpotHistoryBackfillClient spotHistoryBackfillClient,
+            PolymarketLifecycleCoordinator polymarketLifecycleCoordinator,
             PolymarketStreamParser streamParser,
             SpotTwapProcessor spotStreamProcessor,
             PaperTradeRepository paperRepository,
@@ -249,6 +271,8 @@ public class StrategyTradingEngine {
             Vertx vertx,
             @ConfigProperty(name = "polymarket.trading.symbol", defaultValue = "BTCUSDT") String symbol,
             @ConfigProperty(name = "polymarket.trading.streams-enabled", defaultValue = "true") boolean streamsEnabled,
+            @ConfigProperty(name = "polymarket.trading.spot-warmup-enabled", defaultValue = "true") boolean spotWarmupEnabled,
+            @ConfigProperty(name = "polymarket.trading.spot-warmup-minutes", defaultValue = "15") int spotWarmupMinutes,
             @ConfigProperty(name = "polymarket.latency-probe.enabled", defaultValue = "true") boolean latencyProbeEnabled,
             @ConfigProperty(name = "polymarket.trading.maker-fee-rate", defaultValue = "0.0") double defaultMakerFeeRate,
             @ConfigProperty(name = "polymarket.trading.max-quote-age-ms", defaultValue = "250") long defaultMaxQuoteAgeMs,
@@ -264,6 +288,7 @@ public class StrategyTradingEngine {
         if (strategyParameterService == null || secretsResolver == null || clobRestClient == null
                 || relayerClient == null || gammaClient == null || clobWsClient == null || polyBoltClient == null
                 || binanceConnector == null || krakenConnector == null || coinbaseConnector == null
+                || spotHistoryBackfillClient == null || polymarketLifecycleCoordinator == null
                 || streamParser == null || spotStreamProcessor == null || paperRepository == null
                 || stateStore == null || telemetryMonitor == null || latencyTracker == null) {
             throw new IllegalArgumentException("StrategyTradingEngine dependencies cannot be null");
@@ -278,6 +303,8 @@ public class StrategyTradingEngine {
         this.binanceConnector = binanceConnector;
         this.krakenConnector = krakenConnector;
         this.coinbaseConnector = coinbaseConnector;
+        this.spotHistoryBackfillClient = spotHistoryBackfillClient;
+        this.polymarketLifecycleCoordinator = polymarketLifecycleCoordinator;
         this.streamParser = streamParser;
         this.spotStreamProcessor = spotStreamProcessor;
         this.paperRepository = paperRepository;
@@ -287,6 +314,8 @@ public class StrategyTradingEngine {
         this.vertx = vertx;
         this.symbol = (symbol != null && !symbol.isBlank()) ? symbol.trim() : "BTCUSDT";
         this.streamsEnabled = streamsEnabled;
+        this.spotWarmupEnabled = spotWarmupEnabled;
+        this.spotWarmupMinutes = Math.max(0, spotWarmupMinutes);
         this.latencyProbeEnabled = new AtomicBoolean(latencyProbeEnabled);
         this.defaultMakerFeeRate = Double.isFinite(defaultMakerFeeRate) ? defaultMakerFeeRate : 0.0;
         this.defaultMaxQuoteAgeMs = Math.max(10L, defaultMaxQuoteAgeMs);
@@ -1123,6 +1152,7 @@ public class StrategyTradingEngine {
         }
 
         if (workersRunning.compareAndSet(false, true)) {
+            runSpotWarmupBackfillIfNeeded(nowEpochSec);
             Thread stratThread = Thread.ofPlatform()
                     .daemon(true)
                     .priority(Thread.MAX_PRIORITY)
@@ -1200,11 +1230,58 @@ public class StrategyTradingEngine {
             TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
             if (!tfCtx.activeInstances.isEmpty()) {
                 discoverAndRotateMarket(tfCtx, nowEpochSec, false);
-            } else if (tfCtx.subscribedMarketSlug != null) {
-                clobWsClient.closeMarketStream(tfCtx.subscribedMarketSlug);
-                tfCtx.subscribedMarketSlug = null;
-                tfCtx.publishedProbeState = null;
+            } else {
+                cancelBoundaryRotationTimer(tfCtx);
+                if (tfCtx.subscribedMarketSlug != null) {
+                    clobWsClient.closeMarketStream(tfCtx.subscribedMarketSlug);
+                    tfCtx.subscribedMarketSlug = null;
+                    tfCtx.publishedProbeState = null;
+                }
             }
+        }
+    }
+
+    private void runSpotWarmupBackfillIfNeeded(long nowEpochSec) {
+        if (!streamsEnabled || !spotWarmupEnabled || spotWarmupMinutes <= 0) {
+            return;
+        }
+        if (!spotWarmupCompleted.compareAndSet(false, true)) {
+            return;
+        }
+        long nowMs = nowEpochSec > 0L
+                ? Math.max(nowEpochSec * 1_000L, System.currentTimeMillis())
+                : System.currentTimeMillis();
+        long startMs = nowMs - (spotWarmupMinutes * 60_000L);
+        try {
+            List<SpotHistoryBackfillClient.HistoricalSpotTrade> trades =
+                    spotHistoryBackfillClient.fetchRecentTrades(symbol, startMs, nowMs);
+            if (trades.isEmpty()) {
+                Log.warnf("CEX spot warm-up backfill returned 0 trades for %s over last %d min; indicators will warm organically",
+                        symbol, spotWarmupMinutes);
+                return;
+            }
+            int replayed;
+            synchronized (strategyLock) {
+                for (ManagedStrategyInstance inst : instances.values()) {
+                    if (inst.config.mode() != StrategyMode.OFF) {
+                        inst.coreEngine.setWarmupMode(true);
+                    }
+                }
+                try {
+                    spotStreamProcessor.reset();
+                    replayed = spotStreamProcessor.replayWarmupTrades(trades);
+                } finally {
+                    for (ManagedStrategyInstance inst : instances.values()) {
+                        if (inst.config.mode() != StrategyMode.OFF) {
+                            inst.coreEngine.setWarmupMode(false);
+                        }
+                    }
+                }
+            }
+            Log.infof("Completed CEX spot warm-up backfill for %s: replayed %d historical trades covering last %d min",
+                    symbol, replayed, spotWarmupMinutes);
+        } catch (Exception e) {
+            Log.warnf("CEX spot warm-up backfill failed (continuing without historical warm-up): %s", e.getMessage());
         }
     }
 
@@ -1235,6 +1312,7 @@ public class StrategyTradingEngine {
             liveOrderExecutionManager.awaitDrain(2_000L);
         }
         workersRunning.set(false);
+        spotWarmupCompleted.set(false);
         probeUserStreamActive.set(false);
         liveOrderExecutionManager.stop();
         polyBoltClient.detachStrategyConsumer();
@@ -1244,6 +1322,7 @@ public class StrategyTradingEngine {
         }
         clobWsClient.stopAllStrategyStreams();
         for (TimeframeMarketContext tfCtx : timeframeContexts.values()) {
+            cancelBoundaryRotationTimer(tfCtx);
             tfCtx.subscribedMarketSlug = null;
             tfCtx.publishedProbeState = null;
             tfCtx.stagedBookEvalTsMs.set(0L);
@@ -1464,6 +1543,7 @@ public class StrategyTradingEngine {
         long lastHistoryRecordNs = 0L;
         long lastOrderHeartbeatNs = 0L;
         long lastAmbiguousCancelSweepNs = 0L;
+        long lastCexLatencyLogNs = System.nanoTime();
 
         while (workersRunning.get()) {
             if (balanceSyncRequested.compareAndSet(true, false)) {
@@ -1501,6 +1581,18 @@ public class StrategyTradingEngine {
                 if (lastHistoryRecordNs == 0L || nowNs - lastHistoryRecordNs >= 10_000_000_000L) {
                     lastHistoryRecordNs = nowNs;
                     recordTelemetryHistorySnapshot(sysSnap, clobWsClient.getStreamTelemetries());
+                    spotStreamProcessor.processPendingLatencySamples();
+                    spotStreamProcessor.requestLatencySamples();
+                }
+            }
+            if (nowNs - lastCexLatencyLogNs >= CEX_LATENCY_LOG_INTERVAL_NS) {
+                lastCexLatencyLogNs = nowNs;
+                spotStreamProcessor.processPendingLatencySamples();
+                if (spotStreamProcessor.getBinanceOneWayLatencyEmaMs() >= 0.0
+                        || spotStreamProcessor.getKrakenOneWayLatencyEmaMs() >= 0.0
+                        || spotStreamProcessor.getCoinbaseOneWayLatencyEmaMs() >= 0.0) {
+                    Log.infof("Observed CEX one-way feed latency EMA (%s): %s",
+                            symbol, spotStreamProcessor.getObservedCexLatencySummary());
                 }
             }
 
@@ -1941,6 +2033,7 @@ public class StrategyTradingEngine {
                 }
             }
         }
+        polymarketLifecycleCoordinator.recordPriceToBeatConfirmed(slug, cycleStartSec, gammaPrice, nowMs);
         if (anyUpdated) {
             stateStore.save(captureStateSnapshot());
         }
@@ -1972,6 +2065,7 @@ public class StrategyTradingEngine {
             if (!expectedSlug.equals(tfCtx.subscribedMarketSlug)) {
                 openStrategyClobStreamForMarket(tfCtx, current);
             }
+            scheduleExactBoundaryRotation(tfCtx, current.endSec());
             long nextCycleStartSec = cycleStartSec + tfCtx.durationSeconds;
             if (nowEpochSec >= nextCycleStartSec - MARKET_PREFETCH_LOOKAHEAD_SEC) {
                 prefetchUpcomingMarket(tfCtx, nextCycleStartSec);
@@ -2054,6 +2148,7 @@ public class StrategyTradingEngine {
             clobWsClient.closeMarketStream(previousSlugToClose);
         }
         openStrategyClobStreamForMarket(tfCtx, nextMarket);
+        scheduleExactBoundaryRotation(tfCtx, nextMarket.endSec());
         if (nextMarket.hasPriceToBeat()) {
             long deliveryNowMs = useWallClockAfterFetch ? System.currentTimeMillis() : (nowEpochSec * 1_000L);
             reconcileGammaPriceToBeat(
@@ -2067,6 +2162,59 @@ public class StrategyTradingEngine {
         Log.infof("Subscribed [%s] strategies (%d active) to Polymarket market %s",
                 tfCtx.timeframe.getCode(), tfCtx.activeInstances.size(), nextMarket.slug());
         return Optional.of(nextMarket);
+    }
+
+    private void scheduleExactBoundaryRotation(TimeframeMarketContext tfCtx, long boundaryEndSec) {
+        if (!streamsEnabled || vertx == null || tfCtx == null || boundaryEndSec <= 0L || tfCtx.activeInstances.isEmpty()) {
+            return;
+        }
+        synchronized (tfCtx.boundaryTimerLock) {
+            if (tfCtx.boundaryRotationTargetSec == boundaryEndSec && tfCtx.boundaryRotationTimerId >= 0L) {
+                return;
+            }
+            cancelBoundaryRotationTimerLocked(tfCtx);
+            long targetMs = boundaryEndSec * 1_000L + BOUNDARY_ROTATION_TIMER_OFFSET_MS;
+            long delayMs = Math.max(1L, targetMs - System.currentTimeMillis());
+            tfCtx.boundaryRotationTargetSec = boundaryEndSec;
+            tfCtx.boundaryRotationTimerId = vertx.setTimer(delayMs, id -> {
+                synchronized (tfCtx.boundaryTimerLock) {
+                    if (tfCtx.boundaryRotationTimerId == id) {
+                        tfCtx.boundaryRotationTimerId = -1L;
+                    }
+                }
+                if (!streamsEnabled || !workersRunning.get() || tfCtx.activeInstances.isEmpty()) {
+                    return;
+                }
+                Thread.ofVirtual()
+                        .name("market-boundary-rotate-" + tfCtx.timeframe.getCode())
+                        .start(() -> {
+                            try {
+                                discoverAndRotateMarket(tfCtx, Math.max(boundaryEndSec, Instant.now().getEpochSecond()), true);
+                            } catch (Throwable t) {
+                                Log.warnf("[%s] Boundary rotation timer failed for boundary %d: %s",
+                                        tfCtx.timeframe.getCode(), boundaryEndSec, t.getMessage());
+                            }
+                        });
+            });
+        }
+    }
+
+    private void cancelBoundaryRotationTimer(TimeframeMarketContext tfCtx) {
+        if (tfCtx == null) {
+            return;
+        }
+        synchronized (tfCtx.boundaryTimerLock) {
+            cancelBoundaryRotationTimerLocked(tfCtx);
+        }
+    }
+
+    private void cancelBoundaryRotationTimerLocked(TimeframeMarketContext tfCtx) {
+        long prevId = tfCtx.boundaryRotationTimerId;
+        tfCtx.boundaryRotationTimerId = -1L;
+        tfCtx.boundaryRotationTargetSec = 0L;
+        if (prevId >= 0L && vertx != null) {
+            vertx.cancelTimer(prevId);
+        }
     }
 
     private synchronized void openStrategyClobStreamForMarket(TimeframeMarketContext tfCtx, PolymarketMarketInfo market) {
@@ -2270,8 +2418,7 @@ public class StrategyTradingEngine {
             return;
         }
         synchronized (strategyLock) {
-            updateAllActiveInstanceClocksLocked(batch.getLast().recvTs());
-            spotStreamProcessor.processBinanceFrameBatch(batch);
+            spotStreamProcessor.processBinanceFrameBatch(batch, this::updateAllActiveInstanceClocksLocked);
         }
     }
 
@@ -3095,6 +3242,9 @@ public class StrategyTradingEngine {
             instanceBook = tfCtx.liveOrderBook;
         }
 
+        if (isLive) {
+            paperRepository.getOrCreateStore(config.instanceId(), config.allocatedCapitalUsd());
+        }
         double startingBalance = isPaper
                 ? paperRepository.getOrCreateStore(config.instanceId(), config.allocatedCapitalUsd()).getCurrentBalance()
                 : (isLive ? config.allocatedCapitalUsd() : 0.0);
@@ -3116,12 +3266,16 @@ public class StrategyTradingEngine {
         core.setEnforceClobMinimums(true);
         core.setTradingEnabled(config.mode() != StrategyMode.OFF);
         if (isPaper) {
+            core.setExternalLiveOwnUpDepthLookup(tfCtx.liveOwnUpDepthLookup);
+            paperSim.setExternalLiveOwnUpDepthLookup(tfCtx.liveOwnUpDepthLookup);
             core.setMergeSettlementDelayMs(CoreTradingEngine.DEFAULT_MERGE_SETTLEMENT_DELAY_MS);
             core.setRedeemSettlementDelayMs(CoreTradingEngine.DEFAULT_REDEEM_SETTLEMENT_DELAY_MS);
             if (paperSim.getClobLatencyModel() != null) {
                 paperSim.setSyntheticProbeSink((ts, rtt, wsLag) ->
                         core.recordClobLatencySample(ts, rtt, wsLag, true));
             }
+        } else if (isLive) {
+            core.setExternalLiveOwnUpDepthLookup(tfCtx.liveOwnUpDepthLookup);
         }
 
         ManagedStrategyInstance inst = new ManagedStrategyInstance(
@@ -3165,6 +3319,8 @@ public class StrategyTradingEngine {
         }
         if (inst.config.mode() == StrategyMode.PAPER && !tfCtx.activePaperInstances.contains(inst)) {
             tfCtx.activePaperInstances.add(inst);
+        } else if (inst.config.mode() == StrategyMode.LIVE && !tfCtx.activeLiveInstances.contains(inst)) {
+            tfCtx.activeLiveInstances.add(inst);
         }
     }
 
@@ -3172,6 +3328,7 @@ public class StrategyTradingEngine {
         TimeframeMarketContext tfCtx = timeframeContexts.get(inst.config.timeframe());
         tfCtx.activeInstances.remove(inst);
         tfCtx.activePaperInstances.remove(inst);
+        tfCtx.activeLiveInstances.remove(inst);
         inst.coreEngine.detachIndicatorListeners();
         inst.coreEngine.setTradingEnabled(false);
     }
@@ -3567,8 +3724,13 @@ public class StrategyTradingEngine {
         final AtomicLong stagedBookEvalTsMs = new AtomicLong(0L);
         final CopyOnWriteArrayList<ManagedStrategyInstance> activeInstances = new CopyOnWriteArrayList<>();
         final CopyOnWriteArrayList<ManagedStrategyInstance> activePaperInstances = new CopyOnWriteArrayList<>();
+        final CopyOnWriteArrayList<ManagedStrategyInstance> activeLiveInstances = new CopyOnWriteArrayList<>();
+        final PolymarketOrderBook.OwnDepthLookup liveOwnUpDepthLookup = this::sumLiveInstancesRestingSharesOnUpBook;
+        final Object boundaryTimerLock = new Object();
         volatile String subscribedMarketSlug;
         volatile PublishedProbeState publishedProbeState;
+        long boundaryRotationTimerId = -1L;
+        long boundaryRotationTargetSec = 0L;
         volatile long lastBoundaryTwapStartSec = 0L;
         volatile double lastBoundaryTwapPrice = 0.0;
         volatile long lastBoundaryTwapOffsetMs = Long.MAX_VALUE;
@@ -3581,6 +3743,14 @@ public class StrategyTradingEngine {
             this.timeframe = timeframe;
             this.durationSeconds = timeframe.getDurationSeconds();
             this.clobBookSink = new TimeframeClobBookSink(this);
+        }
+
+        double sumLiveInstancesRestingSharesOnUpBook(boolean isUpBid, int upTick) {
+            double total = 0.0;
+            for (int i = 0, n = activeLiveInstances.size(); i < n; i++) {
+                total += activeLiveInstances.get(i).coreEngine.sumOwnRestingSharesOnUpBook(isUpBid, upTick);
+            }
+            return total;
         }
 
         void rememberMarketInfo(PolymarketMarketInfo info) {
@@ -3748,12 +3918,13 @@ public class StrategyTradingEngine {
             String noId = info != null ? info.noTokenId() : "";
             boolean hasIdentifiers = PolymarketRelayerClient.isProtocolV2Market(condId, yesId, noId) || !condId.isEmpty();
             if (!hasIdentifiers || !relayerClient.isConfigured()) {
-                deliverSettlementActionToInstance(inst, () -> inst.coreEngine.onLiveRedeemCompleted(expectedPayoutUsd));
+                deliverSettlementActionToInstance(inst,
+                        () -> inst.coreEngine.onLiveRedeemCompleted(settledCandleStartSec, expectedPayoutUsd));
                 return;
             }
             long initialDelayMs = streamsEnabled ? 20_000L : 50L;
             redeemedConditionKeys.add(conditionKey(condId, yesId));
-            scheduleRedeemAttempt(inst, condId, yesId, noId, expectedPayoutUsd, initialDelayMs, 0);
+            scheduleRedeemAttempt(inst, settledCandleStartSec, condId, yesId, noId, expectedPayoutUsd, initialDelayMs, 0);
         }
 
         private String resolveClobTokenId(OrderCommand command, TradeDirection side, boolean isBuy) {
@@ -3824,10 +3995,10 @@ public class StrategyTradingEngine {
                             boolean candleAlreadyClosed = mergeCandleStartSec > 0L
                                     && inst.coreEngine.getActiveCandleStartSec() != mergeCandleStartSec;
                             if (candleAlreadyClosed) {
-                                inst.coreEngine.reclassifyFailedMergeToPendingRedeem(proceedsUsd);
+                                inst.coreEngine.reclassifyFailedMergeToPendingRedeem(mergeCandleStartSec, proceedsUsd);
                                 long redeemDelay = streamsEnabled ? 15_000L : 50L;
                                 scheduleRedeemAttempt(
-                                        inst, conditionId, yesAssetId, noAssetId, proceedsUsd, redeemDelay, 0);
+                                        inst, mergeCandleStartSec, conditionId, yesAssetId, noAssetId, proceedsUsd, redeemDelay, 0);
                             } else {
                                 inst.coreEngine.onLiveMergeCompleted(proceedsUsd, false);
                             }
@@ -3844,6 +4015,7 @@ public class StrategyTradingEngine {
 
     private void scheduleRedeemAttempt(
             ManagedStrategyInstance inst,
+            long settledCandleStartSec,
             String conditionId,
             String yesAssetId,
             String noAssetId,
@@ -3858,18 +4030,19 @@ public class StrategyTradingEngine {
                         Log.infof("[%s] Live REDEEM confirmed ($%.2f pUSD, condition=%s, tx=%s)",
                                 inst.config.instanceId(), expectedPayoutUsd, conditionId, res.transactionHash());
                         deliverSettlementActionToInstance(inst,
-                                () -> inst.coreEngine.onLiveRedeemCompleted(expectedPayoutUsd));
+                                () -> inst.coreEngine.onLiveRedeemCompleted(settledCandleStartSec, expectedPayoutUsd));
                     } else if (attempt < maxRedeemRetries) {
                         long retryDelay = streamsEnabled ? (attempt < 8 ? 10_000L : 20_000L) : 50L;
                         scheduleRedeemAttempt(
-                                inst, conditionId, yesAssetId, noAssetId, expectedPayoutUsd, retryDelay, attempt + 1);
+                                inst, settledCandleStartSec, conditionId, yesAssetId, noAssetId,
+                                expectedPayoutUsd, retryDelay, attempt + 1);
                     } else {
                         redeemedConditionKeys.remove(conditionKey(conditionId, yesAssetId));
                         Log.warnf("[%s] Live REDEEM exhausted retries for condition %s: %s",
                                 inst.config.instanceId(), conditionId,
                                 ex != null ? ex.getMessage() : (res != null ? res.errorMessage() : "unknown"));
                         deliverSettlementActionToInstance(inst,
-                                () -> inst.coreEngine.onLiveRedeemFailed(expectedPayoutUsd));
+                                () -> inst.coreEngine.onLiveRedeemFailed(settledCandleStartSec, expectedPayoutUsd));
                     }
                 });
 
@@ -4121,11 +4294,22 @@ public class StrategyTradingEngine {
             if (inst.paperExecutionEngine != null) {
                 inst.paperExecutionEngine.clearAllRestingOrders();
             }
+            TimeframeMarketContext tfCtx = timeframeContexts.get(inst.config.timeframe());
             if (inst.config.mode() == StrategyMode.LIVE) {
-                PolymarketMarketInfo info = resolveMarketInfoForCandle(
-                        timeframeContexts.get(inst.config.timeframe()), candleStartSec);
+                PolymarketMarketInfo info = resolveMarketInfoForCandle(tfCtx, candleStartSec);
                 schedulePostCandleStrandedTokenCheck(info, outcome);
             }
+            if (settledTrades != null && !settledTrades.isEmpty()) {
+                scheduleGammaOutcomeReconciliation(tfCtx, candleStartSec);
+            }
+        }
+
+        @Override
+        public void onCandleRolloverMissed(long missedCandleStartSec) {
+            TimeframeMarketContext tfCtx = timeframeContexts.get(inst.config.timeframe());
+            Log.warnf("[%s][%s] PolyBolt missed rollover boundary for candle %d; deferring open positions for authoritative Gamma settlement",
+                    inst.config.instanceId(), inst.config.timeframe().getCode(), missedCandleStartSec);
+            scheduleGammaOutcomeReconciliation(tfCtx, missedCandleStartSec);
         }
 
         @Override
@@ -4140,6 +4324,162 @@ public class StrategyTradingEngine {
         public void onBalanceRefreshRequested() {
             refreshAccountBalance();
         }
+    }
+
+    private record InstanceReconciliationEntry(
+            ManagedStrategyInstance instance,
+            CoreTradingEngine.CandleReconciliationResult result) {
+    }
+
+    private void scheduleGammaOutcomeReconciliation(TimeframeMarketContext tfCtx, long candleStartSec) {
+        if (!streamsEnabled || tfCtx == null || candleStartSec <= 0L || vertx == null) {
+            return;
+        }
+        String key = tfCtx.timeframe.getCode() + ":" + candleStartSec;
+        if (!scheduledGammaOutcomeChecks.add(key)) {
+            return;
+        }
+        long candleEndMs = (candleStartSec + tfCtx.durationSeconds) * 1_000L;
+        long firstCheckMs = candleEndMs + GAMMA_OUTCOME_CHECK_INITIAL_DELAY_MS;
+        long initialDelayMs = Math.max(1_000L, firstCheckMs - System.currentTimeMillis());
+        scheduleGammaOutcomeCheckAttempt(tfCtx, candleStartSec, key, initialDelayMs, 0);
+    }
+
+    private void scheduleGammaOutcomeCheckAttempt(
+            TimeframeMarketContext tfCtx,
+            long candleStartSec,
+            String key,
+            long delayMs,
+            int attempt) {
+        if (vertx == null || !streamsEnabled) {
+            return;
+        }
+        vertx.setTimer(Math.max(1L, delayMs), id -> Thread.ofVirtual()
+                .name("gamma-outcome-reconcile-" + tfCtx.timeframe.getCode())
+                .start(() -> {
+                    try {
+                        String slug = PolymarketMarketInfo.buildMarketSlug(
+                                symbol, tfCtx.timeframe.getCode(), candleStartSec);
+                        Optional<PolymarketMarketInfo> fetched =
+                                gammaClient.fetchMarketBySlug(slug, tfCtx.durationSeconds);
+                        if (fetched.isPresent()) {
+                            PolymarketMarketInfo info = fetched.get();
+                            Optional<Integer> winIdxOpt = gammaClient.resolveWinningOutcomeIndex(info);
+                            if (winIdxOpt.isPresent()) {
+                                TradeDirection authoritativeOutcome =
+                                        winIdxOpt.get() == 1 ? TradeDirection.DOWN : TradeDirection.UP;
+                                reconcileCandleWithAuthoritativeOutcome(
+                                        tfCtx.timeframe, candleStartSec, authoritativeOutcome, info);
+                                return;
+                            }
+                        }
+                        if (attempt + 1 < GAMMA_OUTCOME_CHECK_MAX_ATTEMPTS) {
+                            scheduleGammaOutcomeCheckAttempt(
+                                    tfCtx, candleStartSec, key, GAMMA_OUTCOME_CHECK_RETRY_DELAY_MS, attempt + 1);
+                        } else {
+                            scheduledGammaOutcomeChecks.remove(key);
+                            Log.warnf("[%s] Gamma authoritative outcome check exhausted %d attempts for candle %d",
+                                    tfCtx.timeframe.getCode(), GAMMA_OUTCOME_CHECK_MAX_ATTEMPTS, candleStartSec);
+                        }
+                    } catch (Throwable t) {
+                        if (attempt + 1 < GAMMA_OUTCOME_CHECK_MAX_ATTEMPTS) {
+                            scheduleGammaOutcomeCheckAttempt(
+                                    tfCtx, candleStartSec, key, GAMMA_OUTCOME_CHECK_RETRY_DELAY_MS, attempt + 1);
+                        } else {
+                            scheduledGammaOutcomeChecks.remove(key);
+                            Log.warnf("[%s] Gamma authoritative outcome check failed for candle %d: %s",
+                                    tfCtx.timeframe.getCode(), candleStartSec, t.getMessage());
+                        }
+                    }
+                }));
+    }
+
+    /**
+     * Reconciles all active {@code LIVE} and {@code PAPER} instances on {@code timeframe} against
+     * Polymarket's authoritative Gamma resolution outcome for {@code candleStartSec}, settling any
+     * deferred missed-rollover positions and correcting any tight-candle outcome flips to the exact cent
+     * in {@link CoreTradingEngine}, {@link PaperTradeRepository}, and {@link RuntimeStateStore}.
+     *
+     * @param timeframe            target candle timeframe
+     * @param candleStartSec       resolved candle start timestamp in epoch seconds UTC
+     * @param authoritativeOutcome authoritative Polymarket Gamma outcome ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
+     * @param gammaInfo            optional Gamma {@link PolymarketMarketInfo} for post-reconciliation LIVE redemption
+     * @return number of strategy instances reconciled or settled
+     */
+    public int reconcileCandleWithAuthoritativeOutcome(
+            Timeframe timeframe,
+            long candleStartSec,
+            TradeDirection authoritativeOutcome,
+            PolymarketMarketInfo gammaInfo) {
+        if (timeframe == null
+                || candleStartSec <= 0L
+                || authoritativeOutcome == null
+                || authoritativeOutcome == TradeDirection.NO_TRADE) {
+            return 0;
+        }
+        TimeframeMarketContext tfCtx = timeframeContexts.get(timeframe);
+        if (tfCtx == null) {
+            return 0;
+        }
+        if (gammaInfo != null) {
+            tfCtx.rememberMarketInfo(gammaInfo);
+        }
+        long nowMs = System.currentTimeMillis();
+        int reconciledCount = 0;
+        List<InstanceReconciliationEntry> flippedEntries = new ArrayList<>();
+
+        synchronized (strategyLock) {
+            for (ManagedStrategyInstance inst : instances.values()) {
+                if (inst.config.mode() == StrategyMode.OFF || inst.config.timeframe() != timeframe) {
+                    continue;
+                }
+                List<TradeRecord> deferredSettled =
+                        inst.coreEngine.settleMissedRolloverCandle(candleStartSec, authoritativeOutcome, nowMs);
+                if (!deferredSettled.isEmpty()) {
+                    reconciledCount++;
+                    Log.warnf("[%s][%s] Authoritatively settled %d missed-rollover position(s) for candle %d as %s",
+                            inst.config.instanceId(), timeframe.getCode(),
+                            deferredSettled.size(), candleStartSec, authoritativeOutcome);
+                    continue;
+                }
+                Optional<CoreTradingEngine.CandleReconciliationResult> reconOpt =
+                        inst.coreEngine.reconcileSettledCandleOutcome(candleStartSec, authoritativeOutcome, nowMs);
+                if (reconOpt.isPresent()) {
+                    reconciledCount++;
+                    flippedEntries.add(new InstanceReconciliationEntry(inst, reconOpt.get()));
+                }
+            }
+        }
+
+        for (InstanceReconciliationEntry entry : flippedEntries) {
+            ManagedStrategyInstance inst = entry.instance();
+            CoreTradingEngine.CandleReconciliationResult recon = entry.result();
+            paperRepository.reconcileCandleOutcome(
+                    inst.config.instanceId(),
+                    candleStartSec,
+                    recon.previousOutcome(),
+                    recon.authoritativeOutcome(),
+                    recon.modelProbUpBeforeReset(),
+                    recon.correctedTrades());
+            Log.warnf("[%s][%s] Reconciled candle %d outcome flip (%s -> %s, payoutDelta=$%+.2f, newPayout=$%.2f)",
+                    inst.config.instanceId(), timeframe.getCode(), candleStartSec,
+                    recon.previousOutcome(), recon.authoritativeOutcome(),
+                    recon.payoutDeltaUsd(), recon.newTotalPayoutUsd());
+            if (inst.config.mode() == StrategyMode.LIVE) {
+                refreshAccountBalance();
+                if (recon.newTotalPayoutUsd() > 1e-6) {
+                    PolymarketMarketInfo info = gammaInfo != null
+                            ? gammaInfo
+                            : resolveMarketInfoForCandle(tfCtx, candleStartSec);
+                    schedulePostCandleStrandedTokenCheck(info, authoritativeOutcome);
+                }
+            }
+        }
+
+        if (reconciledCount > 0) {
+            stateStore.save(captureStateSnapshot());
+        }
+        return reconciledCount;
     }
 
     private static final class TimeframeClobBookSink implements ClobBookSink {

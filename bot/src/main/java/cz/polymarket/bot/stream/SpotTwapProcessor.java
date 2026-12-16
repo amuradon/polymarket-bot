@@ -7,11 +7,10 @@ import cz.polymarket.bot.connector.binance.BinanceStreamType;
 import cz.polymarket.bot.connector.kraken.KrakenStreamConnector;
 import cz.polymarket.bot.connector.polymarket.PolymarketMarketInfo;
 import cz.polymarket.bot.connector.polymarket.stream.PolymarketStreamParser;
+import cz.polymarket.bot.connector.spot.SpotHistoryBackfillClient.HistoricalSpotTrade;
 import cz.polymarket.bot.connector.ws.TimestampedFrame;
-import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.Indicator;
-import cz.polymarket.bot.indicators.SpotFeedIndicator;
-import cz.polymarket.bot.indicators.SpotFlowToxicityIndicator;
+import cz.polymarket.bot.indicators.SpotFeedDispatcher;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
@@ -20,10 +19,14 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongConsumer;
 
 /**
  * Shared zero-allocation CDI bean that streams live Binance Spot ({@code aggTrades}),
@@ -35,16 +38,30 @@ import java.util.List;
 @ApplicationScoped
 public class SpotTwapProcessor {
 
+    private static final double LATENCY_EMA_ALPHA = 0.05;
+    private static final long MAX_PLAUSIBLE_ONE_WAY_LATENCY_MS = 10_000L;
+
     private final ObjectMapper objectMapper;
     private final List<Indicator<?>> indicators;
-    private final SpotFeedIndicator<?>[] spotFeedIndicators;
-    private final boolean[] activeFeedFlags;
+    private final SpotFeedDispatcher spotFeedDispatcher;
     private final String cryptoSymbol;
 
     private double[] scratchKrakenPrices = new double[32];
     private double[] scratchKrakenQtys = new double[32];
     private boolean[] scratchKrakenIsUsdt = new boolean[32];
     private boolean[] scratchKrakenIsBuy = new boolean[32];
+
+    // Off-hot-path periodic CEX latency sampling: CPU #0 requests a sample every ~10s, CPU #2 hands off
+    // a single raw frame reference strictly AFTER order dispatch, and CPU #0 parses timestamps & updates EMAs.
+    private volatile boolean sampleBinanceLatency = false;
+    private volatile boolean sampleKrakenLatency = false;
+    private volatile boolean sampleCoinbaseLatency = false;
+    private final AtomicReference<TimestampedFrame> pendingBinanceLatencySample = new AtomicReference<>();
+    private final AtomicReference<TimestampedFrame> pendingKrakenLatencySample = new AtomicReference<>();
+    private final AtomicReference<TimestampedFrame> pendingCoinbaseLatencySample = new AtomicReference<>();
+    private volatile double binanceOneWayEmaMs = -1.0;
+    private volatile double krakenOneWayEmaMs = -1.0;
+    private volatile double coinbaseOneWayEmaMs = -1.0;
 
     /**
      * CDI constructor dynamically discovering all {@link Indicator} beans registered in the container.
@@ -80,28 +97,16 @@ public class SpotTwapProcessor {
             throw new IllegalArgumentException("indicators cannot be null or empty");
         }
         List<Indicator<?>> copy = new ArrayList<>(indicators.size());
-        List<SpotFeedIndicator<?>> feeds = new ArrayList<>(indicators.size());
         for (int i = 0, n = indicators.size(); i < n; i++) {
             Indicator<?> ind = indicators.get(i);
             if (ind == null) {
                 throw new IllegalArgumentException("indicators cannot contain null elements");
             }
             copy.add(ind);
-            if (ind instanceof SpotFeedIndicator<?> feed) {
-                if (ind instanceof SpotFlowToxicityIndicator) {
-                    feeds.addFirst(feed);
-                } else if (ind instanceof FastSpotMicroIndicator) {
-                    int insertIdx = (!feeds.isEmpty() && feeds.getFirst() instanceof SpotFlowToxicityIndicator) ? 1 : 0;
-                    feeds.add(insertIdx, feed);
-                } else {
-                    feeds.add(feed);
-                }
-            }
         }
         this.objectMapper = objectMapper;
         this.indicators = Collections.unmodifiableList(copy);
-        this.spotFeedIndicators = feeds.toArray(SpotFeedIndicator<?>[]::new);
-        this.activeFeedFlags = new boolean[this.spotFeedIndicators.length];
+        this.spotFeedDispatcher = SpotFeedDispatcher.fromIndicators(copy);
         this.cryptoSymbol = PolymarketMarketInfo.normalizePolyBoltSymbol(symbol);
     }
 
@@ -150,16 +155,96 @@ public class SpotTwapProcessor {
         }
     }
 
-    private boolean snapshotActiveFeeds() {
-        boolean anyActive = false;
-        for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
-            boolean active = spotFeedIndicators[i].hasListeners();
-            activeFeedFlags[i] = active;
-            if (active) {
-                anyActive = true;
+    /**
+     * Replays chronologically sorted historical CEX warm-up trades through the shared
+     * {@link SpotFeedDispatcher} at startup/restart so all primary and derived indicators
+     * immediately match {@code BACKTEST}'s 15-minute warm-up state.
+     *
+     * @param trades chronologically sorted historical spot trades
+     * @return number of replayed trades
+     */
+    public int replayWarmupTrades(List<HistoricalSpotTrade> trades) {
+        if (trades == null || trades.isEmpty()) {
+            return 0;
+        }
+        int replayed = 0;
+        for (int i = 0, n = trades.size(); i < n; i++) {
+            HistoricalSpotTrade t = trades.get(i);
+            if (t == null || t.timestampMs() <= 0L || t.price() <= 0.0 || t.quantity() <= 0.0) {
+                continue;
+            }
+            spotFeedDispatcher.replayWarmupTrade(
+                    t.timestampMs(), t.venueCode(), t.price(), t.quantity(), t.isTakerBuy(), cryptoSymbol);
+            replayed++;
+        }
+        return replayed;
+    }
+
+    /**
+     * Requests a single raw frame handoff per venue (invoked periodically on {@code CPU #0}) so
+     * exchange-timestamp parsing and EMA updates stay strictly off the {@code CPU #2} hot path.
+     */
+    public void requestLatencySamples() {
+        this.sampleBinanceLatency = true;
+        this.sampleKrakenLatency = true;
+        this.sampleCoinbaseLatency = true;
+    }
+
+    /**
+     * Parses any captured raw CEX latency samples on {@code CPU #0} and updates per-venue one-way
+     * latency EMAs ({@code recvTs - exchangeEventTs}) for {@code ExchangeDelays} calibration.
+     */
+    public void processPendingLatencySamples() {
+        TimestampedFrame bn = pendingBinanceLatencySample.getAndSet(null);
+        if (bn != null) {
+            long lagMs = extractBinanceLagMs(bn);
+            if (lagMs >= 0L && lagMs <= MAX_PLAUSIBLE_ONE_WAY_LATENCY_MS) {
+                double prev = binanceOneWayEmaMs;
+                binanceOneWayEmaMs = prev < 0.0 ? lagMs : (prev + LATENCY_EMA_ALPHA * (lagMs - prev));
             }
         }
-        return anyActive;
+        TimestampedFrame kr = pendingKrakenLatencySample.getAndSet(null);
+        if (kr != null) {
+            long lagMs = extractKrakenLagMs(kr);
+            if (lagMs >= 0L && lagMs <= MAX_PLAUSIBLE_ONE_WAY_LATENCY_MS) {
+                double prev = krakenOneWayEmaMs;
+                krakenOneWayEmaMs = prev < 0.0 ? lagMs : (prev + LATENCY_EMA_ALPHA * (lagMs - prev));
+            }
+        }
+        TimestampedFrame cb = pendingCoinbaseLatencySample.getAndSet(null);
+        if (cb != null) {
+            long lagMs = extractCoinbaseLagMs(cb);
+            if (lagMs >= 0L && lagMs <= MAX_PLAUSIBLE_ONE_WAY_LATENCY_MS) {
+                double prev = coinbaseOneWayEmaMs;
+                coinbaseOneWayEmaMs = prev < 0.0 ? lagMs : (prev + LATENCY_EMA_ALPHA * (lagMs - prev));
+            }
+        }
+    }
+
+    /**
+     * Returns a concise formatted summary of observed live CEX one-way feed latencies (EMA in ms)
+     * for calibrating {@code backtest.binance/kraken/coinbase.delay-ms}.
+     *
+     * @return formatted CEX one-way latency summary string
+     */
+    public String getObservedCexLatencySummary() {
+        return String.format(Locale.ROOT, "binance=%.1fms, kraken=%.1fms, coinbase=%.1fms",
+                binanceOneWayEmaMs, krakenOneWayEmaMs, coinbaseOneWayEmaMs);
+    }
+
+    /** Returns the observed Binance one-way latency EMA in ms ({@code < 0} if no samples yet). */
+    public double getBinanceOneWayLatencyEmaMs() {
+        return binanceOneWayEmaMs;
+    }
+
+    /** Returns the observed Kraken one-way latency EMA in ms ({@code < 0} if no samples yet). */
+    public double getKrakenOneWayLatencyEmaMs() {
+        return krakenOneWayEmaMs;
+    }
+
+    /** Returns the observed Coinbase one-way latency EMA in ms ({@code < 0} if no samples yet). */
+    public double getCoinbaseOneWayLatencyEmaMs() {
+        return coinbaseOneWayEmaMs;
     }
 
     /**
@@ -201,32 +286,28 @@ public class SpotTwapProcessor {
                 || recvTimestampMs <= 0L) {
             return;
         }
-        if (!snapshotActiveFeeds()) {
+        if (!spotFeedDispatcher.hasActiveListeners()) {
             return;
         }
-        if (!applyBinanceAggTradeBytes(rawUtf8Bytes, recvTimestampMs)) {
-            return;
-        }
-        notifyActiveIndicators(recvTimestampMs);
+        dispatchBinanceAggTradeBytes(rawUtf8Bytes, recvTimestampMs, null);
     }
 
     /**
-     * Processes a batch of forward-progressing Binance {@code SPOT_AGG_TRADES} frames into
-     * active indicators without allocation and notifies registered listeners at most once for
-     * the final aggregated state of the batch.
+     * Processes a batch of forward-progressing Binance {@code SPOT_AGG_TRADES} frames into active
+     * indicators per individual trade (matching {@code BACKTEST}'s per-trade {@code CoreTradingEngine}
+     * dispatch with zero batch coalescence so derived volatility and Cancel Shield observe every
+     * intra-batch price excursion).
      *
-     * @param batch chronological batch of deduplicated/fast-forwarded Binance {@code aggTrade} frames
+     * @param batch               chronological batch of Binance {@code aggTrade} frames
+     * @param perTradeClockUpdate optional callback invoked with each frame's {@code recvTs} right before dispatch
      */
-    public void processBinanceFrameBatch(List<TimestampedFrame> batch) {
+    public void processBinanceFrameBatch(List<TimestampedFrame> batch, LongConsumer perTradeClockUpdate) {
         if (batch == null || batch.isEmpty()) {
             return;
         }
-        if (!snapshotActiveFeeds()) {
+        if (!spotFeedDispatcher.hasActiveListeners()) {
             return;
         }
-        boolean anyApplied = false;
-        long latestRecvTs = 0L;
-
         for (int i = 0, n = batch.size(); i < n; i++) {
             TimestampedFrame frame = batch.get(i);
             if (frame == null) {
@@ -237,25 +318,17 @@ public class SpotTwapProcessor {
             if (rawBytes == null || rawBytes.length == 0 || recvTs <= 0L) {
                 continue;
             }
-            if (applyBinanceAggTradeBytes(rawBytes, recvTs)) {
-                anyApplied = true;
-                if (recvTs > latestRecvTs) {
-                    latestRecvTs = recvTs;
-                }
-            }
-        }
-
-        if (anyApplied) {
-            notifyActiveIndicators(latestRecvTs);
+            dispatchBinanceAggTradeBytes(rawBytes, recvTs, perTradeClockUpdate);
         }
     }
 
-    private boolean applyBinanceAggTradeBytes(
+    private void dispatchBinanceAggTradeBytes(
             byte[] rawUtf8Bytes,
-            long recvTimestampMs) {
+            long recvTimestampMs,
+            LongConsumer perTradeClockUpdate) {
         try (JsonParser parser = objectMapper.createParser(rawUtf8Bytes)) {
             if (parser.nextToken() != JsonToken.START_OBJECT) {
-                return false;
+                return;
             }
             double price = 0.0;
             double quantity = 1.0;
@@ -281,17 +354,18 @@ public class SpotTwapProcessor {
             }
 
             if (price <= 0.0 || Double.isNaN(price)) {
-                return false;
+                return;
             }
-            for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
-                if (activeFeedFlags[i]) {
-                    spotFeedIndicators[i].ingestBinanceUsdtTrade(recvTimestampMs, price, quantity, isTakerBuy);
-                }
+            if (perTradeClockUpdate != null) {
+                perTradeClockUpdate.accept(recvTimestampMs);
             }
-            return true;
+            spotFeedDispatcher.dispatchBinanceUsdtTrade(recvTimestampMs, price, quantity, isTakerBuy, cryptoSymbol);
+            if (sampleBinanceLatency) {
+                sampleBinanceLatency = false;
+                pendingBinanceLatencySample.set(new TimestampedFrame(rawUtf8Bytes, recvTimestampMs));
+            }
         } catch (Exception e) {
             Log.warnf("Failed to parse Binance SPOT_AGG_TRADES frame: %s", e.getMessage());
-            return false;
         }
     }
 
@@ -330,7 +404,7 @@ public class SpotTwapProcessor {
         if (rawUtf8Bytes == null || rawUtf8Bytes.length == 0 || recvTimestampMs <= 0L) {
             return;
         }
-        if (!snapshotActiveFeeds()) {
+        if (!spotFeedDispatcher.hasActiveListeners()) {
             return;
         }
         boolean defaultUsdtUsd = isUsdtUsdSymbol(streamSymbol);
@@ -379,30 +453,19 @@ public class SpotTwapProcessor {
                 return;
             }
 
-            boolean updatedAssetSpot = false;
-            int feedCount = spotFeedIndicators.length;
             for (int i = 0; i < tradeCount; i++) {
                 double price = scratchKrakenPrices[i];
                 double qty = scratchKrakenQtys[i];
                 if (scratchKrakenIsUsdt[i]) {
-                    for (int f = 0; f < feedCount; f++) {
-                        if (activeFeedFlags[f]) {
-                            spotFeedIndicators[f].ingestUsdtUsdTrade(recvTimestampMs, price);
-                        }
-                    }
+                    spotFeedDispatcher.dispatchUsdtUsdTrade(recvTimestampMs, price);
                 } else {
-                    boolean isBuy = scratchKrakenIsBuy[i];
-                    for (int f = 0; f < feedCount; f++) {
-                        if (activeFeedFlags[f]) {
-                            spotFeedIndicators[f].ingestKrakenUsdTrade(recvTimestampMs, price, qty, isBuy);
-                        }
-                    }
-                    updatedAssetSpot = true;
+                    spotFeedDispatcher.dispatchKrakenUsdTrade(
+                            recvTimestampMs, price, qty, scratchKrakenIsBuy[i], cryptoSymbol);
                 }
             }
-
-            if (updatedAssetSpot) {
-                notifyActiveIndicators(recvTimestampMs);
+            if (sampleKrakenLatency) {
+                sampleKrakenLatency = false;
+                pendingKrakenLatencySample.set(new TimestampedFrame(rawUtf8Bytes, recvTimestampMs));
             }
         } catch (Exception e) {
             Log.warnf("Failed to parse Kraken Spot trade frame: %s", e.getMessage());
@@ -514,7 +577,7 @@ public class SpotTwapProcessor {
         if (rawUtf8Bytes == null || rawUtf8Bytes.length == 0 || recvTimestampMs <= 0L) {
             return;
         }
-        if (!snapshotActiveFeeds()) {
+        if (!spotFeedDispatcher.hasActiveListeners()) {
             return;
         }
         try (JsonParser parser = objectMapper.createParser(rawUtf8Bytes)) {
@@ -560,32 +623,107 @@ public class SpotTwapProcessor {
             if (!isMatchType || price <= 0.0 || Double.isNaN(price)) {
                 return;
             }
-            for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
-                if (activeFeedFlags[i]) {
-                    spotFeedIndicators[i].ingestCoinbaseUsdTrade(recvTimestampMs, price, size, isTakerBuy);
-                }
+            spotFeedDispatcher.dispatchCoinbaseUsdTrade(recvTimestampMs, price, size, isTakerBuy, cryptoSymbol);
+            if (sampleCoinbaseLatency) {
+                sampleCoinbaseLatency = false;
+                pendingCoinbaseLatencySample.set(new TimestampedFrame(rawUtf8Bytes, recvTimestampMs));
             }
-            notifyActiveIndicators(recvTimestampMs);
         } catch (Exception e) {
             Log.warnf("Failed to parse Coinbase Spot match frame: %s", e.getMessage());
         }
     }
 
-    private void notifyActiveIndicators(long recvTimestampMs) {
-        long effectiveTsMs = recvTimestampMs;
-        int n = spotFeedIndicators.length;
-        for (int i = 0; i < n; i++) {
-            if (activeFeedFlags[i]) {
-                long ts = spotFeedIndicators[i].getLastAssetTimestampMs();
-                if (ts > effectiveTsMs) {
-                    effectiveTsMs = ts;
+    private long extractBinanceLagMs(TimestampedFrame frame) {
+        try (JsonParser parser = objectMapper.createParser(frame.rawUtf8Bytes())) {
+            if (parser.nextToken() != JsonToken.START_OBJECT) {
+                return -1L;
+            }
+            long eventTsMs = 0L;
+            while (parser.nextToken() != JsonToken.END_OBJECT) {
+                String field = parser.currentName();
+                parser.nextToken();
+                if ("T".equals(field) || "E".equals(field)) {
+                    long parsed = parser.getValueAsLong(0L);
+                    if (parsed > 0L && (eventTsMs == 0L || "T".equals(field))) {
+                        eventTsMs = parsed;
+                    }
+                } else {
+                    parser.skipChildren();
                 }
             }
+            return eventTsMs > 0L ? (frame.recvTs() - eventTsMs) : -1L;
+        } catch (Exception e) {
+            return -1L;
         }
-        for (int i = 0; i < n; i++) {
-            if (activeFeedFlags[i]) {
-                spotFeedIndicators[i].notifyListeners(effectiveTsMs, cryptoSymbol);
+    }
+
+    private long extractKrakenLagMs(TimestampedFrame frame) {
+        try (JsonParser parser = objectMapper.createParser(frame.rawUtf8Bytes())) {
+            if (parser.nextToken() != JsonToken.START_OBJECT) {
+                return -1L;
             }
+            long latestEventTsMs = 0L;
+            while (parser.nextToken() != JsonToken.END_OBJECT) {
+                String field = parser.currentName();
+                JsonToken tok = parser.nextToken();
+                if ("data".equals(field) && tok == JsonToken.START_ARRAY) {
+                    while (parser.nextToken() != JsonToken.END_ARRAY) {
+                        if (parser.currentToken() == JsonToken.START_OBJECT) {
+                            while (parser.nextToken() != JsonToken.END_OBJECT) {
+                                String itemField = parser.currentName();
+                                parser.nextToken();
+                                if ("timestamp".equals(itemField)) {
+                                    long parsed = parseIsoTimestampMsQuiet(parser.getValueAsString(null));
+                                    if (parsed > latestEventTsMs) {
+                                        latestEventTsMs = parsed;
+                                    }
+                                } else {
+                                    parser.skipChildren();
+                                }
+                            }
+                        } else {
+                            parser.skipChildren();
+                        }
+                    }
+                } else {
+                    parser.skipChildren();
+                }
+            }
+            return latestEventTsMs > 0L ? (frame.recvTs() - latestEventTsMs) : -1L;
+        } catch (Exception e) {
+            return -1L;
+        }
+    }
+
+    private long extractCoinbaseLagMs(TimestampedFrame frame) {
+        try (JsonParser parser = objectMapper.createParser(frame.rawUtf8Bytes())) {
+            if (parser.nextToken() != JsonToken.START_OBJECT) {
+                return -1L;
+            }
+            while (parser.nextToken() != JsonToken.END_OBJECT) {
+                String field = parser.currentName();
+                parser.nextToken();
+                if ("time".equals(field)) {
+                    long parsed = parseIsoTimestampMsQuiet(parser.getValueAsString(null));
+                    return parsed > 0L ? (frame.recvTs() - parsed) : -1L;
+                } else {
+                    parser.skipChildren();
+                }
+            }
+            return -1L;
+        } catch (Exception e) {
+            return -1L;
+        }
+    }
+
+    private static long parseIsoTimestampMsQuiet(String iso) {
+        if (iso == null || iso.isEmpty()) {
+            return 0L;
+        }
+        try {
+            return Instant.parse(iso).toEpochMilli();
+        } catch (Exception e) {
+            return 0L;
         }
     }
 }

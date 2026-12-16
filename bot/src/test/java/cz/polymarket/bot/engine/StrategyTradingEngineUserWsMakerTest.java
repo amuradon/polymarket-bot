@@ -3,7 +3,9 @@ package cz.polymarket.bot.engine;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
+import cz.polymarket.bot.collector.PolymarketLifecycleCoordinator;
 import cz.polymarket.bot.collector.storage.DailyOrderLatencyStorageManager;
+import cz.polymarket.bot.collector.storage.PolymarketMarketStorageManager;
 import cz.polymarket.bot.connector.binance.BinanceStreamConnector;
 import cz.polymarket.bot.connector.coinbase.CoinbaseStreamConnector;
 import cz.polymarket.bot.connector.kraken.KrakenStreamConnector;
@@ -16,6 +18,7 @@ import cz.polymarket.bot.connector.polymarket.clob.PolymarketClobRestClient;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketEip712Signer;
 import cz.polymarket.bot.connector.polymarket.relayer.PolymarketRelayerClient;
 import cz.polymarket.bot.connector.polymarket.stream.PolymarketStreamParser;
+import cz.polymarket.bot.connector.spot.SpotHistoryBackfillClient;
 import cz.polymarket.bot.connector.ws.MarketWebSocketRuntime;
 import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.domain.Timeframe;
@@ -1161,13 +1164,16 @@ class StrategyTradingEngineUserWsMakerTest {
         String baseHttpUrl = "http://localhost:" + port;
         StrategyParameterService paramService = new StrategyParameterService(
                 new StrategyRegistry(Map.of(probe.getName(), probe)));
+        PolymarketGammaClient gammaClient = new PolymarketGammaClient(baseHttpUrl, httpClient, objectMapper);
+        PolymarketClobClient clobClient = new PolymarketClobClient(
+                vertx, marketWsRuntime, "ws://localhost:" + port + "/ws/clob", 1000L, 10000L);
         StrategyTradingEngine engine = new StrategyTradingEngine(
                 paramService,
                 secretsResolver,
                 new PolymarketClobRestClient(baseHttpUrl, httpClient, objectMapper, secretsResolver),
                 new PolymarketRelayerClient(baseHttpUrl, polygonRpcUrl, httpClient, objectMapper, secretsResolver, 20L, 5),
-                new PolymarketGammaClient(baseHttpUrl, httpClient, objectMapper),
-                new PolymarketClobClient(vertx, marketWsRuntime, "ws://localhost:" + port + "/ws/clob", 1000L, 10000L),
+                gammaClient,
+                clobClient,
                 new PolymarketPolyBoltClient(
                         marketWsRuntime, "ws://localhost:" + port + "/ws/polybolt",
                         Optional.of(TEST_API_KEY),
@@ -1177,6 +1183,10 @@ class StrategyTradingEngineUserWsMakerTest {
                 binanceConnector,
                 krakenConnector,
                 coinbaseConnector,
+                new SpotHistoryBackfillClient(httpClient, objectMapper, baseHttpUrl, baseHttpUrl, baseHttpUrl),
+                new PolymarketLifecycleCoordinator(gammaClient, clobClient,
+                        new PolymarketMarketStorageManager(tempDir.resolve("collector-ws").toString()),
+                        "BTCUSDT", List.of("15m", "5m"), 1),
                 new PolymarketStreamParser(objectMapper, "BTCUSDT"),
                 spotStreamProcessor,
                 paperRepository,
@@ -1186,6 +1196,8 @@ class StrategyTradingEngineUserWsMakerTest {
                 vertx,
                 "BTCUSDT",
                 streamsEnabled,
+                false,
+                15,
                 false,
                 0.0,
                 5_000L,

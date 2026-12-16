@@ -3,11 +3,10 @@ package cz.polymarket.bot.engine;
 import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.TradeRecord;
-import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroListener;
 import cz.polymarket.bot.indicators.Indicator;
+import cz.polymarket.bot.indicators.SpotFeedDispatcher;
 import cz.polymarket.bot.indicators.SpotFeedIndicator;
-import cz.polymarket.bot.indicators.SpotFlowToxicityIndicator;
 import cz.polymarket.bot.indicators.SpotFlowToxicityListener;
 import cz.polymarket.bot.indicators.SpotTwapListener;
 import cz.polymarket.bot.indicators.SpotVolatilityIndicatorListener;
@@ -30,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Canonical single-writer event-driven trading engine shared identically across {@code LIVE},
@@ -125,6 +125,75 @@ public class CoreTradingEngine implements
          */
         default void onBalanceRefreshRequested() {
         }
+
+        /**
+         * Invoked when a candle boundary rollover was missed (e.g. PolyBolt outage {@code > 10s})
+         * with open positions deferred for authoritative Gamma API resolution instead of being abandoned.
+         *
+         * @param missedCandleStartSec start timestamp in epoch seconds UTC of the missed candle
+         */
+        default void onCandleRolloverMissed(long missedCandleStartSec) {
+        }
+    }
+
+    /**
+     * Immutable result emitted when a previously settled candle's local PolyBolt outcome is corrected
+     * against Polymarket's authoritative Gamma resolution so {@code LIVE} and {@code PAPER} ledgers
+     * match the Polymarket account to the exact cent.
+     *
+     * @param candleStartSec         reconciled candle start timestamp in epoch seconds UTC
+     * @param previousOutcome        locally applied PolyBolt outcome that was flipped
+     * @param authoritativeOutcome   authoritative Gamma resolution outcome
+     * @param modelProbUpBeforeReset captured model UP probability prior to candle reset (for Brier correction)
+     * @param correctedTrades        recomputed resolution {@link TradeRecord}s replacing prior candle records
+     * @param payoutDeltaUsd         signed USD payout adjustment ({@code newPayout - oldPayout})
+     * @param newTotalPayoutUsd      total authoritative winning payout in USD for this candle
+     */
+    public record CandleReconciliationResult(
+            long candleStartSec,
+            TradeDirection previousOutcome,
+            TradeDirection authoritativeOutcome,
+            double modelProbUpBeforeReset,
+            List<TradeRecord> correctedTrades,
+            double payoutDeltaUsd,
+            double newTotalPayoutUsd
+    ) {
+    }
+
+    private static final class SettledCandleRecord {
+        final long candleStartSec;
+        TradeDirection outcome;
+        final double modelProbUpBeforeReset;
+        final List<Position> settledPositions;
+
+        SettledCandleRecord(
+                long candleStartSec,
+                TradeDirection outcome,
+                double modelProbUpBeforeReset,
+                List<Position> settledPositions) {
+            this.candleStartSec = candleStartSec;
+            this.outcome = outcome;
+            this.modelProbUpBeforeReset = modelProbUpBeforeReset;
+            this.settledPositions = new ArrayList<>(settledPositions);
+        }
+    }
+
+    private static final class PendingMissedRolloverCandle {
+        final long candleStartSec;
+        final double modelProbUpBeforeReset;
+        final double deferredUnmergedPayoutUsd;
+        final List<Position> positions;
+
+        PendingMissedRolloverCandle(
+                long candleStartSec,
+                double modelProbUpBeforeReset,
+                double deferredUnmergedPayoutUsd,
+                List<Position> positions) {
+            this.candleStartSec = candleStartSec;
+            this.modelProbUpBeforeReset = modelProbUpBeforeReset;
+            this.deferredUnmergedPayoutUsd = deferredUnmergedPayoutUsd;
+            this.positions = List.copyOf(positions);
+        }
     }
 
     private static final class TrackedOrder {
@@ -216,7 +285,7 @@ public class CoreTradingEngine implements
 
     private final PolymarketOrderBook orderBook;
     private final List<Indicator<?>> indicators;
-    private final SpotFeedIndicator<?>[] spotFeedIndicators;
+    private final SpotFeedDispatcher spotFeedDispatcher;
     private TradingStrategy activeStrategy;
     private OrderExecutionGateway executionGateway;
     private TradeLifecycleListener tradeLifecycleListener;
@@ -241,6 +310,12 @@ public class CoreTradingEngine implements
     private double queuedSettlementUsd = 0.0;
     private double livePendingMergeUsd = 0.0;
     private double livePendingRedeemUsd = 0.0;
+    private final Map<Long, Double> livePendingRedeemByCandle = new LinkedHashMap<>(16, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Long, Double> eldest) {
+            return size() > MAX_RECENT_SETTLED_OUTCOMES;
+        }
+    };
     private double unmergedPairedPayoutUsd = 0.0;
     private boolean mergeInFlight = false;
 
@@ -284,9 +359,22 @@ public class CoreTradingEngine implements
             return size() > MAX_RECENT_SETTLED_OUTCOMES;
         }
     };
+    private final Map<Long, SettledCandleRecord> recentSettledCandles = new LinkedHashMap<>(16, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Long, SettledCandleRecord> eldest) {
+            return size() > MAX_RECENT_SETTLED_OUTCOMES;
+        }
+    };
+    private final Map<Long, PendingMissedRolloverCandle> pendingMissedRolloverCandles = new LinkedHashMap<>(8, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Long, PendingMissedRolloverCandle> eldest) {
+            return size() > MAX_RECENT_SETTLED_OUTCOMES;
+        }
+    };
     private List<OpenOrder> cachedOpenOrdersSnapshot = List.of();
     private boolean openOrdersSnapshotDirty = false;
-    private final PolymarketOrderBook.OwnDepthLookup liveOwnUpDepthLookup = this::sumLiveOwnRestingSharesOnUpBook;
+    private final PolymarketOrderBook.OwnDepthLookup liveOwnUpDepthLookup = this::sumOwnRestingSharesOnUpBook;
+    private PolymarketOrderBook.OwnDepthLookup externalLiveOwnUpDepthLookup;
     private final List<TradeRecord> completedTradesHistory = new ArrayList<>();
     private final ClobCongestionTracker clobCongestionTracker = new ClobCongestionTracker();
 
@@ -330,27 +418,16 @@ public class CoreTradingEngine implements
             throw new IllegalArgumentException("initialBalanceUsd must be finite and non-negative");
         }
         List<Indicator<?>> copy = new ArrayList<>(indicators.size());
-        List<SpotFeedIndicator<?>> feeds = new ArrayList<>(indicators.size());
         for (int i = 0, n = indicators.size(); i < n; i++) {
             Indicator<?> ind = indicators.get(i);
             if (ind == null) {
                 throw new IllegalArgumentException("indicators cannot contain null elements");
             }
             copy.add(ind);
-            if (ind instanceof SpotFeedIndicator<?> feed) {
-                if (ind instanceof SpotFlowToxicityIndicator) {
-                    feeds.addFirst(feed);
-                } else if (ind instanceof FastSpotMicroIndicator) {
-                    int insertIdx = (!feeds.isEmpty() && feeds.getFirst() instanceof SpotFlowToxicityIndicator) ? 1 : 0;
-                    feeds.add(insertIdx, feed);
-                } else {
-                    feeds.add(feed);
-                }
-            }
         }
         this.orderBook = orderBook;
         this.indicators = Collections.unmodifiableList(copy);
-        this.spotFeedIndicators = feeds.toArray(SpotFeedIndicator<?>[]::new);
+        this.spotFeedDispatcher = SpotFeedDispatcher.fromIndicators(copy);
         this.activeStrategy = activeStrategy;
         setSymbol(symbol);
         this.initialCapitalUsd = initialBalanceUsd;
@@ -476,6 +553,17 @@ public class CoreTradingEngine implements
         this.activeStrategy = strategy;
         bindStrategyIndicatorListeners();
         this.activeStrategy.init(this);
+    }
+
+    /**
+     * Attaches an optional zero-allocation lookup supplying acknowledged {@code LIVE} resting shares
+     * from concurrent {@code LIVE} instances in the same JVM so {@code PAPER} peer BBO, depth, OBI,
+     * and quote deduplication ignore our own {@code LIVE} quotes visible on public {@code /ws/market}.
+     *
+     * @param externalLiveOwnUpDepthLookup concurrent {@code LIVE} depth subtractor, or {@code null}
+     */
+    public void setExternalLiveOwnUpDepthLookup(PolymarketOrderBook.OwnDepthLookup externalLiveOwnUpDepthLookup) {
+        this.externalLiveOwnUpDepthLookup = externalLiveOwnUpDepthLookup;
     }
 
     /** Configures the order execution gateway ({@code LIVE} REST adapter or {@link SimulatedClobExecutionEngine}). */
@@ -616,12 +704,15 @@ public class CoreTradingEngine implements
         this.queuedSettlementUsd = 0.0;
         this.livePendingMergeUsd = 0.0;
         this.livePendingRedeemUsd = 0.0;
+        this.livePendingRedeemByCandle.clear();
         this.unmergedPairedPayoutUsd = 0.0;
         this.mergeInFlight = false;
         clearOpenPositions();
         clearActiveOrdersMap();
         this.recentlyClosedOrders.clear();
         this.recentSettledOutcomes.clear();
+        this.recentSettledCandles.clear();
+        this.pendingMissedRolloverCandles.clear();
         this.completedTradesHistory.clear();
         invalidateLatestDispatchedQuote();
         if (resetIndicators) {
@@ -932,10 +1023,11 @@ public class CoreTradingEngine implements
         }
         boolean isUp = side == TradeDirection.UP;
         double raw = orderBook.getRestingDepthAtTick(isUp, isBid, tick);
-        if (executionGateway != null && !executionGateway.isSimulated() && !activeOrders.isEmpty()) {
+        PolymarketOrderBook.OwnDepthLookup ownLookup = resolvePeerOwnDepthLookup();
+        if (ownLookup != null && raw > EPS) {
             boolean mappedUpBid = isUp ? isBid : !isBid;
             int mappedUpTick = isUp ? tick : (PolymarketOrderBook.MAX_TICK - tick);
-            return Math.max(0.0, raw - sumLiveOwnRestingSharesOnUpBook(mappedUpBid, mappedUpTick));
+            return Math.max(0.0, raw - ownLookup.getOwnRestingSharesOnUpBook(mappedUpBid, mappedUpTick));
         }
         return raw;
     }
@@ -948,13 +1040,7 @@ public class CoreTradingEngine implements
         if (orderBook.getLastUpdateTimeMs() <= 0L && orderBook.getMutationVersion() == 0L) {
             return Double.NaN;
         }
-        PolymarketOrderBook.OwnDepthLookup ownLookup =
-                (executionGateway != null
-                        && !executionGateway.isSimulated()
-                        && !activeOrders.isEmpty())
-                        ? liveOwnUpDepthLookup
-                        : null;
-        return orderBook.getPeerBestBid(side == TradeDirection.UP, ownLookup);
+        return orderBook.getPeerBestBid(side == TradeDirection.UP, resolvePeerOwnDepthLookup());
     }
 
     @Override
@@ -989,17 +1075,33 @@ public class CoreTradingEngine implements
         if (side == null || side == TradeDirection.NO_TRADE) {
             return 0.0;
         }
-        PolymarketOrderBook.OwnDepthLookup ownLookup =
-                (executionGateway != null
-                        && !executionGateway.isSimulated()
-                        && !activeOrders.isEmpty())
-                        ? liveOwnUpDepthLookup
-                        : null;
         return orderBook.computeDecayedBookImbalance(
-                side == TradeDirection.UP, windowTicks, decayTicks, priorShares, ownLookup);
+                side == TradeDirection.UP, windowTicks, decayTicks, priorShares, resolvePeerOwnDepthLookup());
     }
 
-    private double sumLiveOwnRestingSharesOnUpBook(boolean isUpBid, int upTick) {
+    private PolymarketOrderBook.OwnDepthLookup resolvePeerOwnDepthLookup() {
+        if (externalLiveOwnUpDepthLookup != null) {
+            return externalLiveOwnUpDepthLookup;
+        }
+        return (executionGateway != null
+                && !executionGateway.isSimulated()
+                && !activeOrders.isEmpty())
+                ? liveOwnUpDepthLookup
+                : null;
+    }
+
+    /**
+     * Sums this engine's own acknowledged resting shares mapped onto the canonical {@code UP} book
+     * at {@code (isUpBid, upTick)} with zero heap allocations on the hot path.
+     *
+     * @param isUpBid {@code true} for canonical UP bid, {@code false} for canonical UP ask
+     * @param upTick  canonical 1-bps UP tick in {@code [0, 10_000]}
+     * @return total acknowledged resting shares at {@code upTick}
+     */
+    public double sumOwnRestingSharesOnUpBook(boolean isUpBid, int upTick) {
+        if (activeOrders.isEmpty()) {
+            return 0.0;
+        }
         List<OpenOrder> orders = getOpenOrders();
         double own = 0.0;
         for (int i = 0, n = orders.size(); i < n; i++) {
@@ -1049,7 +1151,7 @@ public class CoreTradingEngine implements
         if (side == null || side == TradeDirection.NO_TRADE) {
             return 0.0;
         }
-        return orderBook.estimateBuyFillableShares(side == TradeDirection.UP, limitPrice);
+        return orderBook.estimateBuyFillableShares(side == TradeDirection.UP, limitPrice, resolvePeerOwnDepthLookup());
     }
 
     @Override
@@ -1057,7 +1159,8 @@ public class CoreTradingEngine implements
         if (side == null || side == TradeDirection.NO_TRADE) {
             return Double.NaN;
         }
-        return orderBook.estimateBuyFillVwap(side == TradeDirection.UP, requestedShares, limitPrice);
+        return orderBook.estimateBuyFillVwap(
+                side == TradeDirection.UP, requestedShares, limitPrice, resolvePeerOwnDepthLookup());
     }
 
     @Override
@@ -1075,12 +1178,7 @@ public class CoreTradingEngine implements
      */
     public void onKrakenUsdtUsdTrade(long arrivalTimestampMs, double usdtUsdPrice) {
         advanceClock(arrivalTimestampMs);
-        for (int i = 0, n = spotFeedIndicators.length; i < n; i++) {
-            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
-            if (feed.hasListeners()) {
-                feed.ingestUsdtUsdTrade(arrivalTimestampMs, usdtUsdPrice);
-            }
-        }
+        spotFeedDispatcher.dispatchUsdtUsdTrade(arrivalTimestampMs, usdtUsdPrice);
     }
 
     /**
@@ -1093,19 +1191,7 @@ public class CoreTradingEngine implements
      */
     public void onBinanceUsdtTrade(long arrivalTimestampMs, double usdtPrice, double quantity, boolean isTakerBuy) {
         advanceClock(arrivalTimestampMs);
-        int n = spotFeedIndicators.length;
-        for (int i = 0; i < n; i++) {
-            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
-            if (feed.hasListeners()) {
-                feed.ingestBinanceUsdtTrade(arrivalTimestampMs, usdtPrice, quantity, isTakerBuy);
-            }
-        }
-        for (int i = 0; i < n; i++) {
-            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
-            if (feed.hasListeners()) {
-                feed.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
-            }
-        }
+        spotFeedDispatcher.dispatchBinanceUsdtTrade(arrivalTimestampMs, usdtPrice, quantity, isTakerBuy, polyBoltSymbol);
     }
 
     /**
@@ -1118,19 +1204,7 @@ public class CoreTradingEngine implements
      */
     public void onCoinbaseUsdTrade(long arrivalTimestampMs, double usdPrice, double quantity, boolean isTakerBuy) {
         advanceClock(arrivalTimestampMs);
-        int n = spotFeedIndicators.length;
-        for (int i = 0; i < n; i++) {
-            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
-            if (feed.hasListeners()) {
-                feed.ingestCoinbaseUsdTrade(arrivalTimestampMs, usdPrice, quantity, isTakerBuy);
-            }
-        }
-        for (int i = 0; i < n; i++) {
-            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
-            if (feed.hasListeners()) {
-                feed.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
-            }
-        }
+        spotFeedDispatcher.dispatchCoinbaseUsdTrade(arrivalTimestampMs, usdPrice, quantity, isTakerBuy, polyBoltSymbol);
     }
 
     /**
@@ -1143,19 +1217,7 @@ public class CoreTradingEngine implements
      */
     public void onKrakenUsdTrade(long arrivalTimestampMs, double usdPrice, double quantity, boolean isTakerBuy) {
         advanceClock(arrivalTimestampMs);
-        int n = spotFeedIndicators.length;
-        for (int i = 0; i < n; i++) {
-            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
-            if (feed.hasListeners()) {
-                feed.ingestKrakenUsdTrade(arrivalTimestampMs, usdPrice, quantity, isTakerBuy);
-            }
-        }
-        for (int i = 0; i < n; i++) {
-            SpotFeedIndicator<?> feed = spotFeedIndicators[i];
-            if (feed.hasListeners()) {
-                feed.notifyListeners(arrivalTimestampMs, polyBoltSymbol);
-            }
-        }
+        spotFeedDispatcher.dispatchKrakenUsdTrade(arrivalTimestampMs, usdPrice, quantity, isTakerBuy, polyBoltSymbol);
     }
 
     @Override
@@ -1319,13 +1381,9 @@ public class CoreTradingEngine implements
                     TradeDirection outcome = twapPrice >= twapOpenPrice ? TradeDirection.UP : TradeDirection.DOWN;
                     resolveCandle(outcome, twapPrice, receiptTimestampMs);
                 } else {
-                    Log.warnf("Skipping candle resolution for intervalStart=%d (newCandleStart=%d, offsetMs=%d, twapOpen=%.2f): missing target or skipped rollover",
+                    Log.warnf("Deferring candle resolution for intervalStart=%d (newCandleStart=%d, offsetMs=%d, twapOpen=%.2f): awaiting authoritative Gamma outcome",
                             activeCandleStartSec, candleStartSec, offsetFromBoundaryMs, twapOpenPrice);
-                    boolean hadOpen = !openPositions.isEmpty();
-                    abandonOpenPositionsWithoutSettlement();
-                    if (hadOpen && tradeLifecycleListener != null) {
-                        tradeLifecycleListener.onBalanceRefreshRequested();
-                    }
+                    deferMissedRolloverCandle();
                 }
                 updateActiveCandleWindow(candleStartSec, candleStartSec + durationSeconds);
                 twapOpenPrice = offsetFromBoundaryMs <= MAX_BOUNDARY_TWAP_OFFSET_MS ? twapPrice : 0.0;
@@ -1479,20 +1537,18 @@ public class CoreTradingEngine implements
             activeStrategy.onOrderBookQuote(nextQuote);
             return;
         }
-        boolean trackLivePeerBids = executionGateway != null
-                && !executionGateway.isSimulated()
-                && !activeOrders.isEmpty();
-        double livePeerBidUp = trackLivePeerBids ? orderBook.getPeerBestBid(true, liveOwnUpDepthLookup) : nextQuote.bestBidUp();
-        double livePeerBidDown = trackLivePeerBids ? orderBook.getPeerBestBid(false, liveOwnUpDepthLookup) : nextQuote.bestBidDown();
+        PolymarketOrderBook.OwnDepthLookup peerOwnLookup = resolvePeerOwnDepthLookup();
+        double peerBidUp = peerOwnLookup != null ? orderBook.getPeerBestBid(true, peerOwnLookup) : nextQuote.bestBidUp();
+        double peerBidDown = peerOwnLookup != null ? orderBook.getPeerBestBid(false, peerOwnLookup) : nextQuote.bestBidDown();
         if (nextQuote.hasSameExecutableState(latestDispatchedQuote)
-                && Math.abs(livePeerBidUp - lastDispatchedPeerBidUp) <= 1e-6
-                && Math.abs(livePeerBidDown - lastDispatchedPeerBidDown) <= 1e-6) {
+                && Math.abs(peerBidUp - lastDispatchedPeerBidUp) <= 1e-6
+                && Math.abs(peerBidDown - lastDispatchedPeerBidDown) <= 1e-6) {
             return;
         }
         this.latestDispatchedQuote = nextQuote;
         this.lastDispatchedMutationVersion = currentMutationVersion;
-        this.lastDispatchedPeerBidUp = livePeerBidUp;
-        this.lastDispatchedPeerBidDown = livePeerBidDown;
+        this.lastDispatchedPeerBidUp = peerBidUp;
+        this.lastDispatchedPeerBidDown = peerBidDown;
         updatePositionPriceObservations(nextQuote);
         activeStrategy.onOrderBookQuote(nextQuote);
     }
@@ -1815,28 +1871,42 @@ public class CoreTradingEngine implements
      * Reclassifies an unconfirmed {@code LIVE} {@code MERGE} that exhausted retries after its candle already
      * resolved into pending {@code REDEEM} payout so {@code redeemPositions} settles the unmerged pair.
      *
-     * @param proceedsUsd paired payout in USD ({@code wholeShares * 1.00})
+     * @param mergeCandleStartSec candle start timestamp in epoch seconds UTC
+     * @param proceedsUsd         paired payout in USD ({@code wholeShares * 1.00})
      */
-    public void reclassifyFailedMergeToPendingRedeem(double proceedsUsd) {
+    public void reclassifyFailedMergeToPendingRedeem(long mergeCandleStartSec, double proceedsUsd) {
         this.mergeInFlight = false;
         double cleanProceeds = Math.max(0.0, proceedsUsd);
         this.livePendingMergeUsd = Math.max(0.0, this.livePendingMergeUsd - cleanProceeds);
-        this.livePendingRedeemUsd += cleanProceeds;
+        addLivePendingRedeem(mergeCandleStartSec, cleanProceeds);
     }
 
     /**
      * Completes an asynchronous {@code LIVE} post-resolution {@code redeemPositions} Relayer transaction,
-     * crediting winning payout proceeds to free {@code cashBalanceUsd} and {@link CollateralReservationGuard}.
+     * crediting the reconciled winning payout proceeds to free {@code cashBalanceUsd} and
+     * {@link CollateralReservationGuard} (ignoring stale payouts zeroed by Gamma outcome reconciliation).
      *
-     * @param proceedsUsd redeemed winning payout in USD
+     * @param settledCandleStartSec resolved candle start timestamp in epoch seconds UTC
+     * @param proceedsUsd           redeemed winning payout in USD
      */
-    public void onLiveRedeemCompleted(double proceedsUsd) {
+    public void onLiveRedeemCompleted(long settledCandleStartSec, double proceedsUsd) {
         double cleanProceeds = Math.max(0.0, proceedsUsd);
-        this.livePendingRedeemUsd = Math.max(0.0, this.livePendingRedeemUsd - cleanProceeds);
-        if (cleanProceeds > 0.0) {
-            this.cashBalanceUsd += cleanProceeds;
+        double effectiveProceeds = cleanProceeds;
+        if (settledCandleStartSec > 0L && livePendingRedeemByCandle.containsKey(settledCandleStartSec)) {
+            double tracked = livePendingRedeemByCandle.get(settledCandleStartSec);
+            effectiveProceeds = Math.min(cleanProceeds, Math.max(0.0, tracked));
+            double remaining = tracked - effectiveProceeds;
+            if (remaining <= EPS) {
+                livePendingRedeemByCandle.remove(settledCandleStartSec);
+            } else {
+                livePendingRedeemByCandle.put(settledCandleStartSec, remaining);
+            }
+        }
+        this.livePendingRedeemUsd = Math.max(0.0, this.livePendingRedeemUsd - effectiveProceeds);
+        if (effectiveProceeds > EPS) {
+            this.cashBalanceUsd += effectiveProceeds;
             if (collateralReservationGuard != null && collateralInstanceId != null) {
-                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, cleanProceeds);
+                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, effectiveProceeds);
             }
         }
         refreshAccountBalance();
@@ -1845,12 +1915,34 @@ public class CoreTradingEngine implements
     /**
      * Clears pending {@code LIVE} {@code REDEEM} accounting if all Relayer redeem retries are exhausted.
      *
-     * @param expectedPayoutUsd expected payout that failed to confirm via Relayer
+     * @param settledCandleStartSec resolved candle start timestamp in epoch seconds UTC
+     * @param expectedPayoutUsd     expected payout that failed to confirm via Relayer
      */
-    public void onLiveRedeemFailed(double expectedPayoutUsd) {
+    public void onLiveRedeemFailed(long settledCandleStartSec, double expectedPayoutUsd) {
         double cleanProceeds = Math.max(0.0, expectedPayoutUsd);
-        this.livePendingRedeemUsd = Math.max(0.0, this.livePendingRedeemUsd - cleanProceeds);
+        double effectiveRelease = cleanProceeds;
+        if (settledCandleStartSec > 0L && livePendingRedeemByCandle.containsKey(settledCandleStartSec)) {
+            double tracked = livePendingRedeemByCandle.get(settledCandleStartSec);
+            effectiveRelease = Math.min(cleanProceeds, Math.max(0.0, tracked));
+            double remaining = tracked - effectiveRelease;
+            if (remaining <= EPS) {
+                livePendingRedeemByCandle.remove(settledCandleStartSec);
+            } else {
+                livePendingRedeemByCandle.put(settledCandleStartSec, remaining);
+            }
+        }
+        this.livePendingRedeemUsd = Math.max(0.0, this.livePendingRedeemUsd - effectiveRelease);
         refreshAccountBalance();
+    }
+
+    private void addLivePendingRedeem(long candleStartSec, double amountUsd) {
+        if (amountUsd <= EPS) {
+            return;
+        }
+        this.livePendingRedeemUsd += amountUsd;
+        if (candleStartSec > 0L) {
+            this.livePendingRedeemByCandle.merge(candleStartSec, amountUsd, Double::sum);
+        }
     }
 
     @Override
@@ -2171,6 +2263,13 @@ public class CoreTradingEngine implements
                                     realizedEquityUsd
                             );
                             completedTradesHistory.add(record);
+                            SettledCandleRecord existingCandleRec = recentSettledCandles.get(closed.candleStartSec);
+                            if (existingCandleRec != null) {
+                                existingCandleRec.settledPositions.add(pos);
+                            } else if (closed.candleStartSec > 0L) {
+                                recentSettledCandles.put(closed.candleStartSec,
+                                        new SettledCandleRecord(closed.candleStartSec, settledOutcome, 0.5, List.of(pos)));
+                            }
                             if (tradeLifecycleListener != null && !warmupMode) {
                                 tradeLifecycleListener.onTradeClosed(record);
                             }
@@ -2272,6 +2371,10 @@ public class CoreTradingEngine implements
         this.unmergedPairedPayoutUsd = 0.0;
 
         if (openPositions.isEmpty()) {
+            if (activeCandleStartSec > 0L) {
+                recentSettledCandles.put(activeCandleStartSec,
+                        new SettledCandleRecord(activeCandleStartSec, resolvedOutcome, modelProbUpBeforeReset, List.of()));
+            }
             if (deferredUnmergedPayoutUsd > EPS && activeCandleStartSec > 0L) {
                 if (executionGateway != null && executionGateway.supportsLivePositionSettlement() && !warmupMode) {
                     livePendingRedeemUsd += deferredUnmergedPayoutUsd;
@@ -2320,14 +2423,19 @@ public class CoreTradingEngine implements
                 tradeLifecycleListener.onTradeClosed(record);
             }
         }
+        List<Position> settledPositionsCopy = List.copyOf(openPositions);
         clearOpenPositions();
 
         long settledCandleSec = activeCandleStartSec > 0L
                 ? activeCandleStartSec
                 : settledRecords.getFirst().intervalStartSec();
+        if (settledCandleSec > 0L) {
+            recentSettledCandles.put(settledCandleSec,
+                    new SettledCandleRecord(settledCandleSec, resolvedOutcome, modelProbUpBeforeReset, settledPositionsCopy));
+        }
         if (totalPayoutUsd > EPS) {
             if (executionGateway != null && executionGateway.supportsLivePositionSettlement() && !warmupMode) {
-                livePendingRedeemUsd += totalPayoutUsd;
+                addLivePendingRedeem(settledCandleSec, totalPayoutUsd);
                 executionGateway.scheduleRedeemPositions(settledCandleSec, totalPayoutUsd, settlementTimeMs);
             } else {
                 enqueueOrReleaseProceeds(settlementTimeMs, redeemSettlementDelayMs, totalPayoutUsd);
@@ -2695,25 +2803,292 @@ public class CoreTradingEngine implements
         reservedSellSharesDown = 0.0;
     }
 
-    private void abandonOpenPositionsWithoutSettlement() {
+    /**
+     * Reconciles a previously settled candle against Polymarket's authoritative Gamma resolution outcome
+     * when local PolyBolt TWAP settlement disagreed (e.g. tight candles near strike), adjusting
+     * {@code realizedEquityUsd}, {@code cashBalanceUsd} / pending settlements, and {@code completedTradesHistory}
+     * to the exact cent.
+     *
+     * @param candleStartSec       settled candle start timestamp in epoch seconds UTC
+     * @param authoritativeOutcome authoritative Gamma resolution ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
+     * @param nowMs                reconciliation timestamp in epoch milliseconds UTC
+     * @return {@link Optional} containing {@link CandleReconciliationResult} if outcome flipped, or empty if already matching
+     */
+    public Optional<CandleReconciliationResult> reconcileSettledCandleOutcome(
+            long candleStartSec,
+            TradeDirection authoritativeOutcome,
+            long nowMs) {
+        if (candleStartSec <= 0L || authoritativeOutcome == null || authoritativeOutcome == TradeDirection.NO_TRADE) {
+            return Optional.empty();
+        }
+        advanceClock(nowMs);
+        SettledCandleRecord rec = recentSettledCandles.get(candleStartSec);
+        if (rec == null || rec.outcome == authoritativeOutcome) {
+            return Optional.empty();
+        }
+        TradeDirection previousOutcome = rec.outcome;
+        rec.outcome = authoritativeOutcome;
+        recentSettledOutcomes.put(candleStartSec, authoritativeOutcome);
+
+        double payoutDeltaUsd = 0.0;
+        double newTotalPayoutUsd = 0.0;
+        List<TradeRecord> corrected = new ArrayList<>(rec.settledPositions.size());
+        double runningEquity = realizedEquityUsd;
+        for (Position pos : rec.settledPositions) {
+            double oldExit = (pos.side() == previousOutcome) ? 1.00 : 0.00;
+            double newExit = (pos.side() == authoritativeOutcome) ? 1.00 : 0.00;
+            double oldPayout = pos.shares() * oldExit;
+            double newPayout = pos.shares() * newExit;
+            double delta = newPayout - oldPayout;
+            payoutDeltaUsd += delta;
+            newTotalPayoutUsd += newPayout;
+            runningEquity += delta;
+            double newNetPnl = newPayout - pos.sizeUsd() - pos.entryFee();
+            corrected.add(new TradeRecord(
+                    Instant.ofEpochMilli(pos.entryTimestampMs()).toString(),
+                    pos.intervalStartSec(),
+                    pos.side(),
+                    pos.entryPrice(),
+                    newExit,
+                    pos.sizeUsd(),
+                    pos.shares(),
+                    pos.entryFee(),
+                    newNetPnl,
+                    "Resolution (Gamma Reconciled)",
+                    pos.modelProbability(),
+                    pos.marketPrice(),
+                    pos.edge(),
+                    newNetPnl > 0.0,
+                    runningEquity
+            ));
+        }
+        realizedEquityUsd = runningEquity;
+        applySettlementPayoutDelta(candleStartSec, payoutDeltaUsd, nowMs);
+
+        if (!corrected.isEmpty()) {
+            List<TradeRecord> rebuilt = new ArrayList<>(completedTradesHistory.size() + corrected.size());
+            boolean insertedCorrected = false;
+            for (TradeRecord existing : completedTradesHistory) {
+                boolean isTargetResolution = existing.intervalStartSec() == candleStartSec
+                        && existing.exitReason() != null
+                        && existing.exitReason().startsWith("Resolution");
+                if (isTargetResolution) {
+                    if (!insertedCorrected) {
+                        rebuilt.addAll(corrected);
+                        insertedCorrected = true;
+                    }
+                    continue;
+                }
+                rebuilt.add(existing);
+            }
+            if (!insertedCorrected) {
+                rebuilt.addAll(corrected);
+            }
+            double chainBal = initialCapitalUsd;
+            List<TradeRecord> normalized = new ArrayList<>(rebuilt.size());
+            List<TradeRecord> normalizedTarget = new ArrayList<>(corrected.size());
+            for (TradeRecord tr : rebuilt) {
+                chainBal += tr.netPnl();
+                TradeRecord updated = new TradeRecord(
+                        tr.entryTimeUtc(),
+                        tr.intervalStartSec(),
+                        tr.side(),
+                        tr.entryPrice(),
+                        tr.exitPrice(),
+                        tr.sizeUsd(),
+                        tr.shares(),
+                        tr.feeUsd(),
+                        tr.netPnl(),
+                        tr.exitReason(),
+                        tr.modelProbability(),
+                        tr.marketPrice(),
+                        tr.edge(),
+                        tr.isWin(),
+                        chainBal
+                );
+                normalized.add(updated);
+                if (updated.intervalStartSec() == candleStartSec
+                        && updated.exitReason() != null
+                        && updated.exitReason().startsWith("Resolution")) {
+                    normalizedTarget.add(updated);
+                }
+            }
+            completedTradesHistory.clear();
+            completedTradesHistory.addAll(normalized);
+            corrected = normalizedTarget;
+        }
+        if (tradeLifecycleListener != null && !warmupMode
+                && executionGateway != null && !executionGateway.isSimulated()) {
+            tradeLifecycleListener.onBalanceRefreshRequested();
+        }
+        return Optional.of(new CandleReconciliationResult(
+                candleStartSec,
+                previousOutcome,
+                authoritativeOutcome,
+                rec.modelProbUpBeforeReset,
+                Collections.unmodifiableList(corrected),
+                payoutDeltaUsd,
+                newTotalPayoutUsd
+        ));
+    }
+
+    /**
+     * Authoritatively settles open positions that were deferred when PolyBolt missed a candle rollover window
+     * ({@code > 10s}), preventing destructive position abandonment and ensuring exact Polymarket parity.
+     *
+     * @param candleStartSec       deferred candle start timestamp in epoch seconds UTC
+     * @param authoritativeOutcome authoritative Gamma resolution ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
+     * @param settlementTimeMs     settlement timestamp in epoch milliseconds UTC
+     * @return unmodifiable list of newly settled {@link TradeRecord}s (empty if candle was not pending)
+     */
+    public List<TradeRecord> settleMissedRolloverCandle(
+            long candleStartSec,
+            TradeDirection authoritativeOutcome,
+            long settlementTimeMs) {
+        if (candleStartSec <= 0L || authoritativeOutcome == null || authoritativeOutcome == TradeDirection.NO_TRADE) {
+            return List.of();
+        }
+        advanceClock(settlementTimeMs);
+        PendingMissedRolloverCandle pending = pendingMissedRolloverCandles.remove(candleStartSec);
+        if (pending == null) {
+            return List.of();
+        }
+        recentSettledOutcomes.put(candleStartSec, authoritativeOutcome);
+
+        List<TradeRecord> settledRecords = new ArrayList<>(pending.positions.size());
+        double totalPayoutUsd = pending.deferredUnmergedPayoutUsd;
+        for (Position pos : pending.positions) {
+            double exitPrice = (pos.side() == authoritativeOutcome) ? 1.00 : 0.00;
+            double payout = pos.shares() * exitPrice;
+            double netPnl = payout - pos.sizeUsd() - pos.entryFee();
+            totalPayoutUsd += payout;
+            realizedEquityUsd += netPnl;
+            boolean isWin = netPnl > 0.0;
+            TradeRecord record = new TradeRecord(
+                    Instant.ofEpochMilli(pos.entryTimestampMs()).toString(),
+                    pos.intervalStartSec(),
+                    pos.side(),
+                    pos.entryPrice(),
+                    exitPrice,
+                    pos.sizeUsd(),
+                    pos.shares(),
+                    pos.entryFee(),
+                    netPnl,
+                    "Resolution (Gamma Fallback)",
+                    pos.modelProbability(),
+                    pos.marketPrice(),
+                    pos.edge(),
+                    isWin,
+                    realizedEquityUsd
+            );
+            settledRecords.add(record);
+            completedTradesHistory.add(record);
+            if (tradeLifecycleListener != null && !warmupMode) {
+                tradeLifecycleListener.onTradeClosed(record);
+            }
+        }
+        recentSettledCandles.put(candleStartSec,
+                new SettledCandleRecord(candleStartSec, authoritativeOutcome, pending.modelProbUpBeforeReset, pending.positions));
+
+        if (totalPayoutUsd > EPS) {
+            if (executionGateway != null && executionGateway.supportsLivePositionSettlement() && !warmupMode) {
+                addLivePendingRedeem(candleStartSec, totalPayoutUsd);
+                executionGateway.scheduleRedeemPositions(candleStartSec, totalPayoutUsd, settlementTimeMs);
+            } else {
+                cashBalanceUsd += totalPayoutUsd;
+            }
+        }
+        List<TradeRecord> immutable = Collections.unmodifiableList(settledRecords);
+        if (tradeLifecycleListener != null && !warmupMode) {
+            tradeLifecycleListener.onCandleSettled(
+                    candleStartSec, authoritativeOutcome, immutable, pending.modelProbUpBeforeReset);
+        }
+        return immutable;
+    }
+
+    private void applySettlementPayoutDelta(long candleStartSec, double payoutDeltaUsd, long nowMs) {
+        if (Math.abs(payoutDeltaUsd) <= EPS) {
+            return;
+        }
+        boolean liveRelayerSettlement = executionGateway != null
+                && executionGateway.supportsLivePositionSettlement()
+                && !warmupMode;
+        if (payoutDeltaUsd > 0.0) {
+            if (liveRelayerSettlement) {
+                addLivePendingRedeem(candleStartSec, payoutDeltaUsd);
+                executionGateway.scheduleRedeemPositions(candleStartSec, payoutDeltaUsd, nowMs);
+            } else {
+                cashBalanceUsd += payoutDeltaUsd;
+            }
+            return;
+        }
+        double toDeduct = -payoutDeltaUsd;
+        if (candleStartSec > 0L && livePendingRedeemByCandle.containsKey(candleStartSec)) {
+            double tracked = Math.max(0.0, livePendingRedeemByCandle.get(candleStartSec));
+            double cut = Math.min(tracked, toDeduct);
+            livePendingRedeemByCandle.put(candleStartSec, Math.max(0.0, tracked - cut));
+            livePendingRedeemUsd = Math.max(0.0, livePendingRedeemUsd - cut);
+            toDeduct -= cut;
+        } else if (livePendingRedeemUsd > EPS && liveRelayerSettlement) {
+            double cut = Math.min(livePendingRedeemUsd, toDeduct);
+            livePendingRedeemUsd = Math.max(0.0, livePendingRedeemUsd - cut);
+            toDeduct -= cut;
+        }
+        if (pendingSettlementCount > 0 && toDeduct > EPS) {
+            int writeIdx = 0;
+            double remainingQueued = 0.0;
+            for (int i = 0; i < pendingSettlementCount; i++) {
+                long relTs = pendingSettlementReleaseTsMs[i];
+                double amt = pendingSettlementAmountsUsd[i];
+                if (toDeduct > EPS) {
+                    double cut = Math.min(amt, toDeduct);
+                    amt -= cut;
+                    toDeduct -= cut;
+                }
+                if (amt > EPS) {
+                    pendingSettlementReleaseTsMs[writeIdx] = relTs;
+                    pendingSettlementAmountsUsd[writeIdx] = amt;
+                    remainingQueued += amt;
+                    writeIdx++;
+                }
+            }
+            pendingSettlementCount = writeIdx;
+            queuedSettlementUsd = writeIdx > 0 ? remainingQueued : 0.0;
+        }
+        if (toDeduct > EPS) {
+            cashBalanceUsd = Math.max(0.0, cashBalanceUsd - toDeduct);
+        }
+    }
+
+    private void deferMissedRolloverCandle() {
+        long missedStartSec = activeCandleStartSec;
+        double modelProbUpBeforeReset = estimateCurrentModelProbUp();
         clearAndCancelActiveOrdersAtBoundary(currentClockMs);
         double deferredUnmergedPayoutUsd = this.unmergedPairedPayoutUsd;
         this.unmergedPairedPayoutUsd = 0.0;
-        if (deferredUnmergedPayoutUsd > EPS && activeCandleStartSec > 0L) {
+        if (!openPositions.isEmpty() && missedStartSec > 0L && !warmupMode) {
+            pendingMissedRolloverCandles.put(missedStartSec, new PendingMissedRolloverCandle(
+                    missedStartSec,
+                    modelProbUpBeforeReset,
+                    deferredUnmergedPayoutUsd,
+                    openPositions
+            ));
+            clearOpenPositions();
+            activeStrategy.onCandleResolution(TradeDirection.NO_TRADE);
+            if (tradeLifecycleListener != null) {
+                tradeLifecycleListener.onCandleRolloverMissed(missedStartSec);
+            }
+            return;
+        }
+        if (deferredUnmergedPayoutUsd > EPS && missedStartSec > 0L) {
             if (executionGateway != null && executionGateway.supportsLivePositionSettlement() && !warmupMode) {
-                livePendingRedeemUsd += deferredUnmergedPayoutUsd;
-                executionGateway.scheduleRedeemPositions(activeCandleStartSec, deferredUnmergedPayoutUsd, currentClockMs);
+                addLivePendingRedeem(missedStartSec, deferredUnmergedPayoutUsd);
+                executionGateway.scheduleRedeemPositions(missedStartSec, deferredUnmergedPayoutUsd, currentClockMs);
             } else {
                 enqueueOrReleaseProceeds(currentClockMs, redeemSettlementDelayMs, deferredUnmergedPayoutUsd);
             }
         }
-        if (!openPositions.isEmpty()) {
-            // Refund reserved cost basis to cashBalanceUsd since trade was neither settled nor recorded
-            for (Position pos : openPositions) {
-                cashBalanceUsd += pos.sizeUsd() + pos.entryFee();
-            }
-            clearOpenPositions();
-        }
+        clearOpenPositions();
         activeStrategy.onCandleResolution(TradeDirection.NO_TRADE);
     }
 

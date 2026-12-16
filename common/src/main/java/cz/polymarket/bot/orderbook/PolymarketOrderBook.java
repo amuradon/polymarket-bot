@@ -722,9 +722,10 @@ public class PolymarketOrderBook {
     }
 
     /**
-     * Zero-allocation callback supplying the strategy's own acknowledged resting share quantity mapped
-     * onto the canonical {@code UP} token orderbook frame, used in {@code LIVE} trading to prevent
-     * self-spoofing when public {@code /ws/market} snapshots include our own resting maker quotes.
+     * Zero-allocation callback supplying acknowledged {@code LIVE} resting share quantity mapped
+     * onto the canonical {@code UP} token orderbook frame. Used both in {@code LIVE} trading (to prevent
+     * self-spoofing) and in concurrent {@code PAPER} instances running in the same JVM (to isolate
+     * {@code PAPER} peer BBO, OBI, and simulated FIFO queues from our own {@code LIVE} resting orders).
      */
     @FunctionalInterface
     public interface OwnDepthLookup {
@@ -848,6 +849,44 @@ public class PolymarketOrderBook {
         }
         int d = MAX_TICK - u;
         return (d == 0 && downBids[0] <= downBidsConsumed[0] + EPS) ? MIN_COMPLEMENT_PRICE : (d * TICK_INV);
+    }
+
+    /**
+     * Returns the highest peer-only resting bid 1-bps tick in {@code [0, 10_000]} (or {@code -1} when absent)
+     * after subtracting resting shares supplied by {@code ownUpDepthLookup}.
+     *
+     * @param isUp             {@code true} for {@code UP} bid, {@code false} for {@code DOWN} bid
+     * @param ownUpDepthLookup optional own/external {@code LIVE} resting depth subtractor
+     * @return peer-only best bid tick in {@code [0, 10_000]}, or {@code -1}
+     */
+    public int getPeerBestBidTick(boolean isUp, OwnDepthLookup ownUpDepthLookup) {
+        if (ownUpDepthLookup == null) {
+            return getEffectiveBestBidTick(isUp);
+        }
+        if (isUp) {
+            return findPeerBestUpBidTick(ownUpDepthLookup);
+        }
+        int upAsk = findPeerBestUpAskTick(ownUpDepthLookup);
+        return upAsk <= MAX_TICK ? (MAX_TICK - upAsk) : -1;
+    }
+
+    /**
+     * Returns the lowest peer-only resting ask 1-bps tick in {@code [0, 10_000]} (or {@code MAX_TICK + 1} when absent)
+     * after subtracting resting shares supplied by {@code ownUpDepthLookup}.
+     *
+     * @param isUp             {@code true} for {@code UP} ask, {@code false} for {@code DOWN} ask
+     * @param ownUpDepthLookup optional own/external {@code LIVE} resting depth subtractor
+     * @return peer-only best ask tick in {@code [0, 10_000]}, or {@code MAX_TICK + 1}
+     */
+    public int getPeerBestAskTick(boolean isUp, OwnDepthLookup ownUpDepthLookup) {
+        if (ownUpDepthLookup == null) {
+            return getEffectiveBestAskTick(isUp);
+        }
+        if (isUp) {
+            return findPeerBestUpAskTick(ownUpDepthLookup);
+        }
+        int upBid = findPeerBestUpBidTick(ownUpDepthLookup);
+        return upBid >= 0 ? (MAX_TICK - upBid) : (MAX_TICK + 1);
     }
 
     private int findPeerBestUpBidTick(OwnDepthLookup ownUpDepthLookup) {
@@ -1000,68 +1039,78 @@ public class PolymarketOrderBook {
 
     /**
      * Zero-allocation query returning the total effective share quantity fillable for a marketable
-     * {@code BUY} order at or below {@code limitPrice}, unifying explicit and complementary book legs.
+     * {@code BUY} order at or below {@code limitPrice}, unifying explicit and complementary book legs
+     * and optionally subtracting acknowledged {@code LIVE} resting depth via {@code ownUpDepthLookup}.
      *
-     * @param isUpToken  {@code true} for UP contract, {@code false} for DOWN contract
-     * @param limitPrice maximum acceptable execution price in {@code (0.0, 1.0]}
+     * @param isUpToken        {@code true} for UP contract, {@code false} for DOWN contract
+     * @param limitPrice       maximum acceptable execution price in {@code (0.0, 1.0]}
+     * @param ownUpDepthLookup optional own/LIVE resting depth subtractor, or {@code null}
      * @return fillable share quantity ({@code >= 0.0})
      */
-    public double estimateBuyFillableShares(boolean isUpToken, double limitPrice) {
+    public double estimateBuyFillableShares(boolean isUpToken, double limitPrice, OwnDepthLookup ownUpDepthLookup) {
         if (!Double.isFinite(limitPrice) || limitPrice <= 0.0) {
             return 0.0;
         }
         int limitTick = priceToTick(limitPrice);
         if (isUpToken) {
             int startTick = getEffectiveBestAskTick(true);
-            return sumCanonicalUpAskDepth(startTick, Math.min(MAX_TICK, limitTick));
+            return sumCanonicalUpAskDepth(startTick, Math.min(MAX_TICK, limitTick), ownUpDepthLookup);
         } else {
             int startTick = getEffectiveBestBidTick(true);
-            return sumCanonicalUpBidDepth(startTick, Math.max(0, MAX_TICK - limitTick));
+            return sumCanonicalUpBidDepth(startTick, Math.max(0, MAX_TICK - limitTick), ownUpDepthLookup);
         }
     }
 
     /**
      * Zero-allocation query returning the total effective share quantity fillable for a marketable
-     * {@code SELL} order at or above {@code limitPrice}, unifying explicit and complementary book legs.
+     * {@code SELL} order at or above {@code limitPrice}, unifying explicit and complementary book legs
+     * and optionally subtracting acknowledged {@code LIVE} resting depth via {@code ownUpDepthLookup}.
      *
-     * @param isUpToken  {@code true} for UP contract, {@code false} for DOWN contract
-     * @param limitPrice minimum acceptable execution price in {@code (0.0, 1.0]}
+     * @param isUpToken        {@code true} for UP contract, {@code false} for DOWN contract
+     * @param limitPrice       minimum acceptable execution price in {@code (0.0, 1.0]}
+     * @param ownUpDepthLookup optional own/LIVE resting depth subtractor, or {@code null}
      * @return fillable share quantity ({@code >= 0.0})
      */
-    public double estimateSellFillableShares(boolean isUpToken, double limitPrice) {
+    public double estimateSellFillableShares(boolean isUpToken, double limitPrice, OwnDepthLookup ownUpDepthLookup) {
         if (!Double.isFinite(limitPrice) || limitPrice <= 0.0) {
             return 0.0;
         }
         int limitTick = priceToTick(limitPrice);
         if (isUpToken) {
             int startTick = getEffectiveBestBidTick(true);
-            return sumCanonicalUpBidDepth(startTick, Math.max(0, limitTick));
+            return sumCanonicalUpBidDepth(startTick, Math.max(0, limitTick), ownUpDepthLookup);
         } else {
             int startTick = getEffectiveBestAskTick(true);
-            return sumCanonicalUpAskDepth(startTick, Math.min(MAX_TICK, MAX_TICK - limitTick));
+            return sumCanonicalUpAskDepth(startTick, Math.min(MAX_TICK, MAX_TICK - limitTick), ownUpDepthLookup);
         }
     }
 
     /**
      * Zero-allocation query returning the volume-weighted average fill price (VWAP) for a marketable
      * {@code BUY} order of {@code requestedShares} capped at {@code limitPrice}, unifying explicit and
-     * complementary book legs, or {@link Double#NaN} if zero shares are available.
+     * complementary book legs and optionally subtracting acknowledged {@code LIVE} resting depth via
+     * {@code ownUpDepthLookup}, or {@link Double#NaN} if zero shares are available.
      *
-     * @param isUpToken       {@code true} for UP contract, {@code false} for DOWN contract
-     * @param requestedShares desired share quantity
-     * @param limitPrice      maximum acceptable execution price in {@code (0.0, 1.0]}
+     * @param isUpToken        {@code true} for UP contract, {@code false} for DOWN contract
+     * @param requestedShares  desired share quantity
+     * @param limitPrice       maximum acceptable execution price in {@code (0.0, 1.0]}
+     * @param ownUpDepthLookup optional own/LIVE resting depth subtractor, or {@code null}
      * @return estimated VWAP fill price, or {@link Double#NaN} if unfillable
      */
-    public double estimateBuyFillVwap(boolean isUpToken, double requestedShares, double limitPrice) {
+    public double estimateBuyFillVwap(
+            boolean isUpToken,
+            double requestedShares,
+            double limitPrice,
+            OwnDepthLookup ownUpDepthLookup) {
         if (!Double.isFinite(requestedShares) || requestedShares <= 0.0
                 || !Double.isFinite(limitPrice) || limitPrice <= 0.0) {
             return Double.NaN;
         }
         int limitTick = priceToTick(limitPrice);
         if (isUpToken) {
-            return computeCanonicalUpAskVwap(Math.min(MAX_TICK, limitTick), requestedShares, false);
+            return computeCanonicalUpAskVwap(Math.min(MAX_TICK, limitTick), requestedShares, false, ownUpDepthLookup);
         } else {
-            return computeCanonicalUpBidVwap(Math.max(0, MAX_TICK - limitTick), requestedShares, true);
+            return computeCanonicalUpBidVwap(Math.max(0, MAX_TICK - limitTick), requestedShares, true, ownUpDepthLookup);
         }
     }
 
@@ -1069,14 +1118,20 @@ public class PolymarketOrderBook {
      * Zero-allocation strict cross-through counterparty liquidity consumption for a resting passive maker order
      * expressed on the canonical {@code UP} tick grid ({@code UP_BID} sweeps opposite {@code UP_ASK} strictly
      * below {@code makerCanonicalUpTick}; {@code UP_ASK} sweeps opposite {@code UP_BID} strictly above
-     * {@code makerCanonicalUpTick}), marking every consumed share on both explicit and complementary legs.
+     * {@code makerCanonicalUpTick}), skipping any concurrent {@code LIVE} resting shares supplied by
+     * {@code ownUpDepthLookup} and marking every consumed peer share on both explicit and complementary legs.
      *
      * @param makerIsUpBid         {@code true} if the resting maker order sits on canonical {@code UP_BID}
      * @param makerCanonicalUpTick maker limit tick on the canonical {@code UP} grid in {@code [0, 10_000]}
      * @param maxShares            maximum remaining shares the resting maker order can absorb
-     * @return actual share quantity consumed from strictly crossed opposite-side book levels ({@code >= 0.0})
+     * @param ownUpDepthLookup     optional own/LIVE resting depth subtractor, or {@code null}
+     * @return actual peer share quantity consumed from strictly crossed opposite-side book levels ({@code >= 0.0})
      */
-    public double consumeMakerCrossedLiquidity(boolean makerIsUpBid, int makerCanonicalUpTick, double maxShares) {
+    public double consumeMakerCrossedLiquidity(
+            boolean makerIsUpBid,
+            int makerCanonicalUpTick,
+            double maxShares,
+            OwnDepthLookup ownUpDepthLookup) {
         if (!Double.isFinite(maxShares) || maxShares <= EPS) {
             return 0.0;
         }
@@ -1096,7 +1151,7 @@ public class PolymarketOrderBook {
                 if (t > maxAskTick) {
                     break;
                 }
-                double available = getRestingDepthAtTick(true, false, t);
+                double available = getEffectiveCanonicalDepth(false, t, ownUpDepthLookup);
                 if (available > EPS) {
                     double take = Math.min(remaining, available);
                     consumeCanonicalUpTick(false, t, take);
@@ -1124,7 +1179,7 @@ public class PolymarketOrderBook {
                 if (t < minBidTick) {
                     break;
                 }
-                double available = getRestingDepthAtTick(true, true, t);
+                double available = getEffectiveCanonicalDepth(true, t, ownUpDepthLookup);
                 if (available > EPS) {
                     double take = Math.min(remaining, available);
                     consumeCanonicalUpTick(true, t, take);
@@ -1153,21 +1208,36 @@ public class PolymarketOrderBook {
      * @return execution details including average price, executed shares, and fee
      */
     public FillResult simulateFill(boolean isUpToken, boolean isBuy, double requestedShares, double limitPrice) {
-        return fillOrder(isUpToken, isBuy, requestedShares, limitPrice, false);
+        return fillOrder(isUpToken, isBuy, requestedShares, limitPrice, false, null);
     }
 
     /**
-     * Executes an order against current effective book depth and depletes available liquidity at
-     * every swept price level (including complementary UP/DOWN mirror levels).
+     * Executes an order against current effective peer book depth and depletes available liquidity at
+     * every swept price level (including complementary UP/DOWN mirror levels), skipping any concurrent
+     * {@code LIVE} resting shares supplied by {@code ownUpDepthLookup}.
      *
-     * @param isUpToken       {@code true} for UP contract, {@code false} for DOWN contract
-     * @param isBuy           {@code true} for BUY (taker buying), {@code false} for SELL (taker selling)
-     * @param requestedShares desired volume
-     * @param limitPrice      maximum price for BUY or minimum price for SELL
+     * @param isUpToken        {@code true} for UP contract, {@code false} for DOWN contract
+     * @param isBuy            {@code true} for BUY (taker buying), {@code false} for SELL (taker selling)
+     * @param requestedShares  desired volume
+     * @param limitPrice       maximum price for BUY or minimum price for SELL
+     * @param ownUpDepthLookup optional own/LIVE resting depth subtractor, or {@code null}
      * @return execution details including average price, executed shares, and fee
      */
-    public FillResult executeFill(boolean isUpToken, boolean isBuy, double requestedShares, double limitPrice) {
-        return fillOrder(isUpToken, isBuy, requestedShares, limitPrice, true);
+    public FillResult executeFill(
+            boolean isUpToken,
+            boolean isBuy,
+            double requestedShares,
+            double limitPrice,
+            OwnDepthLookup ownUpDepthLookup) {
+        return fillOrder(isUpToken, isBuy, requestedShares, limitPrice, true, ownUpDepthLookup);
+    }
+
+    private double getEffectiveCanonicalDepth(boolean isUpBid, int upTick, OwnDepthLookup ownUpDepthLookup) {
+        double raw = getRestingDepthAtTick(true, isUpBid, upTick);
+        if (ownUpDepthLookup != null && raw > EPS) {
+            return Math.max(0.0, raw - ownUpDepthLookup.getOwnRestingSharesOnUpBook(isUpBid, upTick));
+        }
+        return raw;
     }
 
     private FillResult fillOrder(
@@ -1175,7 +1245,8 @@ public class PolymarketOrderBook {
             boolean isBuy,
             double requestedShares,
             double limitPrice,
-            boolean consumeLiquidity) {
+            boolean consumeLiquidity,
+            OwnDepthLookup ownUpDepthLookup) {
 
         if (!Double.isFinite(requestedShares) || requestedShares <= 0.0
                 || !Double.isFinite(limitPrice) || limitPrice <= 0.0) {
@@ -1200,7 +1271,7 @@ public class PolymarketOrderBook {
                 if (t > maxUpTick) {
                     break;
                 }
-                double available = getRestingDepthAtTick(true, false, t);
+                double available = getEffectiveCanonicalDepth(false, t, ownUpDepthLookup);
                 if (available > EPS) {
                     double price = priceAsDown
                             ? Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - t) * TICK_INV)
@@ -1231,7 +1302,7 @@ public class PolymarketOrderBook {
                 if (t < minUpTick) {
                     break;
                 }
-                double available = getRestingDepthAtTick(true, true, t);
+                double available = getEffectiveCanonicalDepth(true, t, ownUpDepthLookup);
                 if (available > EPS) {
                     double price = priceAsDown
                             ? Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - t) * TICK_INV)
@@ -1282,7 +1353,7 @@ public class PolymarketOrderBook {
         }
     }
 
-    private double sumCanonicalUpAskDepth(int startTick, int maxTick) {
+    private double sumCanonicalUpAskDepth(int startTick, int maxTick, OwnDepthLookup ownUpDepthLookup) {
         if (startTick > maxTick || startTick > MAX_TICK) {
             return 0.0;
         }
@@ -1296,13 +1367,13 @@ public class PolymarketOrderBook {
             if (t > maxTick) {
                 break;
             }
-            sum += getRestingDepthAtTick(true, false, t);
+            sum += getEffectiveCanonicalDepth(false, t, ownUpDepthLookup);
             cur = t + 1;
         }
         return sum;
     }
 
-    private double sumCanonicalUpBidDepth(int startTick, int minTick) {
+    private double sumCanonicalUpBidDepth(int startTick, int minTick, OwnDepthLookup ownUpDepthLookup) {
         if (startTick < minTick || startTick < 0) {
             return 0.0;
         }
@@ -1316,13 +1387,17 @@ public class PolymarketOrderBook {
             if (t < minTick) {
                 break;
             }
-            sum += getRestingDepthAtTick(true, true, t);
+            sum += getEffectiveCanonicalDepth(true, t, ownUpDepthLookup);
             cur = t - 1;
         }
         return sum;
     }
 
-    private double computeCanonicalUpAskVwap(int maxUpTick, double requestedShares, boolean priceAsDown) {
+    private double computeCanonicalUpAskVwap(
+            int maxUpTick,
+            double requestedShares,
+            boolean priceAsDown,
+            OwnDepthLookup ownUpDepthLookup) {
         double remaining = requestedShares;
         double cost = 0.0;
         double executed = 0.0;
@@ -1335,7 +1410,7 @@ public class PolymarketOrderBook {
             if (t > maxUpTick) {
                 break;
             }
-            double eff = getRestingDepthAtTick(true, false, t);
+            double eff = getEffectiveCanonicalDepth(false, t, ownUpDepthLookup);
             if (eff > EPS) {
                 double price = priceAsDown
                         ? Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - t) * TICK_INV)
@@ -1350,7 +1425,11 @@ public class PolymarketOrderBook {
         return executed > EPS ? (cost / executed) : Double.NaN;
     }
 
-    private double computeCanonicalUpBidVwap(int minUpTick, double requestedShares, boolean priceAsDown) {
+    private double computeCanonicalUpBidVwap(
+            int minUpTick,
+            double requestedShares,
+            boolean priceAsDown,
+            OwnDepthLookup ownUpDepthLookup) {
         double remaining = requestedShares;
         double cost = 0.0;
         double executed = 0.0;
@@ -1363,7 +1442,7 @@ public class PolymarketOrderBook {
             if (t < minUpTick) {
                 break;
             }
-            double eff = getRestingDepthAtTick(true, true, t);
+            double eff = getEffectiveCanonicalDepth(true, t, ownUpDepthLookup);
             if (eff > EPS) {
                 double price = priceAsDown
                         ? Math.max(MIN_COMPLEMENT_PRICE, (MAX_TICK - t) * TICK_INV)
@@ -1388,7 +1467,7 @@ public class PolymarketOrderBook {
             return;
         }
         int depthLimitTick = Math.min(MAX_TICK, effUpAsk + ONE_CENT_TICKS);
-        cachedDepth1cUp = sumCanonicalUpAskDepth(effUpAsk, depthLimitTick);
+        cachedDepth1cUp = sumCanonicalUpAskDepth(effUpAsk, depthLimitTick, null);
         upAskWatchMaxTick = depthLimitTick;
         downBidWatchMinTick = MAX_TICK - depthLimitTick;
         upCacheDirty = false;
@@ -1406,7 +1485,7 @@ public class PolymarketOrderBook {
         int depthLimitTick = Math.min(MAX_TICK, effDownAsk + ONE_CENT_TICKS);
         int startUpBid = MAX_TICK - effDownAsk;
         int minUpBid = MAX_TICK - depthLimitTick;
-        cachedDepth1cDown = sumCanonicalUpBidDepth(startUpBid, minUpBid);
+        cachedDepth1cDown = sumCanonicalUpBidDepth(startUpBid, minUpBid, null);
         downAskWatchMaxTick = depthLimitTick;
         upBidWatchMinTick = minUpBid;
         downCacheDirty = false;

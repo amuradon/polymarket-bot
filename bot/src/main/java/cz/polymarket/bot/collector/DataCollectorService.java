@@ -53,6 +53,7 @@ public class DataCollectorService {
     private final boolean streamsEnabled;
     private final boolean binanceSpotBookTickerEnabled;
     private final boolean binanceFuturesBookTickerEnabled;
+    private final long priceToBeatPollDelaySeconds;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
 
@@ -71,6 +72,7 @@ public class DataCollectorService {
      * @param streamsEnabled                  whether collector streams are enabled (default true)
      * @param binanceSpotBookTickerEnabled    whether to connect and persist Binance Spot {@code bookTicker} (default true)
      * @param binanceFuturesBookTickerEnabled whether to connect and persist Binance USD-M Futures {@code bookTicker} (default true)
+     * @param priceToBeatPollDelaySeconds     minimum elapsed seconds after candle open before polling Gamma {@code priceToBeat} (default 15)
      */
     @Inject
     public DataCollectorService(
@@ -90,7 +92,9 @@ public class DataCollectorService {
             @ConfigProperty(name = "polymarket.collector.binance.spot-book-ticker-enabled", defaultValue = "true")
             boolean binanceSpotBookTickerEnabled,
             @ConfigProperty(name = "polymarket.collector.binance.futures-book-ticker-enabled", defaultValue = "true")
-            boolean binanceFuturesBookTickerEnabled) {
+            boolean binanceFuturesBookTickerEnabled,
+            @ConfigProperty(name = "polymarket.trading.price-to-beat-poll-delay-seconds", defaultValue = "15")
+            long priceToBeatPollDelaySeconds) {
         this.binanceConnector = binanceConnector;
         this.binanceStorage = binanceStorage;
         this.polyBoltDailyStorage = polyBoltDailyStorage;
@@ -106,6 +110,7 @@ public class DataCollectorService {
         this.streamsEnabled = streamsEnabled;
         this.binanceSpotBookTickerEnabled = binanceSpotBookTickerEnabled;
         this.binanceFuturesBookTickerEnabled = binanceFuturesBookTickerEnabled;
+        this.priceToBeatPollDelaySeconds = Math.max(0L, priceToBeatPollDelaySeconds);
     }
 
     /**
@@ -191,6 +196,19 @@ public class DataCollectorService {
             return;
         }
         polymarketCoordinator.discoverAndRefreshMarkets(Instant.now().getEpochSecond());
+    }
+
+    /**
+     * Periodically polls Gamma API for active collected markets whose {@code price_to_beat_confirmed}
+     * synthetic CLOB event has not yet been recorded (ensuring exact timestamp capture even in Collector-Only mode).
+     */
+    @Scheduled(every = "${polymarket.trading.price-to-beat-poll-interval:10s}", concurrentExecution = Scheduled.ConcurrentExecution.SKIP)
+    public void scheduledPollCollectorPriceToBeat() {
+        if (!streamsEnabled || !running.get()) {
+            return;
+        }
+        polymarketCoordinator.pollPriceToBeatForActiveMarkets(
+                Instant.now().getEpochSecond(), priceToBeatPollDelaySeconds);
     }
 
     /**

@@ -139,4 +139,55 @@ class PaperTradeRepositoryTest {
         assertThat(Files.exists(tempDir.resolve("brier-test/inst-parity/brier.json"))).isFalse();
         assertThat(repo2.getMetrics("inst-parity", 10_000.0).brierScore()).isCloseTo(0.25, within(1e-9));
     }
+
+    @Test
+    void shouldReconcileFlippedCandleAndRebuildBalanceChainAndBrierAcrossRestart() {
+        PaperTradeRepository repo1 = new PaperTradeRepository(
+                tempDir.resolve("recon-test").toString(), 1_000.0, objectMapper, metricsCalculator);
+        long c1 = 1_796_168_700L;
+        long c2 = c1 + 900L;
+        // Candle 1 initially settled as LOSS (-$4.00 -> $996.00)
+        repo1.recordTrade("inst-recon", new TradeRecord(
+                "2026-12-01T23:45:00Z", c1, TradeDirection.UP,
+                0.40, 0.00, 4.00, 10.0, 0.0, -4.00,
+                "Resolution", 0.80, 0.40, 0.40, false, 996.00
+        ));
+        repo1.recordCandleOutcome("inst-recon", c1, 0.80, TradeDirection.DOWN); // diff=0.8 -> 0.64
+        // Subsequent candle 2 trade (+$5.00 -> $1,001.00)
+        repo1.recordTrade("inst-recon", new TradeRecord(
+                "2026-12-02T00:00:00Z", c2, TradeDirection.UP,
+                0.50, 1.00, 5.00, 10.0, 0.0, 5.00,
+                "Resolution", 0.70, 0.50, 0.20, true, 1_001.00
+        ));
+        repo1.recordCandleOutcome("inst-recon", c2, 0.70, TradeDirection.UP); // diff=0.3 -> 0.09
+
+        // Reconcile candle 1 from DOWN -> UP (+$6.00 instead of -$4.00, delta = +$10.00)
+        TradeRecord correctedC1 = new TradeRecord(
+                "2026-12-01T23:45:00Z", c1, TradeDirection.UP,
+                0.40, 1.00, 4.00, 10.0, 0.0, 6.00,
+                "Resolution (Gamma Reconciled)", 0.80, 0.40, 0.40, true, 1_006.00
+        );
+        repo1.reconcileCandleOutcome("inst-recon", c1, TradeDirection.DOWN, TradeDirection.UP, 0.80, List.of(correctedC1));
+
+        // Balance chain must be $1,006.00 after c1, $1,011.00 after c2; Brier = (0.04 + 0.09) / 2 = 0.065
+        assertThat(repo1.getCurrentBalance("inst-recon", 1_000.0)).isCloseTo(1_011.00, within(1e-9));
+        List<TradeRecord> trades = repo1.getTrades("inst-recon");
+        assertThat(trades).hasSize(2);
+        assertThat(trades.get(0).balanceAfterTrade()).isCloseTo(1_006.00, within(1e-9));
+        assertThat(trades.get(1).balanceAfterTrade()).isCloseTo(1_011.00, within(1e-9));
+        assertThat(repo1.getMetrics("inst-recon", 1_000.0).brierScore()).isCloseTo(0.065, within(1e-9));
+
+        // Verify exact persistence across restart
+        PaperTradeRepository repo2 = new PaperTradeRepository(
+                tempDir.resolve("recon-test").toString(), 1_000.0, objectMapper, metricsCalculator);
+        assertThat(repo2.getCurrentBalance("inst-recon", 1_000.0)).isCloseTo(1_011.00, within(1e-9));
+        assertThat(repo2.getTrades("inst-recon").get(1).balanceAfterTrade()).isCloseTo(1_011.00, within(1e-9));
+        assertThat(repo2.getMetrics("inst-recon", 1_000.0).brierScore()).isCloseTo(0.065, within(1e-9));
+
+        // Out-of-order delayed missed-rollover candle (c0 < c1 < c2) settling AFTER c2 MUST still be recorded in Brier!
+        long c0 = c1 - 900L;
+        repo1.recordCandleOutcome("inst-recon", c0, 0.50, TradeDirection.UP); // diff=0.5 -> 0.25; avg=(0.04+0.09+0.25)/3
+        repo1.recordCandleOutcome("inst-recon", c0, 0.10, TradeDirection.DOWN); // duplicate c0 ignored
+        assertThat(repo1.getMetrics("inst-recon", 1_000.0).brierScore()).isCloseTo((0.04 + 0.09 + 0.25) / 3.0, within(1e-9));
+    }
 }

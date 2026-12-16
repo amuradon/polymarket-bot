@@ -102,6 +102,13 @@ public final class TypedClobParquetTestHelper {
         public static ClobRow bboHint(long ts, long serverTs, int frameId, boolean isUp, boolean isBid, int tick) {
             return new ClobRow(ts, serverTs, frameId, 4, isUp, isBid, tick, 0.0, null, null);
         }
+
+        /**
+         * Creates a synthetic {@code price_to_beat_confirmed} ({@code event_code = 5}) confirmation row.
+         */
+        public static ClobRow priceToBeatConfirmed(long ts, long candleStartSec, int frameId, double priceToBeat) {
+            return new ClobRow(ts, candleStartSec * 1_000L, frameId, 5, null, null, null, priceToBeat, null, null);
+        }
     }
 
     /**

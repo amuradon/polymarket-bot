@@ -78,7 +78,8 @@ public sealed interface BacktestEvent extends Comparable<BacktestEvent> {
      * @param serverTimestampMs exchange server timestamp ({@code server_ts}) in milliseconds UTC
      * @param sequenceNumber    capture frame sequence tiebreaker
      * @param eventCode         {@link #EVENT_BOOK} ({@code 1}), {@link #EVENT_PRICE_CHANGE} ({@code 2}),
-     *                          {@link #EVENT_LAST_TRADE} ({@code 3}), or {@link #EVENT_BBO_HINT} ({@code 4})
+     *                          {@link #EVENT_LAST_TRADE} ({@code 3}), {@link #EVENT_BBO_HINT} ({@code 4}),
+     *                          or {@link #EVENT_PRICE_TO_BEAT_CONFIRMED} ({@code 5})
      * @param bookIsUp          for {@link #EVENT_BOOK}, whether this snapshot targets UP ({@code true}) or DOWN ({@code false})
      * @param levelCount        number of valid entries in {@code isUpFlags}, {@code isBidFlags}, {@code ticks}, and {@code sizes}
      * @param isUpFlags         token side flags per level ({@code true} = UP, {@code false} = DOWN)
@@ -106,6 +107,8 @@ public sealed interface BacktestEvent extends Comparable<BacktestEvent> {
         public static final byte EVENT_LAST_TRADE = 3;
         /** Top-of-book crossed-level pruning hint ({@code event_code = 4}). */
         public static final byte EVENT_BBO_HINT = 4;
+        /** Synthetic authoritative Gamma {@code priceToBeat} confirmation frame ({@code event_code = 5}); price stored in {@code sizes[0]}. */
+        public static final byte EVENT_PRICE_TO_BEAT_CONFIRMED = 5;
 
         @Override
         public int priority() {

@@ -94,6 +94,7 @@ public class BacktestEngine {
     public static final long PRE_RUN_WARMUP_MS = 900_000L;
 
     private static final long BOUNDARY_MARGIN_MS = 30_000L;
+    private static final double GAMMA_PRICE_TO_BEAT_DIFF_USD = 0.01;
 
     private final CollectorParquetDatasetService datasetService;
     private final StrategyParameterService strategyParameterService;
@@ -113,6 +114,7 @@ public class BacktestEngine {
     private final long defaultUserWsLatencyMs;
     private final double defaultMakerFeeRate;
     private final ExchangeDelays defaultExchangeDelays;
+    private final long defaultPriceToBeatFallbackDelaySeconds;
     private HistoricalMakerFillMode defaultHistoricalMakerFillMode;
 
     /**
@@ -136,9 +138,10 @@ public class BacktestEngine {
      * @param defaultMakerClobLatencyMs      default outbound Polymarket CLOB maker placement &amp; cancel latency in ms (default {@code 10})
      * @param defaultUserWsLatencyMs         default additional inbound {@code /ws/user} fill push latency in ms (default {@code 0})
      * @param defaultMakerFeeRate            default maker fee rate (default {@code 0.0})
-     * @param binanceDelayMs                  default simulated one-way feed delay for Binance in ms (default {@code 100})
-     * @param krakenDelayMs                   default simulated one-way feed delay for Kraken in ms (default {@code 50})
-     * @param coinbaseDelayMs                 default simulated one-way feed delay for Coinbase in ms (default {@code 50})
+     * @param binanceDelayMs                       default simulated one-way feed delay for Binance in ms (default {@code 100})
+     * @param krakenDelayMs                        default simulated one-way feed delay for Kraken in ms (default {@code 50})
+     * @param coinbaseDelayMs                      default simulated one-way feed delay for Coinbase in ms (default {@code 50})
+     * @param defaultPriceToBeatFallbackDelaySeconds outage fallback delay in seconds for Gamma metadata {@code priceToBeat} when no {@code event_code = 5} confirmation exists (default {@code 25}; {@code 0} applies metadata immediately at candle open)
      */
     @Inject
     public BacktestEngine(
@@ -173,7 +176,9 @@ public class BacktestEngine {
             @ConfigProperty(name = "backtest.kraken.delay-ms", defaultValue = "50")
             long krakenDelayMs,
             @ConfigProperty(name = "backtest.coinbase.delay-ms", defaultValue = "50")
-            long coinbaseDelayMs) {
+            long coinbaseDelayMs,
+            @ConfigProperty(name = "polymarket.backtest.price-to-beat-fallback-delay-seconds", defaultValue = "25")
+            long defaultPriceToBeatFallbackDelaySeconds) {
         if (datasetService == null) {
             Log.fatal("Fatal initialization error in BacktestEngine: datasetService cannot be null");
             throw new IllegalArgumentException("datasetService cannot be null");
@@ -252,6 +257,7 @@ public class BacktestEngine {
         this.defaultMakerClobLatencyMs = defaultMakerClobLatencyMs;
         this.defaultUserWsLatencyMs = defaultUserWsLatencyMs;
         this.defaultMakerFeeRate = defaultMakerFeeRate;
+        this.defaultPriceToBeatFallbackDelaySeconds = Math.max(0L, defaultPriceToBeatFallbackDelaySeconds);
         this.defaultHistoricalMakerFillMode = resolveConfiguredHistoricalMakerFillMode();
     }
 
@@ -512,9 +518,10 @@ public class BacktestEngine {
         if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO
                 || effectiveMaxTakerClobLatencyMs > resolvedTakerClobLatencyMs
                 || needsSyntheticTimeframeKey
+                || defaultPriceToBeatFallbackDelaySeconds > 0L
                 || !indicatorOverrides.isEmpty()) {
             Map<String, Object> mergedParams = new LinkedHashMap<>(
-                    effectiveRunParams.size() + indicatorOverrides.size() + 3);
+                    effectiveRunParams.size() + indicatorOverrides.size() + 4);
             mergedParams.putAll(effectiveRunParams);
             if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO) {
                 mergedParams.put("_historicalMakerFillMode", defaultHistoricalMakerFillMode.name());
@@ -524,6 +531,9 @@ public class BacktestEngine {
             }
             if (needsSyntheticTimeframeKey) {
                 mergedParams.put("_timeframe", timeframe.getCode());
+            }
+            if (defaultPriceToBeatFallbackDelaySeconds > 0L) {
+                mergedParams.put("_priceToBeatFallbackDelaySec", defaultPriceToBeatFallbackDelaySeconds);
             }
             mergedParams.putAll(indicatorOverrides);
             effectiveRunParams = Collections.unmodifiableMap(mergedParams);
@@ -864,6 +874,7 @@ public class BacktestEngine {
                     boolean evaluated = false;
                     long lastSeededClobTs = -1L;
                     boolean quoteWindowEntered = !windowedClob;
+                    final boolean[] priceToBeatConfirmedInCandle = new boolean[]{false};
 
                     while (streamer.hasNext()) {
                         if (streamer.peekTimestampMs() > tEndMs) {
@@ -874,7 +885,9 @@ public class BacktestEngine {
 
                         if (!quoteWindowEntered && evTs >= quoteStartMs) {
                             quoteWindowEntered = true;
-                            if (!(event instanceof BacktestEvent.PolymarketClobFrameEvent) && lastSeededClobTs >= 0L) {
+                            boolean isNonBookFrame = !(event instanceof BacktestEvent.PolymarketClobFrameEvent clobEv)
+                                    || clobEv.eventCode() == BacktestEvent.PolymarketClobFrameEvent.EVENT_PRICE_TO_BEAT_CONFIRMED;
+                            if (isNonBookFrame && lastSeededClobTs >= 0L) {
                                 coreEngine.publishSeededOrderBook(lastSeededClobTs);
                                 lastSeededClobTs = -1L;
                             }
@@ -884,15 +897,43 @@ public class BacktestEngine {
                             case BacktestEvent.CandleLifecycleEvent e -> {
                                 if (e.type() == BacktestEvent.CandleLifecycleType.CANDLE_START) {
                                     coreEngine.setCurrentClockMs(evTs);
-                                    coreEngine.beginCandleCycle(
-                                            tStart,
-                                            tEnd,
-                                            market.twapOpen(),
-                                            market.upTokenId(),
-                                            market.downTokenId(),
-                                            true
-                                    );
-                                    coreEngine.applyAuthoritativeTargetPrice(tStart, market.twapOpen(), evTs);
+                                    priceToBeatConfirmedInCandle[0] = false;
+                                    if (defaultPriceToBeatFallbackDelaySeconds <= 0L) {
+                                        coreEngine.beginCandleCycle(
+                                                tStart,
+                                                tEnd,
+                                                market.twapOpen(),
+                                                market.upTokenId(),
+                                                market.downTokenId(),
+                                                true
+                                        );
+                                        coreEngine.applyAuthoritativeTargetPrice(tStart, market.twapOpen(), evTs);
+                                    } else {
+                                        coreEngine.beginCandleCycle(
+                                                tStart,
+                                                tEnd,
+                                                0.0,
+                                                market.upTokenId(),
+                                                market.downTokenId(),
+                                                true
+                                        );
+                                        if (market.twapOpen() > 0.0) {
+                                            final long fallbackTs = Math.min(
+                                                    tEndMs - 1L,
+                                                    tStartMs + defaultPriceToBeatFallbackDelaySeconds * 1_000L);
+                                            final double fallbackOpenPrice = market.twapOpen();
+                                            streamer.scheduleActionAt(fallbackTs, () -> {
+                                                if (priceToBeatConfirmedInCandle[0]) {
+                                                    return;
+                                                }
+                                                double localOpen = coreEngine.getTwapOpenPrice();
+                                                if (localOpen <= 0.0
+                                                        || Math.abs(fallbackOpenPrice - localOpen) > GAMMA_PRICE_TO_BEAT_DIFF_USD) {
+                                                    coreEngine.applyAuthoritativeTargetPrice(tStart, fallbackOpenPrice, fallbackTs);
+                                                }
+                                            });
+                                        }
+                                    }
                                 } else if (e.type() == BacktestEvent.CandleLifecycleType.CANDLE_CLOSE) {
                                     double pModelUp = coreEngine.estimateCurrentModelProbUp();
                                     coreEngine.resolveCandle(actualOutcome, market.twapClose(), evTs);
@@ -909,7 +950,19 @@ public class BacktestEngine {
                             }
                             case BacktestEvent.PolymarketClobFrameEvent e -> {
                                 coreEngine.setCurrentClockMs(evTs);
-                                if (e.eventCode() == BacktestEvent.PolymarketClobFrameEvent.EVENT_LAST_TRADE) {
+                                if (e.eventCode() == BacktestEvent.PolymarketClobFrameEvent.EVENT_PRICE_TO_BEAT_CONFIRMED) {
+                                    if (e.levelCount() > 0 && evTs >= tStartMs) {
+                                        double confirmedPrice = e.sizes()[0];
+                                        if (Double.isFinite(confirmedPrice) && confirmedPrice > 0.0) {
+                                            priceToBeatConfirmedInCandle[0] = true;
+                                            double localOpen = coreEngine.getTwapOpenPrice();
+                                            if (localOpen <= 0.0
+                                                    || Math.abs(confirmedPrice - localOpen) > GAMMA_PRICE_TO_BEAT_DIFF_USD) {
+                                                coreEngine.applyAuthoritativeTargetPrice(tStart, confirmedPrice, evTs);
+                                            }
+                                        }
+                                    }
+                                } else if (e.eventCode() == BacktestEvent.PolymarketClobFrameEvent.EVENT_LAST_TRADE) {
                                     int n = e.levelCount();
                                     if (n > 0) {
                                         boolean[] isUpFlags = e.isUpFlags();

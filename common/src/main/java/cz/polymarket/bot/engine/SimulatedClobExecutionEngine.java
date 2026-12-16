@@ -367,6 +367,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
     private SimulatedReportSink reportSink;
     private ClobLatencyModel latencyModel;
     private ProbeLatencySink syntheticProbeSink;
+    private PolymarketOrderBook.OwnDepthLookup externalLiveOwnUpDepthLookup;
     private long activeCandleEndMs = -1L;
     private long nextSyntheticProbeMs = Long.MIN_VALUE;
 
@@ -477,6 +478,18 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
     public void setSyntheticProbeSink(ProbeLatencySink syntheticProbeSink) {
         this.syntheticProbeSink = syntheticProbeSink;
         this.nextSyntheticProbeMs = Long.MIN_VALUE;
+    }
+
+    /**
+     * Attaches an optional zero-allocation lookup supplying resting shares of concurrent {@code LIVE}
+     * strategy instances in the same JVM on the canonical {@code UP} grid so {@code PAPER} FIFO queues,
+     * pro-rata cancel tracking, post-only crossing checks, and strict cross-through fills ignore our own
+     * {@code LIVE} resting orders present in the public {@code /ws/market} stream.
+     *
+     * @param externalLiveOwnUpDepthLookup concurrent {@code LIVE} depth subtractor, or {@code null} to disable
+     */
+    public void setExternalLiveOwnUpDepthLookup(PolymarketOrderBook.OwnDepthLookup externalLiveOwnUpDepthLookup) {
+        this.externalLiveOwnUpDepthLookup = externalLiveOwnUpDepthLookup;
     }
 
     /**
@@ -1135,7 +1148,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
             }
 
             double prevDepth = first.lastObservedLevelPeerDepth;
-            double curDepth = orderBook.getRestingDepthAtTick(true, sideBid, tick);
+            double curDepth = getCanonicalPeerDepth(sideBid, tick);
             for (int j = idx; j < end; j++) {
                 scratchOrders[j].lastObservedLevelPeerDepth = curDepth;
             }
@@ -1193,8 +1206,8 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
     }
 
     private void applyStrictCrossThroughFills(long eventTsMs) {
-        int curUpBid = orderBook.getEffectiveBestBidTick(true);
-        int curUpAsk = orderBook.getEffectiveBestAskTick(true);
+        int curUpBid = orderBook.getPeerBestBidTick(true, externalLiveOwnUpDepthLookup);
+        int curUpAsk = orderBook.getPeerBestAskTick(true, externalLiveOwnUpDepthLookup);
         long fillReturnDelayMs = computeUserWsInboundDelayMs(eventTsMs);
         long reportTs = eventTsMs + fillReturnDelayMs;
 
@@ -1221,14 +1234,14 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
                     continue;
                 }
                 double filled = orderBook.consumeMakerCrossedLiquidity(
-                        order.canonIsUpBid, order.canonUpTick, order.remainingShares);
+                        order.canonIsUpBid, order.canonUpTick, order.remainingShares, externalLiveOwnUpDepthLookup);
                 if (filled > EPS) {
                     order.peerGapAhead = 0.0;
                     emitMakerFill(order, filled, reportTs, fillReturnDelayMs);
                     if (order.canonIsUpBid) {
-                        curUpAsk = orderBook.getEffectiveBestAskTick(true);
+                        curUpAsk = orderBook.getPeerBestAskTick(true, externalLiveOwnUpDepthLookup);
                     } else {
-                        curUpBid = orderBook.getEffectiveBestBidTick(true);
+                        curUpBid = orderBook.getPeerBestBidTick(true, externalLiveOwnUpDepthLookup);
                     }
                 }
             }
@@ -1643,7 +1656,8 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
         applySelfTradePrevention(canonIsUpBid, canonUpTick, arriveTs, computeNetworkOneWayDelayMs());
 
         if (orderType == OrderType.FAK) {
-            PolymarketOrderBook.FillResult fill = orderBook.executeFill(isUp, isBuy, requestedShares, limitPrice);
+            PolymarketOrderBook.FillResult fill = orderBook.executeFill(
+                    isUp, isBuy, requestedShares, limitPrice, externalLiveOwnUpDepthLookup);
             if (fill.executedShares() <= EPS) {
                 return new ClobWireOrderResult(false, "", "rejected", 0L, 0L, FAK_NO_MATCH_ERROR);
             }
@@ -1659,12 +1673,13 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
 
         if (orderType == OrderType.FOK) {
             double fillable = isBuy
-                    ? orderBook.estimateBuyFillableShares(isUp, limitPrice)
-                    : orderBook.estimateSellFillableShares(isUp, limitPrice);
+                    ? orderBook.estimateBuyFillableShares(isUp, limitPrice, externalLiveOwnUpDepthLookup)
+                    : orderBook.estimateSellFillableShares(isUp, limitPrice, externalLiveOwnUpDepthLookup);
             if (fillable + EPS < requestedShares) {
                 return new ClobWireOrderResult(false, "", "rejected", 0L, 0L, FOK_NO_MATCH_ERROR);
             }
-            PolymarketOrderBook.FillResult fill = orderBook.executeFill(isUp, isBuy, requestedShares, limitPrice);
+            PolymarketOrderBook.FillResult fill = orderBook.executeFill(
+                    isUp, isBuy, requestedShares, limitPrice, externalLiveOwnUpDepthLookup);
             if (!typedTradesSeen) {
                 refreshPrevCanonicalBboSnapshot();
             }
@@ -1677,7 +1692,8 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
 
         // GTC: cross marketable liquidity as taker first, then rest any unfilled remainder
         if (isMarketableNow(isUp, isBuy, limitTick)) {
-            PolymarketOrderBook.FillResult fill = orderBook.executeFill(isUp, isBuy, requestedShares, limitPrice);
+            PolymarketOrderBook.FillResult fill = orderBook.executeFill(
+                    isUp, isBuy, requestedShares, limitPrice, externalLiveOwnUpDepthLookup);
             double executed = fill.executedShares();
             double remaining = Math.max(0.0, requestedShares - executed);
             if (executed > EPS && !typedTradesSeen) {
@@ -1717,7 +1733,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
             long reportTs) {
         ensurePrevCanonicalBboInitialized();
         String clientOrderId = command.clientOrderId();
-        double levelPeerDepth = orderBook.getRestingDepthAtTick(true, canonIsUpBid, canonUpTick);
+        double levelPeerDepth = getCanonicalPeerDepth(canonIsUpBid, canonUpTick);
         double peerGapForNew = computePeerGapForNewOrder(canonIsUpBid, canonUpTick, levelPeerDepth);
         RestingOrder resting = new RestingOrder(
                 command, simId, isBuy, limitPrice, canonIsUpBid, canonUpTick,
@@ -1818,12 +1834,21 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
         return best > 0L ? best : fallbackEventTsMs;
     }
 
+    private double getCanonicalPeerDepth(boolean canonIsUpBid, int canonUpTick) {
+        double raw = orderBook.getRestingDepthAtTick(true, canonIsUpBid, canonUpTick);
+        if (raw <= EPS || externalLiveOwnUpDepthLookup == null) {
+            return raw;
+        }
+        double ext = externalLiveOwnUpDepthLookup.getOwnRestingSharesOnUpBook(canonIsUpBid, canonUpTick);
+        return ext > 0.0 ? Math.max(0.0, raw - ext) : raw;
+    }
+
     private boolean isMarketableNow(boolean isUp, boolean isBuy, int limitTick) {
         if (isBuy) {
-            int bestAsk = orderBook.getEffectiveBestAskTick(isUp);
+            int bestAsk = orderBook.getPeerBestAskTick(isUp, externalLiveOwnUpDepthLookup);
             return bestAsk >= 0 && bestAsk <= PolymarketOrderBook.MAX_TICK && bestAsk <= limitTick;
         } else {
-            int bestBid = orderBook.getEffectiveBestBidTick(isUp);
+            int bestBid = orderBook.getPeerBestBidTick(isUp, externalLiveOwnUpDepthLookup);
             return bestBid >= 0 && bestBid <= PolymarketOrderBook.MAX_TICK && bestBid >= limitTick;
         }
     }

@@ -204,7 +204,8 @@ class BacktestEngineLatencyReplayTest {
                 0.0,
                 100L,
                 50L,
-                50L
+                50L,
+                0L
         );
     }
 

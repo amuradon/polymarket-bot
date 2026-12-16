@@ -76,8 +76,8 @@ class PolymarketOrderBookTest {
         book.applyBboHint(true, 4900, 5400, 1_010L);
 
         assertThat(book.getBestAskUp()).isNaN();
-        assertThat(book.estimateBuyFillableShares(true, 0.60)).isEqualTo(0.0);
-        assertThat(book.estimateBuyFillVwap(true, 20.0, 0.60)).isNaN();
+        assertThat(book.estimateBuyFillableShares(true, 0.60, null)).isEqualTo(0.0);
+        assertThat(book.estimateBuyFillVwap(true, 20.0, 0.60, null)).isNaN();
 
         // Once real delta arrives at 0.54 with 25 shares, exact 25 shares become available
         book.applyTickDelta(true, false, 5400, 25.0, 1_015L);
@@ -114,15 +114,15 @@ class PolymarketOrderBookTest {
         book.finishBookSnapshot(true, 1_000L);
 
         // 1. Small 20-share order with limit 0.56 fills 100% at 0.55 (NOT distorted by 0.64 level!)
-        assertThat(book.estimateBuyFillableShares(true, 0.56)).isCloseTo(50.0, within(1e-6));
-        assertThat(book.estimateBuyFillVwap(true, 20.0, 0.56)).isCloseTo(0.55, within(1e-6));
+        assertThat(book.estimateBuyFillableShares(true, 0.56, null)).isCloseTo(50.0, within(1e-6));
+        assertThat(book.estimateBuyFillVwap(true, 20.0, 0.56, null)).isCloseTo(0.55, within(1e-6));
 
         // 2. 50-share order with limit 0.56 sweeps 30 @ 0.55 + 20 @ 0.56 = 0.554 (ignores 0.64 > limitPrice)
-        assertThat(book.estimateBuyFillVwap(true, 50.0, 0.56)).isCloseTo(0.554, within(1e-6));
-        assertThat(book.estimateBuyFillVwap(true, 100.0, 0.56)).isCloseTo(0.554, within(1e-6));
+        assertThat(book.estimateBuyFillVwap(true, 50.0, 0.56, null)).isCloseTo(0.554, within(1e-6));
+        assertThat(book.estimateBuyFillVwap(true, 100.0, 0.56, null)).isCloseTo(0.554, within(1e-6));
 
         // 3. Wide limit 0.65 for 100 shares sweeps 30 @ 0.55 + 20 @ 0.56 + 50 @ 0.64 = 0.597
-        assertThat(book.estimateBuyFillVwap(true, 100.0, 0.65)).isCloseTo(0.597, within(1e-6));
+        assertThat(book.estimateBuyFillVwap(true, 100.0, 0.65, null)).isCloseTo(0.597, within(1e-6));
     }
 
     @Test
@@ -135,12 +135,12 @@ class PolymarketOrderBookTest {
         book.setSnapshotLevel(true, false, 5200, 100.0);
         book.finishBookSnapshot(true, 1_000L);
 
-        PolymarketOrderBook.FillResult f1 = book.executeFill(true, true, 60.0, 0.55);
+        PolymarketOrderBook.FillResult f1 = book.executeFill(true, true, 60.0, 0.55, null);
         assertThat(f1.executedShares()).isEqualTo(60.0);
         assertThat(f1.avgPrice()).isCloseTo(0.50, within(1e-6));
         assertThat(book.getDepth1cUp()).isCloseTo(40.0, within(1e-6));
 
-        PolymarketOrderBook.FillResult f2 = book.executeFill(true, true, 60.0, 0.55);
+        PolymarketOrderBook.FillResult f2 = book.executeFill(true, true, 60.0, 0.55, null);
         assertThat(f2.executedShares()).isEqualTo(60.0);
         assertThat(f2.avgPrice()).isCloseTo((40.0 * 0.50 + 20.0 * 0.52) / 60.0, within(1e-6));
         assertThat(book.getBestAskUp()).isCloseTo(0.52, within(1e-6));
@@ -230,12 +230,12 @@ class PolymarketOrderBookTest {
 
         assertThat(book.getBestAskUp()).isCloseTo(0.51, within(1e-6));
         assertThat(book.getBestAskSizeUp()).isCloseTo(30.0, within(1e-6));
-        assertThat(book.estimateBuyFillableShares(true, 0.52)).isCloseTo(30.0, within(1e-6));
-        assertThat(book.estimateBuyFillVwap(true, 50.0, 0.60))
+        assertThat(book.estimateBuyFillableShares(true, 0.52, null)).isCloseTo(30.0, within(1e-6));
+        assertThat(book.estimateBuyFillVwap(true, 50.0, 0.60, null))
                 .isCloseTo((30.0 * 0.51 + 20.0 * 0.58) / 50.0, within(1e-6));
 
         // Large taker sweep of 50 shares consumes 30 from complementary DOWN bid @ 0.49 + 20 from UP ask @ 0.58
-        PolymarketOrderBook.FillResult fill = book.executeFill(true, true, 50.0, 0.60);
+        PolymarketOrderBook.FillResult fill = book.executeFill(true, true, 50.0, 0.60, null);
         assertThat(fill.executedShares()).isCloseTo(50.0, within(1e-9));
         assertThat(book.getRestingDepthAtTick(false, true, 4900)).isCloseTo(0.0, within(1e-9));
         assertThat(book.getBestAskUp()).isCloseTo(0.58, within(1e-6));
@@ -252,10 +252,10 @@ class PolymarketOrderBookTest {
         assertThat(book.getRestingDepthAtTick(true, false, 5800)).isCloseTo(105.0, within(1e-9));
 
         // Strict maker cross-through on UP_BID @ 0.59 consumes only up to available asks strictly below 0.59 (105 sh)
-        double crossed = book.consumeMakerCrossedLiquidity(true, 5900, 250.0);
+        double crossed = book.consumeMakerCrossedLiquidity(true, 5900, 250.0, null);
         assertThat(crossed).isCloseTo(105.0, within(1e-9));
         assertThat(book.getRestingDepthAtTick(true, false, 5800)).isCloseTo(0.0, within(1e-9));
-        assertThat(book.consumeMakerCrossedLiquidity(true, 5900, 100.0)).isCloseTo(0.0, within(1e-9));
+        assertThat(book.consumeMakerCrossedLiquidity(true, 5900, 100.0, null)).isCloseTo(0.0, within(1e-9));
 
         // Boundary tick 10_000 on DOWN bid maps cleanly to tick 0 on UP ask without skipping depth
         PolymarketOrderBook edgeBook = new PolymarketOrderBook();
@@ -263,7 +263,7 @@ class PolymarketOrderBookTest {
         assertThat(edgeBook.getEffectiveBestAskTick(true)).isEqualTo(0);
         assertThat(edgeBook.getBestAskSizeUp()).isCloseTo(42.0, within(1e-9));
         assertThat(edgeBook.getBestAskUp()).isCloseTo(0.0001, within(1e-9));
-        assertThat(edgeBook.consumeMakerCrossedLiquidity(true, 100, 100.0)).isCloseTo(42.0, within(1e-9));
+        assertThat(edgeBook.consumeMakerCrossedLiquidity(true, 100, 100.0, null)).isCloseTo(42.0, within(1e-9));
     }
 
     @Test

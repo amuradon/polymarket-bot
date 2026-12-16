@@ -19,6 +19,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -135,6 +136,30 @@ public class PaperTradeRepository {
             TradeDirection outcome) {
         getOrCreateStore(instanceId, defaultInitialCapital)
                 .recordCandleOutcome(candleStartSec, modelProbUp, outcome);
+    }
+
+    /**
+     * Atomically reconciles a previously settled candle's ledger entries and Brier score when
+     * Polymarket's authoritative Gamma resolution disagrees with local PolyBolt TWAP settlement,
+     * recomputing the entire {@code balanceAfterTrade} chain so {@code LIVE} and {@code PAPER}
+     * ledgers match the Polymarket account to the exact cent.
+     *
+     * @param instanceId           unique strategy instance identifier
+     * @param candleStartSec       reconciled candle start epoch second UTC
+     * @param previousOutcome      locally settled outcome that was flipped
+     * @param authoritativeOutcome authoritative Gamma resolution outcome
+     * @param modelProbUp          model UP probability prior to candle reset
+     * @param correctedTrades      recomputed resolution {@link TradeRecord}s for {@code candleStartSec}
+     */
+    public void reconcileCandleOutcome(
+            String instanceId,
+            long candleStartSec,
+            TradeDirection previousOutcome,
+            TradeDirection authoritativeOutcome,
+            double modelProbUp,
+            List<TradeRecord> correctedTrades) {
+        getOrCreateStore(instanceId, defaultInitialCapital).reconcileCandleOutcome(
+                candleStartSec, previousOutcome, authoritativeOutcome, modelProbUp, correctedTrades);
     }
 
     /**
@@ -261,6 +286,12 @@ public class PaperTradeRepository {
         private double brierSum = 0.0;
         private long evaluatedCandles = 0L;
         private long lastBrierCandleStartSec = 0L;
+        private final Map<Long, Double> recentCandleBrierDiffSq = new LinkedHashMap<>(32, 0.75f, false) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Long, Double> eldest) {
+                return size() > 64;
+            }
+        };
 
         private InstancePaperStore(
                 String instanceId,
@@ -367,22 +398,137 @@ public class PaperTradeRepository {
             if (outcome == null || outcome == TradeDirection.NO_TRADE || !Double.isFinite(modelProbUp)) {
                 return;
             }
-            if (candleStartSec > 0L && candleStartSec <= lastBrierCandleStartSec) {
+            if (candleStartSec > 0L
+                    && (recentCandleBrierDiffSq.containsKey(candleStartSec)
+                    || (recentCandleBrierDiffSq.isEmpty() && candleStartSec <= lastBrierCandleStartSec))) {
                 return;
             }
             double clampedProb = Math.clamp(modelProbUp, 0.0, 1.0);
             double actualUp = (outcome == TradeDirection.UP) ? 1.0 : 0.0;
             double diff = clampedProb - actualUp;
-            this.brierSum += diff * diff;
+            double diffSq = diff * diff;
+            this.brierSum += diffSq;
             this.evaluatedCandles++;
             if (candleStartSec > 0L) {
-                this.lastBrierCandleStartSec = candleStartSec;
+                this.lastBrierCandleStartSec = Math.max(this.lastBrierCandleStartSec, candleStartSec);
+                this.recentCandleBrierDiffSq.put(candleStartSec, diffSq);
             }
             if (!trades.isEmpty()) {
                 recomputeMetricsLocked();
                 writeMetricsSnapshot();
             }
             writeBrierSnapshot();
+        }
+
+        /**
+         * Atomically replaces flipped resolution trades for {@code candleStartSec}, recalculates
+         * {@code balanceAfterTrade} across the full ledger from {@code initialCapital}, corrects
+         * the candle's Brier score contribution, and rewrites {@code trades.jsonl}, {@code brier.json},
+         * and {@code metrics.json}.
+         */
+        public synchronized void reconcileCandleOutcome(
+                long candleStartSec,
+                TradeDirection previousOutcome,
+                TradeDirection authoritativeOutcome,
+                double modelProbUp,
+                List<TradeRecord> correctedTrades) {
+            if (candleStartSec <= 0L
+                    || authoritativeOutcome == null
+                    || authoritativeOutcome == TradeDirection.NO_TRADE) {
+                return;
+            }
+            if (Double.isFinite(modelProbUp)) {
+                double clampedProb = Math.clamp(modelProbUp, 0.0, 1.0);
+                double newActualUp = (authoritativeOutcome == TradeDirection.UP) ? 1.0 : 0.0;
+                double newDiff = clampedProb - newActualUp;
+                double newDiffSq = newDiff * newDiff;
+                Double prevDiffSq = recentCandleBrierDiffSq.get(candleStartSec);
+                if (prevDiffSq != null) {
+                    this.brierSum = Math.max(0.0, this.brierSum - prevDiffSq + newDiffSq);
+                    recentCandleBrierDiffSq.put(candleStartSec, newDiffSq);
+                } else if (previousOutcome != null && previousOutcome != TradeDirection.NO_TRADE && evaluatedCandles > 0L) {
+                    double oldActualUp = (previousOutcome == TradeDirection.UP) ? 1.0 : 0.0;
+                    double oldDiff = clampedProb - oldActualUp;
+                    this.brierSum = Math.max(0.0, this.brierSum - (oldDiff * oldDiff) + newDiffSq);
+                    recentCandleBrierDiffSq.put(candleStartSec, newDiffSq);
+                }
+            }
+
+            List<TradeRecord> rebuilt = new ArrayList<>(trades.size() + (correctedTrades != null ? correctedTrades.size() : 0));
+            boolean insertedCorrected = false;
+            for (TradeRecord existing : trades) {
+                boolean isTargetResolution = existing.intervalStartSec() == candleStartSec
+                        && existing.exitReason() != null
+                        && existing.exitReason().startsWith("Resolution");
+                if (isTargetResolution) {
+                    if (!insertedCorrected && correctedTrades != null) {
+                        rebuilt.addAll(correctedTrades);
+                        insertedCorrected = true;
+                    }
+                    continue;
+                }
+                rebuilt.add(existing);
+            }
+            if (!insertedCorrected && correctedTrades != null && !correctedTrades.isEmpty()) {
+                rebuilt.addAll(correctedTrades);
+            }
+
+            double runningBal = initialCapital;
+            List<TradeRecord> normalized = new ArrayList<>(rebuilt.size());
+            for (TradeRecord tr : rebuilt) {
+                runningBal += tr.netPnl();
+                normalized.add(new TradeRecord(
+                        tr.entryTimeUtc(),
+                        tr.intervalStartSec(),
+                        tr.side(),
+                        tr.entryPrice(),
+                        tr.exitPrice(),
+                        tr.sizeUsd(),
+                        tr.shares(),
+                        tr.feeUsd(),
+                        tr.netPnl(),
+                        tr.exitReason(),
+                        tr.modelProbability(),
+                        tr.marketPrice(),
+                        tr.edge(),
+                        tr.isWin(),
+                        runningBal
+                ));
+            }
+            trades.clear();
+            trades.addAll(normalized);
+            this.currentBalance = normalized.isEmpty() ? initialCapital : runningBal;
+            if (trades.isEmpty()) {
+                this.currentMetrics = PerformanceMetrics.empty(initialCapital);
+            } else {
+                recomputeMetricsLocked();
+            }
+            rewriteTradesAtomically();
+            writeBrierSnapshot();
+            writeMetricsSnapshot();
+        }
+
+        private void rewriteTradesAtomically() {
+            Path tradesFile = instanceDir.resolve(TRADES_FILENAME);
+            Path tempFile = instanceDir.resolve(TRADES_FILENAME + ".tmp");
+            try {
+                StringBuilder sb = new StringBuilder(Math.max(128, trades.size() * 256));
+                for (TradeRecord tr : trades) {
+                    sb.append(objectMapper.writeValueAsString(tr)).append(System.lineSeparator());
+                }
+                Files.writeString(tempFile, sb.toString(),
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.TRUNCATE_EXISTING,
+                        StandardOpenOption.WRITE);
+                try {
+                    Files.move(tempFile, tradesFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (IOException atomicUnsupported) {
+                    Files.move(tempFile, tradesFile, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (IOException e) {
+                Log.warnf("Failed rewriting paper trades during Gamma reconciliation for %s: %s",
+                        instanceId, e.getMessage());
+            }
         }
 
         /**
@@ -394,6 +540,7 @@ public class PaperTradeRepository {
             this.brierSum = 0.0;
             this.evaluatedCandles = 0L;
             this.lastBrierCandleStartSec = 0L;
+            this.recentCandleBrierDiffSq.clear();
             this.currentBalance = newCapital;
             this.currentMetrics = PerformanceMetrics.empty(newCapital);
             try {

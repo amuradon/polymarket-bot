@@ -625,7 +625,7 @@ class CoreTradingEngineMakerTest {
         assertThat(engine.getRealizedEquityUsd()).isCloseTo(100.20, within(1e-9));
 
         // Completing LIVE REDEEM releases $5.00 to cashBalanceUsd ($100.20) and clears pendingSettlementUsd
-        engine.onLiveRedeemCompleted(5.00);
+        engine.onLiveRedeemCompleted(900L, 5.00);
         assertThat(engine.getPendingSettlementUsd()).isCloseTo(0.0, within(1e-9));
         assertThat(engine.getCashBalanceUsd()).isCloseTo(100.20, within(1e-9));
     }

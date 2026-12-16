@@ -17,6 +17,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -61,6 +62,7 @@ public class PolymarketLifecycleCoordinator {
 
     private final Map<String, PolymarketMarketInfo> trackedMarketsBySlug = new ConcurrentHashMap<>();
     private final Map<String, Long> closedMarketsEndSecBySlug = new ConcurrentHashMap<>();
+    private final Set<String> priceToBeatRecordedSlugs = ConcurrentHashMap.newKeySet();
     private volatile long lastRefreshEpochSec = 0L;
     private volatile long lastRefreshNanoTime = 0L;
 
@@ -140,6 +142,7 @@ public class PolymarketLifecycleCoordinator {
         clobClient.stopAllCollectorStreams();
         trackedMarketsBySlug.clear();
         closedMarketsEndSecBySlug.clear();
+        priceToBeatRecordedSlugs.clear();
     }
 
     /**
@@ -160,7 +163,13 @@ public class PolymarketLifecycleCoordinator {
             }
         }
         long pruneCutoff = minCurrentStartSec;
-        closedMarketsEndSecBySlug.entrySet().removeIf(entry -> entry.getValue() < pruneCutoff);
+        closedMarketsEndSecBySlug.entrySet().removeIf(entry -> {
+            if (entry.getValue() < pruneCutoff) {
+                priceToBeatRecordedSlugs.remove(entry.getKey());
+                return true;
+            }
+            return false;
+        });
 
         closeExpiredOrDisconnectedEndedMarkets(nowEpochSec);
 
@@ -208,6 +217,67 @@ public class PolymarketLifecycleCoordinator {
                     Log.infof("Polymarket market %s is %s after market end (endSec=%d, now=%d); closing collector stream without reconnect and finalizing market archive.",
                             slug, state, market.endSec(), nowEpochSec);
                 }
+            }
+        }
+    }
+
+    /**
+     * Records a synthetic {@code price_to_beat_confirmed} event into the market's CLOB {@code .jsonl.zst}
+     * archive at the exact receipt timestamp {@code confirmTimestampMs} (idempotent per market slug) so
+     * {@code BACKTEST} can replay the exact Gamma strike confirmation moment without lookahead.
+     *
+     * @param slug               market slug (e.g. {@code "btc-updown-5m-1796500200"})
+     * @param candleStartSec     candle start timestamp in epoch seconds UTC
+     * @param priceToBeat        confirmed authoritative Gamma {@code priceToBeat} in USD
+     * @param confirmTimestampMs exact local confirmation receipt timestamp in epoch milliseconds UTC
+     * @return {@code true} if written to the market archive, {@code false} if already recorded or untracked
+     */
+    public boolean recordPriceToBeatConfirmed(
+            String slug,
+            long candleStartSec,
+            double priceToBeat,
+            long confirmTimestampMs) {
+        if (slug == null || slug.isBlank()
+                || !Double.isFinite(priceToBeat) || priceToBeat <= 0.0
+                || confirmTimestampMs <= 0L
+                || !trackedMarketsBySlug.containsKey(slug)) {
+            return false;
+        }
+        if (!priceToBeatRecordedSlugs.add(slug)) {
+            return false;
+        }
+        String payload = String.format(Locale.ROOT,
+                "{\"priceToBeat\":%.8f,\"candleStartSec\":%d,\"source\":\"gamma-api\"}",
+                priceToBeat, candleStartSec);
+        polymarketStorage.recordMarketEvent(slug, confirmTimestampMs, "price_to_beat_confirmed", payload);
+        return true;
+    }
+
+    /**
+     * Polls Gamma API for currently active tracked markets whose {@code priceToBeat} confirmation has not
+     * yet been recorded into the CLOB archive (covering Collector-Only mode when zero strategies are active).
+     *
+     * @param nowEpochSec       current epoch timestamp in seconds UTC
+     * @param pollDelaySeconds  minimum elapsed candle seconds before polling Gamma API (e.g. {@code 15})
+     */
+    public void pollPriceToBeatForActiveMarkets(long nowEpochSec, long pollDelaySeconds) {
+        if (nowEpochSec <= 0L || trackedMarketsBySlug.isEmpty()) {
+            return;
+        }
+        long minElapsed = Math.max(0L, pollDelaySeconds);
+        for (PolymarketMarketInfo market : List.copyOf(trackedMarketsBySlug.values())) {
+            String slug = market.slug();
+            long startSec = market.startSec();
+            long endSec = market.endSec();
+            if (startSec <= 0L || endSec <= startSec
+                    || nowEpochSec < startSec + minElapsed
+                    || nowEpochSec >= endSec
+                    || priceToBeatRecordedSlugs.contains(slug)) {
+                continue;
+            }
+            Optional<PolymarketMarketInfo> fetched = gammaClient.fetchMarketBySlug(slug, endSec - startSec);
+            if (fetched.isPresent() && fetched.get().hasPriceToBeat()) {
+                recordPriceToBeatConfirmed(slug, startSec, fetched.get().priceToBeat(), System.currentTimeMillis());
             }
         }
     }

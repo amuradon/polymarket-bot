@@ -2,7 +2,9 @@ package cz.polymarket.bot.engine;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
+import cz.polymarket.bot.collector.PolymarketLifecycleCoordinator;
 import cz.polymarket.bot.collector.storage.DailyOrderLatencyStorageManager;
+import cz.polymarket.bot.collector.storage.PolymarketMarketStorageManager;
 import cz.polymarket.bot.connector.binance.BinanceStreamConnector;
 import cz.polymarket.bot.connector.coinbase.CoinbaseStreamConnector;
 import cz.polymarket.bot.connector.kraken.KrakenStreamConnector;
@@ -14,6 +16,7 @@ import cz.polymarket.bot.connector.polymarket.auth.PolymarketSecretsResolver;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketClobRestClient;
 import cz.polymarket.bot.connector.polymarket.relayer.PolymarketRelayerClient;
 import cz.polymarket.bot.connector.polymarket.stream.PolymarketStreamParser;
+import cz.polymarket.bot.connector.spot.SpotHistoryBackfillClient;
 import cz.polymarket.bot.connector.ws.MarketWebSocketRuntime;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
@@ -679,21 +682,28 @@ class StrategyTradingEngineTest {
         HttpClient httpClient = HttpClient.newHttpClient();
         String baseHttpUrl = "http://localhost:" + port;
         StrategyParameterService paramService = createParameterService();
+        PolymarketGammaClient gammaClient = new PolymarketGammaClient(baseHttpUrl, httpClient, objectMapper);
+        PolymarketClobClient clobClient = new PolymarketClobClient(
+                vertx, marketWsRuntime, "ws://localhost:" + port + "/ws/clob", 1000L, 10000L);
         StrategyTradingEngine unconfiguredEngine = new StrategyTradingEngine(
                 paramService, emptyResolver,
                 new PolymarketClobRestClient(baseHttpUrl, httpClient, objectMapper, emptyResolver),
                 new PolymarketRelayerClient(baseHttpUrl, "", httpClient, objectMapper, emptyResolver, 20L, 2),
-                new PolymarketGammaClient(baseHttpUrl, httpClient, objectMapper),
-                new PolymarketClobClient(vertx, marketWsRuntime, "ws://localhost:" + port + "/ws/clob", 1000L, 10000L),
+                gammaClient,
+                clobClient,
                 new PolymarketPolyBoltClient(marketWsRuntime, "ws://localhost:" + port + "/ws/polybolt",
                         Optional.empty(), Optional.empty(), Optional.empty(), 1000L, 10000L, 30_000L),
                 binanceConnector, krakenConnector, coinbaseConnector,
+                new SpotHistoryBackfillClient(httpClient, objectMapper, baseHttpUrl, baseHttpUrl, baseHttpUrl),
+                new PolymarketLifecycleCoordinator(gammaClient, clobClient,
+                        new PolymarketMarketStorageManager(tempDir.resolve("collector-unconf").toString()),
+                        "BTCUSDT", List.of("15m", "5m"), 1),
                 new PolymarketStreamParser(objectMapper, "BTCUSDT"),
                 spotStreamProcessor, paperRepository, stateStore,
                 new SystemNetworkTelemetryMonitor(),
                 new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-1").toString(), objectMapper)),
                 vertx,
-                "BTCUSDT", false, false, 0.0, 250L, 1000.0, 0L, 0L, 0L, 0L, 0L, "STATIC", "EMPIRICAL", 15L
+                "BTCUSDT", false, false, 15, false, 0.0, 250L, 1000.0, 0L, 0L, 0L, 0L, 0L, "STATIC", "EMPIRICAL", 15L
         );
         createdEngines.add(unconfiguredEngine);
         assertThatThrownBy(() -> unconfiguredEngine.createInstance(new StrategyInstanceRequestDto(
@@ -1114,6 +1124,150 @@ class StrategyTradingEngineTest {
                 new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-2").toString(), objectMapper)));
     }
 
+    @Test
+    void shouldIsolatePaperPeerBookAndQueueFromConcurrentLiveRestingOrdersOnSameTimeframe() {
+        StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
+        engine.syncAccountBalance(5_000.0);
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "live-iso-15m", "Live-Iso", "AlmachMakerStrategy", "15m", "LIVE", 1_000.0,
+                null, null, null, null, null, null, Map.of()
+        ));
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-iso-15m", "Paper-Iso", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                null, null, null, null, null, null, Map.of()
+        ));
+        long startSec = 1_795_867_200L;
+        PolymarketMarketInfo market = new PolymarketMarketInfo(
+                "btc-updown-15m-" + startSec, "cond-iso", startSec, startSec + 900L,
+                List.of(TEST_TOKEN_UP_15M, TEST_TOKEN_DOWN_15M), false, 85_000.0, null);
+        engine.setActiveMarketInfo(Timeframe.FIFTEEN_MINUTES, market);
+
+        CoreTradingEngine liveCore = engine.getCoreEngine("live-iso-15m");
+        CoreTradingEngine paperCore = engine.getCoreEngine("paper-iso-15m");
+        long t0 = startSec * 1_000L + 5_000L;
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"book","asset_id":"%s","timestamp":"%d",
+                 "bids":[{"price":"0.50","size":"40"},{"price":"0.49","size":"30"}],
+                 "asks":[{"price":"0.52","size":"50"}]}
+                """.formatted(TEST_TOKEN_UP_15M, t0), t0);
+
+        // Rest a LIVE BUY order at 0.50 for 40 shares (acknowledged via ExecutionReport)
+        liveCore.setCurrentClockMs(t0 + 10L);
+        liveCore.submitOrder(new OrderCommand(
+                "live-rest-up", "BTCUSDT", TEST_TOKEN_UP_15M, Timeframe.FIFTEEN_MINUTES, "BUY",
+                BigDecimal.valueOf(0.50), BigDecimal.valueOf(40.0), OrderType.GTC_POST_ONLY));
+        liveCore.onExecutionReport(new cz.polymarket.bot.strategy.ExecutionReport(
+                "live-rest-up", "ex-live-1", "NEW",
+                BigDecimal.ZERO, BigDecimal.ZERO, t0 + 15L, "", true), t0 + 15L, 5L);
+
+        // PAPER must subtract LIVE's 40 resting shares from its own peer BBO and depth queries
+        assertThat(paperCore.getPeerRestingDepthAtTick(TradeDirection.UP, true, 5_000))
+                .isCloseTo(0.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(paperCore.getPeerBestBid(TradeDirection.UP))
+                .isCloseTo(0.49, org.assertj.core.data.Offset.offset(1e-6));
+
+        // PAPER submits GTC_POST_ONLY BUY @ 0.50 for 10 shares -> 0 peer shares ahead -> fills on 10-share SELL
+        paperCore.setCurrentClockMs(t0 + 20L);
+        paperCore.submitOrder(new OrderCommand(
+                "paper-rest-up", "BTCUSDT", TEST_TOKEN_UP_15M, Timeframe.FIFTEEN_MINUTES, "BUY",
+                BigDecimal.valueOf(0.50), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY));
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"last_trade_price","asset_id":"%s","side":"SELL","price":"0.50","size":"10","timestamp":"%d"}
+                """.formatted(TEST_TOKEN_UP_15M, t0 + 40L), t0 + 40L);
+
+        assertThat(paperCore.getOpenPositions()).hasSize(1);
+        assertThat(paperCore.getOpenPositions().getFirst().shares())
+                .isCloseTo(10.0, org.assertj.core.data.Offset.offset(1e-6));
+    }
+
+    @Test
+    void shouldReconcileTightCandleFlipAndMissedRolloverToExactCentInEngineAndRepository() {
+        StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-recon-15m", "Paper-Recon", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                null, null, null, null, null, null, Map.of()
+        ));
+        CoreTradingEngine paperCore = engine.getCoreEngine("paper-recon-15m");
+        paperCore.setMergeSettlementDelayMs(0L);
+        paperCore.setRedeemSettlementDelayMs(0L);
+
+        long candle1Start = 1_795_867_200L;
+        PolymarketMarketInfo m1 = new PolymarketMarketInfo(
+                "btc-updown-15m-" + candle1Start, "cond-1", candle1Start, candle1Start + 900L,
+                List.of(TEST_TOKEN_UP_15M, TEST_TOKEN_DOWN_15M), false, 85_000.0, null);
+        engine.setActiveMarketInfo(Timeframe.FIFTEEN_MINUTES, m1);
+
+        long t0 = candle1Start * 1_000L + 1_000L;
+        engine.onPolymarketCryptoTwap60s(t0, "btcusd", "polybolt", 85_000.0, 60, t0);
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"book","asset_id":"%s","timestamp":"%d",
+                 "bids":[{"price":"0.39","size":"50"}],
+                 "asks":[{"price":"0.42","size":"50"}]}
+                """.formatted(TEST_TOKEN_UP_15M, t0 + 100L), t0 + 100L);
+
+        paperCore.setCurrentClockMs(t0 + 200L);
+        paperCore.submitOrder(new OrderCommand(
+                "paper-buy-up", "BTCUSDT", TEST_TOKEN_UP_15M, Timeframe.FIFTEEN_MINUTES, "BUY",
+                BigDecimal.valueOf(0.40), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY));
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"last_trade_price","asset_id":"%s","side":"SELL","price":"0.40","size":"10","timestamp":"%d"}
+                """.formatted(TEST_TOKEN_UP_15M, t0 + 300L), t0 + 300L);
+        assertThat(paperCore.getOpenPositions()).hasSize(1);
+
+        // Settle tightly as DOWN via PolyBolt boundary rollover (84_999.99 < 85_000.00)
+        long candle2Start = candle1Start + 900L;
+        long rolloverTs = candle2Start * 1_000L + 1_000L;
+        engine.onPolymarketCryptoTwap60s(rolloverTs, "btcusd", "polybolt", 84_999.99, 60, rolloverTs);
+        assertThat(paperCore.getRealizedEquityUsd()).isCloseTo(996.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(paperRepository.getCurrentBalance("paper-recon-15m", 1_000.0))
+                .isCloseTo(996.0, org.assertj.core.data.Offset.offset(1e-6));
+
+        // Gamma resolves candle1 as UP -> full cent-exact reconciliation
+        int reconciled = engine.reconcileCandleWithAuthoritativeOutcome(
+                Timeframe.FIFTEEN_MINUTES, candle1Start, TradeDirection.UP, m1);
+        assertThat(reconciled).isEqualTo(1);
+        assertThat(paperCore.getRealizedEquityUsd()).isCloseTo(1_006.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(paperCore.getCashBalanceUsd()).isCloseTo(1_006.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(paperRepository.getCurrentBalance("paper-recon-15m", 1_000.0))
+                .isCloseTo(1_006.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(paperRepository.getTrades("paper-recon-15m")).hasSize(1);
+        assertThat(paperRepository.getTrades("paper-recon-15m").getFirst().netPnl())
+                .isCloseTo(6.0, org.assertj.core.data.Offset.offset(1e-6));
+
+        // Now open a position in candle 2 and simulate a missed PolyBolt rollover (>10s late)
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"book","asset_id":"%s","timestamp":"%d",
+                 "bids":[{"price":"0.49","size":"50"}],
+                 "asks":[{"price":"0.52","size":"50"}]}
+                """.formatted(TEST_TOKEN_UP_15M, rolloverTs + 400L), rolloverTs + 400L);
+        paperCore.setCurrentClockMs(rolloverTs + 500L);
+        paperCore.submitOrder(new OrderCommand(
+                "paper-buy-up-2", "BTCUSDT", TEST_TOKEN_UP_15M, Timeframe.FIFTEEN_MINUTES, "BUY",
+                BigDecimal.valueOf(0.50), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY));
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"last_trade_price","asset_id":"%s","side":"SELL","price":"0.50","size":"10","timestamp":"%d"}
+                """.formatted(TEST_TOKEN_UP_15M, rolloverTs + 600L), rolloverTs + 600L);
+        assertThat(paperCore.getOpenPositions()).hasSize(1);
+
+        long candle3Start = candle2Start + 900L;
+        long missedRolloverTs = candle3Start * 1_000L + 30_000L; // > 10s late -> deferred
+        engine.onPolymarketCryptoTwap60s(missedRolloverTs, "btcusd", "polybolt", 85_500.0, 60, missedRolloverTs);
+        assertThat(paperCore.getOpenPositions()).isEmpty();
+        // Equity unchanged while deferred awaiting authoritative Gamma settlement
+        assertThat(paperCore.getRealizedEquityUsd()).isCloseTo(1_006.0, org.assertj.core.data.Offset.offset(1e-6));
+
+        int settledDeferred = engine.reconcileCandleWithAuthoritativeOutcome(
+                Timeframe.FIFTEEN_MINUTES, candle2Start, TradeDirection.UP, null);
+        assertThat(settledDeferred).isEqualTo(1);
+        // Idempotent on duplicate Gamma notification with same outcome
+        assertThat(engine.reconcileCandleWithAuthoritativeOutcome(
+                Timeframe.FIFTEEN_MINUTES, candle2Start, TradeDirection.UP, null)).isZero();
+        // Paid $5.00, won $10.00 -> +$5.00 net => $1,006.00 + $5.00 = $1,011.00
+        assertThat(paperCore.getRealizedEquityUsd()).isCloseTo(1_011.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(paperRepository.getCurrentBalance("paper-recon-15m", 1_000.0))
+                .isCloseTo(1_011.0, org.assertj.core.data.Offset.offset(1e-6));
+    }
+
     private StrategyTradingEngine createEngineWithLatencyConfig(
             boolean streamsEnabled,
             long maxQuoteAgeMs,
@@ -1133,13 +1287,16 @@ class StrategyTradingEngineTest {
         );
         HttpClient httpClient = HttpClient.newHttpClient();
         String baseHttpUrl = "http://localhost:" + port;
+        PolymarketGammaClient gammaClient = new PolymarketGammaClient(baseHttpUrl, httpClient, objectMapper);
+        PolymarketClobClient clobClient = new PolymarketClobClient(
+                vertx, marketWsRuntime, "ws://localhost:" + port + "/ws/clob", 1000L, 10000L);
         StrategyTradingEngine engine = new StrategyTradingEngine(
                 createParameterService(),
                 secretsResolver,
                 new PolymarketClobRestClient(baseHttpUrl, httpClient, objectMapper, secretsResolver),
                 new PolymarketRelayerClient(baseHttpUrl, "", httpClient, objectMapper, secretsResolver, 20L, 2),
-                new PolymarketGammaClient(baseHttpUrl, httpClient, objectMapper),
-                new PolymarketClobClient(vertx, marketWsRuntime, "ws://localhost:" + port + "/ws/clob", 1000L, 10000L),
+                gammaClient,
+                clobClient,
                 new PolymarketPolyBoltClient(
                         marketWsRuntime, "ws://localhost:" + port + "/ws/polybolt",
                         Optional.of("api-key-live"),
@@ -1149,6 +1306,10 @@ class StrategyTradingEngineTest {
                 binanceConnector,
                 krakenConnector,
                 coinbaseConnector,
+                new SpotHistoryBackfillClient(httpClient, objectMapper, baseHttpUrl, baseHttpUrl, baseHttpUrl),
+                new PolymarketLifecycleCoordinator(gammaClient, clobClient,
+                        new PolymarketMarketStorageManager(tempDir.resolve("collector-test").toString()),
+                        "BTCUSDT", List.of("15m", "5m"), 1),
                 new PolymarketStreamParser(objectMapper, "BTCUSDT"),
                 spotStreamProcessor,
                 paperRepository,
@@ -1158,6 +1319,8 @@ class StrategyTradingEngineTest {
                 vertx,
                 "BTCUSDT",
                 streamsEnabled,
+                false,
+                15,
                 false,
                 0.0,
                 maxQuoteAgeMs,

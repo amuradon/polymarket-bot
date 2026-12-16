@@ -70,7 +70,8 @@ class DataCollectorServiceTest {
                 List.of("15m", "5m"),
                 true,
                 false,
-                false
+                false,
+                15L
         );
 
         service.startStreams(nowSec);
@@ -138,7 +139,8 @@ class DataCollectorServiceTest {
                 List.of("15m"),
                 true,
                 true,
-                true
+                true,
+                15L
         );
 
         service.startStreams(nowSec);

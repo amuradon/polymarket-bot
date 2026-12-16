@@ -135,7 +135,8 @@ class BacktestEngineHistoricalEc3Test {
                         0.0,
                         100L,
                         50L,
-                        50L
+                        50L,
+                        0L
                 );
                 BacktestResult resFifo = engineFifo.runBacktest(null, new BacktestRunRequest(
                         "FIFO Run", probeStrategy.getName(), "BTCUSDT", null, TEST_DATE, TEST_DATE,
@@ -172,7 +173,8 @@ class BacktestEngineHistoricalEc3Test {
                         0.0,
                         100L,
                         50L,
-                        50L
+                        50L,
+                        0L
                 );
                 engineLb.setDefaultHistoricalMakerFillMode(HistoricalMakerFillMode.CONSERVATIVE_LOWER_BOUND);
                 BacktestResult resLb = engineLb.runBacktest(null, new BacktestRunRequest(

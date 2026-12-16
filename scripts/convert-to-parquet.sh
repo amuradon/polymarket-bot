@@ -214,6 +214,22 @@ discovered_rows AS (
     CROSS JOIN tokens t
     WHERE r.ts IS NOT NULL
 ),
+price_to_beat_rows AS (
+    SELECT
+        r.ts,
+        COALESCE(TRY_CAST(r.payload->>'candleStartSec' AS UBIGINT) * 1000::UBIGINT, 0::UBIGINT) AS server_ts,
+        (r.frame_id * 8)::UINTEGER AS frame_id,
+        5::UTINYINT AS event_code,
+        NULL::BOOLEAN AS is_up,
+        NULL::BOOLEAN AS is_bid,
+        NULL::USMALLINT AS tick,
+        TRY_CAST(r.payload->>'priceToBeat' AS DOUBLE) AS size,
+        NULL::VARCHAR AS up_token_id,
+        NULL::VARCHAR AS down_token_id
+    FROM raw_numbered r
+    WHERE r.event_type = 'price_to_beat_confirmed'
+      AND TRY_CAST(r.payload->>'priceToBeat' AS DOUBLE) > 0.0
+),
 unwrapped_objects AS (
     SELECT
         r.ts,
@@ -222,7 +238,7 @@ unwrapped_objects AS (
         COALESCE(r.payload->>'event_type', r.event_type) AS obj_event_type,
         r.payload AS obj
     FROM raw_numbered r
-    WHERE r.event_type != 'market_discovered'
+    WHERE r.event_type NOT IN ('market_discovered', 'price_to_beat_confirmed')
       AND json_type(r.payload) = 'OBJECT'
     UNION ALL
     SELECT
@@ -235,7 +251,7 @@ unwrapped_objects AS (
         ) AS obj_event_type,
         u.obj AS obj
     FROM raw_numbered r, UNNEST(CAST(r.payload AS JSON[])) WITH ORDINALITY AS u(obj, ord)
-    WHERE r.event_type != 'market_discovered'
+    WHERE r.event_type NOT IN ('market_discovered', 'price_to_beat_confirmed')
       AND json_type(r.payload) = 'ARRAY'
       AND json_array_length(r.payload) > 0
 ),
@@ -385,6 +401,7 @@ trade_rows AS (
 )
 SELECT * FROM (
     SELECT * FROM discovered_rows
+    UNION ALL SELECT * FROM price_to_beat_rows
     UNION ALL SELECT * FROM book_rows
     UNION ALL SELECT * FROM price_change_rows
     UNION ALL SELECT * FROM bbo_hint_rows
@@ -526,7 +543,7 @@ EOF
             FROM read_json('$input_path', columns={'ts': 'UBIGINT', 'type': 'VARCHAR', 'payload': 'JSON'}, format='newline_delimited', maximum_object_size=67108864)
         )
     )
-    WHERE event_type = 'market_discovered'
+    WHERE event_type IN ('market_discovered', 'price_to_beat_confirmed')
        OR prev_dup_ts IS NULL
        OR (CAST(ts AS BIGINT) - CAST(prev_dup_ts AS BIGINT)) > 2000
 EOF
