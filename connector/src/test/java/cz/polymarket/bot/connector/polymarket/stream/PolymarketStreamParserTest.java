@@ -131,8 +131,14 @@ class PolymarketStreamParserTest {
         }
 
         @Override
-        public void onLastTrade(boolean isUp, boolean isBid, int tick, double size, long recvTimestampMs) {
-            lastTradeEvents.add(isUp + ":" + isBid + ":" + tick + ":" + size + ":" + recvTimestampMs);
+        public void onLastTrade(
+                boolean isUp,
+                boolean isBid,
+                int tick,
+                double size,
+                long serverTimestampMs,
+                long recvTimestampMs) {
+            lastTradeEvents.add(isUp + ":" + isBid + ":" + tick + ":" + size + ":" + serverTimestampMs + ":" + recvTimestampMs);
         }
 
         double bestBid(boolean isUp) {
@@ -446,7 +452,23 @@ class PolymarketStreamParserTest {
                 }
                 """, 1792741513010L, tradeSink);
         assertThat(quoteUpdated).isFalse();
-        assertThat(tradeSink.lastTradeEvents).containsExactly("true:false:4800:42.5:1792741513010");
+        assertThat(tradeSink.lastTradeEvents)
+                .containsExactly("true:false:4800:42.5:1792741513000:1792741513010");
+
+        // Missing server timestamp falls back cleanly to 0L
+        assertThat(parser.applyClobFrame("""
+                {
+                  "event_type": "last_trade_price",
+                  "asset_id": "token_down_trade",
+                  "side": "BUY",
+                  "price": "0.52",
+                  "size": "10.0"
+                }
+                """, 1792741513050L, tradeSink)).isFalse();
+        assertThat(tradeSink.lastTradeEvents).containsExactly(
+                "true:false:4800:42.5:1792741513000:1792741513010",
+                "false:true:5200:10.0:0:1792741513050"
+        );
 
         String descendingSnapshotJson = """
                 {

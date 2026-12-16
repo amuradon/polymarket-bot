@@ -120,13 +120,13 @@ class CoreTradingEngineMakerTest {
         assertThat(simClob.getRestingOrderCount()).isEqualTo(1);
 
         // Sell taker trades 80 shares @ 0.48 UP -> consumes only 80 of 100 queueAhead (still 0 filled for us)
-        simClob.onLastTrade(true, false, 4800, 80.0, 1_100L);
+        simClob.onLastTrade(true, false, 4800, 80.0, 1_100L, 1_100L);
         drainQueue(pq, engine, 1_150L);
         assertThat(engine.getOpenPositions()).isEmpty();
         assertThat(strategy.ctx.getOpenOrders().getFirst().remainingShares()).isCloseTo(50.0, within(1e-6));
 
         // Sell taker trades 40 shares @ 0.48 UP -> clears remaining 20 queueAhead and fills 20 of our 50 shares!
-        simClob.onLastTrade(true, false, 4800, 40.0, 1_200L);
+        simClob.onLastTrade(true, false, 4800, 40.0, 1_200L, 1_200L);
         drainQueue(pq, engine, 1_250L);
         assertThat(engine.getOpenPositions()).hasSize(1);
         assertThat(engine.getOpenPositions().getFirst().shares()).isCloseTo(20.0, within(1e-6));
@@ -138,7 +138,7 @@ class CoreTradingEngineMakerTest {
         assertThat(engine.getCashBalanceUsd()).isCloseTo(1_000.0 - 0.48 * 20.0, within(1e-6));
 
         // Binary complementarity: BUY taker on DOWN @ 0.52 is economically equivalent to SELL taker on UP @ 0.48!
-        simClob.onLastTrade(false, true, 5200, 30.0, 1_300L);
+        simClob.onLastTrade(false, true, 5200, 30.0, 1_300L, 1_300L);
         drainQueue(pq, engine, 1_350L);
         assertThat(strategy.ctx.getOpenOrders()).isEmpty();
         assertThat(strategy.ctx.getReservedBuyCollateralUsd()).isCloseTo(0.0, within(1e-9));
@@ -184,7 +184,7 @@ class CoreTradingEngineMakerTest {
         simClob.onOrderBookMutated(1_100L);
 
         // Only 20 traded -> 10 ahead + 10 for us
-        simClob.onLastTrade(true, false, 4800, 20.0, 1_110L);
+        simClob.onLastTrade(true, false, 4800, 20.0, 1_110L, 1_110L);
         drainQueue(pq, engine, 1_150L);
         assertThat(strategy.ctx.getOpenOrders().getFirst().remainingShares()).isCloseTo(15.0, within(1e-6));
 
@@ -296,7 +296,7 @@ class CoreTradingEngineMakerTest {
         assertThat(strategy.ctx.getOpenOrders()).hasSize(2);
 
         // Fill UP bid via L2 trade at 0.40 -> earns negative parabolic maker rebate: 50 * (-0.02) * 0.40 * 0.60 = -$0.24
-        simClob.onLastTrade(true, false, 4000, 100.0, 1_100L);
+        simClob.onLastTrade(true, false, 4000, 100.0, 1_100L, 1_100L);
         assertThat(engine.getOpenPositions()).hasSize(1);
         Position upPos = engine.getOpenPositions().getFirst();
         assertThat(upPos.entryFee()).isCloseTo(-0.24, within(1e-6));
@@ -331,7 +331,7 @@ class CoreTradingEngineMakerTest {
         strategy.ctx.getExecutionRouter().cancelOrder("ask-up-clamp");
 
         // Fill SELL 30 UP @ 0.55 -> partial close preserves negative buy rebate pro-rata!
-        simClob.onLastTrade(true, true, 5500, 100.0, 1_200L);
+        simClob.onLastTrade(true, true, 5500, 100.0, 1_200L, 1_200L);
         assertThat(strategy.ctx.getOpenShares(TradeDirection.UP)).isCloseTo(20.0, within(1e-6));
         assertThat(strategy.ctx.getAvailableSharesToSell(TradeDirection.UP)).isCloseTo(20.0, within(1e-6));
         assertThat(engine.getOpenPositions()).hasSize(1);
@@ -387,7 +387,7 @@ class CoreTradingEngineMakerTest {
                 .isEqualTo(OpenOrder.OrderStatus.PENDING_CANCEL);
 
         // At t = 901110ms (BEFORE cancel reaches matching engine at 901120ms), aggressive trade hits 0.45 UP!
-        simClob.onLastTrade(true, false, 4500, 20.0, 901_110L);
+        simClob.onLastTrade(true, false, 4500, 20.0, 901_110L, 901_110L);
         drainQueue(pq, engine, 901_200L);
 
         // Fill must win cleanly, position opened, and no spurious cancellation corruption!
@@ -528,7 +528,7 @@ class CoreTradingEngineMakerTest {
         assertThat(snap2).isSameAs(snap1);
 
         // Partial fill of 4 sh @ 0.47 updates snapshot + O(1) VWAP
-        simClob.onLastTrade(true, false, 4700, 89.0, 901_030L);
+        simClob.onLastTrade(true, false, 4700, 89.0, 901_030L, 901_030L);
         List<OpenOrder> snapAfterPartial = ctx.getOpenOrders();
         assertThat(snapAfterPartial).isNotSameAs(snap1);
         assertThat(snapAfterPartial.getFirst().remainingShares()).isCloseTo(6.0, within(1e-9));
@@ -773,7 +773,7 @@ class CoreTradingEngineMakerTest {
         assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(2_000L);
 
         // 2. Passive maker fill arrives on trade print at t=2500ms -> pure 15ms inbound return (2515ms), NO 970ms CLOB lag
-        simClob.onLastTrade(true, false, 4800, 120.0, 2_500L);
+        simClob.onLastTrade(true, false, 4800, 120.0, 2_500L, 2_500L);
         drainQueue(pq, engine, 2_514L);
         assertThat(strategy.reports).hasSize(1);
         drainQueue(pq, engine, 2_515L);
@@ -863,7 +863,7 @@ class CoreTradingEngineMakerTest {
         // Aggressive trade hits 0.490 UP at t=2200ms -> fills before overlapped DELETE arrives at 2265ms!
         // /ws/user fill notification arrives at 2200 + 15 + 120 = 2335ms; HTTP ambiguous not_canceled arrives at 2265 + 15 = 2280ms
         // and holds in AWAITING_WS_RESOLUTION (emitting neither premature CANCELLED nor retry-spamming CANCEL_REJECTED).
-        simClob.onLastTrade(true, false, 4900, 25.0, 2_200L);
+        simClob.onLastTrade(true, false, 4900, 25.0, 2_200L, 2_200L);
         assertThat(simClob.getRestingOrderCount()).isZero();
         drainQueue(pq, engine, 2_280L);
         assertThat(strategy.reports.getLast().status()).isEqualTo("NEW");

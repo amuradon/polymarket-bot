@@ -1003,15 +1003,22 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
      * all price-time-prioritized resting orders (including tail-peer depletion across swept levels)
      * and restoring any provisional {@code 150 ms} pro-rata clamp reductions before running exact FIFO.
      *
-     * @param isUp       {@code true} if the trade printed on the UP token, {@code false} for DOWN
-     * @param isBuyTaker {@code true} if the aggressor was {@code BUY}, {@code false} for {@code SELL}
-     * @param tradeTick  1-bps trade tick in {@code [1, 10_000]}
-     * @param tradeSize  traded share quantity
-     * @param eventTsMs  trade event timestamp in epoch milliseconds UTC
+     * @param isUp              {@code true} if the trade printed on the UP token, {@code false} for DOWN
+     * @param isBuyTaker        {@code true} if the aggressor was {@code BUY}, {@code false} for {@code SELL}
+     * @param tradeTick         1-bps trade tick in {@code [1, 10_000]}
+     * @param tradeSize         traded share quantity
+     * @param serverTimestampMs exchange matching-engine timestamp in epoch ms UTC ({@code <= 0} if unavailable)
+     * @param eventTsMs         local receipt / simulated event timestamp in epoch milliseconds UTC
      */
-    public void onLastTrade(boolean isUp, boolean isBuyTaker, int tradeTick, double tradeSize, long eventTsMs) {
+    public void onLastTrade(
+            boolean isUp,
+            boolean isBuyTaker,
+            int tradeTick,
+            double tradeSize,
+            long serverTimestampMs,
+            long eventTsMs) {
         typedTradesSeen = true;
-        orderBook.recordTradeTimestamp(0L, eventTsMs);
+        orderBook.recordTradeTimestamp(serverTimestampMs, eventTsMs);
         if (latencyModel != null) {
             latencyModel.onClobMarketFrame(eventTsMs);
         }

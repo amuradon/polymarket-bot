@@ -411,8 +411,8 @@ class ParameciumMakerStrategyTest {
             engine.onOrderBookUpdated(ts);
 
             // Aggressor sells UP down to 0.45, filling our 0.46 and 0.45 UP maker orders (50 shares per wave)
-            sim.onLastTrade(true, false, 4600, 100.0, ts + 100L);
-            sim.onLastTrade(true, false, 4500, 100.0, ts + 150L);
+            sim.onLastTrade(true, false, 4600, 100.0, ts + 100L, ts + 100L);
+            sim.onLastTrade(true, false, 4500, 100.0, ts + 150L, ts + 150L);
         }
 
         assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(150.0, within(1e-6));
@@ -427,7 +427,7 @@ class ParameciumMakerStrategyTest {
                 .hasSize(strategy.getConfig().ladderLevels());
 
         // Now fill 1 rung (25 shares) on DOWN -> net UP imbalance drops from +150 to +125 (25 shares headroom unlocked on UP!)
-        sim.onLastTrade(false, false, 4600, 100.0, tCheck + 200L);
+        sim.onLastTrade(false, false, 4600, 100.0, tCheck + 200L, tCheck + 200L);
         assertThat(engine.getOpenShares(TradeDirection.DOWN)).isCloseTo(25.0, within(1e-6));
 
         long tResume = cStartMs + 22_000L;
@@ -603,8 +603,8 @@ class ParameciumMakerStrategyTest {
                 .map(o -> Math.round(o.limitPrice() * 100.0)).toList()).containsExactlyInAnyOrder(45L, 44L);
 
         // 2. Fill 50 UP shares (2 rungs @ 45c & 44c) -> openUp = 50, openDown = 0 (u_Up = +0.50, u_Down = -0.50).
-        sim.onLastTrade(true, false, 4500, 100.0, t10s + 100L);
-        sim.onLastTrade(true, false, 4400, 100.0, t10s + 150L);
+        sim.onLastTrade(true, false, 4500, 100.0, t10s + 100L, t10s + 100L);
+        sim.onLastTrade(true, false, 4400, 100.0, t10s + 150L, t10s + 150L);
 
         long t11s = cStartMs + 11_000L;
         engine.onCoinbaseUsdTrade(t11s, 50_000.0, 0.5, true);
@@ -634,8 +634,8 @@ class ParameciumMakerStrategyTest {
                 .map(o -> Math.round(o.limitPrice() * 100.0)).toList()).allMatch(c -> c <= 52L);
 
         // 3. Verify zero self-cancel when effectiveBaseEdge hits the 0.0 floor under extreme underweight skew (u = -1.0 in low-Gamma wing).
-        sim.onLastTrade(true, false, 5200, 100.0, t11_8s + 100L);
-        sim.onLastTrade(true, false, 4200, 100.0, t11_8s + 150L);
+        sim.onLastTrade(true, false, 5200, 100.0, t11_8s + 100L, t11_8s + 100L);
+        sim.onLastTrade(true, false, 4200, 100.0, t11_8s + 150L, t11_8s + 150L);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(100.0, within(1e-6));
 
         long t250s = cStartMs + 250_000L;
@@ -1686,7 +1686,7 @@ class ParameciumMakerStrategyTest {
         engine.onCoinbaseUsdTrade(t10s, 50_000.0, 0.5, true);
         setBook(book, t10s, 4800, 5200, 4800, 5200);
         engine.onOrderBookUpdated(t10s);
-        sim.onLastTrade(true, false, 4600, 30.0, t10s + 50L);
+        sim.onLastTrade(true, false, 4600, 30.0, t10s + 50L, t10s + 50L);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(20.0, within(1e-6));
 
         // 2. Verify passiveOffsetCent is floored at 0 when u_Down = -0.50 (even with inventoryBboSkewCents = 3.0,

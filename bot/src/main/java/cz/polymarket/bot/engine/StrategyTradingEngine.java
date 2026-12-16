@@ -40,6 +40,8 @@ import cz.polymarket.bot.engine.LiveOrderExecutionManager.LiveMarketTelemetryCon
 import cz.polymarket.bot.engine.LiveOrderExecutionManager.LocalRestFill;
 import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireUserOrderEvent;
 import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireUserTradeEvent;
+import cz.polymarket.bot.monitoring.OrderLatencyCategory;
+import cz.polymarket.bot.monitoring.OrderLatencySource;
 import cz.polymarket.bot.monitoring.OrderLatencyTracker;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor.MonitoredThreadSpec;
@@ -147,6 +149,8 @@ public class StrategyTradingEngine {
     private final long defaultPaperMaxTakerClobLatencyMs;
     private final long defaultPaperMakerClobLatencyMs;
     private final long defaultPaperUserWsLatencyMs;
+    private final ClobLatencyMode defaultPaperClobLatencyMode;
+    private final HeuristicLatencyPreset defaultPaperClobLatencyPreset;
     private final long priceToBeatPollDelaySeconds;
 
     private final Object strategyLock = new Object();
@@ -155,11 +159,13 @@ public class StrategyTradingEngine {
     private final Map<String, ManagedStrategyInstance> instances = new LinkedHashMap<>();
 
     private record ClobLatencyFeedback(
+            OrderLatencyCategory category,
+            OrderLatencySource source,
             String timeframe,
             long timestampMs,
             long rttMs,
             long wsExtraLagMs,
-            boolean isProbe) {
+            boolean timedOut) {
     }
 
     private final ConcurrentLinkedQueue<CompletedExecution> executionReportQueue = new ConcurrentLinkedQueue<>();
@@ -252,6 +258,8 @@ public class StrategyTradingEngine {
             @ConfigProperty(name = "polymarket.paper.max-taker-clob-latency-ms", defaultValue = "0") long defaultPaperMaxTakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.paper.maker-clob-latency-ms", defaultValue = "10") long defaultPaperMakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.paper.user-ws-latency-ms", defaultValue = "0") long defaultPaperUserWsLatencyMs,
+            @ConfigProperty(name = "polymarket.paper.clob-latency-mode", defaultValue = "REPLAY_WITH_HEURISTIC_FALLBACK") String defaultPaperClobLatencyMode,
+            @ConfigProperty(name = "polymarket.paper.clob-latency-preset", defaultValue = "EMPIRICAL") String defaultPaperClobLatencyPreset,
             @ConfigProperty(name = "polymarket.trading.price-to-beat-poll-delay-seconds", defaultValue = "15") long priceToBeatPollDelaySeconds) {
         if (strategyParameterService == null || secretsResolver == null || clobRestClient == null
                 || relayerClient == null || gammaClient == null || clobWsClient == null || polyBoltClient == null
@@ -304,6 +312,10 @@ public class StrategyTradingEngine {
         this.defaultPaperMaxTakerClobLatencyMs = defaultPaperMaxTakerClobLatencyMs;
         this.defaultPaperMakerClobLatencyMs = defaultPaperMakerClobLatencyMs;
         this.defaultPaperUserWsLatencyMs = defaultPaperUserWsLatencyMs;
+        this.defaultPaperClobLatencyMode = ClobLatencyMode.parseOrDefault(
+                defaultPaperClobLatencyMode, ClobLatencyMode.REPLAY_WITH_HEURISTIC_FALLBACK);
+        this.defaultPaperClobLatencyPreset = HeuristicLatencyPreset.parseOrDefault(
+                defaultPaperClobLatencyPreset, HeuristicLatencyPreset.EMPIRICAL);
         this.priceToBeatPollDelaySeconds = Math.max(0L, priceToBeatPollDelaySeconds);
 
         for (Timeframe tf : Timeframe.values()) {
@@ -444,6 +456,7 @@ public class StrategyTradingEngine {
                                 inst.config.mode() == StrategyMode.LIVE,
                                 savedInst.openPositions()
                         );
+                        updatePaperActiveCandleEndMs(inst, candleEndSec);
                         if (inst.config.mode() == StrategyMode.LIVE && savedInst.realizedEquityUsd() > 0.0) {
                             inst.coreEngine.restoreAccountBalances(restoredBalance, savedInst.realizedEquityUsd());
                         }
@@ -2027,6 +2040,7 @@ public class StrategyTradingEngine {
                             }
                             inst.privatePaperBook.setMarketTokenIds(nextMarket.yesTokenId(), nextMarket.noTokenId());
                         }
+                        updatePaperActiveCandleEndMs(inst, nextMarket.endSec());
                     } catch (Throwable t) {
                         inst.lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
                         Log.errorf("Error rotating market on instance %s: %s", inst.config.instanceId(), t.getMessage());
@@ -2137,6 +2151,7 @@ public class StrategyTradingEngine {
                     }
                     inst.privatePaperBook.setMarketTokenIds(marketInfo.yesTokenId(), marketInfo.noTokenId());
                 }
+                updatePaperActiveCandleEndMs(inst, marketInfo.endSec());
             }
         }
     }
@@ -2203,6 +2218,7 @@ public class StrategyTradingEngine {
                             if (inst.paperExecutionEngine != null && prevCandleStartSec > 0L) {
                                 inst.paperExecutionEngine.clearAllRestingOrders();
                             }
+                            updatePaperActiveCandleEndMs(inst, newCandleStartSec + tfCtx.durationSeconds);
                             if (tfCtx.gammaPriceToBeatVerifiedStartSec == newCandleStartSec
                                     && tfCtx.lastBoundaryTwapStartSec == newCandleStartSec
                                     && tfCtx.lastBoundaryTwapPrice > 0.0) {
@@ -3045,6 +3061,7 @@ public class StrategyTradingEngine {
         PolymarketOrderBook instanceBook;
         PolymarketOrderBook privatePaperBook = null;
         SimulatedClobExecutionEngine paperSim = null;
+        ReplayClobLatencyModel paperReplayLatencyModel = null;
 
         if (isPaper) {
             privatePaperBook = new PolymarketOrderBook();
@@ -3059,6 +3076,20 @@ public class StrategyTradingEngine {
             );
             if (defaultPaperMaxTakerClobLatencyMs > config.paperTakerClobLatencyMs()) {
                 paperSim.setMaxTakerClobLatencyMs(defaultPaperMaxTakerClobLatencyMs);
+            }
+            ClobLatencyModelConfig latencyCfg = ClobLatencyModelConfig.ofPreset(
+                    defaultPaperClobLatencyMode, defaultPaperClobLatencyPreset, ClobLatencyModelConfig.DEFAULT_SEED);
+            ClobLatencyModel activeLatencyModel = null;
+            if (latencyCfg.mode() == ClobLatencyMode.HEURISTIC_ONLY) {
+                activeLatencyModel = new HeuristicClobLatencyModel(latencyCfg);
+            } else if (latencyCfg.mode() == ClobLatencyMode.REPLAY_WITH_HEURISTIC_FALLBACK) {
+                paperReplayLatencyModel = new ReplayClobLatencyModel(
+                        new HeuristicClobLatencyModel(latencyCfg),
+                        config.paperNetworkLatencyMs());
+                activeLatencyModel = paperReplayLatencyModel;
+            }
+            if (activeLatencyModel != null) {
+                paperSim.setClobLatencyModel(activeLatencyModel);
             }
         } else {
             instanceBook = tfCtx.liveOrderBook;
@@ -3078,11 +3109,19 @@ public class StrategyTradingEngine {
         core.setInitialCapitalUsd(config.allocatedCapitalUsd());
         core.setMaxQuoteAgeMs(config.maxQuoteAgeMs());
         core.setMakerFeeRate(config.makerFeeRate());
+        Double explicitTakerFeeRate = PolymarketFeeSchedule.resolveExplicitTakerFeeRate(config.strategyParams());
+        if (explicitTakerFeeRate != null) {
+            core.setTakerFeeRate(explicitTakerFeeRate);
+        }
         core.setEnforceClobMinimums(true);
         core.setTradingEnabled(config.mode() != StrategyMode.OFF);
         if (isPaper) {
             core.setMergeSettlementDelayMs(CoreTradingEngine.DEFAULT_MERGE_SETTLEMENT_DELAY_MS);
             core.setRedeemSettlementDelayMs(CoreTradingEngine.DEFAULT_REDEEM_SETTLEMENT_DELAY_MS);
+            if (paperSim.getClobLatencyModel() != null) {
+                paperSim.setSyntheticProbeSink((ts, rtt, wsLag) ->
+                        core.recordClobLatencySample(ts, rtt, wsLag, true));
+            }
         }
 
         ManagedStrategyInstance inst = new ManagedStrategyInstance(
@@ -3092,6 +3131,7 @@ public class StrategyTradingEngine {
                 core,
                 privatePaperBook,
                 paperSim,
+                paperReplayLatencyModel,
                 configured.effectiveParams(),
                 configured.appliedOverrides()
         );
@@ -3156,16 +3196,19 @@ public class StrategyTradingEngine {
                     market.noTokenId(),
                     true
             );
+            updatePaperActiveCandleEndMs(inst, market.endSec());
         } else if (tfCtx.lastBoundaryTwapStartSec > 0L) {
             activeStartSec = tfCtx.lastBoundaryTwapStartSec;
+            long candleEndSec = activeStartSec + tfCtx.durationSeconds;
             inst.coreEngine.beginCandleCycle(
                     activeStartSec,
-                    activeStartSec + tfCtx.durationSeconds,
+                    candleEndSec,
                     tfCtx.lastBoundaryTwapPrice,
                     tfCtx.liveOrderBook.getUpTokenId(),
                     tfCtx.liveOrderBook.getDownTokenId(),
                     true
             );
+            updatePaperActiveCandleEndMs(inst, candleEndSec);
         }
         if (activeStartSec > 0L && inst.coreEngine.getTwapOpenPrice() > 0.0) {
             if (tfCtx.gammaPriceToBeatVerifiedStartSec == activeStartSec) {
@@ -3302,13 +3345,22 @@ public class StrategyTradingEngine {
         }
     }
 
+    private static void updatePaperActiveCandleEndMs(ManagedStrategyInstance inst, long candleEndSec) {
+        if (inst.paperExecutionEngine != null && candleEndSec > 0L) {
+            inst.paperExecutionEngine.setActiveCandleEndMs(candleEndSec * 1_000L);
+        }
+    }
+
     private void onFastClobLatencyObserved(
+            OrderLatencyCategory category,
+            OrderLatencySource source,
             String timeframe,
             long timestampMs,
             long rttMs,
             long wsExtraLagMs,
-            boolean isProbe) {
-        ClobLatencyFeedback feedback = new ClobLatencyFeedback(timeframe, timestampMs, rttMs, wsExtraLagMs, isProbe);
+            boolean timedOut) {
+        ClobLatencyFeedback feedback = new ClobLatencyFeedback(
+                category, source, timeframe, timestampMs, rttMs, wsExtraLagMs, timedOut);
         Thread stratWorker = this.marketStrategyThread;
         if (workersRunning.get() && stratWorker != null && Thread.currentThread() != stratWorker) {
             clobLatencyFeedbackQueue.offer(feedback);
@@ -3319,23 +3371,67 @@ public class StrategyTradingEngine {
     }
 
     private void deliverClobLatencyFeedbackLockedSafe(ClobLatencyFeedback feedback) {
+        OrderLatencyCategory cat = feedback.category();
+        OrderLatencySource src = feedback.source();
+        if (cat == null || src == null) {
+            return;
+        }
+        boolean isProbe = src == OrderLatencySource.PROBE;
+        boolean isMakerCat = cat == OrderLatencyCategory.MAKER_PLACE || cat == OrderLatencyCategory.MAKER_CANCEL;
+        boolean feedLiveCongestion = isMakerCat || (cat == OrderLatencyCategory.TAKER_ORDER && !isProbe);
+        boolean feedPaperCongestion = isProbe && isMakerCat;
+        byte replayCatCode = toReplayCategoryCode(cat);
+        byte replaySrcCode = isProbe ? ReplayClobLatencyModel.SRC_PROBE : ReplayClobLatencyModel.SRC_LIVE_ORDER;
+        int replayRtt = feedback.rttMs() >= 0L ? (int) Math.min(Integer.MAX_VALUE, feedback.rttMs()) : -1;
+        int replayWsLag = feedback.wsExtraLagMs() >= 0L ? (int) Math.min(Integer.MAX_VALUE, feedback.wsExtraLagMs()) : -1;
+        byte replayOutcome = feedback.timedOut()
+                ? ReplayClobLatencyModel.OUTCOME_TIMEOUT_500
+                : ReplayClobLatencyModel.OUTCOME_NORMAL;
+
         synchronized (strategyLock) {
             String fbTf = feedback.timeframe();
             boolean hasTfFilter = fbTf != null && !fbTf.isBlank();
             for (ManagedStrategyInstance inst : instances.values()) {
-                if (inst.config.mode() != StrategyMode.LIVE) {
-                    continue;
-                }
                 if (hasTfFilter && !fbTf.equalsIgnoreCase(inst.config.timeframe().getCode())) {
                     continue;
                 }
-                inst.coreEngine.recordClobLatencySample(
-                        feedback.timestampMs(),
-                        feedback.rttMs(),
-                        feedback.wsExtraLagMs(),
-                        feedback.isProbe());
+                if (inst.config.mode() == StrategyMode.LIVE) {
+                    if (feedLiveCongestion) {
+                        inst.coreEngine.recordClobLatencySample(
+                                feedback.timestampMs(),
+                                feedback.rttMs(),
+                                feedback.wsExtraLagMs(),
+                                isProbe);
+                    }
+                } else if (inst.config.mode() == StrategyMode.PAPER && inst.paperReplayLatencyModel != null) {
+                    if (replayCatCode != 0) {
+                        inst.paperReplayLatencyModel.recordObservedSample(
+                                feedback.timestampMs(),
+                                replayCatCode,
+                                replaySrcCode,
+                                replayRtt,
+                                replayWsLag,
+                                replayOutcome);
+                    }
+                    if (feedPaperCongestion) {
+                        inst.coreEngine.recordClobLatencySample(
+                                feedback.timestampMs(),
+                                feedback.rttMs(),
+                                feedback.wsExtraLagMs(),
+                                true);
+                    }
+                }
             }
         }
+    }
+
+    private static byte toReplayCategoryCode(OrderLatencyCategory category) {
+        return switch (category) {
+            case MAKER_PLACE -> ReplayClobLatencyModel.CAT_MAKER_PLACE;
+            case MAKER_CANCEL -> ReplayClobLatencyModel.CAT_MAKER_CANCEL;
+            case TAKER_ORDER -> ReplayClobLatencyModel.CAT_TAKER_ORDER;
+            default -> 0;
+        };
     }
 
     private void deliverExecutionToInstanceLockedSafe(CompletedExecution completed) {
@@ -3514,6 +3610,7 @@ public class StrategyTradingEngine {
         final CoreTradingEngine coreEngine;
         final PolymarketOrderBook privatePaperBook;
         final SimulatedClobExecutionEngine paperExecutionEngine;
+        final ReplayClobLatencyModel paperReplayLatencyModel;
         final Map<String, Object> effectiveParams;
         final Map<String, Object> appliedOverrides;
         volatile OrderExecutionGateway executionGateway;
@@ -3525,6 +3622,7 @@ public class StrategyTradingEngine {
                 CoreTradingEngine coreEngine,
                 PolymarketOrderBook privatePaperBook,
                 SimulatedClobExecutionEngine paperExecutionEngine,
+                ReplayClobLatencyModel paperReplayLatencyModel,
                 Map<String, Object> effectiveParams,
                 Map<String, Object> appliedOverrides) {
             this.config = config;
@@ -3533,6 +3631,7 @@ public class StrategyTradingEngine {
             this.coreEngine = coreEngine;
             this.privatePaperBook = privatePaperBook;
             this.paperExecutionEngine = paperExecutionEngine;
+            this.paperReplayLatencyModel = paperReplayLatencyModel;
             this.effectiveParams = effectiveParams;
             this.appliedOverrides = appliedOverrides;
         }
@@ -4015,6 +4114,10 @@ public class StrategyTradingEngine {
                 TradeDirection outcome,
                 List<TradeRecord> settledTrades,
                 double modelProbUpBeforeReset) {
+            if (inst.config.mode() == StrategyMode.PAPER || inst.config.mode() == StrategyMode.LIVE) {
+                paperRepository.recordCandleOutcome(
+                        inst.config.instanceId(), candleStartSec, modelProbUpBeforeReset, outcome);
+            }
             if (inst.paperExecutionEngine != null) {
                 inst.paperExecutionEngine.clearAllRestingOrders();
             }
@@ -4181,19 +4284,25 @@ public class StrategyTradingEngine {
         }
 
         @Override
-        public void onLastTrade(boolean isUp, boolean isBuyTaker, int tick, double size, long recvTimestampMs) {
-            tfCtx.liveOrderBook.recordTradeTimestamp(0L, recvTimestampMs);
+        public void onLastTrade(
+                boolean isUp,
+                boolean isBuyTaker,
+                int tick,
+                double size,
+                long serverTimestampMs,
+                long recvTimestampMs) {
+            tfCtx.liveOrderBook.recordTradeTimestamp(serverTimestampMs, recvTimestampMs);
             for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
                 ManagedStrategyInstance paperInst = tfCtx.activePaperInstances.get(i);
-                if (paperInst.privatePaperBook != null) {
-                    paperInst.privatePaperBook.recordTradeTimestamp(0L, recvTimestampMs);
-                }
                 if (paperInst.paperExecutionEngine != null) {
                     try {
-                        paperInst.paperExecutionEngine.onLastTrade(isUp, isBuyTaker, tick, size, recvTimestampMs);
+                        paperInst.paperExecutionEngine.onLastTrade(
+                                isUp, isBuyTaker, tick, size, serverTimestampMs, recvTimestampMs);
                     } catch (Throwable t) {
                         paperInst.lastError = t.getMessage();
                     }
+                } else if (paperInst.privatePaperBook != null) {
+                    paperInst.privatePaperBook.recordTradeTimestamp(serverTimestampMs, recvTimestampMs);
                 }
             }
         }

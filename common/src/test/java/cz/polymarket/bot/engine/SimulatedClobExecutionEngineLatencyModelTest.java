@@ -96,7 +96,7 @@ class SimulatedClobExecutionEngineLatencyModelTest {
         assertThat(reportTimestamps.get(0)).isEqualTo(t0 + 200L + 900L);
 
         // Trigger passive fill at t0 + 1_500ms -> latest wsExtra sample at t0+150ms is 600ms -> delay=15+600=615ms
-        sim.onLastTrade(true, false, 5000, 120.0, t0 + 1_500L);
+        sim.onLastTrade(true, false, 5000, 120.0, t0 + 1_500L, t0 + 1_500L);
         while (!pq.isEmpty()) {
             pq.poll().action().run();
         }
@@ -219,7 +219,7 @@ class SimulatedClobExecutionEngineLatencyModelTest {
                 BigDecimal.valueOf(0.50), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY);
         sim.executeOrder(makerCmd, TradeDirection.UP, true, 500, 10.0, t0 + 100L);
         sim.cancelOrder("cid-to-maker", "", t0 + 500L);
-        sim.onLastTrade(true, false, 5000, 200.0, t0 + 1_000L);
+        sim.onLastTrade(true, false, 5000, 200.0, t0 + 1_000L, t0 + 1_000L);
 
         while (!pq.isEmpty()) {
             pq.poll().action().run();
@@ -340,7 +340,7 @@ class SimulatedClobExecutionEngineLatencyModelTest {
         while (!pq.isEmpty() && pq.peek().tsMs() <= t0 + 450L) {
             pq.poll().action().run();
         }
-        sim.onLastTrade(true, false, 5000, 150.0, t0 + 450L);
+        sim.onLastTrade(true, false, 5000, 150.0, t0 + 450L, t0 + 450L);
 
         while (!pq.isEmpty()) {
             pq.poll().action().run();
@@ -418,7 +418,7 @@ class SimulatedClobExecutionEngineLatencyModelTest {
         while (!pq.isEmpty() && pq.peek().tsMs() <= t0 + 950L) {
             pq.poll().action().run();
         }
-        sim.onLastTrade(true, false, 5000, 100.0, t0 + 950L);
+        sim.onLastTrade(true, false, 5000, 100.0, t0 + 950L, t0 + 950L);
         while (!pq.isEmpty()) {
             pq.poll().action().run();
         }

@@ -1,6 +1,7 @@
 package cz.polymarket.bot.engine;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 
 import java.util.Collections;
@@ -16,7 +17,7 @@ import java.util.Map;
  * @param timeframe               candle interval ({@code 5m} or {@code 15m})
  * @param mode                    operating mode ({@code LIVE}, {@code PAPER}, or {@code OFF})
  * @param allocatedCapitalUsd     capital allocation ceiling in USD (enforced locally for {@code LIVE} and as starting capital for {@code PAPER})
- * @param makerFeeRate            maker fee rate fraction (e.g. {@code 0.0})
+ * @param makerFeeRate            maker fee rate fraction (e.g. {@code 0.0}; negative values model maker rebates in {@code [-0.10, 0.10]})
  * @param maxQuoteAgeMs           maximum CLOB quote age in milliseconds before skipping stale ticks
  * @param paperNetworkLatencyMs   symmetric one-way network latency in ms applied outbound and inbound for {@code PAPER} mode
  * @param paperTakerClobLatencyMs outbound CLOB taker matching latency in ms for {@code PAPER} mode
@@ -68,9 +69,7 @@ public record StrategyInstanceConfig(
         if (!Double.isFinite(allocatedCapitalUsd) || allocatedCapitalUsd < 0.0) {
             throw new IllegalArgumentException("allocatedCapitalUsd must be finite and >= 0");
         }
-        if (!Double.isFinite(makerFeeRate) || makerFeeRate < 0.0 || makerFeeRate > 0.10) {
-            throw new IllegalArgumentException("makerFeeRate must be in [0.0, 0.10]");
-        }
+        makerFeeRate = PolymarketFeeSchedule.validateMakerFeeRate(makerFeeRate);
         if (maxQuoteAgeMs < 1L) {
             throw new IllegalArgumentException("maxQuoteAgeMs must be >= 1");
         }

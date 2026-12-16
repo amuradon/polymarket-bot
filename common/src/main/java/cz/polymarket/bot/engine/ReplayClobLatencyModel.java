@@ -170,6 +170,30 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
         lastWsExtraLag = -1;
     }
 
+    /**
+     * Records a single real-time observed CLOB latency sample (from live canary probes or live orders)
+     * without heap allocation, updating the same causal state slots used during offline Parquet replay.
+     *
+     * @param tsMs         observation timestamp in epoch ms UTC
+     * @param catCode      category code ({@link #CAT_MAKER_PLACE}, {@link #CAT_MAKER_CANCEL}, {@link #CAT_TAKER_ORDER})
+     * @param srcCode      source code ({@link #SRC_PROBE}, {@link #SRC_LIVE_ORDER})
+     * @param totalRttMs   recorded total HTTP RTT in ms, or {@code < 0} for WS-only updates
+     * @param wsExtraLagMs recorded {@code max(0, wsAckMs - totalRttMs)} in ms, or {@code < 0} when unavailable
+     * @param outcomeFlag  outcome flag ({@link #OUTCOME_NORMAL}, {@link #OUTCOME_TIMEOUT_500})
+     */
+    public void recordObservedSample(
+            long tsMs,
+            byte catCode,
+            byte srcCode,
+            int totalRttMs,
+            int wsExtraLagMs,
+            byte outcomeFlag) {
+        if (tsMs <= 0L) {
+            return;
+        }
+        applySample(tsMs, catCode, srcCode, totalRttMs, wsExtraLagMs, outcomeFlag == OUTCOME_TIMEOUT_500);
+    }
+
     @Override
     public void onClobMarketFrame(long nowMs) {
         fallbackModel.onClobMarketFrame(nowMs);
@@ -177,10 +201,9 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
 
     @Override
     public boolean hasLiveReplayAt(long nowMs) {
-        if (length == 0) {
-            return false;
+        if (cursor < length) {
+            advanceTo(nowMs);
         }
-        advanceTo(nowMs);
         return isFresh(lastProbePlaceTs, nowMs, PROBE_MAX_AGE_MS)
                 || isFresh(lastProbeCancelTs, nowMs, PROBE_MAX_AGE_MS)
                 || isFresh(lastLivePlaceTs, nowMs, LIVE_ORDER_MAX_AGE_MS)
@@ -304,36 +327,49 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
             int wsLag = wsExtraLagMs[cursor];
             boolean timedOut = outcomeFlags[cursor] == OUTCOME_TIMEOUT_500;
             cursor++;
+            applySample(ts, cat, src, rtt, wsLag, timedOut);
+        }
+    }
 
-            if (rtt >= 0) {
-                if (cat == CAT_MAKER_PLACE) {
-                    if (src == SRC_LIVE_ORDER) {
+    private void applySample(long ts, byte cat, byte src, int rtt, int wsLag, boolean timedOut) {
+        if (rtt >= 0) {
+            if (cat == CAT_MAKER_PLACE) {
+                if (src == SRC_LIVE_ORDER) {
+                    if (ts >= lastLivePlaceTs) {
                         lastLivePlaceTs = ts;
                         lastLivePlaceRtt = rtt;
                         lastLivePlaceTimedOut = timedOut;
-                    } else if (src == SRC_PROBE) {
+                    }
+                } else if (src == SRC_PROBE) {
+                    if (ts >= lastProbePlaceTs) {
                         lastProbePlaceTs = ts;
                         lastProbePlaceRtt = rtt;
                         lastProbePlaceTimedOut = timedOut;
                     }
-                } else if (cat == CAT_MAKER_CANCEL) {
-                    if (src == SRC_LIVE_ORDER) {
+                }
+            } else if (cat == CAT_MAKER_CANCEL) {
+                if (src == SRC_LIVE_ORDER) {
+                    if (ts >= lastLiveCancelTs) {
                         lastLiveCancelTs = ts;
                         lastLiveCancelRtt = rtt;
-                    } else if (src == SRC_PROBE) {
+                    }
+                } else if (src == SRC_PROBE) {
+                    if (ts >= lastProbeCancelTs) {
                         lastProbeCancelTs = ts;
                         lastProbeCancelRtt = rtt;
                     }
-                } else if (cat == CAT_TAKER_ORDER) {
+                }
+            } else if (cat == CAT_TAKER_ORDER) {
+                if (ts >= lastTakerTs) {
                     lastTakerTs = ts;
                     lastTakerRtt = rtt;
                     lastTakerTimedOut = timedOut;
                 }
             }
-            if (wsLag >= 0 && (cat == CAT_MAKER_PLACE || cat == CAT_MAKER_CANCEL)) {
-                lastWsExtraTs = ts;
-                lastWsExtraLag = wsLag;
-            }
+        }
+        if (wsLag >= 0 && (cat == CAT_MAKER_PLACE || cat == CAT_MAKER_CANCEL) && ts >= lastWsExtraTs) {
+            lastWsExtraTs = ts;
+            lastWsExtraLag = wsLag;
         }
     }
 

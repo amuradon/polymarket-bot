@@ -296,10 +296,10 @@ class AlmachMakerStrategyTest {
         // Merge #1 (UP first -> DOWN pair @ $0.49, pair sum = $0.98 <= $0.990)
         long tFillUp1 = t1 + 400L;
         engine.setCurrentClockMs(tFillUp1);
-        sim.onLastTrade(true, false, 4900, 260.0, tFillUp1);
+        sim.onLastTrade(true, false, 4900, 260.0, tFillUp1, tFillUp1);
         long tFillDn1 = tFillUp1 + 400L;
         engine.setCurrentClockMs(tFillDn1);
-        sim.onLastTrade(false, false, 4900, 260.0, tFillDn1);
+        sim.onLastTrade(false, false, 4900, 260.0, tFillDn1, tFillDn1);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(0.0, within(1e-6));
         assertThat(engine.getOpenShares(TradeDirection.DOWN)).isCloseTo(0.0, within(1e-6));
 
@@ -311,8 +311,8 @@ class AlmachMakerStrategyTest {
         engine.onKrakenUsdTrade(t2, 90_000.0, 0.02, false);
         setBook(book, t2 + 30L, 4900, 5000, 4900, 5000);
         engine.onOrderBookUpdated(t2 + 30L);
-        sim.onLastTrade(false, false, 4900, 260.0, t2 + 300L);
-        sim.onLastTrade(true, false, 4900, 260.0, t2 + 600L);
+        sim.onLastTrade(false, false, 4900, 260.0, t2 + 300L, t2 + 300L);
+        sim.onLastTrade(true, false, 4900, 260.0, t2 + 600L, t2 + 600L);
         assertThat(engine.getCompletedTradesHistory()).hasSize(2);
 
         // 2. Verify F2 bug fix: after 2 merges (UP-first & DOWN-first), lastNetInventorySign was reset to 0 so BOTH sides still quote!
@@ -329,7 +329,7 @@ class AlmachMakerStrategyTest {
         //    (so pDown < 0.50): strategy must NOT place a 5-share losing-side DOWN order to over-hedge a 3-share dust stub!
         long tDust = t3 + 200L;
         engine.setCurrentClockMs(tDust);
-        sim.onLastTrade(true, false, 4900, 103.0, tDust);
+        sim.onLastTrade(true, false, 4900, 103.0, tDust, tDust);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(3.0, within(1e-6));
 
         long tAfterDust = tDust + 2_000L;
@@ -346,7 +346,7 @@ class AlmachMakerStrategyTest {
                 .findFirst()
                 .orElseThrow()
                 .limitPrice() * 10_000.0);
-        sim.onLastTrade(true, false, upOpenTick, 260.0, tAfterDust + 200L);
+        sim.onLastTrade(true, false, upOpenTick, 260.0, tAfterDust + 200L, tAfterDust + 200L);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isGreaterThan(100.0);
 
         long tBreak = tAfterDust + 15_000L;
@@ -370,7 +370,7 @@ class AlmachMakerStrategyTest {
 
         // Fill Escape leg -> scratches the broken UP clip for ~ -$3..-$5 instead of -$65 wipeout!
         int escapeTick = (int) Math.round(escapeOrder.limitPrice() * 10_000.0);
-        sim.onLastTrade(false, false, escapeTick, 260.0, tBreak + 900L);
+        sim.onLastTrade(false, false, escapeTick, 260.0, tBreak + 900L, tBreak + 900L);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(0.0, within(1e-6));
         assertThat(engine.getOpenShares(TradeDirection.DOWN)).isCloseTo(0.0, within(1e-6));
         List<TradeRecord> history = engine.getCompletedTradesHistory();
@@ -496,7 +496,7 @@ class AlmachMakerStrategyTest {
         assertThat(lockOrder.originalShares()).isGreaterThan(250.0);
 
         int lockFillTick = (int) Math.round(lockOrder.limitPrice() * 10_000.0);
-        sim.onLastTrade(true, false, lockFillTick, 200.0, tLock45 + 200L);
+        sim.onLastTrade(true, false, lockFillTick, 200.0, tLock45 + 200L, tLock45 + 200L);
         setBook(book, tLock45 + 400L, 8200, 8400, 1600, 1800);
         engine.onOrderBookUpdated(tLock45 + 400L);
         assertThat(engine.getOpenOrders()).noneMatch(o -> o.side() == TradeDirection.DOWN);
@@ -584,7 +584,7 @@ class AlmachMakerStrategyTest {
         eng2.submitOrder(new OrderCommand(
                 "seed-up-50", "pm-btc-15m", UP_TOKEN, strat2.getTimeframe(),
                 "BUY", BigDecimal.valueOf(0.50), BigDecimal.valueOf(50), OrderType.GTC_POST_ONLY));
-        sim2.onLastTrade(true, false, 5000, 150.0, tSeed + 10L);
+        sim2.onLastTrade(true, false, 5000, 150.0, tSeed + 10L, tSeed + 10L);
         assertThat(eng2.getOpenShares(TradeDirection.UP)).isCloseTo(50.0, within(1e-6));
 
         // At tau = 65s (> 60s), BTC breaks slightly DOWN (89,992 -> pDown ~ 0.58) so Tier-2 Escape rests DOWN @ $0.50..$0.52 (sum = $1.00..$1.02 > $0.990)
@@ -647,7 +647,7 @@ class AlmachMakerStrategyTest {
         engine.submitOrder(new OrderCommand(
                 "seed-down-50", "pm-btc-15m", DOWN_TOKEN, strategy.getTimeframe(),
                 "BUY", BigDecimal.valueOf(0.49), BigDecimal.valueOf(50), OrderType.GTC_POST_ONLY));
-        sim.onLastTrade(false, false, 4900, 150.0, tPre + 10L);
+        sim.onLastTrade(false, false, 4900, 150.0, tPre + 10L, tPre + 10L);
         assertThat(engine.getOpenShares(TradeDirection.DOWN)).isCloseTo(50.0, within(1e-6));
 
         for (long ts = cEndMs - 120_000L; ts <= cEndMs - 30_000L; ts += 1_000L) {
@@ -668,7 +668,7 @@ class AlmachMakerStrategyTest {
         assertThat(flipOrder.originalShares()).isBetween(1_200.0, 1_800.0);
 
         // Partial fill of 200 shares @ $0.69 -> burns 50 losing DOWN shares via MERGE, leaving 150 UP!
-        sim.onLastTrade(true, false, 6900, 200.0, t30 + 150L);
+        sim.onLastTrade(true, false, 6900, 200.0, t30 + 150L, t30 + 150L);
         assertThat(engine.getOpenShares(TradeDirection.DOWN)).isCloseTo(0.0, within(1e-6));
         assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(150.0, within(1e-6));
 
@@ -762,7 +762,7 @@ class AlmachMakerStrategyTest {
         var clip1 = satEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP).findFirst().orElseThrow();
         assertThat(clip1.originalShares()).isCloseTo(1_800.0, within(1e-6));
         int tick1 = (int) Math.round(clip1.limitPrice() * 10_000.0);
-        satSim.onLastTrade(true, false, tick1, 2_000.0, tSat1 + 100L);
+        satSim.onLastTrade(true, false, tick1, 2_000.0, tSat1 + 100L, tSat1 + 100L);
         assertThat(satEngine.getOpenShares(TradeDirection.UP)).isCloseTo(1_800.0, within(1e-6));
 
         long tSat2 = tSat1 + 500L;
@@ -774,7 +774,7 @@ class AlmachMakerStrategyTest {
         var clip2 = satEngine.getOpenOrders().stream().filter(o -> o.side() == TradeDirection.UP).findFirst().orElseThrow();
         assertThat(clip2.originalShares()).isCloseTo(1_200.0, within(1e-6));
         int tick2 = (int) Math.round(clip2.limitPrice() * 10_000.0);
-        satSim.onLastTrade(true, false, tick2, 1_500.0, tSat2 + 100L);
+        satSim.onLastTrade(true, false, tick2, 1_500.0, tSat2 + 100L, tSat2 + 100L);
         assertThat(satEngine.getOpenShares(TradeDirection.UP)).isCloseTo(3_000.0, within(1e-6));
 
         // Once at 3,000 shares, zero additional UP orders may be opened!
@@ -1081,7 +1081,7 @@ class AlmachMakerStrategyTest {
 
         // Deplete the 10 peer shares ahead of us at $0.79 -> queueAhead on cid79 becomes 0.0!
         // Then 600 late peer shares join behind us at $0.79 and $0.80:
-        sim.onLastTrade(true, false, 7900, 10.0, t0 + 20L);
+        sim.onLastTrade(true, false, 7900, 10.0, t0 + 20L, t0 + 20L);
         book.applyTickDelta(true, true, 7900, 600.0, t0 + 30L);
         book.applyTickDelta(true, true, 8000, 600.0, t0 + 30L);
 
@@ -1113,7 +1113,7 @@ class AlmachMakerStrategyTest {
 
         // Physical proof of preserved queueAhead == 0: a tiny 20-sh SELL at $0.79 fills our cid79 immediately
         // despite 600 peer shares sitting at $0.79!
-        sim.onLastTrade(true, false, 7900, 20.0, t2 + 20L);
+        sim.onLastTrade(true, false, 7900, 20.0, t2 + 20L, t2 + 20L);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(20.0, within(1e-6));
 
         // Step 3: 50ms adverse CEX Cancel Shield shock (-$25) cancels ALL active UP ladder slots at once,
@@ -1288,8 +1288,8 @@ class AlmachMakerStrategyTest {
         cEng.submitOrder(new OrderCommand(
                 "seed-m-dn", "pm-btc-15m", DOWN_TOKEN, constrainedStrat.getTimeframe(),
                 "BUY", BigDecimal.valueOf(0.50), BigDecimal.valueOf(998), OrderType.GTC_POST_ONLY));
-        cSim.onLastTrade(true, false, 4900, 1_100.0, tMerge + 10L);
-        cSim.onLastTrade(false, false, 5000, 1_100.0, tMerge + 20L);
+        cSim.onLastTrade(true, false, 4900, 1_100.0, tMerge + 10L, tMerge + 10L);
+        cSim.onLastTrade(false, false, 5000, 1_100.0, tMerge + 20L, tMerge + 20L);
         cEng.requestMergePairedPositions();
         assertThat(cEng.getPendingSettlementUsd()).isCloseTo(998.0, within(1e-6));
         assertThat(cEng.getAccountBalanceUsd()).isCloseTo(11.98, within(1e-6));
@@ -1328,7 +1328,7 @@ class AlmachMakerStrategyTest {
 
         // Fill the 15 UP shares @ $0.78, fund $1.00 free cash (5 sh @ $0.20 = $1.00 >= $1.00 min notional vs desired 15 sh),
         // and trigger adverse spot drop with DOWN bestBid = $0.20 so DOWN Profit-Merge @ $0.20 is active:
-        cSim.onLastTrade(true, false, 7800, 150.0, t0 + 320L);
+        cSim.onLastTrade(true, false, 7800, 150.0, t0 + 320L, t0 + 320L);
         assertThat(cEng.getOpenShares(TradeDirection.UP)).isCloseTo(15.0, within(1e-6));
         cEng.syncLiveCollateralBalanceUsd(1.00);
 
@@ -1409,7 +1409,7 @@ class AlmachMakerStrategyTest {
                 .findFirst().orElseThrow();
         int fillTick = (int) Math.round(openUpOrd.limitPrice() * 10_000.0);
         double peerQueue = book.getRestingDepthAtTick(true, true, fillTick);
-        sim3000.onLastTrade(true, false, fillTick, peerQueue + 50.0, t0 + 100L);
+        sim3000.onLastTrade(true, false, fillTick, peerQueue + 50.0, t0 + 100L, t0 + 100L);
         drainScheduled(pq, engine, t0 + 200L);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(50.0, within(1e-6));
 
@@ -1748,8 +1748,8 @@ class AlmachMakerStrategyTest {
         assertThat(tradeOnlyEng.getOpenOrders()).hasSize(1);
 
         // At +20ms (t0 + 70ms), last_trade_price arrives (60 shares sold into peer bids ahead of us; queueAhead > 0 -> stays unfilled!):
-        cancelOnlyFx.sim().onLastTrade(true, false, 7900, 60.0, t0 + 70L);
-        tradeOnlyFx.sim().onLastTrade(true, false, 7900, 60.0, t0 + 70L);
+        cancelOnlyFx.sim().onLastTrade(true, false, 7900, 60.0, t0 + 70L, t0 + 70L);
+        tradeOnlyFx.sim().onLastTrade(true, false, 7900, 60.0, t0 + 70L, t0 + 70L);
 
         // At +35ms (t0 + 85ms) CEX tick wakes queue-collapse check:
         // - MAKER_CANCEL_ONLY sees correlated trade -> preserves our front-of-FIFO order untouched!
@@ -1979,7 +1979,7 @@ class AlmachMakerStrategyTest {
             eng.submitOrder(new OrderCommand(
                     "seed-down-80", "pm-btc-15m", DOWN_TOKEN, strat.getTimeframe(),
                     "BUY", BigDecimal.valueOf(0.85), BigDecimal.valueOf(80), OrderType.GTC_POST_ONLY));
-            sim.onLastTrade(false, false, 8500, 200.0, tSeed + 10L);
+            sim.onLastTrade(false, false, 8500, 200.0, tSeed + 10L, tSeed + 10L);
             assertThat(eng.getOpenShares(TradeDirection.DOWN)).isCloseTo(80.0, within(1e-6));
 
             for (long ts = cEndMs - 95_000L; ts <= cEndMs - 31_000L; ts += 1_000L) {
@@ -2030,7 +2030,7 @@ class AlmachMakerStrategyTest {
             eng.submitOrder(new OrderCommand(
                     "seed-down-80", "pm-btc-15m", DOWN_TOKEN, strat.getTimeframe(),
                     "BUY", BigDecimal.valueOf(0.85), BigDecimal.valueOf(80), OrderType.GTC_POST_ONLY));
-            sim.onLastTrade(false, false, 8500, 200.0, tSeed + 10L);
+            sim.onLastTrade(false, false, 8500, 200.0, tSeed + 10L, tSeed + 10L);
 
             // DOWN banks strong -$25 cushion across [t-60s .. t-15s] (-lastBankedSigma >> 0.35), then late jump at t-14s..t-12s:
             for (long ts = cEndMs - 95_000L; ts <= cEndMs - 15_000L; ts += 1_000L) {
@@ -2082,7 +2082,7 @@ class AlmachMakerStrategyTest {
             eng.submitOrder(new OrderCommand(
                     "seed-down-80", "pm-btc-15m", DOWN_TOKEN, strat.getTimeframe(),
                     "BUY", BigDecimal.valueOf(0.85), BigDecimal.valueOf(80), OrderType.GTC_POST_ONLY));
-            sim.onLastTrade(false, false, 8500, 200.0, tSeed + 10L);
+            sim.onLastTrade(false, false, 8500, 200.0, tSeed + 10L, tSeed + 10L);
 
             long t12 = cEndMs - 12_000L;
             for (long ts = cEndMs - 95_000L; ts <= t12; ts += 1_000L) {
@@ -2345,7 +2345,7 @@ class AlmachMakerStrategyTest {
         engine.onOrderBookUpdated(t0);
 
         // Fill the resting UP bid so we hold UP inventory at ~0.76
-        fx.sim().onLastTrade(true, false, 7500, 500.0, t0 + 200L);
+        fx.sim().onLastTrade(true, false, 7500, 500.0, t0 + 200L, t0 + 200L);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isGreaterThanOrEqualTo(5.0);
 
         // Trip CLOB congestion breaker AND move spot back closer to target so DOWN fair value (~0.30)

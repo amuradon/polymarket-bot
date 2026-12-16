@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import cz.polymarket.bot.calculator.PerformanceMetrics;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
 import cz.polymarket.bot.domain.TradeRecord;
+import cz.polymarket.bot.strategy.TradeDirection;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -34,6 +35,18 @@ public class PaperTradeRepository {
 
     private static final String TRADES_FILENAME = "trades.jsonl";
     private static final String METRICS_FILENAME = "metrics.json";
+    private static final String BRIER_FILENAME = "brier.json";
+    private static final double DEFAULT_UNINFORMATIVE_BRIER = 0.25;
+
+    /**
+     * Crash-resilient per-instance Brier score accumulator persisted atomically to {@code brier.json}.
+     *
+     * @param brierSum           cumulative squared probability error {@code sum((pModelUp - actualUp)^2)}
+     * @param evaluatedCandles   number of distinct settled candles included in {@code brierSum}
+     * @param lastCandleStartSec latest settled candle start epoch second (for idempotent deduplication)
+     */
+    record BrierAccumulatorState(double brierSum, long evaluatedCandles, long lastCandleStartSec) {
+    }
 
     private final Path baseDataDirectory;
     private final double defaultInitialCapital;
@@ -104,6 +117,24 @@ public class PaperTradeRepository {
      */
     public void recordTrade(String instanceId, TradeRecord trade) {
         getOrCreateStore(instanceId, defaultInitialCapital).recordTrade(trade);
+    }
+
+    /**
+     * Records a settled candle outcome for {@code instanceId}, updating the persisted Brier score
+     * accumulator and recomputing performance metrics identically to {@code BacktestEngine}.
+     *
+     * @param instanceId     unique strategy instance identifier
+     * @param candleStartSec settled candle start timestamp in epoch seconds UTC
+     * @param modelProbUp    model probability of UP outcome captured before candle reset
+     * @param outcome        actual candle resolution direction
+     */
+    public void recordCandleOutcome(
+            String instanceId,
+            long candleStartSec,
+            double modelProbUp,
+            TradeDirection outcome) {
+        getOrCreateStore(instanceId, defaultInitialCapital)
+                .recordCandleOutcome(candleStartSec, modelProbUp, outcome);
     }
 
     /**
@@ -227,6 +258,9 @@ public class PaperTradeRepository {
         private volatile double initialCapital;
         private volatile double currentBalance;
         private volatile PerformanceMetrics currentMetrics;
+        private double brierSum = 0.0;
+        private long evaluatedCandles = 0L;
+        private long lastBrierCandleStartSec = 0L;
 
         private InstancePaperStore(
                 String instanceId,
@@ -268,12 +302,30 @@ public class PaperTradeRepository {
                             trades.size(), instanceId, tradesFile);
                 }
 
+                Path brierFile = instanceDir.resolve(BRIER_FILENAME);
+                if (Files.exists(brierFile)) {
+                    try {
+                        BrierAccumulatorState restoredBrier =
+                                objectMapper.readValue(Files.readString(brierFile), BrierAccumulatorState.class);
+                        if (restoredBrier != null
+                                && Double.isFinite(restoredBrier.brierSum())
+                                && restoredBrier.brierSum() >= 0.0
+                                && restoredBrier.evaluatedCandles() >= 0L) {
+                            this.brierSum = restoredBrier.brierSum();
+                            this.evaluatedCandles = restoredBrier.evaluatedCandles();
+                            this.lastBrierCandleStartSec = Math.max(0L, restoredBrier.lastCandleStartSec());
+                        }
+                    } catch (Exception e) {
+                        Log.warnf("Ignoring malformed Brier accumulator in %s: %s", brierFile, e.getMessage());
+                    }
+                }
+
                 if (trades.isEmpty()) {
                     this.currentBalance = initialCapital;
                     this.currentMetrics = PerformanceMetrics.empty(initialCapital);
                 } else {
                     this.currentBalance = trades.getLast().balanceAfterTrade();
-                    this.currentMetrics = metricsCalculator.calculate(trades, initialCapital);
+                    recomputeMetricsLocked();
                 }
             } catch (IOException e) {
                 throw new RuntimeException("Could not initialize paper store for " + instanceId, e);
@@ -289,7 +341,7 @@ public class PaperTradeRepository {
             }
             trades.add(trade);
             this.currentBalance = trade.balanceAfterTrade();
-            this.currentMetrics = metricsCalculator.calculate(trades, initialCapital);
+            recomputeMetricsLocked();
 
             Path tradesFile = instanceDir.resolve(TRADES_FILENAME);
             try {
@@ -305,19 +357,58 @@ public class PaperTradeRepository {
         }
 
         /**
+         * Records a settled candle's Brier squared error, persists {@code brier.json}, and refreshes metrics.
+         *
+         * @param candleStartSec settled candle start epoch second UTC
+         * @param modelProbUp    model UP probability prior to candle reset
+         * @param outcome        realized candle outcome direction
+         */
+        public synchronized void recordCandleOutcome(long candleStartSec, double modelProbUp, TradeDirection outcome) {
+            if (outcome == null || outcome == TradeDirection.NO_TRADE || !Double.isFinite(modelProbUp)) {
+                return;
+            }
+            if (candleStartSec > 0L && candleStartSec <= lastBrierCandleStartSec) {
+                return;
+            }
+            double clampedProb = Math.clamp(modelProbUp, 0.0, 1.0);
+            double actualUp = (outcome == TradeDirection.UP) ? 1.0 : 0.0;
+            double diff = clampedProb - actualUp;
+            this.brierSum += diff * diff;
+            this.evaluatedCandles++;
+            if (candleStartSec > 0L) {
+                this.lastBrierCandleStartSec = candleStartSec;
+            }
+            if (!trades.isEmpty()) {
+                recomputeMetricsLocked();
+                writeMetricsSnapshot();
+            }
+            writeBrierSnapshot();
+        }
+
+        /**
          * Clears paper history and sets initial balance to {@code newCapital}.
          */
         public synchronized void reset(double newCapital) {
             this.initialCapital = newCapital;
             trades.clear();
+            this.brierSum = 0.0;
+            this.evaluatedCandles = 0L;
+            this.lastBrierCandleStartSec = 0L;
             this.currentBalance = newCapital;
             this.currentMetrics = PerformanceMetrics.empty(newCapital);
             try {
                 Files.deleteIfExists(instanceDir.resolve(TRADES_FILENAME));
+                Files.deleteIfExists(instanceDir.resolve(BRIER_FILENAME));
             } catch (IOException e) {
                 Log.warnf("Failed deleting %s during reset: %s", instanceId, e.getMessage());
             }
             writeMetricsSnapshot();
+        }
+
+        private void recomputeMetricsLocked() {
+            double avgBrier = evaluatedCandles > 0L ? (brierSum / evaluatedCandles) : DEFAULT_UNINFORMATIVE_BRIER;
+            double durationDays = PerformanceMetricsCalculator.computeUtcDurationDays(trades);
+            this.currentMetrics = metricsCalculator.calculate(trades, initialCapital, avgBrier, durationDays);
         }
 
         /** Returns recorded paper trades for this instance. */
@@ -356,6 +447,26 @@ public class PaperTradeRepository {
                 }
             } catch (IOException e) {
                 Log.warnf("Failed to write paper metrics snapshot for %s: %s", instanceId, e.getMessage());
+            }
+        }
+
+        private void writeBrierSnapshot() {
+            Path brierFile = instanceDir.resolve(BRIER_FILENAME);
+            Path tempFile = instanceDir.resolve(BRIER_FILENAME + ".tmp");
+            try {
+                BrierAccumulatorState state = new BrierAccumulatorState(
+                        brierSum, evaluatedCandles, lastBrierCandleStartSec);
+                Files.writeString(tempFile, objectMapper.writeValueAsString(state),
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.TRUNCATE_EXISTING,
+                        StandardOpenOption.WRITE);
+                try {
+                    Files.move(tempFile, brierFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (IOException atomicUnsupported) {
+                    Files.move(tempFile, brierFile, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (IOException e) {
+                Log.warnf("Failed to write Brier accumulator snapshot for %s: %s", instanceId, e.getMessage());
             }
         }
     }

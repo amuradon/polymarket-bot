@@ -112,12 +112,19 @@ public interface ClobBookSink {
     /**
      * Notifies the consumer of a Polymarket CLOB {@code last_trade_price} execution print.
      *
-     * @param isUp            {@code true} for UP token trade, {@code false} for DOWN token trade
-     * @param isBuyTaker      {@code true} when aggressor side was {@code BUY}, {@code false} for {@code SELL}
-     * @param tick            1-bps trade price tick in {@code [1, 10_000]}
-     * @param size            traded share quantity
-     * @param recvTimestampMs local receipt timestamp in epoch milliseconds UTC
+     * @param isUp              {@code true} for UP token trade, {@code false} for DOWN token trade
+     * @param isBuyTaker        {@code true} when aggressor side was {@code BUY}, {@code false} for {@code SELL}
+     * @param tick              1-bps trade price tick in {@code [1, 10_000]}
+     * @param size              traded share quantity
+     * @param serverTimestampMs exchange event timestamp in epoch milliseconds UTC ({@code <= 0} if absent)
+     * @param recvTimestampMs   local receipt timestamp in epoch milliseconds UTC
      */
-    default void onLastTrade(boolean isUp, boolean isBuyTaker, int tick, double size, long recvTimestampMs) {
+    default void onLastTrade(
+            boolean isUp,
+            boolean isBuyTaker,
+            int tick,
+            double size,
+            long serverTimestampMs,
+            long recvTimestampMs) {
     }
 }

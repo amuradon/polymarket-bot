@@ -18,6 +18,7 @@ import cz.polymarket.bot.backtest.stream.BacktestEvent;
 import cz.polymarket.bot.backtest.stream.ChronologicalEventStreamer;
 import cz.polymarket.bot.calculator.PerformanceMetrics;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.engine.ClobLatencyMode;
@@ -429,9 +430,11 @@ public class BacktestEngine {
         double resolvedMakerFeeRate = (request.makerFeeRate() != null)
                 ? request.makerFeeRate()
                 : defaultMakerFeeRate;
-        if (!Double.isFinite(resolvedMakerFeeRate)) {
-            Log.errorf("Cannot start backtest: makerFeeRate must be finite (received %s)", resolvedMakerFeeRate);
-            throw new IllegalArgumentException("makerFeeRate must be finite");
+        try {
+            resolvedMakerFeeRate = PolymarketFeeSchedule.validateMakerFeeRate(resolvedMakerFeeRate);
+        } catch (IllegalArgumentException e) {
+            Log.errorf("Cannot start backtest: %s", e.getMessage());
+            throw e;
         }
 
         ClobLatencyMode resolvedClobLatencyMode = ClobLatencyMode.parseOrDefault(
@@ -680,7 +683,7 @@ public class BacktestEngine {
         coreEngine.setMakerFeeRate(resolvedMakerFeeRate);
         coreEngine.setMergeSettlementDelayMs(CoreTradingEngine.DEFAULT_MERGE_SETTLEMENT_DELAY_MS);
         coreEngine.setRedeemSettlementDelayMs(CoreTradingEngine.DEFAULT_REDEEM_SETTLEMENT_DELAY_MS);
-        Double explicitTakerFeeRate = resolveExplicitTakerFeeRate(request.strategyParams());
+        Double explicitTakerFeeRate = PolymarketFeeSchedule.resolveExplicitTakerFeeRate(request.strategyParams());
         if (explicitTakerFeeRate != null) {
             coreEngine.setTakerFeeRate(explicitTakerFeeRate);
         }
@@ -711,15 +714,9 @@ public class BacktestEngine {
         coreEngine.setExecutionGateway(executionEngine);
 
         List<TradeRecord> currentMarketTrades = new ArrayList<>(8);
-        coreEngine.setTradeLifecycleListener(new CoreTradingEngine.TradeLifecycleListener() {
-            @Override
-            public void onTradeClosed(TradeRecord tradeRecord) {
-                currentMarketTrades.add(tradeRecord);
-            }
-        });
-
         List<TradeRecord> trades = new ArrayList<>();
         List<MarketEquityPoint> marketPoints = new ArrayList<>(remainingMarketCount);
+        Map<Long, Integer> candleStartToPointIdx = new HashMap<>(Math.max(16, remainingMarketCount));
         double brierSum = 0.0;
         int evaluatedCount = 0;
         int completedDays = 0;
@@ -730,6 +727,18 @@ public class BacktestEngine {
         int replayCoveredDays = 0;
 
         try (ChronologicalEventStreamer streamer = new ChronologicalEventStreamer(datasetService.getDuckDbSessionManager())) {
+            coreEngine.setTradeLifecycleListener(new CoreTradingEngine.TradeLifecycleListener() {
+                @Override
+                public void onTradeClosed(TradeRecord tradeRecord) {
+                    currentMarketTrades.add(tradeRecord);
+                }
+
+                @Override
+                public void onDelayedSettlementScheduled(long releaseTimestampMs) {
+                    streamer.scheduleActionAt(releaseTimestampMs,
+                            () -> coreEngine.advanceAndFlushSettlements(releaseTimestampMs));
+                }
+            });
             executionEngine.bind(streamer::scheduleActionAt, coreEngine::onExecutionReport);
 
             for (Map.Entry<String, List<CollectorMarketMetadata>> dayEntry : marketsByDay.entrySet()) {
@@ -818,6 +827,14 @@ public class BacktestEngine {
 
                     if (simulatedUpToMs < 0L) {
                         simulatedUpToMs = tStartMs - PRE_RUN_WARMUP_MS;
+                    } else if (simulatedUpToMs < tStartMs) {
+                        // Drain pending cross-candle /ws/user fills and delayed settlements up to tStartMs before warm-up mode
+                        currentMarketTrades.clear();
+                        coreEngine.setWarmupMode(false);
+                        drainScheduledActionsUpTo(streamer, coreEngine, tStartMs);
+                        applyLateTradesToPriorMarkets(
+                                currentMarketTrades, trades, marketPoints, candleStartToPointIdx, traceEnabled);
+                        currentMarketTrades.clear();
                     }
                     if (simulatedUpToMs < tStartMs) {
                         playWarmupSlice(streamer, coreEngine, polyBoltWindowEvents,
@@ -849,12 +866,11 @@ public class BacktestEngine {
                     boolean quoteWindowEntered = !windowedClob;
 
                     while (streamer.hasNext()) {
-                        BacktestEvent event = streamer.next();
-                        long evTs = event.timestampMs();
-
-                        if (evTs > tEndMs) {
+                        if (streamer.peekTimestampMs() > tEndMs) {
                             break;
                         }
+                        BacktestEvent event = streamer.next();
+                        long evTs = event.timestampMs();
 
                         if (!quoteWindowEntered && evTs >= quoteStartMs) {
                             quoteWindowEntered = true;
@@ -894,18 +910,21 @@ public class BacktestEngine {
                             case BacktestEvent.PolymarketClobFrameEvent e -> {
                                 coreEngine.setCurrentClockMs(evTs);
                                 if (e.eventCode() == BacktestEvent.PolymarketClobFrameEvent.EVENT_LAST_TRADE) {
-                                    orderBook.recordTradeTimestamp(e.serverTimestampMs(), evTs);
                                     int n = e.levelCount();
                                     if (n > 0) {
                                         boolean[] isUpFlags = e.isUpFlags();
                                         boolean[] isBidFlags = e.isBidFlags();
                                         int[] ticks = e.ticks();
                                         double[] sizes = e.sizes();
+                                        long serverTs = e.serverTimestampMs();
                                         for (int idx = 0; idx < n; idx++) {
-                                            executionEngine.onLastTrade(isUpFlags[idx], isBidFlags[idx], ticks[idx], sizes[idx], evTs);
+                                            executionEngine.onLastTrade(
+                                                    isUpFlags[idx], isBidFlags[idx], ticks[idx], sizes[idx], serverTs, evTs);
                                         }
                                     } else if (evTs >= quoteStartMs) {
                                         executionEngine.onUntypedLastTradeTimestamp(e.serverTimestampMs(), evTs);
+                                    } else {
+                                        orderBook.recordTradeTimestamp(e.serverTimestampMs(), evTs);
                                     }
                                 } else {
                                     boolean mutated = applyClobFrameBatch(streamer, orderBook, e);
@@ -933,11 +952,18 @@ public class BacktestEngine {
 
                     double marketNetPnl = 0.0;
                     double marketFees = 0.0;
-                    int marketTradesCount = currentMarketTrades.size();
+                    int marketTradesCount = 0;
                     int marketWinningTrades = 0;
 
-                    for (int t = 0; t < marketTradesCount; t++) {
+                    for (int t = 0, nTrades = currentMarketTrades.size(); t < nTrades; t++) {
                         TradeRecord finalizedTrade = currentMarketTrades.get(t);
+                        if (finalizedTrade.intervalStartSec() != tStart
+                                && candleStartToPointIdx.containsKey(finalizedTrade.intervalStartSec())) {
+                            recordLateTradeOnPriorPoint(
+                                    finalizedTrade, trades, marketPoints, candleStartToPointIdx, traceEnabled);
+                            continue;
+                        }
+                        marketTradesCount++;
                         marketNetPnl += finalizedTrade.netPnl();
                         marketFees += finalizedTrade.feeUsd();
                         if (finalizedTrade.isWin()) {
@@ -946,25 +972,14 @@ public class BacktestEngine {
                         trades.add(finalizedTrade);
 
                         if (traceEnabled) {
-                            Log.tracef("Trade executed: marketStart=%d (%s), side=%s, entryPrice=%.4f, exitPrice=%.4f, shares=%.2f, sizeUsd=%.2f, feeUsd=%.4f, netPnl=%.2f, win=%s, reason=%s, balanceAfter=%.2f",
-                                    finalizedTrade.intervalStartSec(),
-                                    finalizedTrade.entryTimeUtc(),
-                                    finalizedTrade.side(),
-                                    finalizedTrade.entryPrice(),
-                                    finalizedTrade.exitPrice(),
-                                    finalizedTrade.shares(),
-                                    finalizedTrade.sizeUsd(),
-                                    finalizedTrade.feeUsd(),
-                                    finalizedTrade.netPnl(),
-                                    finalizedTrade.isWin(),
-                                    finalizedTrade.exitReason(),
-                                    finalizedTrade.balanceAfterTrade());
+                            logFinalizedTrade(finalizedTrade);
                         }
                     }
 
                     if (evaluated) {
                         brierSum += brierDiffSq;
                         evaluatedCount++;
+                        candleStartToPointIdx.put(tStart, marketPoints.size());
                         marketPoints.add(new MarketEquityPoint(
                                 tStart,
                                 dateStr,
@@ -990,6 +1005,14 @@ public class BacktestEngine {
                 completedMarkets += dayMarketCount;
                 listener.onDayCompleted(completedDays, completedMarkets, dateStr);
             }
+
+            // Drain any remaining post-final-candle /ws/user late fills and delayed settlements
+            currentMarketTrades.clear();
+            coreEngine.setWarmupMode(false);
+            drainScheduledActionsUpTo(streamer, coreEngine, Long.MAX_VALUE);
+            applyLateTradesToPriorMarkets(
+                    currentMarketTrades, trades, marketPoints, candleStartToPointIdx, Log.isTraceEnabled());
+            currentMarketTrades.clear();
         }
 
         long durationMs = Math.max(1L, (System.nanoTime() - startWallNs) / 1_000_000L);
@@ -1102,10 +1125,16 @@ public class BacktestEngine {
         streamer.loadWarmupSlice(polyBoltWindowEvents, sliceStartMs, sliceEndMs);
         scheduleRecordedProbesForSlice(streamer, coreEngine, dayOrderLatency, dayProbeCursor, sliceStartMs, sliceEndMs);
         while (streamer.hasNext()) {
+            if (streamer.peekTimestampMs() > sliceEndMs) {
+                break;
+            }
             BacktestEvent event = streamer.next();
             long evTs = event.timestampMs();
             switch (event) {
-                case BacktestEvent.ScheduledEngineActionEvent e -> e.action().run();
+                case BacktestEvent.ScheduledEngineActionEvent e -> {
+                    coreEngine.setCurrentClockMs(evTs);
+                    e.action().run();
+                }
                 case BacktestEvent.ExchangeSpotTradeEvent e -> dispatchSpotTrade(coreEngine, e);
                 case BacktestEvent.PolymarketCryptoPriceEvent e -> coreEngine.onPolyBoltCryptoPrice(
                         evTs, e.symbol(), e.source(), e.price(), e.priceTimestampMs());
@@ -1116,6 +1145,71 @@ public class BacktestEngine {
             }
         }
         streamer.clearCandleSlice();
+    }
+
+    private static void drainScheduledActionsUpTo(
+            ChronologicalEventStreamer streamer,
+            CoreTradingEngine coreEngine,
+            long maxTimestampMs) {
+        BacktestEvent.ScheduledEngineActionEvent action;
+        while ((action = streamer.pollNextScheduledActionUpTo(maxTimestampMs)) != null) {
+            coreEngine.setCurrentClockMs(action.timestampMs());
+            action.action().run();
+        }
+    }
+
+    private static void applyLateTradesToPriorMarkets(
+            List<TradeRecord> lateTrades,
+            List<TradeRecord> allTrades,
+            List<MarketEquityPoint> marketPoints,
+            Map<Long, Integer> candleStartToPointIdx,
+            boolean traceEnabled) {
+        for (int i = 0, n = lateTrades.size(); i < n; i++) {
+            recordLateTradeOnPriorPoint(lateTrades.get(i), allTrades, marketPoints, candleStartToPointIdx, traceEnabled);
+        }
+    }
+
+    private static void recordLateTradeOnPriorPoint(
+            TradeRecord finalizedTrade,
+            List<TradeRecord> allTrades,
+            List<MarketEquityPoint> marketPoints,
+            Map<Long, Integer> candleStartToPointIdx,
+            boolean traceEnabled) {
+        allTrades.add(finalizedTrade);
+        Integer pointIdx = candleStartToPointIdx.get(finalizedTrade.intervalStartSec());
+        if (pointIdx != null && pointIdx >= 0 && pointIdx < marketPoints.size()) {
+            MarketEquityPoint prev = marketPoints.get(pointIdx);
+            marketPoints.set(pointIdx, new MarketEquityPoint(
+                    prev.tStart(),
+                    prev.dateUtc(),
+                    prev.tradesCount() + 1,
+                    prev.winningTrades() + (finalizedTrade.isWin() ? 1 : 0),
+                    prev.netPnl() + finalizedTrade.netPnl(),
+                    prev.feesUsd() + finalizedTrade.feeUsd(),
+                    prev.brierDiffSq(),
+                    prev.evaluated(),
+                    prev.balanceAfter() + finalizedTrade.netPnl()
+            ));
+        }
+        if (traceEnabled) {
+            logFinalizedTrade(finalizedTrade);
+        }
+    }
+
+    private static void logFinalizedTrade(TradeRecord finalizedTrade) {
+        Log.tracef("Trade executed: marketStart=%d (%s), side=%s, entryPrice=%.4f, exitPrice=%.4f, shares=%.2f, sizeUsd=%.2f, feeUsd=%.4f, netPnl=%.2f, win=%s, reason=%s, balanceAfter=%.2f",
+                finalizedTrade.intervalStartSec(),
+                finalizedTrade.entryTimeUtc(),
+                finalizedTrade.side(),
+                finalizedTrade.entryPrice(),
+                finalizedTrade.exitPrice(),
+                finalizedTrade.shares(),
+                finalizedTrade.sizeUsd(),
+                finalizedTrade.feeUsd(),
+                finalizedTrade.netPnl(),
+                finalizedTrade.isWin(),
+                finalizedTrade.exitReason(),
+                finalizedTrade.balanceAfterTrade());
     }
 
     private static void scheduleRecordedProbesForSlice(
@@ -1392,40 +1486,6 @@ public class BacktestEngine {
             // Fall back to TRADE_CORRELATED_FIFO when MicroProfile config is unavailable in plain unit tests
         }
         return HistoricalMakerFillMode.TRADE_CORRELATED_FIFO;
-    }
-
-    private static Double resolveExplicitTakerFeeRate(Map<String, Object> strategyParams) {
-        if (strategyParams == null || strategyParams.isEmpty()) {
-            return null;
-        }
-        Object rawRate = strategyParams.get("takerFeeRate");
-        if (rawRate != null) {
-            double parsed = parseFiniteDoubleParam(rawRate);
-            return (!Double.isNaN(parsed) && parsed >= 0.0) ? parsed : null;
-        }
-        Object rawBps = strategyParams.get("takerFeeRateBps");
-        if (rawBps != null) {
-            double parsedBps = parseFiniteDoubleParam(rawBps);
-            return (!Double.isNaN(parsedBps) && parsedBps >= 0.0) ? (parsedBps / 10_000.0) : null;
-        }
-        return null;
-    }
-
-    private static double parseFiniteDoubleParam(Object value) {
-        if (value instanceof Number n) {
-            double d = n.doubleValue();
-            return Double.isFinite(d) ? d : Double.NaN;
-        }
-        String text = value.toString().trim();
-        if (text.isEmpty()) {
-            return Double.NaN;
-        }
-        try {
-            double d = Double.parseDouble(text);
-            return Double.isFinite(d) ? d : Double.NaN;
-        } catch (NumberFormatException e) {
-            return Double.NaN;
-        }
     }
 
     private static TradingStrategy resolveFreshStrategyInstance(TradingStrategy strategy) {

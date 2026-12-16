@@ -81,7 +81,7 @@ public class PolymarketStreamParser {
     @Inject
     public PolymarketStreamParser(
             ObjectMapper objectMapper,
-            @ConfigProperty(name = "polymarket.live.symbol", defaultValue = "BTCUSDT")
+            @ConfigProperty(name = "polymarket.trading.symbol", defaultValue = "BTCUSDT")
             String symbol) {
         this.objectMapper = objectMapper;
         this.defaultSymbol = PolymarketMarketInfo.normalizePolyBoltSymbol(symbol);
@@ -560,7 +560,7 @@ public class PolymarketStreamParser {
             if (side >= 0) {
                 int tick = priceToValidTick(tradePrice);
                 if (tick > 0) {
-                    sink.onLastTrade(side == 1, tradeIsBuy, tick, tradeSize, recvTimestampMs);
+                    sink.onLastTrade(side == 1, tradeIsBuy, tick, tradeSize, serverTimestampMs, recvTimestampMs);
                 }
             }
             return false;

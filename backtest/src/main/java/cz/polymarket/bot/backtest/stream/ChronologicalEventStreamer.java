@@ -152,6 +152,52 @@ public class ChronologicalEventStreamer implements AutoCloseable {
     }
 
     /**
+     * Returns the timestamp in epoch milliseconds UTC of the next chronological event
+     * without consuming it, or {@link Long#MAX_VALUE} when no events remain in the current slice.
+     *
+     * @return next chronological event timestamp in epoch ms UTC, or {@link Long#MAX_VALUE} if empty
+     */
+    public long peekTimestampMs() {
+        long minTs = Long.MAX_VALUE;
+        if (nextClobEvent != null && nextClobEvent.timestampMs() < minTs) {
+            minTs = nextClobEvent.timestampMs();
+        }
+        if (dailyCursorIdx < dailyEndIdx) {
+            long ts = activeDailyEvents[dailyCursorIdx].timestampMs();
+            if (ts < minTs) {
+                minTs = ts;
+            }
+        }
+        if (nextSpotEvent != null && nextSpotEvent.timestampMs() < activeSpotSliceEndMs
+                && nextSpotEvent.timestampMs() < minTs) {
+            minTs = nextSpotEvent.timestampMs();
+        }
+        BacktestEvent q = queue.peek();
+        if (q != null && q.timestampMs() < minTs) {
+            minTs = q.timestampMs();
+        }
+        return minTs;
+    }
+
+    /**
+     * Polls the next pending {@link BacktestEvent.ScheduledEngineActionEvent} from the priority queue
+     * when its timestamp is {@code <= maxTimestampMs}. Used to deterministically drain cross-candle
+     * late {@code /ws/user} reports and delayed settlements across inter-candle gaps or at run completion.
+     *
+     * @param maxTimestampMs inclusive upper timestamp bound in epoch ms UTC
+     * @return next due {@link BacktestEvent.ScheduledEngineActionEvent}, or {@code null} if none is due
+     */
+    public BacktestEvent.ScheduledEngineActionEvent pollNextScheduledActionUpTo(long maxTimestampMs) {
+        BacktestEvent head = queue.peek();
+        if (head instanceof BacktestEvent.ScheduledEngineActionEvent action
+                && action.timestampMs() <= maxTimestampMs) {
+            queue.poll();
+            return action;
+        }
+        return null;
+    }
+
+    /**
      * Retrieves and removes the next chronological event via {@code O(1)} merge across
      * the active CLOB cursor, the PolyBolt daily slice cursor, the daily CEX spot stream cursor,
      * and the dynamic priority queue.
@@ -230,8 +276,10 @@ public class ChronologicalEventStreamer implements AutoCloseable {
     }
 
     /**
-     * Clears only the per-candle CLOB cursor, PolyBolt slice indices, and scheduled queue while keeping
-     * the open daily CEX spot stream positioned for the next chronological slice.
+     * Clears per-candle CLOB/PolyBolt/spot slice state and stale {@link BacktestEvent.CandleLifecycleEvent}s
+     * while preserving pending {@link BacktestEvent.ScheduledEngineActionEvent}s (cross-candle late
+     * {@code /ws/user} maker fills, {@code GET /data/order} fallbacks, and delayed {@code MERGE}/{@code REDEEM}
+     * settlements) and keeping the open daily CEX spot stream positioned for the next chronological slice.
      */
     public void clearCandleSlice() {
         closeClobStream();
@@ -239,14 +287,18 @@ public class ChronologicalEventStreamer implements AutoCloseable {
         dailyCursorIdx = 0;
         dailyEndIdx = 0;
         activeSpotSliceEndMs = 0L;
-        queue.clear();
+        if (!queue.isEmpty()) {
+            queue.removeIf(e -> e instanceof BacktestEvent.CandleLifecycleEvent);
+        }
     }
 
     /**
-     * Clears all pending events and closes both the active CLOB stream and any open daily CEX spot stream.
+     * Clears all pending events (including scheduled actions) and closes both the active CLOB stream
+     * and any open daily CEX spot stream.
      */
     public void clear() {
         clearCandleSlice();
+        queue.clear();
         closeDailySpotStream();
     }
 

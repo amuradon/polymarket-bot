@@ -3,6 +3,10 @@ package cz.polymarket.bot.calculator;
 import cz.polymarket.bot.domain.TradeRecord;
 import jakarta.enterprise.context.ApplicationScoped;
 
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 
 /**
@@ -12,14 +16,48 @@ import java.util.List;
 @ApplicationScoped
 public class PerformanceMetricsCalculator {
 
-    public PerformanceMetrics calculate(List<TradeRecord> trades, double initialCapital) {
-        return calculate(trades, initialCapital, 0.0, 55.0);
+    /**
+     * Computes the inclusive UTC calendar day span covered by {@code trades} using
+     * {@link TradeRecord#intervalStartSec()}, floored at {@code 1.0} day — matching
+     * {@code BacktestEngine} and {@code BacktestHistoryRepository} annualization.
+     *
+     * @param trades recorded trades
+     * @return inclusive UTC calendar day span ({@code >= 1.0})
+     */
+    public static double computeUtcDurationDays(List<TradeRecord> trades) {
+        if (trades == null || trades.isEmpty()) {
+            return 1.0;
+        }
+        long minStartSec = Long.MAX_VALUE;
+        long maxStartSec = Long.MIN_VALUE;
+        for (int i = 0, n = trades.size(); i < n; i++) {
+            long startSec = trades.get(i).intervalStartSec();
+            if (startSec > 0L) {
+                if (startSec < minStartSec) {
+                    minStartSec = startSec;
+                }
+                if (startSec > maxStartSec) {
+                    maxStartSec = startSec;
+                }
+            }
+        }
+        if (minStartSec == Long.MAX_VALUE) {
+            return 1.0;
+        }
+        LocalDate firstDay = Instant.ofEpochSecond(minStartSec).atZone(ZoneOffset.UTC).toLocalDate();
+        LocalDate lastDay = Instant.ofEpochSecond(maxStartSec).atZone(ZoneOffset.UTC).toLocalDate();
+        return Math.max(1.0, ChronoUnit.DAYS.between(firstDay, lastDay) + 1.0);
     }
 
-    public PerformanceMetrics calculate(List<TradeRecord> trades, double initialCapital, double brierScore) {
-        return calculate(trades, initialCapital, brierScore, 55.0);
-    }
-
+    /**
+     * Computes quantitative performance metrics over {@code trades}.
+     *
+     * @param trades         chronological list of closed trades
+     * @param initialCapital starting capital in USD
+     * @param brierScore     average candle Brier score (defaults to {@code 0.25} if non-finite)
+     * @param durationDays   inclusive observation window in days ({@code <= 0} derives from {@link #computeUtcDurationDays(List)})
+     * @return aggregated {@link PerformanceMetrics}
+     */
     public PerformanceMetrics calculate(List<TradeRecord> trades, double initialCapital, double brierScore, double durationDays) {
         if (trades == null || trades.isEmpty()) {
             return PerformanceMetrics.empty(initialCapital);
@@ -119,7 +157,9 @@ public class PerformanceMetricsCalculator {
                 downsideStd = Math.sqrt(dVar / (downsideCount - 1));
             }
 
-            double days = durationDays > 0.0 ? durationDays : 55.0;
+            double days = (Double.isFinite(durationDays) && durationDays > 0.0)
+                    ? durationDays
+                    : computeUtcDurationDays(trades);
             double tradesPerYear = totalTrades * (365.25 / days);
             double annualizationFactor = Math.sqrt(tradesPerYear);
 

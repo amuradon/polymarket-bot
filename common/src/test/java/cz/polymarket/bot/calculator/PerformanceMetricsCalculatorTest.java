@@ -24,7 +24,7 @@ class PerformanceMetricsCalculatorTest {
     @Test
     @DisplayName("Should return empty metrics when trades list is empty")
     void shouldReturnEmptyMetricsWhenTradesEmpty() {
-        PerformanceMetrics metrics = calculator.calculate(Collections.emptyList(), 10000.0);
+        PerformanceMetrics metrics = calculator.calculate(Collections.emptyList(), 10000.0, 0.25, 1.0);
 
         assertThat(metrics.totalTrades()).isZero();
         assertThat(metrics.winningTrades()).isZero();
@@ -58,7 +58,7 @@ class PerformanceMetricsCalculatorTest {
         );
 
         List<TradeRecord> trades = List.of(trade1, trade2, trade3);
-        PerformanceMetrics metrics = calculator.calculate(trades, 10000.0, 0.15);
+        PerformanceMetrics metrics = calculator.calculate(trades, 10000.0, 0.15, 1.0);
 
         assertThat(metrics.totalTrades()).isEqualTo(3);
         assertThat(metrics.winningTrades()).isEqualTo(2);
@@ -91,7 +91,7 @@ class PerformanceMetricsCalculatorTest {
         TradeRecord t3 = new TradeRecord("t3", 3L, TradeDirection.UP, 0.5, 0.7, 500.0, 1000.0, 0.0, 200.0, "win", 0.7, 0.5, 0.2, true, 9700.0);
         TradeRecord t4 = new TradeRecord("t4", 4L, TradeDirection.UP, 0.5, 0.2, 500.0, 1000.0, 0.0, -300.0, "loss", 0.7, 0.5, 0.2, false, 9400.0);
 
-        PerformanceMetrics metrics = calculator.calculate(List.of(t1, t2, t3, t4), 10000.0);
+        PerformanceMetrics metrics = calculator.calculate(List.of(t1, t2, t3, t4), 10000.0, 0.25, 1.0);
 
         assertThat(metrics.finalBalance()).isEqualTo(9400.0);
         assertThat(metrics.maxDrawdownUsd()).isCloseTo(1100.0, within(0.01));
@@ -107,7 +107,7 @@ class PerformanceMetricsCalculatorTest {
                 "Resolution (TWAP 60s)", 0.65, 0.50, 0.15, true, 10096.5
         );
 
-        PerformanceMetrics metrics = calculator.calculate(List.of(winTrade), 10000.0);
+        PerformanceMetrics metrics = calculator.calculate(List.of(winTrade), 10000.0, 0.25, 1.0);
 
         assertThat(metrics.totalTrades()).isEqualTo(1);
         assertThat(metrics.winningTrades()).isEqualTo(1);
@@ -116,5 +116,33 @@ class PerformanceMetricsCalculatorTest {
         assertThat(Double.isInfinite(metrics.profitFactor())).isFalse();
         assertThat(Double.isNaN(metrics.profitFactor())).isFalse();
         assertThat(metrics.profitFactor()).isEqualTo(999.99);
+    }
+
+    @Test
+    @DisplayName("Should compute inclusive UTC duration days matching BacktestEngine and derive Sharpe/Sortino without hardcoded 55 days")
+    void shouldComputeUtcDurationDaysAndAnnualizeConsistently() {
+        // 2026-12-01T23:45:00Z -> 2026-12-03T00:15:00Z spans 3 inclusive UTC calendar days
+        long day1Sec = 1_796_168_700L;
+        long day3Sec = 1_796_256_900L;
+        TradeRecord t1 = new TradeRecord(
+                "2026-12-01 23:45:00+00:00", day1Sec, TradeDirection.UP,
+                0.50, 1.00, 100.0, 200.0, 0.0, 100.0,
+                "Resolution", 0.70, 0.50, 0.20, true, 10100.0
+        );
+        TradeRecord t2 = new TradeRecord(
+                "2026-12-03 00:15:00+00:00", day3Sec, TradeDirection.UP,
+                0.50, 0.00, 100.0, 200.0, 0.0, -50.0,
+                "Resolution", 0.60, 0.50, 0.10, false, 10050.0
+        );
+
+        assertThat(PerformanceMetricsCalculator.computeUtcDurationDays(List.of())).isEqualTo(1.0);
+        assertThat(PerformanceMetricsCalculator.computeUtcDurationDays(List.of(t1))).isEqualTo(1.0);
+        assertThat(PerformanceMetricsCalculator.computeUtcDurationDays(List.of(t1, t2))).isEqualTo(3.0);
+
+        PerformanceMetrics explicit3Days = calculator.calculate(List.of(t1, t2), 10000.0, 0.18, 3.0);
+        PerformanceMetrics derived3Days = calculator.calculate(List.of(t1, t2), 10000.0, 0.18, 0.0);
+        assertThat(derived3Days.sharpeRatio()).isCloseTo(explicit3Days.sharpeRatio(), within(1e-12));
+        assertThat(derived3Days.sortinoRatio()).isCloseTo(explicit3Days.sortinoRatio(), within(1e-12));
+        assertThat(derived3Days.brierScore()).isEqualTo(0.18);
     }
 }

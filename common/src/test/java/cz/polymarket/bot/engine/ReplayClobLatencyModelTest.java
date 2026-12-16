@@ -131,4 +131,68 @@ class ReplayClobLatencyModelTest {
         }
         assertThat(probeTimeouts).isBetween(30, 100);
     }
+
+    @Test
+    void shouldSupportRealTimeObservedSamplesWithoutPreloadedArraysAndIgnoreRegressiveTimestamps() {
+        ClobLatencyModelConfig cfg = ClobLatencyModelConfig.ofPreset(
+                ClobLatencyMode.REPLAY_WITH_HEURISTIC_FALLBACK, HeuristicLatencyPreset.EMPIRICAL, 13L);
+        ReplayClobLatencyModel liveModel = new ReplayClobLatencyModel(new HeuristicClobLatencyModel(cfg), 15L);
+
+        long t0 = 1_796_700_000_000L;
+        assertThat(liveModel.hasLiveReplayAt(t0)).isFalse();
+
+        // Live PROBE MAKER_PLACE (530ms total - 30ms network = 500ms server)
+        liveModel.recordObservedSample(
+                t0,
+                ReplayClobLatencyModel.CAT_MAKER_PLACE,
+                ReplayClobLatencyModel.SRC_PROBE,
+                530,
+                -1,
+                ReplayClobLatencyModel.OUTCOME_NORMAL);
+        assertThat(liveModel.hasLiveReplayAt(t0 + 100L)).isTrue();
+        assertThat(liveModel.sampleMakerPlaceClobMs(t0 + 100L, 60_000L)).isEqualTo(500L);
+
+        // Separate trailing /ws/user extra lag update (rtt = -1, wsLag = 340ms)
+        liveModel.recordObservedSample(
+                t0 + 50L,
+                ReplayClobLatencyModel.CAT_MAKER_PLACE,
+                ReplayClobLatencyModel.SRC_PROBE,
+                -1,
+                340,
+                ReplayClobLatencyModel.OUTCOME_NORMAL);
+        assertThat(liveModel.sampleUserWsExtraLagMs(t0 + 100L, 60_000L, 0L)).isEqualTo(340L);
+        assertThat(liveModel.sampleMakerPlaceClobMs(t0 + 100L, 60_000L)).isEqualTo(500L);
+
+        // Out-of-order older timestamp must NOT overwrite newer slot value
+        liveModel.recordObservedSample(
+                t0 - 500L,
+                ReplayClobLatencyModel.CAT_MAKER_PLACE,
+                ReplayClobLatencyModel.SRC_PROBE,
+                9_999,
+                9_999,
+                ReplayClobLatencyModel.OUTCOME_TIMEOUT_500);
+        assertThat(liveModel.sampleMakerPlaceClobMs(t0 + 100L, 60_000L)).isEqualTo(500L);
+        assertThat(liveModel.sampleUserWsExtraLagMs(t0 + 100L, 60_000L, 0L)).isEqualTo(340L);
+
+        // Fresh LIVE_ORDER overrides PROBE within 5s, and TAKER_ORDER PROBE updates taker slot
+        liveModel.recordObservedSample(
+                t0 + 1_000L,
+                ReplayClobLatencyModel.CAT_MAKER_PLACE,
+                ReplayClobLatencyModel.SRC_LIVE_ORDER,
+                1_830,
+                -1,
+                ReplayClobLatencyModel.OUTCOME_NORMAL);
+        liveModel.recordObservedSample(
+                t0 + 1_200L,
+                ReplayClobLatencyModel.CAT_TAKER_ORDER,
+                ReplayClobLatencyModel.SRC_PROBE,
+                930,
+                -1,
+                ReplayClobLatencyModel.OUTCOME_NORMAL);
+        assertThat(liveModel.sampleMakerPlaceClobMs(t0 + 2_000L, 60_000L)).isEqualTo(1_800L);
+        assertThat(liveModel.sampleTakerClobMs(t0 + 2_000L, 60_000L, 190L)).isEqualTo(900L);
+
+        // After 25s without fresh samples -> expires back to HeuristicClobLatencyModel
+        assertThat(liveModel.hasLiveReplayAt(t0 + 25_000L)).isFalse();
+    }
 }

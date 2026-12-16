@@ -239,17 +239,24 @@ class OrderLatencyTrackerTest {
     }
 
     @Test
-    void shouldNotifyFastLatencyListenerImmediatelyWithoutWaitingForWsGraceAndSkipProbeTaker() {
+    void shouldNotifyFastLatencyListenerImmediatelyWithCategorySourceAndTimeoutClassification() {
         long baseMs = LocalDate.of(2026, 12, 6).atTime(10, 0, 0).toInstant(ZoneOffset.UTC).toEpochMilli();
         MutableClock clock = new MutableClock(baseMs);
         DailyOrderLatencyStorageManager storage = new DailyOrderLatencyStorageManager(tempDir.toString(), new ObjectMapper());
         OrderLatencyTracker tracker = new OrderLatencyTracker(storage, clock);
 
-        record FastEvent(String tf, long tsMs, long rttMs, long wsExtraMs, boolean isProbe) {
+        record FastEvent(
+                OrderLatencyCategory cat,
+                OrderLatencySource src,
+                String tf,
+                long tsMs,
+                long rttMs,
+                long wsExtraMs,
+                boolean timedOut) {
         }
         java.util.List<FastEvent> events = new java.util.ArrayList<>();
-        tracker.setFastLatencyListener((tf, ts, rtt, wsExtra, isProbe) ->
-                events.add(new FastEvent(tf, ts, rtt, wsExtra, isProbe)));
+        tracker.setFastLatencyListener((cat, src, tf, ts, rtt, wsExtra, timedOut) ->
+                events.add(new FastEvent(cat, src, tf, ts, rtt, wsExtra, timedOut)));
 
         // 1. Maker probe HTTP completes -> MUST notify immediately before 2s WS grace expires!
         long t0 = 5_000_000_000L;
@@ -257,36 +264,44 @@ class OrderLatencyTrackerTest {
                 "", "5m", 35_000L, 12L, t0, t0 + 1_000_000L, true);
         tracker.onHttpCompleted("0xprobe1", OrderLatencyCategory.MAKER_PLACE, t0 + 1_200_000_000L, true, "OK");
         assertThat(events).hasSize(1);
+        assertThat(events.get(0).cat()).isEqualTo(OrderLatencyCategory.MAKER_PLACE);
+        assertThat(events.get(0).src()).isEqualTo(OrderLatencySource.PROBE);
         assertThat(events.get(0).tf()).isEqualTo("5m");
         assertThat(events.get(0).rttMs()).isEqualTo(1_200L);
         assertThat(events.get(0).wsExtraMs()).isEqualTo(-1L);
-        assertThat(events.get(0).isProbe()).isTrue();
+        assertThat(events.get(0).timedOut()).isFalse();
 
         // 2. Subsequent /ws/user confirmation arrives 750ms later -> notifies WS-only delta (-1L rttMs, 750L wsExtraMs)
         tracker.onUserWsEvent("0xprobe1", "PLACEMENT", t0 + 1_950_000_000L);
         assertThat(events).hasSize(2);
+        assertThat(events.get(1).cat()).isEqualTo(OrderLatencyCategory.MAKER_PLACE);
         assertThat(events.get(1).rttMs()).isEqualTo(-1L);
         assertThat(events.get(1).wsExtraMs()).isEqualTo(750L);
+        assertThat(events.get(1).timedOut()).isFalse();
 
-        // 3. TAKER_ORDER PROBE (FOK speed bump) MUST NOT notify fast listener (prevents false EMA trips)
+        // 3. TAKER_ORDER PROBE notifies listener (feeding PAPER ReplayClobLatencyModel taker slot; engine filters out of congestion tracker)
         tracker.registerInFlight("0xfokprobe", OrderLatencyCategory.TAKER_ORDER, OrderLatencySource.PROBE,
                 "", "5m", 35_000L, 12L, t0, t0 + 1_000_000L, false);
         tracker.onHttpCompleted("0xfokprobe", OrderLatencyCategory.TAKER_ORDER, t0 + 500_000_000L, true, "FOK_MISS");
-        assertThat(events).hasSize(2);
+        assertThat(events).hasSize(3);
+        assertThat(events.get(2).cat()).isEqualTo(OrderLatencyCategory.TAKER_ORDER);
+        assertThat(events.get(2).src()).isEqualTo(OrderLatencySource.PROBE);
+        assertThat(events.get(2).rttMs()).isEqualTo(500L);
 
-        // 4. TAKER_ORDER LIVE_ORDER DOES notify fast listener
+        // 4. TAKER_ORDER LIVE_ORDER notifies fast listener
         tracker.registerInFlight("0xlivetaker", OrderLatencyCategory.TAKER_ORDER, OrderLatencySource.LIVE_ORDER,
                 "inst-1", "5m", 35_000L, 12L, t0, t0 + 1_000_000L, false);
         tracker.onHttpCompleted("0xlivetaker", OrderLatencyCategory.TAKER_ORDER, t0 + 950_000_000L, true, "OK");
-        assertThat(events).hasSize(3);
-        assertThat(events.get(2).rttMs()).isEqualTo(950L);
-        assertThat(events.get(2).isProbe()).isFalse();
+        assertThat(events).hasSize(4);
+        assertThat(events.get(3).cat()).isEqualTo(OrderLatencyCategory.TAKER_ORDER);
+        assertThat(events.get(3).src()).isEqualTo(OrderLatencySource.LIVE_ORDER);
+        assertThat(events.get(3).rttMs()).isEqualTo(950L);
 
         // 5. Overlapped pre-book tombstone cancel (EARLY_MISS) is persisted in telemetry but MUST NOT dilute fast listener EMA
         tracker.registerInFlight("0xtombstone", OrderLatencyCategory.MAKER_CANCEL, OrderLatencySource.LIVE_ORDER,
                 "inst-1", "5m", 35_000L, 12L, t0, t0 + 500_000L, true);
         tracker.onHttpCompleted("0xtombstone", OrderLatencyCategory.MAKER_CANCEL, t0 + 31_500_000L, false, "EARLY_MISS");
-        assertThat(events).hasSize(3);
+        assertThat(events).hasSize(4);
 
         // 6. Delayed POST /order hitting ALREADY_CANCELED tombstone DOES reflect genuine ingestion queue RTT -> notifies fast listener
         cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse tombstoneResp =
@@ -298,8 +313,17 @@ class OrderLatencyTrackerTest {
         tracker.registerInFlight("0xtombstone", OrderLatencyCategory.MAKER_PLACE, OrderLatencySource.LIVE_ORDER,
                 "inst-1", "5m", 35_000L, 12L, t0, t0 + 1_000_000L, true);
         tracker.onHttpCompleted("0xtombstone", OrderLatencyCategory.MAKER_PLACE, t0 + 1_450_000_000L, false, outcomeTag);
-        assertThat(events).hasSize(4);
-        assertThat(events.get(3).rttMs()).isEqualTo(1_450L);
+        assertThat(events).hasSize(5);
+        assertThat(events.get(4).rttMs()).isEqualTo(1_450L);
+        assertThat(events.get(4).timedOut()).isFalse();
+
+        // 7. HTTP 500 order timed out (REJECTED >= 4000ms) sets timedOut = true
+        tracker.registerInFlight("0xtimeout500", OrderLatencyCategory.MAKER_PLACE, OrderLatencySource.PROBE,
+                "", "5m", 35_000L, 12L, t0, t0 + 1_000_000L, true);
+        tracker.onHttpCompleted("0xtimeout500", OrderLatencyCategory.MAKER_PLACE, t0 + 4_050_000_000L, false, "REJECTED");
+        assertThat(events).hasSize(6);
+        assertThat(events.get(5).rttMs()).isEqualTo(4_050L);
+        assertThat(events.get(5).timedOut()).isTrue();
 
         OrderLatencyQueryDto raw = tracker.query(baseMs - 1_000L, baseMs + 10_000L, "LIVE_ORDER", "5m", "RAW", 0, true, 10);
         assertThat(raw.points())

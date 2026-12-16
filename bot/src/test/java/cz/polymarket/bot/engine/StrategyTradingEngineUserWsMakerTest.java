@@ -1195,6 +1195,8 @@ class StrategyTradingEngineUserWsMakerTest {
                 0L,
                 0L,
                 0L,
+                "STATIC",
+                "EMPIRICAL",
                 15L
         );
         createdEngines.add(engine);

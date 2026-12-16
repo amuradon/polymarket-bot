@@ -2,6 +2,7 @@ package cz.polymarket.bot.monitoring;
 
 import cz.polymarket.bot.collector.storage.DailyOrderLatencyStorageManager;
 import cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse;
+import cz.polymarket.bot.engine.ClobLatencyModel;
 import cz.polymarket.bot.web.OrderLatencyQueryDto;
 import cz.polymarket.bot.web.OrderLatencyQueryDto.CategoryStatsDto;
 import cz.polymarket.bot.web.OrderLatencyQueryDto.LatencyPointDto;
@@ -58,13 +59,22 @@ public class OrderLatencyTracker {
         /**
          * Invoked when an order or probe latency observation is available.
          *
+         * @param category     CLOB operation category ({@code MAKER_PLACE}, {@code MAKER_CANCEL}, {@code TAKER_ORDER})
+         * @param source       observation source ({@code PROBE} or {@code LIVE_ORDER})
          * @param timeframe    active timeframe code (e.g. {@code "5m"}, {@code "15m"})
          * @param timestampMs  observation timestamp in epoch ms UTC
          * @param rttMs        HTTP round-trip latency in ms ({@code < 0} when WS-only update)
          * @param wsExtraLagMs {@code /ws/user} extra lag beyond HTTP RTT in ms ({@code < 0} if unavailable)
-         * @param isProbe      {@code true} for periodic canary probes, {@code false} for real strategy orders
+         * @param timedOut     {@code true} when HTTP response was a CLOB server timeout ({@code >= 4000 ms} rejection/timeout)
          */
-        void onFastLatency(String timeframe, long timestampMs, long rttMs, long wsExtraLagMs, boolean isProbe);
+        void onFastLatency(
+                OrderLatencyCategory category,
+                OrderLatencySource source,
+                String timeframe,
+                long timestampMs,
+                long rttMs,
+                long wsExtraLagMs,
+                boolean timedOut);
     }
 
     private static final class PendingTiming {
@@ -267,11 +277,13 @@ public class OrderLatencyTracker {
         }
         OrderLatencySample finalized = null;
         boolean emitFast = false;
+        OrderLatencyCategory fastCategory = null;
+        OrderLatencySource fastSource = null;
         String fastTimeframe = "";
         long fastTsMs = 0L;
         long fastRttMs = -1L;
         long fastWsExtraMs = -1L;
-        boolean fastIsProbe = false;
+        boolean fastTimedOut = false;
         synchronized (pending) {
             if (pending.finalized) {
                 return;
@@ -281,22 +293,24 @@ public class OrderLatencyTracker {
             pending.httpCompletedAtMs = clock.millis();
             pending.success = success;
             pending.outcome = outcome != null ? outcome : "";
-            if (shouldNotifyFastListener(pending.category, pending.source, pending.outcome)) {
+            if (shouldNotifyFastListener(pending.category, pending.outcome)) {
                 emitFast = true;
+                fastCategory = pending.category;
+                fastSource = pending.source;
                 fastTimeframe = pending.timeframe;
                 fastTsMs = pending.httpCompletedAtMs;
                 fastRttMs = Math.max(0L, Math.round((pending.t2Ns - pending.t0Ns) * 1e-6));
                 fastWsExtraMs = pending.wsAckNs >= 0L
                         ? Math.max(0L, Math.round((pending.wsAckNs - pending.t2Ns) * 1e-6))
                         : -1L;
-                fastIsProbe = pending.source == OrderLatencySource.PROBE;
+                fastTimedOut = isServerOrderTimeout(pending.outcome, fastRttMs);
             }
             if (!pending.expectWsAck || !success || pending.wsAckNs >= 0L) {
                 finalized = finalizeLocked(pending);
             }
         }
         if (emitFast) {
-            notifyFastListener(fastTimeframe, fastTsMs, fastRttMs, fastWsExtraMs, fastIsProbe);
+            notifyFastListener(fastCategory, fastSource, fastTimeframe, fastTsMs, fastRttMs, fastWsExtraMs, fastTimedOut);
         }
         if (finalized != null) {
             inFlight.remove(key, pending);
@@ -323,10 +337,11 @@ public class OrderLatencyTracker {
         }
         OrderLatencySample finalized = null;
         boolean emitFastWs = false;
+        OrderLatencyCategory fastCategory = null;
+        OrderLatencySource fastSource = null;
         String fastTimeframe = "";
         long fastTsMs = 0L;
         long fastWsExtraMs = -1L;
-        boolean fastIsProbe = false;
         synchronized (pending) {
             if (pending.finalized) {
                 return;
@@ -335,18 +350,19 @@ public class OrderLatencyTracker {
                 pending.wsAckNs = Math.max(pending.t1Ns, recvNs);
             }
             if (pending.httpDone) {
-                if (shouldNotifyFastListener(pending.category, pending.source, pending.outcome)) {
+                if (shouldNotifyFastListener(pending.category, pending.outcome)) {
                     emitFastWs = true;
+                    fastCategory = pending.category;
+                    fastSource = pending.source;
                     fastTimeframe = pending.timeframe;
                     fastTsMs = clock.millis();
                     fastWsExtraMs = Math.max(0L, Math.round((pending.wsAckNs - pending.t2Ns) * 1e-6));
-                    fastIsProbe = pending.source == OrderLatencySource.PROBE;
                 }
                 finalized = finalizeLocked(pending);
             }
         }
         if (emitFastWs) {
-            notifyFastListener(fastTimeframe, fastTsMs, -1L, fastWsExtraMs, fastIsProbe);
+            notifyFastListener(fastCategory, fastSource, fastTimeframe, fastTsMs, -1L, fastWsExtraMs, false);
         }
         if (finalized != null) {
             inFlight.remove(pending.mapKey, pending);
@@ -366,28 +382,31 @@ public class OrderLatencyTracker {
         }
     }
 
-    private static boolean shouldNotifyFastListener(
-            OrderLatencyCategory category,
-            OrderLatencySource source,
-            String outcome) {
+    private static boolean shouldNotifyFastListener(OrderLatencyCategory category, String outcome) {
         if ("EARLY_MISS".equalsIgnoreCase(outcome)) {
             return false;
         }
-        if (category == OrderLatencyCategory.MAKER_PLACE || category == OrderLatencyCategory.MAKER_CANCEL) {
-            return true;
-        }
-        return category == OrderLatencyCategory.TAKER_ORDER && source == OrderLatencySource.LIVE_ORDER;
+        return category == OrderLatencyCategory.MAKER_PLACE
+                || category == OrderLatencyCategory.MAKER_CANCEL
+                || category == OrderLatencyCategory.TAKER_ORDER;
+    }
+
+    private static boolean isServerOrderTimeout(String outcome, long rttMs) {
+        return rttMs >= ClobLatencyModel.SERVER_ORDER_TIMEOUT_MS
+                && ("REJECTED".equalsIgnoreCase(outcome) || "TIMEOUT".equalsIgnoreCase(outcome));
     }
 
     private void notifyFastListener(
+            OrderLatencyCategory category,
+            OrderLatencySource source,
             String timeframe,
             long timestampMs,
             long rttMs,
             long wsExtraLagMs,
-            boolean isProbe) {
+            boolean timedOut) {
         FastLatencyListener listener = this.fastLatencyListener;
         if (listener != null) {
-            listener.onFastLatency(timeframe, timestampMs, rttMs, wsExtraLagMs, isProbe);
+            listener.onFastLatency(category, source, timeframe, timestampMs, rttMs, wsExtraLagMs, timedOut);
         }
     }
 
@@ -408,9 +427,10 @@ public class OrderLatencyTracker {
             PendingTiming pending = entry.getValue();
             OrderLatencySample finalized = null;
             boolean emitTimeoutFast = false;
+            OrderLatencyCategory fastCategory = null;
+            OrderLatencySource fastSource = null;
             String fastTimeframe = "";
             long fastRttMs = -1L;
-            boolean fastIsProbe = false;
             synchronized (pending) {
                 if (pending.finalized) {
                     inFlight.remove(entry.getKey(), pending);
@@ -422,17 +442,18 @@ public class OrderLatencyTracker {
                     pending.t2Ns = Math.max(pending.t1Ns, nowNs);
                     pending.success = false;
                     pending.outcome = "TIMEOUT";
-                    if (shouldNotifyFastListener(pending.category, pending.source, pending.outcome)) {
+                    if (shouldNotifyFastListener(pending.category, pending.outcome)) {
                         emitTimeoutFast = true;
+                        fastCategory = pending.category;
+                        fastSource = pending.source;
                         fastTimeframe = pending.timeframe;
                         fastRttMs = Math.max(15_000L, Math.round((pending.t2Ns - pending.t0Ns) * 1e-6));
-                        fastIsProbe = pending.source == OrderLatencySource.PROBE;
                     }
                     finalized = finalizeLocked(pending);
                 }
             }
             if (emitTimeoutFast) {
-                notifyFastListener(fastTimeframe, nowMs, fastRttMs, -1L, fastIsProbe);
+                notifyFastListener(fastCategory, fastSource, fastTimeframe, nowMs, fastRttMs, -1L, true);
             }
             if (finalized != null) {
                 inFlight.remove(entry.getKey(), pending);

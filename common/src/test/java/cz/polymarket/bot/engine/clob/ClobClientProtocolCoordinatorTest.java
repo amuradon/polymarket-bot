@@ -109,7 +109,7 @@ class ClobClientProtocolCoordinatorTest {
         for (int wave = 0; wave < 3; wave++) {
             long tWave = t0 + 500L + wave * 600L;
             // Taker sweeps UP bids down to 40c on server at tWave (server matches all 40 UP shares; /ws/user TRADE delayed +450ms!)
-            sim.onLastTrade(true, false, 4000, 200.0, tWave);
+            sim.onLastTrade(true, false, 4000, 200.0, tWave, tWave);
             // 15ms later, CEX crashes -30 USD -> strategy urgently batch-cancels UP ladder (DELETE returns "already matched" at +65ms!)
             engine.onBinanceUsdtTrade(tWave + 15L, 99_970.0 - wave * 5.0, 0.5, false);
             engine.onCoinbaseUsdTrade(tWave + 20L, 99_970.0 - wave * 5.0, 0.5, false);
@@ -433,7 +433,7 @@ class ClobClientProtocolCoordinatorTest {
             pq.poll().action().run();
         }
         // Match on server at 1,200ms, cancel at 1,210ms (returns "already matched" at 1,245ms, /ws/user TRADE arrives at 1,515ms)
-        sim.onLastTrade(true, false, 4800, 15.0, 1_200L);
+        sim.onLastTrade(true, false, 4800, 15.0, 1_200L, 1_200L);
         sim.cancelOrder("parity-1", "", 1_210L);
         while (!pq.isEmpty() && pq.peek().tsMs() <= 2_000L) {
             pq.poll().action().run();

@@ -8,6 +8,7 @@ import cz.polymarket.bot.connector.coinbase.CoinbaseStreamConnector;
 import cz.polymarket.bot.connector.kraken.KrakenStreamConnector;
 import cz.polymarket.bot.connector.polymarket.PolymarketClobClient;
 import cz.polymarket.bot.connector.polymarket.PolymarketGammaClient;
+import cz.polymarket.bot.connector.polymarket.PolymarketMarketInfo;
 import cz.polymarket.bot.connector.polymarket.PolymarketPolyBoltClient;
 import cz.polymarket.bot.connector.polymarket.auth.PolymarketSecretsResolver;
 import cz.polymarket.bot.connector.polymarket.clob.PolymarketClobRestClient;
@@ -692,7 +693,7 @@ class StrategyTradingEngineTest {
                 new SystemNetworkTelemetryMonitor(),
                 new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-1").toString(), objectMapper)),
                 vertx,
-                "BTCUSDT", false, false, 0.0, 250L, 1000.0, 0L, 0L, 0L, 0L, 0L, 15L
+                "BTCUSDT", false, false, 0.0, 250L, 1000.0, 0L, 0L, 0L, 0L, 0L, "STATIC", "EMPIRICAL", 15L
         );
         createdEngines.add(unconfiguredEngine);
         assertThatThrownBy(() -> unconfiguredEngine.createInstance(new StrategyInstanceRequestDto(
@@ -935,6 +936,169 @@ class StrategyTradingEngineTest {
         assertThat(core.getOpenOrderCount()).isZero();
     }
 
+    @Test
+    void shouldPropagateServerTimestampOnLastTradeAndWirePaperLiveLatencyFeedback() {
+        OrderLatencyTracker sharedTracker = new OrderLatencyTracker(
+                new DailyOrderLatencyStorageManager(tempDir.resolve("latency-parity").toString(), objectMapper));
+        StrategyTradingEngine engine = createEngineWithLatencyConfig(
+                false, 5_000L, 190L, 0L, "REPLAY_WITH_HEURISTIC_FALLBACK", "EMPIRICAL", sharedTracker);
+
+        // 1. Negative makerFeeRate (rebate) is accepted identically to BacktestEngine
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-parity", "Paper-Parity", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
+                -0.005, 5_000L, 15L, 190L, 10L, 0L, Map.of()
+        ));
+        CoreTradingEngine paperCore = engine.getCoreEngine("paper-parity");
+        assertThat(paperCore.getMakerFeeRate()).isCloseTo(-0.005, org.assertj.core.data.Offset.offset(1e-9));
+
+        long tStartSec = 1_796_500_200L;
+        long tEndSec = tStartSec + 300L;
+        engine.setActiveMarketInfo(Timeframe.FIVE_MINUTES, new PolymarketMarketInfo(
+                "btc-updown-5m-" + tStartSec,
+                "cond-parity",
+                tStartSec,
+                tEndSec,
+                List.of("UP-PARITY", "DOWN-PARITY"),
+                true,
+                60_000.0,
+                ""
+        ));
+
+        // 2. last_trade_price serverTimestampMs is propagated into BOTH liveOrderBook and PAPER privatePaperBook
+        long serverTsMs = tStartSec * 1_000L + 2_500L;
+        long recvTsMs = serverTsMs + 18L;
+        String lastTradeFrame = """
+                {
+                  "event_type": "last_trade_price",
+                  "asset_id": "UP-PARITY",
+                  "side": "SELL",
+                  "price": "0.51",
+                  "size": "25.0",
+                  "timestamp": "%d"
+                }
+                """.formatted(serverTsMs);
+        engine.onRawClobFrame(Timeframe.FIVE_MINUTES, lastTradeFrame, recvTsMs);
+        assertThat(paperCore.getOrderBook().getLastTradeServerTimestampMs()).isEqualTo(serverTsMs);
+        assertThat(paperCore.getOrderBook().getLastTradeReceiptTimestampMs()).isEqualTo(recvTsMs);
+
+        // 3. Live OrderLatencyTracker PROBE congestion spike feeds PAPER ReplayClobLatencyModel AND PAPER ClobCongestionTracker
+        long nowMs = System.currentTimeMillis();
+        long t0Ns = System.nanoTime();
+        sharedTracker.registerInFlight(
+                "0xprobe-cong-1",
+                cz.polymarket.bot.monitoring.OrderLatencyCategory.MAKER_PLACE,
+                cz.polymarket.bot.monitoring.OrderLatencySource.PROBE,
+                "",
+                "5m",
+                120_000L,
+                15L,
+                t0Ns,
+                t0Ns + 1_000_000L,
+                true);
+        sharedTracker.onHttpCompleted(
+                "0xprobe-cong-1",
+                cz.polymarket.bot.monitoring.OrderLatencyCategory.MAKER_PLACE,
+                t0Ns + 2_500_000_000L, // 2500ms RTT spike -> trips ClobCongestionTracker
+                true,
+                "OK");
+        assertThat(paperCore.isClobCongested(nowMs + 100L, 1_500L, 1_000L, 600L, 15_000L)).isTrue();
+        assertThat(paperCore.getClobCongestionTripCount()).isGreaterThanOrEqualTo(1L);
+        assertThat(paperCore.getLastClobOrderRttMs()).isEqualTo(2_500L);
+
+        // 4. Live PROBE RTT sample (120ms) directly drives PAPER simulated order RTT end-to-end via ReplayClobLatencyModel
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-clean-15m", "Paper-Clean-15m", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                0.0, 5_000L, 15L, 190L, 10L, 0L, Map.of()
+        ));
+        CoreTradingEngine clean15m = engine.getCoreEngine("paper-clean-15m");
+        long t15Start = (nowMs / 1_000L / 900L) * 900L;
+        engine.setActiveMarketInfo(Timeframe.FIFTEEN_MINUTES, new PolymarketMarketInfo(
+                "btc-updown-15m-" + t15Start,
+                "cond-15m",
+                t15Start,
+                t15Start + 900L,
+                List.of("UP-15M", "DOWN-15M"),
+                true,
+                60_000.0,
+                ""
+        ));
+        // TAKER_ORDER PROBE MUST NOT trip maker ClobCongestionTracker on clean15m
+        sharedTracker.registerInFlight(
+                "0xfok-probe-15m",
+                cz.polymarket.bot.monitoring.OrderLatencyCategory.TAKER_ORDER,
+                cz.polymarket.bot.monitoring.OrderLatencySource.PROBE,
+                "",
+                "15m",
+                200_000L,
+                15L,
+                t0Ns,
+                t0Ns + 1_000_000L,
+                false);
+        sharedTracker.onHttpCompleted(
+                "0xfok-probe-15m",
+                cz.polymarket.bot.monitoring.OrderLatencyCategory.TAKER_ORDER,
+                t0Ns + 1_800_000_000L,
+                true,
+                "FOK_MISS");
+        assertThat(clean15m.isClobCongested(nowMs + 100L, 1_500L, 1_000L, 600L, 15_000L)).isFalse();
+
+        // Feed a 120ms MAKER_PLACE PROBE on 15m and verify a simulated PAPER maker order reports ~120ms RTT (not static 40ms)
+        sharedTracker.registerInFlight(
+                "0xmaker-probe-15m",
+                cz.polymarket.bot.monitoring.OrderLatencyCategory.MAKER_PLACE,
+                cz.polymarket.bot.monitoring.OrderLatencySource.PROBE,
+                "",
+                "15m",
+                200_000L,
+                15L,
+                t0Ns,
+                t0Ns + 1_000_000L,
+                true);
+        sharedTracker.onHttpCompleted(
+                "0xmaker-probe-15m",
+                cz.polymarket.bot.monitoring.OrderLatencyCategory.MAKER_PLACE,
+                t0Ns + 120_000_000L,
+                true,
+                "OK");
+        clean15m.setCurrentClockMs(System.currentTimeMillis());
+        clean15m.submitOrder(new OrderCommand(
+                "cid-paper-rtt", "cond-15m", "UP-15M", Timeframe.FIFTEEN_MINUTES, "BUY",
+                BigDecimal.valueOf(0.45), BigDecimal.valueOf(10), OrderType.GTC_POST_ONLY));
+        Awaitility.await().atMost(Duration.ofSeconds(3))
+                .untilAsserted(() -> assertThat(clean15m.getLastOrderRttMs()).isEqualTo(120L));
+
+        // 5. STATIC PAPER engine MUST ignore live OrderLatencyTracker probe congestion feedback (matching BacktestEngine)
+        OrderLatencyTracker staticTracker = new OrderLatencyTracker(
+                new DailyOrderLatencyStorageManager(tempDir.resolve("latency-static").toString(), objectMapper));
+        StrategyTradingEngine staticEngine = createEngineWithLatencyConfig(
+                false, 5_000L, 190L, 0L, "STATIC", "EMPIRICAL", staticTracker);
+        staticEngine.createInstance(new StrategyInstanceRequestDto(
+                "paper-static-5m", "Paper-Static-5m", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
+                0.0, 5_000L, 15L, 190L, 10L, 0L, Map.of()
+        ));
+        CoreTradingEngine staticCore = staticEngine.getCoreEngine("paper-static-5m");
+        staticTracker.registerInFlight(
+                "0xprobe-static-ignore",
+                cz.polymarket.bot.monitoring.OrderLatencyCategory.MAKER_PLACE,
+                cz.polymarket.bot.monitoring.OrderLatencySource.PROBE,
+                "",
+                "5m",
+                120_000L,
+                15L,
+                t0Ns,
+                t0Ns + 1_000_000L,
+                true);
+        staticTracker.onHttpCompleted(
+                "0xprobe-static-ignore",
+                cz.polymarket.bot.monitoring.OrderLatencyCategory.MAKER_PLACE,
+                t0Ns + 3_000_000_000L,
+                true,
+                "OK");
+        assertThat(staticCore.isClobCongested(nowMs + 100L, 1_500L, 1_000L, 600L, 15_000L)).isFalse();
+        assertThat(staticCore.getClobCongestionTripCount()).isZero();
+        assertThat(staticCore.getLastClobOrderRttMs()).isZero();
+    }
+
     private StrategyTradingEngine createEngine(boolean streamsEnabled, long maxQuoteAgeMs, long paperTakerClobLatencyMs) {
         return createEngineWithPaperMaxLatency(streamsEnabled, maxQuoteAgeMs, paperTakerClobLatencyMs, 0L);
     }
@@ -944,6 +1108,20 @@ class StrategyTradingEngineTest {
             long maxQuoteAgeMs,
             long paperTakerClobLatencyMs,
             long paperMaxTakerClobLatencyMs) {
+        return createEngineWithLatencyConfig(
+                streamsEnabled, maxQuoteAgeMs, paperTakerClobLatencyMs, paperMaxTakerClobLatencyMs,
+                "STATIC", "EMPIRICAL",
+                new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-2").toString(), objectMapper)));
+    }
+
+    private StrategyTradingEngine createEngineWithLatencyConfig(
+            boolean streamsEnabled,
+            long maxQuoteAgeMs,
+            long paperTakerClobLatencyMs,
+            long paperMaxTakerClobLatencyMs,
+            String paperClobLatencyMode,
+            String paperClobLatencyPreset,
+            OrderLatencyTracker tracker) {
         PolymarketSecretsResolver secretsResolver = new PolymarketSecretsResolver(
                 Optional.of(TEST_PRIVATE_KEY),
                 Optional.of("api-key-live"),
@@ -976,7 +1154,7 @@ class StrategyTradingEngineTest {
                 paperRepository,
                 stateStore,
                 new SystemNetworkTelemetryMonitor(),
-                new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-2").toString(), objectMapper)),
+                tracker,
                 vertx,
                 "BTCUSDT",
                 streamsEnabled,
@@ -989,6 +1167,8 @@ class StrategyTradingEngineTest {
                 paperMaxTakerClobLatencyMs,
                 0L,
                 0L,
+                paperClobLatencyMode,
+                paperClobLatencyPreset,
                 15L
         );
         createdEngines.add(engine);

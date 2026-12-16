@@ -1,5 +1,7 @@
 package cz.polymarket.bot.domain;
 
+import java.util.Map;
+
 /**
  * Canonical zero-allocation fee schedule and calculation utility for Polymarket {@code 5m} and {@code 15m}
  * crypto binary option markets, shared across {@code LIVE}, {@code PAPER}, and {@code BACKTEST}.
@@ -28,9 +30,75 @@ public final class PolymarketFeeSchedule {
     /** Default Polymarket maker fee rate ({@code 0.0}; rebates are settled asynchronously off-chain). */
     public static final double DEFAULT_MAKER_FEE_RATE = 0.0;
 
+    /** Minimum allowed maker fee rate fraction ({@code -0.10} models up to 10% parabolic maker rebates). */
+    public static final double MIN_MAKER_FEE_RATE = -0.10;
+
+    /** Maximum allowed maker fee rate fraction ({@code 0.10}). */
+    public static final double MAX_MAKER_FEE_RATE = 0.10;
+
     private static final int MAX_MC = 1_000;
 
     private PolymarketFeeSchedule() {
+    }
+
+    /**
+     * Validates that {@code makerFeeRate} is finite and within {@code [MIN_MAKER_FEE_RATE, MAX_MAKER_FEE_RATE]}.
+     * Negative values model maker rebates consistently across {@code LIVE}, {@code PAPER}, and {@code BACKTEST}.
+     *
+     * @param makerFeeRate maker fee rate fraction
+     * @return validated {@code makerFeeRate}
+     * @throws IllegalArgumentException if non-finite or outside {@code [-0.10, 0.10]}
+     */
+    public static double validateMakerFeeRate(double makerFeeRate) {
+        if (!Double.isFinite(makerFeeRate)
+                || makerFeeRate < MIN_MAKER_FEE_RATE
+                || makerFeeRate > MAX_MAKER_FEE_RATE) {
+            throw new IllegalArgumentException(
+                    "makerFeeRate must be finite and in [" + MIN_MAKER_FEE_RATE + ", " + MAX_MAKER_FEE_RATE
+                            + "], got: " + makerFeeRate);
+        }
+        return makerFeeRate;
+    }
+
+    /**
+     * Extracts an optional explicit taker fee rate override ({@code takerFeeRate} or {@code takerFeeRateBps / 10_000})
+     * from strategy parameters so {@code LIVE}, {@code PAPER}, and {@code BACKTEST} apply identical fee overrides.
+     *
+     * @param strategyParams optional strategy parameter override map
+     * @return resolved non-negative taker fee rate fraction, or {@code null} when not specified
+     */
+    public static Double resolveExplicitTakerFeeRate(Map<String, Object> strategyParams) {
+        if (strategyParams == null || strategyParams.isEmpty()) {
+            return null;
+        }
+        Object rawRate = strategyParams.get("takerFeeRate");
+        if (rawRate != null) {
+            double parsed = parseFiniteDoubleParam(rawRate);
+            return (!Double.isNaN(parsed) && parsed >= 0.0) ? parsed : null;
+        }
+        Object rawBps = strategyParams.get("takerFeeRateBps");
+        if (rawBps != null) {
+            double parsedBps = parseFiniteDoubleParam(rawBps);
+            return (!Double.isNaN(parsedBps) && parsedBps >= 0.0) ? (parsedBps / 10_000.0) : null;
+        }
+        return null;
+    }
+
+    private static double parseFiniteDoubleParam(Object value) {
+        if (value instanceof Number n) {
+            double d = n.doubleValue();
+            return Double.isFinite(d) ? d : Double.NaN;
+        }
+        String text = value.toString().trim();
+        if (text.isEmpty()) {
+            return Double.NaN;
+        }
+        try {
+            double d = Double.parseDouble(text);
+            return Double.isFinite(d) ? d : Double.NaN;
+        } catch (NumberFormatException e) {
+            return Double.NaN;
+        }
     }
 
     /**

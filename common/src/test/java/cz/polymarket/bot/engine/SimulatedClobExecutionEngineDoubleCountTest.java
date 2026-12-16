@@ -51,13 +51,13 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         bookA.applyTickDelta(true, true, 4800, 10.0, 1_000L);
         simA.onOrderBookMutated(1_000L);
         // 2) last_trade_price for the same 90-share trade arrives 5ms later at t=1005ms
-        simA.onLastTrade(true, false, 4800, 90.0, 1_005L);
+        simA.onLastTrade(true, false, 4800, 90.0, 1_005L, 1_005L);
         // Zero false fills! Queue ahead must now be exactly 10 shares!
         assertThat(reportsA).hasSize(1);
         assertThat(simA.getRestingOrderCount()).isEqualTo(1);
 
         // Next 25-share trade consumes remaining 10 queue + fills exactly 15 shares!
-        simA.onLastTrade(true, false, 4800, 25.0, 1_100L);
+        simA.onLastTrade(true, false, 4800, 25.0, 1_100L, 1_100L);
         assertThat(reportsA).hasSize(2);
         assertThat(reportsA.getLast().status()).isEqualTo("PARTIALLY_FILLED");
         assertThat(reportsA.getLast().executedSize().doubleValue()).isCloseTo(15.0, within(1e-9));
@@ -73,13 +73,13 @@ class SimulatedClobExecutionEngineDoubleCountTest {
                 "BUY", new BigDecimal("0.480"), new BigDecimal("20"), OrderType.GTC_POST_ONLY
         ), TradeDirection.UP, true, 480, 20.0, 950L);
 
-        simB.onLastTrade(true, false, 4800, 90.0, 1_000L);
+        simB.onLastTrade(true, false, 4800, 90.0, 1_000L, 1_000L);
         bookB.tryAcceptServerTimestamp(true, 990L);
         bookB.applyTickDelta(true, true, 4800, 10.0, 1_005L);
         simB.onOrderBookMutated(1_005L);
         assertThat(reportsB).hasSize(1);
 
-        simB.onLastTrade(true, false, 4800, 25.0, 1_100L);
+        simB.onLastTrade(true, false, 4800, 25.0, 1_100L, 1_100L);
         assertThat(reportsB).hasSize(2);
         assertThat(reportsB.getLast().status()).isEqualTo("PARTIALLY_FILLED");
         assertThat(reportsB.getLast().executedSize().doubleValue()).isCloseTo(15.0, within(1e-9));
@@ -101,7 +101,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         book.tryAcceptServerTimestamp(true, 990L);
         book.applyTickDelta(true, true, 4800, 0.0, 1_000L);
         sim.onOrderBookMutated(1_000L);
-        sim.onLastTrade(true, false, 4800, 112.0, 1_005L);
+        sim.onLastTrade(true, false, 4800, 112.0, 1_005L, 1_005L);
 
         assertThat(reports).hasSize(2);
         assertThat(reports.getLast().status()).isEqualTo("PARTIALLY_FILLED");
@@ -304,7 +304,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
 
         // 4. Single 100-share SELL aggressor down to 0.48:
         //    30 consumes front peers -> 70 partially fills Order A -> budget exhausted! Order B and Order C get 0!
-        sim.onLastTrade(true, false, 4800, 100.0, 1_000L);
+        sim.onLastTrade(true, false, 4800, 100.0, 1_000L, 1_000L);
         assertThat(reports).hasSize(4);
         assertThat(reports.getLast().clientOrderId()).isEqualTo("ord-a");
         assertThat(reports.getLast().status()).isEqualTo("PARTIALLY_FILLED");
@@ -312,7 +312,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
 
         // 5. Next 90-share SELL aggressor @ 0.49:
         //    30 finishes Order A -> 40 consumes middle peer gap -> 20 partially fills Order B!
-        sim.onLastTrade(true, false, 4900, 90.0, 1_100L);
+        sim.onLastTrade(true, false, 4900, 90.0, 1_100L, 1_100L);
         assertThat(reports).hasSize(6);
         assertThat(reports.get(4).clientOrderId()).isEqualTo("ord-a");
         assertThat(reports.get(4).status()).isEqualTo("FILLED");
@@ -342,11 +342,11 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         // price_change at t=1000 (200 -> 140), followed 90ms later by last_trade_price(60) at t=1090
         bookA.applyTickDelta(true, true, 4800, 140.0, 1_000L);
         simA.onOrderBookMutated(1_000L);
-        simA.onLastTrade(true, false, 4800, 60.0, 1_090L);
+        simA.onLastTrade(true, false, 4800, 60.0, 1_090L, 1_090L);
         assertThat(repA).hasSize(1); // exact 40 front queue remaining, 0 false fills!
 
         // Subsequent 55-share trade consumes remaining 40 + fills exact 15 shares!
-        simA.onLastTrade(true, false, 4800, 55.0, 1_300L);
+        simA.onLastTrade(true, false, 4800, 55.0, 1_300L, 1_300L);
         assertThat(repA).hasSize(2);
         assertThat(repA.getLast().executedSize().doubleValue()).isCloseTo(15.0, within(1e-9));
 
@@ -364,12 +364,12 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         bookB.applyTickDelta(true, true, 4800, 200.0, 920L);
         simB.onOrderBookMutated(920L);
 
-        simB.onLastTrade(true, false, 4800, 60.0, 1_000L);
+        simB.onLastTrade(true, false, 4800, 60.0, 1_000L, 1_000L);
         bookB.applyTickDelta(true, true, 4800, 140.0, 1_010L);
         simB.onOrderBookMutated(1_010L);
         assertThat(repB).hasSize(1);
 
-        simB.onLastTrade(true, false, 4800, 55.0, 1_300L);
+        simB.onLastTrade(true, false, 4800, 55.0, 1_300L, 1_300L);
         assertThat(repB).hasSize(2);
         assertThat(repB.getLast().executedSize().doubleValue()).isCloseTo(15.0, within(1e-9));
 
@@ -390,7 +390,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         bookC.applyTickDelta(true, true, 4800, 140.0, 1_000L);
         simC.onOrderBookMutated(1_000L);
         // After 150ms TTL expires, an 80-share trade consumes pro-rata 70 front queue + fills exact 10 shares!
-        simC.onLastTrade(true, false, 4800, 80.0, 1_300L);
+        simC.onLastTrade(true, false, 4800, 80.0, 1_300L, 1_300L);
         assertThat(repC).hasSize(2);
         assertThat(repC.getLast().executedSize().doubleValue()).isCloseTo(10.0, within(1e-9));
     }
@@ -523,9 +523,9 @@ class SimulatedClobExecutionEngineDoubleCountTest {
             if (priceChangeFirst) {
                 book.applyTickDelta(true, true, 4900, 0.0, 1_000L);
                 sim.onOrderBookMutated(1_000L);
-                sim.onLastTrade(true, false, 4800, 110.0, 1_020L);
+                sim.onLastTrade(true, false, 4800, 110.0, 1_020L, 1_020L);
             } else {
-                sim.onLastTrade(true, false, 4800, 110.0, 1_000L);
+                sim.onLastTrade(true, false, 4800, 110.0, 1_000L, 1_000L);
                 book.applyTickDelta(true, true, 4900, 0.0, 1_020L);
                 sim.onOrderBookMutated(1_020L);
             }
@@ -563,14 +563,14 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         // restoring per-order clamp deltas must give ord-1 exact 20 fill while leaving ord-2's 100 middle peers intact!
         book.applyTickDelta(true, true, 4800, 80.0, 1_000L);
         sim.onOrderBookMutated(1_000L);
-        sim.onLastTrade(true, false, 4800, 120.0, 1_030L);
+        sim.onLastTrade(true, false, 4800, 120.0, 1_030L, 1_030L);
 
         assertThat(reports).filteredOn(ExecutionReport::makerFill)
                 .extracting(ExecutionReport::clientOrderId, r -> r.executedSize().doubleValue())
                 .containsExactly(org.assertj.core.groups.Tuple.tuple("ord-1", 20.0));
 
         // Next 130-share trade finishes remaining 30 of ord-1 + 100 middle peers -> 0 fill on ord-2 yet!
-        sim.onLastTrade(true, false, 4800, 130.0, 1_200L);
+        sim.onLastTrade(true, false, 4800, 130.0, 1_200L, 1_200L);
         assertThat(reports).filteredOn(ExecutionReport::makerFill)
                 .extracting(ExecutionReport::clientOrderId, r -> r.executedSize().doubleValue())
                 .containsExactly(
@@ -609,7 +609,7 @@ class SimulatedClobExecutionEngineDoubleCountTest {
         ), TradeDirection.UP, true, 480, 10.0, 911L);
 
         // Single 20-share sweep fills BOTH re-1 and re-2 synchronously while callback submits re-follow
-        sim.onLastTrade(true, false, 4800, 20.0, 1_000L);
+        sim.onLastTrade(true, false, 4800, 20.0, 1_000L, 1_000L);
         assertThat(reports).filteredOn(ExecutionReport::makerFill)
                 .extracting(ExecutionReport::clientOrderId, ExecutionReport::status)
                 .containsExactly(

@@ -8,6 +8,7 @@ import cz.polymarket.bot.backtest.data.ExchangeDelays;
 import cz.polymarket.bot.strategy.StrategyMetadata;
 import cz.polymarket.bot.backtest.service.BacktestJobManager;
 import cz.polymarket.bot.backtest.service.CollectorParquetDatasetService;
+import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.engine.ClobLatencyMode;
 import cz.polymarket.bot.engine.ClobLatencyModelConfig;
@@ -423,10 +424,14 @@ public class BacktestResource {
                     .entity(Map.of("error", e.getMessage()))
                     .build();
         }
-        if (request.makerFeeRate() != null && !Double.isFinite(request.makerFeeRate())) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(Map.of("error", "makerFeeRate must be finite"))
-                    .build();
+        if (request.makerFeeRate() != null) {
+            try {
+                PolymarketFeeSchedule.validateMakerFeeRate(request.makerFeeRate());
+            } catch (IllegalArgumentException e) {
+                return Response.status(Response.Status.BAD_REQUEST)
+                        .entity(Map.of("error", e.getMessage()))
+                        .build();
+            }
         }
         if (request.binanceDelayMs() != null && request.binanceDelayMs() < 0L) {
             return Response.status(Response.Status.BAD_REQUEST)

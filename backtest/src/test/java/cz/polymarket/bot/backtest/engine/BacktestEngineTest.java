@@ -2118,4 +2118,182 @@ class BacktestEngineTest {
                 .hasMessageContaining("Missing required backtest data")
                 .hasMessageContaining("Polymarket Gamma metadata");
     }
+
+    @Test
+    @DisplayName("Should preserve cross-candle and post-final-candle late /ws/user maker fills across clearCandleSlice")
+    void shouldPreserveCrossCandleAndPostFinalCandleLateUserWsMakerFills(@TempDir Path tempDir) throws Exception {
+        try (DuckDbSessionManager localDuckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
+            Path collectorDir = tempDir.resolve("collector_late_ws");
+            CollectorParquetDatasetService localDataset =
+                    new CollectorParquetDatasetService(collectorDir.toString(), localDuckDb);
+
+            String curDate = "2026-08-01";
+            long c1Start = BASE_START;
+            long c1End = c1Start + 300L;
+            long c2Start = c1End;
+            long c2End = c2Start + 300L;
+            long c1StartMs = c1Start * 1_000L;
+            long c1EndMs = c1End * 1_000L;
+            long c2StartMs = c2Start * 1_000L;
+            long c2EndMs = c2End * 1_000L;
+
+            Path pm5File1 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, c1Start);
+            Path pm5File2 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, c2Start);
+            Path twapFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", curDate);
+            Files.createDirectories(pm5File1.getParent());
+            Files.createDirectories(twapFile.getParent());
+
+            try (Connection conn = localDuckDb.openSession();
+                 Statement stmt = conn.createStatement()) {
+                // Candle 1: resting UP bid @ 0.45 is hit at c1EndMs - 5ms; with network=15ms + userWs=80ms,
+                // /ws/user trade arrives at c1EndMs + 90ms (strictly AFTER c1EndMs and clearCandleSlice!)
+                TypedClobParquetTestHelper.writeParquet(stmt, pm5File1, List.of(
+                        ClobRow.discovered(c1StartMs - 2_000L, "up-late-1", "dn-late-1"),
+                        ClobRow.bookLevel(c1StartMs + 5_000L, c1StartMs + 4_990L, 1, true, true, 4400, 100.0),
+                        ClobRow.bookLevel(c1StartMs + 5_000L, c1StartMs + 4_990L, 1, true, false, 5200, 100.0),
+                        ClobRow.lastTrade(c1EndMs - 5L, c1EndMs - 10L, 2, true, false, 4500, 20.0)
+                ));
+                // Candle 2 (final candle of run): resting UP bid @ 0.45 is hit at c2EndMs - 5ms;
+                // /ws/user trade arrives at c2EndMs + 90ms (strictly AFTER the final candle ends!)
+                TypedClobParquetTestHelper.writeParquet(stmt, pm5File2, List.of(
+                        ClobRow.discovered(c2StartMs - 2_000L, "up-late-2", "dn-late-2"),
+                        ClobRow.bookLevel(c2StartMs + 5_000L, c2StartMs + 4_990L, 1, true, true, 4400, 100.0),
+                        ClobRow.bookLevel(c2StartMs + 5_000L, c2StartMs + 4_990L, 1, true, false, 5200, 100.0),
+                        ClobRow.lastTrade(c2EndMs - 5L, c2EndMs - 10L, 2, true, false, 4500, 20.0)
+                ));
+
+                String normTwap = twapFile.toAbsolutePath().toString().replace('\\', '/');
+                stmt.execute("COPY (SELECT * FROM (VALUES "
+                        + "(" + c1StartMs + "::UBIGINT, 1::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60000.0::DOUBLE, '60000.0'::VARCHAR, 60::INT, " + c1StartMs + "::UBIGINT), "
+                        + "(" + c2StartMs + "::UBIGINT, 2::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60100.0::DOUBLE, '60100.0'::VARCHAR, 60::INT, " + c2StartMs + "::UBIGINT), "
+                        + "(" + c2EndMs + "::UBIGINT, 3::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 59900.0::DOUBLE, '59900.0'::VARCHAR, 60::INT, " + c2EndMs + "::UBIGINT)"
+                        + ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
+
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        localDataset,
+                        "BTCUSDT",
+                        Timeframe.FIVE_MINUTES,
+                        curDate,
+                        (c1Start - 7_200L) * 1_000L,
+                        60_000.0,
+                        List.of(
+                                GammaMetadataRow.of("BTCUSDT", c1Start, 300L, "up-late-1", "dn-late-1", 60_000.0, 60_100.0),
+                                GammaMetadataRow.of("BTCUSDT", c2Start, 300L, "up-late-2", "dn-late-2", 60_100.0, 59_900.0)
+                        )
+                );
+            }
+
+            TradingStrategy lateMakerStrategy = new TradingStrategy() {
+                private StrategyContext ctx;
+                private boolean placedInCandle = false;
+
+                @Override
+                public String getName() {
+                    return "LateUserWsMakerProbeStrategy";
+                }
+
+                @Override
+                public Timeframe getTimeframe() {
+                    return Timeframe.FIVE_MINUTES;
+                }
+
+                @Override
+                public void init(StrategyContext context) {
+                    this.ctx = context;
+                }
+
+                @Override
+                public void reset() {
+                    this.placedInCandle = false;
+                }
+
+                @Override
+                public void onCandleResolution(TradeDirection actualOutcome) {
+                    this.placedInCandle = false;
+                }
+
+                @Override
+                public void onOrderBookQuote(OrderBookQuote quote) {
+                    if (placedInCandle || ctx == null) {
+                        return;
+                    }
+                    placedInCandle = true;
+                    String tokenId = (quote.timestampMs() < c2StartMs) ? "up-late-1" : "up-late-2";
+                    ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                            "late-mk-" + quote.timestampMs(),
+                            "pm-btc-5m",
+                            tokenId,
+                            Timeframe.FIVE_MINUTES,
+                            "BUY",
+                            BigDecimal.valueOf(0.45),
+                            BigDecimal.valueOf(20.0),
+                            OrderType.GTC_POST_ONLY
+                    ));
+                }
+
+                @Override
+                public void onExecutionReport(ExecutionReport report) {
+                }
+            };
+
+            PerformanceMetricsCalculator calc = new PerformanceMetricsCalculator();
+            try (BacktestHistoryRepository localHistory = new BacktestHistoryRepository(
+                    tempDir.resolve("history_late_ws.duckdb"), new ObjectMapper(), calc)) {
+                BacktestEngine localEngine = new BacktestEngine(
+                        localDataset,
+                        new StrategyParameterService(new StrategyRegistry(Map.of(lateMakerStrategy.getName(), lateMakerStrategy))),
+                        calc,
+                        localHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
+                        lateMakerStrategy.getName(),
+                        curDate,
+                        1_000.0,
+                        15L,
+                        190L,
+                        0L,
+                        10L,
+                        80L,
+                        0.0,
+                        0L,
+                        0L,
+                        0L);
+
+                // Out-of-range makerFeeRate fails fast identically to bot StrategyInstanceConfig
+                assertThatThrownBy(() -> localEngine.runBacktest(null, new BacktestRunRequest(
+                        "Invalid Fee", lateMakerStrategy.getName(), "BTCUSDT", "5m", null, null,
+                        true, 1_000.0, 15L, 190L, null, 10L, 80L, "STATIC", null, null, -0.15, 0L, 0L, 0L, null, false, false),
+                        BacktestProgressListener.NOOP))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("makerFeeRate");
+
+                BacktestResult res = localEngine.runBacktest(null, new BacktestRunRequest(
+                        "Late WS Maker Run", lateMakerStrategy.getName(), "BTCUSDT", "5m", null, null,
+                        true, 1_000.0, 15L, 190L, null, 10L, 80L, "STATIC", null, null, 0.0, 0L, 0L, 0L, null, false, false),
+                        BacktestProgressListener.NOOP);
+
+                // BOTH late /ws/user maker fills (cross-candle on C1 AND post-final-candle on C2) MUST be preserved & settled!
+                assertThat(res.trades()).hasSize(2);
+                // Candle 1: UP wins -> 20 shares @ 0.45 -> +$11.00 net PnL
+                assertThat(res.trades().get(0).intervalStartSec()).isEqualTo(c1Start);
+                assertThat(res.trades().get(0).isWin()).isTrue();
+                assertThat(res.trades().get(0).netPnl()).isCloseTo(11.0, within(1e-6));
+                // Candle 2: DOWN wins -> UP loses -> 20 shares @ 0.45 -> -$9.00 net PnL
+                assertThat(res.trades().get(1).intervalStartSec()).isEqualTo(c2Start);
+                assertThat(res.trades().get(1).isWin()).isFalse();
+                assertThat(res.trades().get(1).netPnl()).isCloseTo(-9.0, within(1e-6));
+
+                // MarketEquityPoints attribute each late trade back to its originating candle
+                assertThat(res.marketPoints()).hasSize(2);
+                assertThat(res.marketPoints().get(0).tradesCount()).isEqualTo(1);
+                assertThat(res.marketPoints().get(0).netPnl()).isCloseTo(11.0, within(1e-6));
+                assertThat(res.marketPoints().get(1).tradesCount()).isEqualTo(1);
+                assertThat(res.marketPoints().get(1).netPnl()).isCloseTo(-9.0, within(1e-6));
+                assertThat(res.metrics().totalNetPnl()).isCloseTo(2.0, within(1e-6));
+            }
+        }
+    }
 }

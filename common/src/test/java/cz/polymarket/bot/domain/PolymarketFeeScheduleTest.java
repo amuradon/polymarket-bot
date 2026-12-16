@@ -2,7 +2,10 @@ package cz.polymarket.bot.domain;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 class PolymarketFeeScheduleTest {
@@ -73,5 +76,29 @@ class PolymarketFeeScheduleTest {
         assertThat(PolymarketFeeSchedule.computeFeeMcCeil(0, 0.05)).isZero();
         assertThat(PolymarketFeeSchedule.computeFeeMcCeil(1_000, 0.05)).isZero();
         assertThat(PolymarketFeeSchedule.computeFeeMcCeil(500, 0.0)).isZero();
+    }
+
+    @Test
+    void validatesMakerFeeRateBoundsAndResolvesExplicitTakerFeeOverrides() {
+        assertThat(PolymarketFeeSchedule.validateMakerFeeRate(-0.10)).isEqualTo(-0.10);
+        assertThat(PolymarketFeeSchedule.validateMakerFeeRate(-0.005)).isEqualTo(-0.005);
+        assertThat(PolymarketFeeSchedule.validateMakerFeeRate(0.0)).isZero();
+        assertThat(PolymarketFeeSchedule.validateMakerFeeRate(0.10)).isEqualTo(0.10);
+
+        assertThatThrownBy(() -> PolymarketFeeSchedule.validateMakerFeeRate(-0.11))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> PolymarketFeeSchedule.validateMakerFeeRate(0.11))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> PolymarketFeeSchedule.validateMakerFeeRate(Double.NaN))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        assertThat(PolymarketFeeSchedule.resolveExplicitTakerFeeRate(null)).isNull();
+        assertThat(PolymarketFeeSchedule.resolveExplicitTakerFeeRate(Map.of())).isNull();
+        assertThat(PolymarketFeeSchedule.resolveExplicitTakerFeeRate(Map.of("takerFeeRate", 0.04)))
+                .isCloseTo(0.04, within(1e-12));
+        assertThat(PolymarketFeeSchedule.resolveExplicitTakerFeeRate(Map.of("takerFeeRateBps", "600")))
+                .isCloseTo(0.06, within(1e-12));
+        assertThat(PolymarketFeeSchedule.resolveExplicitTakerFeeRate(Map.of("takerFeeRate", -0.01)))
+                .isNull();
     }
 }
