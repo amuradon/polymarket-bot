@@ -18,9 +18,9 @@ import cz.polymarket.bot.strategy.TradeDirection;
  * @param intervalStartSec  market cycle start timestamp in epoch seconds UTC
  * @param token             strategy token label (e.g. {@code "BTC-UP"} or {@code "BTC-DOWN"})
  * @param clobTokenId       256-bit decimal Polymarket conditional token ID (or {@code ""} in simulation)
- * @param modelProbability  strategy directional model probability at entry
+ * @param modelProbability  strategy directional probability of {@code $1.00} payout captured at order submission
  * @param marketPrice       market best ask price at order submission
- * @param edge              estimated probability edge over entry price
+ * @param edge              signed expected probability edge over execution price ({@code modelProbability - entryPrice}; negative on adverse fills/slippage)
  * @param maxObservedPrice  highest observed bid price since entry
  * @param trailingStopArmed whether trailing stop has been armed
  */

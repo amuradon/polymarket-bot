@@ -5,6 +5,22 @@ import cz.polymarket.bot.strategy.TradeDirection;
 /**
  * Immutable record representing an executed trade.
  * Shared across Backtest, Paper, and Live trading engines to guarantee zero discrepancy.
+ *
+ * @param entryTimeUtc      ISO-8601 UTC timestamp of position entry
+ * @param intervalStartSec  candle start timestamp in epoch seconds UTC
+ * @param side              traded outcome direction ({@link TradeDirection#UP} or {@link TradeDirection#DOWN})
+ * @param entryPrice        actual execution fill price (or combined pair entry price for {@code Paired Merge})
+ * @param exitPrice         realized exit/settlement price ({@code 1.00}, {@code 0.00}, or early-exit sell price)
+ * @param sizeUsd           entry notional cost basis in USD (excluding fees)
+ * @param shares            closed share quantity
+ * @param feeUsd            allocated entry and exit fee in USD (negative for maker rebates)
+ * @param netPnl            realized net profit/loss in USD ({@code payout - sizeUsd - feeUsd})
+ * @param exitReason        human-readable exit or resolution classification
+ * @param modelProbability  probability of {@code $1.00} payout captured at order submission ({@code 1.00} for deterministic {@code Paired Merge})
+ * @param marketPrice       best ask price at order submission (or combined pair entry price for {@code Paired Merge})
+ * @param edge              signed expected edge ({@code modelProbability - entryPrice}; negative on adverse fills, slippage, or underwater merges)
+ * @param isWin             {@code true} when {@code netPnl > 0.0}
+ * @param balanceAfterTrade cumulative realized account equity in USD after this trade
  */
 public record TradeRecord(
         String entryTimeUtc,

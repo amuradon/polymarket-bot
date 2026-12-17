@@ -904,7 +904,9 @@ function renderTradesTable(page) {
         appendNumCell(tr, t.shares.toFixed(2));
         appendNumCell(tr, `$${t.feeUsd.toFixed(4)}`);
         appendNumCell(tr, formatSignedUsd(t.netPnl), t.netPnl >= 0 ? "pos" : "neg");
-        appendNumCell(tr, t.edge.toFixed(4));
+        const edgeVal = Number.isFinite(t.edge) ? t.edge : 0;
+        const edgeText = edgeVal >= 0 ? `+${edgeVal.toFixed(4)}` : edgeVal.toFixed(4);
+        appendNumCell(tr, edgeText, edgeVal >= 0 ? "pos" : "neg");
         appendCell(tr, t.exitReason || "—");
         appendNumCell(tr, `$${t.balanceAfterTrade.toFixed(2)}`);
         tbody.appendChild(tr);

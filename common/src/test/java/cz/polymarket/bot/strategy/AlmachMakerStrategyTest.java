@@ -376,6 +376,8 @@ class AlmachMakerStrategyTest {
         List<TradeRecord> history = engine.getCompletedTradesHistory();
         assertThat(history).hasSize(3);
         assertThat(history.getLast().exitReason()).isEqualTo("Paired Merge ($1.00)");
+        assertThat(history.getLast().modelProbability()).isCloseTo(1.00, within(1e-9));
+        assertThat(history.getLast().edge()).isLessThan(0.0);
         assertThat(history.getLast().netPnl()).isBetween(-6.0, 0.0);
     }
 

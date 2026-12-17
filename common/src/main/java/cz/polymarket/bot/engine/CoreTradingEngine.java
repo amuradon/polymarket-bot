@@ -1822,9 +1822,9 @@ public class CoreTradingEngine implements
                 combinedFeeUsd,
                 netPnl,
                 "Paired Merge ($1.00)",
-                0.50,
+                1.00,
                 combinedEntryPrice,
-                Math.max(0.0, 1.00 - combinedEntryPrice),
+                1.00 - combinedEntryPrice,
                 netPnl > 0.0,
                 realizedEquityUsd
         );
@@ -2140,7 +2140,7 @@ public class CoreTradingEngine implements
                     if (collateralReservationGuard != null && collateralInstanceId != null) {
                         collateralReservationGuard.onBuyFillSettled(collateralInstanceId, totalCostUsd);
                     }
-                    double edge = Math.max(0.0, tracked.modelProbSide - executedPrice);
+                    double edge = tracked.modelProbSide - executedPrice;
                     String clobTokenId = tracked.side == TradeDirection.UP
                             ? orderBook.getUpTokenId()
                             : orderBook.getDownTokenId();
@@ -2211,7 +2211,7 @@ public class CoreTradingEngine implements
                         if (collateralReservationGuard != null && collateralInstanceId != null) {
                             collateralReservationGuard.onBuyFillSettled(collateralInstanceId, totalCostUsd);
                         }
-                        double edge = Math.max(0.0, closed.modelProbSide - executedPrice);
+                        double edge = closed.modelProbSide - executedPrice;
                         String clobTokenId = !closed.clobTokenId.isEmpty()
                                 ? closed.clobTokenId
                                 : (closed.side == TradeDirection.UP

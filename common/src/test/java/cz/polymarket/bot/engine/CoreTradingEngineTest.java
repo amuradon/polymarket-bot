@@ -2,6 +2,7 @@ package cz.polymarket.bot.engine;
 
 import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.domain.Timeframe;
+import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
@@ -11,6 +12,7 @@ import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.OrderCommand;
 import cz.polymarket.bot.strategy.OrderType;
 import cz.polymarket.bot.strategy.StrategyContext;
+import cz.polymarket.bot.strategy.TradeDirection;
 import cz.polymarket.bot.strategy.TradingStrategy;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -500,5 +502,111 @@ class CoreTradingEngineTest {
         assertThat(replayDelivery[0]).isGreaterThan(nextBoundaryMs);
         assertThat(replayDelivery[1]).isEqualTo(nextBoundaryMs);
         assertThat(replaySource[0]).isEqualTo("gamma-api");
+    }
+
+    @Test
+    @DisplayName("Should preserve signed edge on regular and late fills and record modelProbability=1.00 with signed edge on Paired Merge")
+    void shouldPreserveSignedEdgeOnFillsAndDeterministicProbabilityOnPairedMerge() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        book.setMarketTokenIds("UP-EDGE", "DOWN-EDGE");
+        // UP asks @ 0.60, DOWN asks @ 0.52 (combined underwater pair = 1.03 when UP bought @ 0.51 + DOWN @ 0.52)
+        book.applyTickDelta(true, false, 6000, 100.0, 1_000L);
+        book.applyTickDelta(false, false, 5200, 100.0, 1_000L);
+
+        double[] probUp = new double[]{0.55};
+        TradingStrategy stubStrategy = new TradingStrategy() {
+            @Override
+            public String getName() {
+                return "SignedEdgeStubStrategy";
+            }
+
+            @Override
+            public void init(StrategyContext context) {}
+
+            @Override
+            public void onExecutionReport(ExecutionReport report) {}
+
+            @Override
+            public double getLastModelProbabilityUp() {
+                return probUp[0];
+            }
+        };
+
+        CoreTradingEngine engine = new CoreTradingEngine(book, List.of(), stubStrategy, "BTCUSDT", 1_000.0);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L, 0L);
+        sim.bind((ts, action) -> action.run(), engine::onExecutionReport);
+        engine.setExecutionGateway(sim);
+        engine.setTakerFeeRate(0.0);
+
+        long c1Start = 1_800_000_000L;
+        long c1End = c1Start + 900L;
+        engine.beginCandleCycle(c1Start, c1End, 70_000.0, "UP-EDGE", "DOWN-EDGE", false);
+        engine.setCurrentClockMs(c1Start * 1_000L + 1_000L);
+
+        // 1. Regular BUY fill above model probability (modelProb=0.55, entry=0.60 -> signed edge = -0.05)
+        engine.submitOrder(new OrderCommand(
+                "neg-edge-buy", "mkt", "UP-EDGE", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.60"), new BigDecimal("10"), OrderType.FAK));
+        assertThat(engine.getOpenPositions()).hasSize(1);
+        assertThat(engine.getOpenPositions().getFirst().modelProbability()).isCloseTo(0.55, within(1e-9));
+        assertThat(engine.getOpenPositions().getFirst().edge()).isCloseTo(-0.05, within(1e-9));
+
+        // 2. Late /ws/user BUY fill after prior cancellation with adverse fill price (modelProb=0.55, entry=0.58 -> edge = -0.03)
+        engine.submitOrder(new OrderCommand(
+                "late-neg-edge", "mkt", "UP-EDGE", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.58"), new BigDecimal("10"), OrderType.GTC_POST_ONLY));
+        engine.cancelOrder("late-neg-edge");
+        engine.onExecutionReport(new ExecutionReport(
+                "late-neg-edge", "ex-late", "FILLED",
+                new BigDecimal("0.58"), new BigDecimal("10"), c1Start * 1_000L + 2_000L, "", true),
+                c1Start * 1_000L + 2_000L, 5L);
+        assertThat(engine.getOpenPositions()).hasSize(2);
+        assertThat(engine.getOpenPositions().get(1).edge()).isCloseTo(-0.03, within(1e-9));
+
+        // 3. Settle candle 1 and verify both TradeRecords preserve exact negative edge
+        engine.resolveCandle(TradeDirection.UP, 70_100.0, c1End * 1_000L);
+        List<TradeRecord> historyAfterC1 = engine.getCompletedTradesHistory();
+        assertThat(historyAfterC1).hasSize(2);
+        assertThat(historyAfterC1.get(0).edge()).isCloseTo(-0.05, within(1e-9));
+        assertThat(historyAfterC1.get(1).edge()).isCloseTo(-0.03, within(1e-9));
+
+        // 4. Candle 2: Profitable Paired Merge (0.45 UP + 0.52 DOWN = 0.97 -> modelProbability=1.00, edge=+0.03)
+        long c2Start = c1End;
+        long c2End = c2Start + 900L;
+        book.clear();
+        book.setMarketTokenIds("UP-EDGE-2", "DOWN-EDGE-2");
+        book.applyTickDelta(true, false, 4500, 100.0, c2Start * 1_000L);
+        book.applyTickDelta(false, false, 5200, 100.0, c2Start * 1_000L);
+        engine.beginCandleCycle(c2Start, c2End, 70_100.0, "UP-EDGE-2", "DOWN-EDGE-2", false);
+        engine.setCurrentClockMs(c2Start * 1_000L + 1_000L);
+        engine.submitOrder(new OrderCommand(
+                "m1-up", "mkt", "UP-EDGE-2", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.45"), new BigDecimal("10"), OrderType.FAK));
+        engine.submitOrder(new OrderCommand(
+                "m1-dn", "mkt", "DOWN-EDGE-2", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.52"), new BigDecimal("10"), OrderType.FAK));
+        assertThat(engine.requestMergePairedPositions()).isEqualTo(10L);
+        TradeRecord profitMerge = engine.getCompletedTradesHistory().getLast();
+        assertThat(profitMerge.exitReason()).isEqualTo("Paired Merge ($1.00)");
+        assertThat(profitMerge.modelProbability()).isCloseTo(1.00, within(1e-9));
+        assertThat(profitMerge.edge()).isCloseTo(0.03, within(1e-9));
+
+        // 5. Underwater Paired Merge (0.51 UP + 0.52 DOWN = 1.03 -> modelProbability=1.00, edge=-0.03)
+        book.clear();
+        book.setMarketTokenIds("UP-EDGE-2", "DOWN-EDGE-2");
+        book.applyTickDelta(true, false, 5100, 100.0, c2Start * 1_000L + 2_000L);
+        book.applyTickDelta(false, false, 5200, 100.0, c2Start * 1_000L + 2_000L);
+        engine.setCurrentClockMs(c2Start * 1_000L + 3_000L);
+        engine.submitOrder(new OrderCommand(
+                "m2-up", "mkt", "UP-EDGE-2", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.51"), new BigDecimal("10"), OrderType.FAK));
+        engine.submitOrder(new OrderCommand(
+                "m2-dn", "mkt", "DOWN-EDGE-2", Timeframe.FIFTEEN_MINUTES,
+                "BUY", new BigDecimal("0.52"), new BigDecimal("10"), OrderType.FAK));
+        assertThat(engine.requestMergePairedPositions()).isEqualTo(10L);
+        TradeRecord lossMerge = engine.getCompletedTradesHistory().getLast();
+        assertThat(lossMerge.exitReason()).isEqualTo("Paired Merge ($1.00)");
+        assertThat(lossMerge.modelProbability()).isCloseTo(1.00, within(1e-9));
+        assertThat(lossMerge.edge()).isCloseTo(-0.03, within(1e-9));
     }
 }
