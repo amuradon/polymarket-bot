@@ -79,10 +79,12 @@ class BacktestResourceTest {
                 .contentType(ContentType.JSON)
                 .body("defaultStrategy", equalTo("AlmachMakerStrategy"))
                 .body("defaultInitialCapital", equalTo(10000.0f))
-                .body("defaultNetworkLatencyMs", equalTo(15))
-                .body("defaultTakerClobLatencyMs", equalTo(190))
-                .body("defaultMakerClobLatencyMs", equalTo(10))
+                .body("defaultTakerClobLatencyMs", equalTo(100))
+                .body("defaultMakerClobLatencyMs", equalTo(25))
                 .body("defaultMakerFeeRate", equalTo(0.0f))
+                .body("defaultExchangeDelays.binanceDelayMs", equalTo(106))
+                .body("defaultExchangeDelays.krakenDelayMs", equalTo(14))
+                .body("defaultExchangeDelays.coinbaseDelayMs", equalTo(53))
                 .body("timeframes", org.hamcrest.Matchers.contains("15m", "5m"))
                 .body("strategies.size()", greaterThanOrEqualTo(1));
     }
@@ -115,16 +117,6 @@ class BacktestResourceTest {
                 .then()
                 .statusCode(400)
                 .body("error", containsString("Unknown strategy parameter"));
-
-        given()
-                .contentType(ContentType.JSON)
-                .body(Map.of(
-                        "strategyName", "AlmachMakerStrategy",
-                        "networkLatencyMs", -10))
-                .when().post("/api/backtest/run")
-                .then()
-                .statusCode(400)
-                .body("error", containsString("networkLatencyMs must be non-negative"));
 
         given()
                 .contentType(ContentType.JSON)
@@ -510,7 +502,7 @@ class BacktestResourceTest {
     void shouldReturnNullTotalMarketsWithoutNpeForQueuedJob() {
         BacktestJob queuedJob = new BacktestJob(new BacktestRunRequest(
                 null, "AlmachMakerStrategy", "BTCUSDT", "15m", "2026-10-12", "2026-11-21",
-                false, 10000.0, 15L, 190L, null, 10L, 0L, null, null, null, 0.0, 100L, 50L, 50L, Map.of(), false, false
+                false, 10000.0, 100L, null, 25L, 0L, null, null, null, 0.0, 106L, 14L, 53L, Map.of(), false, false
         ));
 
         BacktestJobManager mockJobManager = Mockito.mock(BacktestJobManager.class);
@@ -524,16 +516,15 @@ class BacktestResourceTest {
                 "AlmachMakerStrategy",
                 "2026-10-12",
                 10000.0,
-                15L,
-                190L,
-                10L,
+                100L,
+                25L,
                 0L,
                 "REPLAY_WITH_HEURISTIC_FALLBACK",
                 "EMPIRICAL",
                 0.0,
-                100L,
-                50L,
-                50L
+                106L,
+                14L,
+                53L
         );
 
         List<BacktestResource.BacktestJobStatusResponse> jobs = directResource.listJobs();

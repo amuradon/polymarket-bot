@@ -15,10 +15,9 @@ import java.util.Map;
  * @param endDate                optional end date filter in ISO format (yyyy-MM-dd)
  * @param fullRange              when true, evaluates the full available dataset date range for the requested symbol
  * @param initialCapital        optional initial starting capital in USD (defaults to configured initial capital)
- * @param networkLatencyMs      optional symmetric one-way network latency in ms applied outbound and inbound (default {@code 15})
- * @param takerClobLatencyMs    optional outbound CLOB taker matching latency in ms (default {@code 190})
+ * @param takerClobLatencyMs    optional outbound CLOB taker matching latency in ms (default {@code 100})
  * @param maxTakerClobLatencyMs optional upper ceiling in ms for dynamic congestion-correlated taker CLOB latency ({@code 0} or {@code <= takerClobLatencyMs} keeps fixed base delay)
- * @param makerClobLatencyMs    optional outbound CLOB maker placement &amp; cancellation latency in ms (default {@code 10})
+ * @param makerClobLatencyMs    optional outbound CLOB maker placement &amp; cancellation latency in ms (default {@code 25})
  * @param userWsLatencyMs       optional additional inbound {@code /ws/user} fill push latency in ms (default {@code 0})
  * @param clobLatencyMode       optional CLOB latency simulation mode ({@code "REPLAY_WITH_HEURISTIC_FALLBACK"}, {@code "HEURISTIC_ONLY"}, or {@code "STATIC"})
  * @param clobLatencyPreset     optional heuristic latency preset ({@code "EMPIRICAL"}, {@code "PESSIMISTIC"}, {@code "SEVERE"}, or {@code "CUSTOM"})
@@ -57,16 +56,13 @@ public record BacktestRunRequest(
         @Schema(description = "Optional initial capital in USD", examples = "10000.0")
         Double initialCapital,
 
-        @Schema(description = "Optional symmetric one-way network latency in milliseconds applied outbound and inbound (default 15)", examples = "15")
-        Long networkLatencyMs,
-
-        @Schema(description = "Optional outbound Polymarket CLOB taker matching latency in milliseconds (default 190)", examples = "190")
+        @Schema(description = "Optional outbound Polymarket CLOB taker matching latency in milliseconds (default 100)", examples = "100")
         Long takerClobLatencyMs,
 
         @Schema(description = "Optional upper ceiling in milliseconds for dynamic congestion-correlated taker CLOB latency (0 or <= takerClobLatencyMs disables dynamic scaling)", examples = "3000")
         Long maxTakerClobLatencyMs,
 
-        @Schema(description = "Optional outbound Polymarket CLOB maker placement and cancellation latency in milliseconds (default 10)", examples = "10")
+        @Schema(description = "Optional outbound Polymarket CLOB maker placement and cancellation latency in milliseconds (default 25)", examples = "25")
         Long makerClobLatencyMs,
 
         @Schema(description = "Optional additional inbound /ws/user server-side push latency for passive maker fills in milliseconds (default 0)", examples = "120")
@@ -84,13 +80,13 @@ public record BacktestRunRequest(
         @Schema(description = "Optional maker fee rate (default 0.0; negative values model maker rebates)", examples = "0.0")
         Double makerFeeRate,
 
-        @Schema(description = "Optional Binance one-way feed delay in milliseconds", examples = "100")
+        @Schema(description = "Optional Binance one-way feed delay in milliseconds", examples = "106")
         Long binanceDelayMs,
 
-        @Schema(description = "Optional Kraken one-way feed delay in milliseconds", examples = "50")
+        @Schema(description = "Optional Kraken one-way feed delay in milliseconds", examples = "14")
         Long krakenDelayMs,
 
-        @Schema(description = "Optional Coinbase one-way feed delay in milliseconds", examples = "50")
+        @Schema(description = "Optional Coinbase one-way feed delay in milliseconds", examples = "53")
         Long coinbaseDelayMs,
 
         @Schema(description = "Optional map of strategy parameter overrides")

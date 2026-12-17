@@ -86,7 +86,7 @@ class BacktestApplicationTest {
                 100L,
                 42,
                 new BacktestRunConfig("AlmachMakerStrategy", "BTCUSDT", "15m", "2026-10-12", todayUtc,
-                        10000.0, 15L, 190L, 10L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 100L, 50L, 50L, Map.of(), Map.of()),
+                        10000.0, 100L, 25L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(10000.0),
                 ExecutionMetrics.EMPTY,
                 List.of(),
@@ -106,10 +106,9 @@ class BacktestApplicationTest {
                 "2026-10-12",
                 Optional.empty(),
                 10000.0,
-                15L,
-                190L,
+                100L,
                 0L,
-                10L,
+                25L,
                 0L,
                 Optional.empty(),
                 Optional.empty(),
@@ -130,10 +129,9 @@ class BacktestApplicationTest {
         assertThat(req.startDate()).isEqualTo("2026-10-12");
         assertThat(req.endDate()).isEqualTo(todayUtc);
         assertThat(req.initialCapital()).isEqualTo(10000.0);
-        assertThat(req.networkLatencyMs()).isEqualTo(15L);
-        assertThat(req.takerClobLatencyMs()).isEqualTo(190L);
+        assertThat(req.takerClobLatencyMs()).isEqualTo(100L);
         assertThat(req.maxTakerClobLatencyMs()).isEqualTo(0L);
-        assertThat(req.makerClobLatencyMs()).isEqualTo(10L);
+        assertThat(req.makerClobLatencyMs()).isEqualTo(25L);
         assertThat(req.userWsLatencyMs()).isEqualTo(0L);
         assertThat(req.makerFeeRate()).isEqualTo(0.0);
         assertThat(req.forceNewRun()).isTrue();
@@ -152,7 +150,7 @@ class BacktestApplicationTest {
                 80L,
                 10,
                 new BacktestRunConfig("AlmachMakerStrategy", "BTCUSDT", "15m", "2026-10-15", "2026-10-20",
-                        25000.0, 12L, 226L, 25L, 120L, "HEURISTIC_ONLY", "PESSIMISTIC", Map.of(), -0.01, 100L, 50L, 50L, Map.of(), Map.of()),
+                        25000.0, 226L, 25L, 120L, "HEURISTIC_ONLY", "PESSIMISTIC", Map.of(), -0.01, 106L, 14L, 53L, Map.of(), Map.of()),
                 PerformanceMetrics.empty(25000.0),
                 ExecutionMetrics.EMPTY,
                 List.of(),
@@ -172,7 +170,6 @@ class BacktestApplicationTest {
                 "2026-10-15",
                 Optional.of("2026-10-20"),
                 25000.0,
-                12L,
                 226L,
                 3000L,
                 25L,
@@ -195,7 +192,6 @@ class BacktestApplicationTest {
         assertThat(req.startDate()).isEqualTo("2026-10-15");
         assertThat(req.endDate()).isEqualTo("2026-10-20");
         assertThat(req.initialCapital()).isEqualTo(25000.0);
-        assertThat(req.networkLatencyMs()).isEqualTo(12L);
         assertThat(req.takerClobLatencyMs()).isEqualTo(226L);
         assertThat(req.maxTakerClobLatencyMs()).isEqualTo(3000L);
         assertThat(req.makerClobLatencyMs()).isEqualTo(25L);
@@ -222,10 +218,9 @@ class BacktestApplicationTest {
                 "2026-10-12",
                 Optional.of("2026-10-15"),
                 10000.0,
-                15L,
-                190L,
+                100L,
                 0L,
-                10L,
+                25L,
                 0L,
                 Optional.empty(),
                 Optional.empty(),
@@ -247,8 +242,8 @@ class BacktestApplicationTest {
         assertThat(lines)
                 .contains("quarkus.package.jar.manifest.attributes.\"Enable-Native-Access\"=ALL-UNNAMED")
                 .contains("polymarket.backtest.history-db-path=/data/polymarket/duckdb/backtest-history.duckdb");
-        assertThat(configuredBinanceDelayMs).isEqualTo(100L);
-        assertThat(configuredKrakenDelayMs).isEqualTo(50L);
-        assertThat(configuredCoinbaseDelayMs).isEqualTo(50L);
+        assertThat(configuredBinanceDelayMs).isEqualTo(106L);
+        assertThat(configuredKrakenDelayMs).isEqualTo(14L);
+        assertThat(configuredCoinbaseDelayMs).isEqualTo(53L);
     }
 }

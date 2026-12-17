@@ -321,8 +321,8 @@ class ParameciumMakerStrategyTest {
         FastSpotMicroIndicator fastMicro = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
         SpotVolatilityIndicator spotVol = new SpotVolatilityIndicator(SpotVolatilityIndicatorConfig.defaults(), fastMicro);
         CoreTradingEngine engine = new CoreTradingEngine(book, List.of(twap, fastMicro, spotVol), strategy, "BTCUSDT", 10_000.0);
-        // 50ms network + 200ms maker CLOB queue => 300ms round-trip ack/cancel latency
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 50L, 190L, 200L, 0L);
+        // 7ms static network + 286ms maker CLOB queue => 300ms round-trip ack/cancel latency
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 100L, 286L, 0L);
         sim.bind((targetTs, action) -> pq.add(new ScheduledAction(targetTs, ++seqGen[0], action)), engine::onExecutionReport);
         engine.setExecutionGateway(sim);
 
@@ -1889,7 +1889,7 @@ class ParameciumMakerStrategyTest {
                 "BTCUSDT",
                 capitalUsd
         );
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L, 0L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         sim.bind((ts, act) -> act.run(), engine::onExecutionReport);
         engine.setExecutionGateway(sim);
         return new EngineFixture(engine, sim);

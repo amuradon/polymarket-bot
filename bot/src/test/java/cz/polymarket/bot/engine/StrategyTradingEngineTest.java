@@ -355,7 +355,7 @@ class StrategyTradingEngineTest {
 
         StrategyInstanceStatusDto created = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Almach-5m", "AlmachMakerStrategy", "5m", "PAPER", 500.0,
-                null, null, null, null, null, null, Map.of("entryEdgeMargin", 0.025)
+                null, null, null, null, null, Map.of("entryEdgeMargin", 0.025)
         ));
         assertThat(created.config().timeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
         assertThat(created.runtimeState()).isEqualTo(StrategyRuntimeState.RUNNING);
@@ -370,11 +370,11 @@ class StrategyTradingEngineTest {
 
         StrategyInstanceStatusDto live15m = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Live-15m", "AlmachMakerStrategy", "15m", "LIVE", 1000.0,
-                null, null, null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         StrategyInstanceStatusDto paper5m = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Paper-5m", "AlmachMakerStrategy", "5m", "PAPER", 1000.0,
-                null, null, null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         String liveId = live15m.config().instanceId();
         String paperId = paper5m.config().instanceId();
@@ -467,7 +467,7 @@ class StrategyTradingEngineTest {
 
         StrategyInstanceStatusDto live = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Race-Live", "AlmachMakerStrategy", "15m", "LIVE", 1000.0,
-                null, null, null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         String liveId = live.config().instanceId();
         long cycleSec = (System.currentTimeMillis() / 1_000L / 900L) * 900L;
@@ -516,7 +516,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         StrategyInstanceStatusDto inst = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Almach-Restart", "AlmachMakerStrategy", "15m", "PAPER", 1000.0,
-                null, null, null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         String id = inst.config().instanceId();
 
@@ -575,7 +575,7 @@ class StrategyTradingEngineTest {
         engineA.initializeCredentialsAndSigner();
         StrategyInstanceStatusDto instA = engineA.createInstance(new StrategyInstanceRequestDto(
                 "live-reconcile", "Live-Reconcile", "AlmachMakerStrategy", "15m", "LIVE", 1000.0,
-                null, null, null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         engineA.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, cycleSec + 1L);
         mockOpenOrdersJson.set("""
@@ -602,7 +602,7 @@ class StrategyTradingEngineTest {
         );
         StrategyInstanceConfig cfgB = new StrategyInstanceConfig(
                 "live-mismatch", "Live-Mismatch", "AlmachMakerStrategy", Timeframe.FIFTEEN_MINUTES,
-                StrategyMode.LIVE, StrategyMode.LIVE, 1000.0, 0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+                StrategyMode.LIVE, StrategyMode.LIVE, 1000.0, 0.0, 5_000L, 0L, 0L, 0L, Map.of()
         );
         RuntimeStateSnapshot snap = new RuntimeStateSnapshot(
                 RuntimeStateSnapshot.CURRENT_SCHEMA_VERSION,
@@ -629,7 +629,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 120L);
         StrategyInstanceStatusDto inst = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Paper-Maker", "AlmachMakerStrategy", "15m", "PAPER", 1000.0,
-                null, null, null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         String id = inst.config().instanceId();
         CoreTradingEngine core = engine.getCoreEngine(id);
@@ -663,15 +663,22 @@ class StrategyTradingEngineTest {
                 "maker-up-1", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
                 "BUY", BigDecimal.valueOf(0.48), BigDecimal.valueOf(20.0), OrderType.GTC_POST_ONLY
         ));
-        assertThat(core.getOpenOrders()).hasSize(1);
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(2))
+                .untilAsserted(() -> assertThat(core.getOpenOrders())
+                        .anyMatch(o -> o.status() == OpenOrder.OrderStatus.OPEN));
         long tradeTs = System.currentTimeMillis() + 200L;
         engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
                 {"event_type":"last_trade_price","asset_id":"%s","side":"SELL","price":"0.48","size":"25","timestamp":"%d"}
                 """.formatted(TEST_TOKEN_UP_15M, tradeTs), tradeTs);
-        assertThat(core.getOpenPositions()).hasSize(1);
-        assertThat(core.getOpenPositions().getFirst().side()).isEqualTo(TradeDirection.UP);
-        assertThat(core.getOpenPositions().getFirst().shares()).isCloseTo(15.0, org.assertj.core.data.Offset.offset(1e-6));
-        assertThat(core.getOpenPositions().getFirst().entryFee()).isZero();
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(2))
+                .untilAsserted(() -> {
+                    assertThat(core.getOpenPositions()).hasSize(1);
+                    assertThat(core.getOpenPositions().getFirst().side()).isEqualTo(TradeDirection.UP);
+                    assertThat(core.getOpenPositions().getFirst().shares()).isCloseTo(15.0, org.assertj.core.data.Offset.offset(1e-6));
+                    assertThat(core.getOpenPositions().getFirst().entryFee()).isZero();
+                });
     }
 
     @Test
@@ -704,12 +711,12 @@ class StrategyTradingEngineTest {
                 new SystemNetworkTelemetryMonitor(),
                 new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-1").toString(), objectMapper)),
                 vertx,
-                "BTCUSDT", false, false, 15, false, 0.0, 250L, 1000.0, 0L, 0L, 0L, 0L, 0L, "STATIC", "EMPIRICAL", 15L
+                "BTCUSDT", false, false, 15, false, 0.0, 250L, 1000.0, 0L, 0L, 0L, 0L, "STATIC", "EMPIRICAL", 15L
         );
         createdEngines.add(unconfiguredEngine);
         assertThatThrownBy(() -> unconfiguredEngine.createInstance(new StrategyInstanceRequestDto(
                 null, "No-Creds-Live", "AlmachMakerStrategy", "15m", "LIVE", 1000.0,
-                null, null, null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ))).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("credentials");
     }
@@ -726,7 +733,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-restart-cap", "Paper-Restart-Cap", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
-                null, null, null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         CoreTradingEngine paperCore = engine.getCoreEngine("paper-restart-cap");
         assertThat(paperCore.getAccountBalanceUsd()).isCloseTo(1_500.0, org.assertj.core.data.Offset.offset(1e-6));
@@ -736,7 +743,7 @@ class StrategyTradingEngineTest {
         StrategyInstanceConfig liveCfg = new StrategyInstanceConfig(
                 "live-restart-cap", "Live-Restart-Cap", "AlmachMakerStrategy",
                 Timeframe.FIFTEEN_MINUTES, StrategyMode.LIVE, StrategyMode.LIVE, 1_000.0,
-                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+                0.0, 5_000L, 0L, 0L, 0L, Map.of()
         );
         long cycleSec = (System.currentTimeMillis() / 1_000L / 900L) * 900L;
         RuntimeStateSnapshot snap = new RuntimeStateSnapshot(
@@ -766,7 +773,7 @@ class StrategyTradingEngineTest {
         engine.startConfiguredInstances(nowSec);
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-dyn-bump", "Paper-Dyn-Bump", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
-                null, null, 0L, 50L, 10L, 0L, Map.of()
+                null, null, 50L, 10L, 0L, Map.of()
         ));
         engine.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, nowSec + 1L);
 
@@ -815,7 +822,7 @@ class StrategyTradingEngineTest {
         engine.startConfiguredInstances(t5mStartSec - 5L);
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-5m-target", "Paper-5m-Target", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
-                null, null, 0L, 0L, 0L, 0L, Map.of()
+                null, null, 0L, 0L, 0L, Map.of()
         ));
         engine.discoverAndRotateMarket(Timeframe.FIVE_MINUTES, t5mStartSec);
 
@@ -868,7 +875,7 @@ class StrategyTradingEngineTest {
         // Mid-candle startup when PolyBolt boundary was missed: discoverAndRotateMarket + pollGammaPriceToBeat populate missing target
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-15m-mid", "Paper-15m-Mid", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
-                null, null, 0L, 0L, 0L, 0L, Map.of()
+                null, null, 0L, 0L, 0L, Map.of()
         ));
         mockGammaPriceToBeatBySlug.put(slug15m, 42_070.656098189094);
         engine.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, t5mStartSec + 45L);
@@ -906,7 +913,7 @@ class StrategyTradingEngineTest {
 
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-5m-clean-seed", "Paper-5m-CleanSeed", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
-                null, null, 0L, 0L, 0L, 0L, Map.of()
+                null, null, 0L, 0L, 0L, Map.of()
         ));
         assertThat(engine.getCoreEngine("paper-5m-clean-seed").getTwapOpenPrice()).isZero();
 
@@ -931,7 +938,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-batch-cancel", "Paper-Batch", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
-                null, null, 0L, 0L, 0L, 0L, Map.of()
+                null, null, 0L, 0L, 0L, Map.of()
         ));
         CoreTradingEngine core = engine.getCoreEngine("paper-batch-cancel");
         assertThat(core).isNotNull();
@@ -953,12 +960,12 @@ class StrategyTradingEngineTest {
         OrderLatencyTracker sharedTracker = new OrderLatencyTracker(
                 new DailyOrderLatencyStorageManager(tempDir.resolve("latency-parity").toString(), objectMapper));
         StrategyTradingEngine engine = createEngineWithLatencyConfig(
-                false, 5_000L, 190L, 0L, "REPLAY_WITH_HEURISTIC_FALLBACK", "EMPIRICAL", sharedTracker);
+                false, 5_000L, 100L, 0L, "REPLAY_WITH_HEURISTIC_FALLBACK", "EMPIRICAL", sharedTracker);
 
         // 1. Negative makerFeeRate (rebate) is accepted identically to BacktestEngine
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-parity", "Paper-Parity", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
-                -0.005, 5_000L, 15L, 190L, 10L, 0L, Map.of()
+                -0.005, 5_000L, 100L, 25L, 0L, Map.of()
         ));
         CoreTradingEngine paperCore = engine.getCoreEngine("paper-parity");
         assertThat(paperCore.getMakerFeeRate()).isCloseTo(-0.005, org.assertj.core.data.Offset.offset(1e-9));
@@ -1017,12 +1024,25 @@ class StrategyTradingEngineTest {
         assertThat(paperCore.getClobCongestionTripCount()).isGreaterThanOrEqualTo(1L);
         assertThat(paperCore.getLastClobOrderRttMs()).isEqualTo(2_500L);
 
-        // 4. Live PROBE RTT sample (120ms) directly drives PAPER simulated order RTT end-to-end via ReplayClobLatencyModel
+        // 4. Seed BASELINE_TIME (16ms -> 8ms one-way) before creating paper-clean-15m, then forward live BASELINE_TIME & PROBE RTT
+        sharedTracker.recordImmediate(new cz.polymarket.bot.monitoring.OrderLatencySample(
+                nowMs - 5_000L,
+                cz.polymarket.bot.monitoring.OrderLatencyCategory.BASELINE_TIME,
+                cz.polymarket.bot.monitoring.OrderLatencySource.PROBE,
+                "", "", -1L, 0.0, 16.0, 16.0, null, -1L, true, "OK"));
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-clean-15m", "Paper-Clean-15m", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
-                0.0, 5_000L, 15L, 190L, 10L, 0L, Map.of()
+                0.0, 5_000L, 100L, 25L, 0L, Map.of()
         ));
         CoreTradingEngine clean15m = engine.getCoreEngine("paper-clean-15m");
+        // Live BASELINE_TIME updates PAPER ReplayClobLatencyModel without tripping ClobCongestionTracker
+        sharedTracker.recordImmediate(new cz.polymarket.bot.monitoring.OrderLatencySample(
+                nowMs,
+                cz.polymarket.bot.monitoring.OrderLatencyCategory.BASELINE_TIME,
+                cz.polymarket.bot.monitoring.OrderLatencySource.PROBE,
+                "", "", -1L, 0.0, 18.0, 18.0, null, -1L, true, "OK"));
+        assertThat(clean15m.isClobCongested(nowMs + 50L, 1_500L, 1_000L, 600L, 15_000L)).isFalse();
+        assertThat(clean15m.getLastClobOrderRttMs()).isZero();
         long t15Start = (nowMs / 1_000L / 900L) * 900L;
         engine.setActiveMarketInfo(Timeframe.FIFTEEN_MINUTES, new PolymarketMarketInfo(
                 "btc-updown-15m-" + t15Start,
@@ -1083,10 +1103,10 @@ class StrategyTradingEngineTest {
         OrderLatencyTracker staticTracker = new OrderLatencyTracker(
                 new DailyOrderLatencyStorageManager(tempDir.resolve("latency-static").toString(), objectMapper));
         StrategyTradingEngine staticEngine = createEngineWithLatencyConfig(
-                false, 5_000L, 190L, 0L, "STATIC", "EMPIRICAL", staticTracker);
+                false, 5_000L, 100L, 0L, "STATIC", "EMPIRICAL", staticTracker);
         staticEngine.createInstance(new StrategyInstanceRequestDto(
                 "paper-static-5m", "Paper-Static-5m", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
-                0.0, 5_000L, 15L, 190L, 10L, 0L, Map.of()
+                0.0, 5_000L, 100L, 25L, 0L, Map.of()
         ));
         CoreTradingEngine staticCore = staticEngine.getCoreEngine("paper-static-5m");
         staticTracker.registerInFlight(
@@ -1132,11 +1152,11 @@ class StrategyTradingEngineTest {
         engine.syncAccountBalance(5_000.0);
         engine.createInstance(new StrategyInstanceRequestDto(
                 "live-iso-15m", "Live-Iso", "AlmachMakerStrategy", "15m", "LIVE", 1_000.0,
-                null, null, null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-iso-15m", "Paper-Iso", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
-                null, null, null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         long startSec = 1_795_867_200L;
         PolymarketMarketInfo market = new PolymarketMarketInfo(
@@ -1187,7 +1207,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-recon-15m", "Paper-Recon", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
-                null, null, null, null, null, null, Map.of()
+                null, null, null, null, null, Map.of()
         ));
         CoreTradingEngine paperCore = engine.getCoreEngine("paper-recon-15m");
         paperCore.setMergeSettlementDelayMs(0L);
@@ -1275,7 +1295,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-missed-15m", "Paper-Missed-15m", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
-                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+                0.0, 5_000L, 0L, 0L, 0L, Map.of()
         ));
         CoreTradingEngine paperCore = engine.getCoreEngine("paper-missed-15m");
         long c1Start = 1_795_867_200L;
@@ -1334,7 +1354,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-only-15m", "Paper-Only", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
-                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+                0.0, 5_000L, 0L, 0L, 0L, Map.of()
         ));
         CoreTradingEngine paperCore = engine.getCoreEngine("paper-only-15m");
         long c1Start = 1_796_500_200L;
@@ -1424,7 +1444,7 @@ class StrategyTradingEngineTest {
         StrategyInstanceConfig paperCfg = new StrategyInstanceConfig(
                 "paper-queued-15m", "Paper-Queued", "AlmachMakerStrategy", Timeframe.FIFTEEN_MINUTES,
                 StrategyMode.PAPER, StrategyMode.PAPER, 1_000.0,
-                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+                0.0, 5_000L, 0L, 0L, 0L, Map.of()
         );
         long savedAtMs = System.currentTimeMillis();
         RuntimeStateSnapshot snap = new RuntimeStateSnapshot(
@@ -1456,11 +1476,11 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-sib-a", "Sib-A", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
-                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+                0.0, 5_000L, 0L, 0L, 0L, Map.of()
         ));
         engine.createInstance(new StrategyInstanceRequestDto(
                 "paper-sib-b", "Sib-B", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
-                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+                0.0, 5_000L, 0L, 0L, 0L, Map.of()
         ));
         CoreTradingEngine coreB = engine.getCoreEngine("paper-sib-b");
         long c1Start = 1_795_867_200L;
@@ -1555,7 +1575,6 @@ class StrategyTradingEngineTest {
                 0.0,
                 maxQuoteAgeMs,
                 1000.0,
-                0L,
                 paperTakerClobLatencyMs,
                 paperMaxTakerClobLatencyMs,
                 0L,

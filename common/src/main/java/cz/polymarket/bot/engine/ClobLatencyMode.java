@@ -9,8 +9,8 @@ import java.util.Locale;
 public enum ClobLatencyMode {
 
     /**
-     * Legacy constant scalar delays ({@code networkLatencyMs}, {@code takerClobLatencyMs},
-     * {@code makerClobLatencyMs}, {@code userWsLatencyMs}).
+     * Legacy constant scalar server delays ({@code takerClobLatencyMs}, {@code makerClobLatencyMs},
+     * {@code userWsLatencyMs}) combined with the built-in {@code 7 ms} one-way network transit default.
      */
     STATIC,
 

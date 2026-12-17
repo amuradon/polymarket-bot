@@ -2,7 +2,8 @@ package cz.polymarket.bot.engine;
 
 /**
  * Zero-allocation deterministic stateful heuristic model of Polymarket CLOB REST and {@code /ws/user}
- * execution latency, calibrated against empirical {@code 2026-12-05..06} live Dublin-to-London telemetry.
+ * execution latency, calibrated against empirical {@code 2026-12-14..16} live AWS {@code eu-west-2}
+ * (London) post-NEX telemetry.
  * <p>
  * Architecture:
  * <ul>
@@ -26,10 +27,11 @@ public final class HeuristicClobLatencyModel implements ClobLatencyModel {
     private static final long FPS_SLOT_MS = 100L;
     private static final int STALL_FPS_THRESHOLD = 150;
     private static final int MIN_OBSERVED_FRAMES_FOR_STALL = 20;
-    private static final long MIN_CALM_MAKER_MS = 15L;
-    private static final double CALM_SIGMA = 0.55;
-    private static final double CONGESTED_SIGMA = 0.72;
+    private static final long MIN_CALM_MAKER_MS = 5L;
+    private static final double CALM_SIGMA = 0.40;
+    private static final double CONGESTED_SIGMA = 0.55;
     private static final double USER_WS_SIGMA = 0.80;
+    private static final double CANCEL_TO_PLACE_SCALE = 0.66;
 
     private final ClobLatencyModelConfig config;
     private final double pCalmToCongested;
@@ -107,18 +109,25 @@ public final class HeuristicClobLatencyModel implements ClobLatencyModel {
     }
 
     @Override
-    public long sampleMakerPlaceClobMs(long nowMs, long tauMs) {
-        return sampleMakerOperationMs(nowMs, tauMs, 0x1111_2222_3333_4444L, 1.0);
+    public long sampleNetworkOneWayMs(long nowMs) {
+        return SimulatedClobExecutionEngine.DEFAULT_NETWORK_LATENCY_MS;
     }
 
     @Override
-    public long sampleMakerCancelClobMs(long nowMs, long tauMs) {
-        // Empirical live data: cancel p50 is ~94% of place p50, but p99/max spikes are equally severe
-        return sampleMakerOperationMs(nowMs, tauMs, 0x5555_6666_7777_8888L, 0.94);
+    public long sampleMakerPlaceTotalRttMs(long nowMs, long tauMs) {
+        return 2L * SimulatedClobExecutionEngine.DEFAULT_NETWORK_LATENCY_MS
+                + sampleMakerOperationMs(nowMs, tauMs, 0x1111_2222_3333_4444L, 1.0);
     }
 
     @Override
-    public long sampleTakerClobMs(long nowMs, long tauMs, long baseTakerClobMs) {
+    public long sampleMakerCancelTotalRttMs(long nowMs, long tauMs) {
+        // Empirical post-NEX London data: LIVE_ORDER cancel server p50 is ~66% of place server p50 (20.6 / 31.3 ms)
+        return 2L * SimulatedClobExecutionEngine.DEFAULT_NETWORK_LATENCY_MS
+                + sampleMakerOperationMs(nowMs, tauMs, 0x5555_6666_7777_8888L, CANCEL_TO_PLACE_SCALE);
+    }
+
+    @Override
+    public long sampleTakerTotalRttMs(long nowMs, long tauMs, long baseTakerClobMs) {
         advanceRegimeTo(nowMs);
         long base = Math.max(0L, baseTakerClobMs);
         long rngState = mixKey(nowMs, 0x9999_AAAA_BBBB_CCCCL, ++sampleSequence);
@@ -127,16 +136,19 @@ public final class HeuristicClobLatencyModel implements ClobLatencyModel {
         double z = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
 
         boolean effectiveCongested = isEffectivelyCongested(nowMs, tauMs, rngState ^ 0x1357_9BDF_2468_ACE0L);
+        long serverMs;
         if (!effectiveCongested) {
             double sample = Math.max(base, base * Math.exp(0.25 * z));
             long cap = Math.max(base + 300L, config.maxCongestedMakerMs());
-            return Math.min(cap, Math.round(sample));
+            serverMs = Math.min(cap, Math.round(sample));
+        } else {
+            double scale = Math.max(0.5, config.takerCongestionScale());
+            double median = Math.max(base * 1.5, config.congestedMakerMedianMs() * 1.35 * scale);
+            double raw = median * Math.exp(CONGESTED_SIGMA * z);
+            long cap = Math.max(base, Math.round(config.maxCongestedMakerMs() * Math.max(1.0, scale)));
+            serverMs = Math.clamp(Math.round(raw), base, cap);
         }
-        double scale = Math.max(0.5, config.takerCongestionScale());
-        double median = Math.max(base * 1.5, config.congestedMakerMedianMs() * 1.35 * scale);
-        double raw = median * Math.exp(CONGESTED_SIGMA * z);
-        long cap = Math.max(base, Math.round(config.maxCongestedMakerMs() * Math.max(1.0, scale)));
-        return Math.clamp(Math.round(raw), base, cap);
+        return 2L * SimulatedClobExecutionEngine.DEFAULT_NETWORK_LATENCY_MS + serverMs;
     }
 
     @Override

@@ -25,7 +25,6 @@ import java.util.TreeMap;
  * @param startDate           inclusive UTC start date ({@code yyyy-MM-dd})
  * @param endDate             inclusive UTC end date ({@code yyyy-MM-dd})
  * @param initialCapital      initial account capital in USD
- * @param networkLatencyMs    symmetric one-way network latency applied outbound and inbound in milliseconds
  * @param takerClobLatencyMs  outbound Polymarket CLOB taker matching latency in milliseconds
  * @param makerClobLatencyMs  outbound Polymarket CLOB maker placement &amp; cancellation latency in milliseconds
  * @param userWsLatencyMs     additional inbound {@code /ws/user} push latency for passive fills in milliseconds
@@ -46,7 +45,6 @@ public record BacktestRunConfig(
         String startDate,
         String endDate,
         double initialCapital,
-        long networkLatencyMs,
         long takerClobLatencyMs,
         long makerClobLatencyMs,
         long userWsLatencyMs,
@@ -77,7 +75,6 @@ public record BacktestRunConfig(
                 strategyName,
                 symbol,
                 initialCapital,
-                networkLatencyMs,
                 takerClobLatencyMs,
                 makerClobLatencyMs,
                 userWsLatencyMs,
@@ -94,14 +91,13 @@ public record BacktestRunConfig(
 
     /**
      * Computes a deterministic 64-character lowercase SHA-256 hash over strategy name, symbol,
-     * initial capital, network &amp; CLOB taker/maker delays, maker fee rate, exchange feed delays, and normalized
+     * initial capital, CLOB taker/maker delays, maker fee rate, exchange feed delays, and normalized
      * strategy parameters. Date bounds and human-readable labels are intentionally excluded so incremental
      * runs over new dates automatically resolve to the same configuration hash.
      *
      * @param strategyName       evaluated trading strategy name
      * @param symbol             evaluated cryptocurrency symbol
      * @param initialCapital     initial account capital in USD
-     * @param networkLatencyMs   symmetric one-way network latency in milliseconds
      * @param takerClobLatencyMs outbound CLOB taker matching latency in milliseconds
      * @param makerClobLatencyMs outbound CLOB maker placement &amp; cancellation latency in milliseconds
      * @param userWsLatencyMs    additional inbound {@code /ws/user} push latency for passive fills in milliseconds
@@ -119,7 +115,6 @@ public record BacktestRunConfig(
             String strategyName,
             String symbol,
             double initialCapital,
-            long networkLatencyMs,
             long takerClobLatencyMs,
             long makerClobLatencyMs,
             long userWsLatencyMs,
@@ -161,7 +156,6 @@ public record BacktestRunConfig(
         canonicalPayload.put("strategyName", strategyName != null ? strategyName.trim() : "");
         canonicalPayload.put("symbol", symbol != null ? symbol.trim().toUpperCase(Locale.ROOT) : "");
         canonicalPayload.put("initialCapital", canonicalDouble(initialCapital));
-        canonicalPayload.put("networkLatencyMs", networkLatencyMs);
         canonicalPayload.put("takerClobLatencyMs", takerClobLatencyMs);
         canonicalPayload.put("makerClobLatencyMs", makerClobLatencyMs);
         canonicalPayload.put("userWsLatencyMs", userWsLatencyMs);

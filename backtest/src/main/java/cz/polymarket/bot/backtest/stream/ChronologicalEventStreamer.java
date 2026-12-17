@@ -465,7 +465,7 @@ public class ChronologicalEventStreamer implements AutoCloseable {
             return;
         }
 
-        ExchangeDelays eff = delays != null ? delays : new ExchangeDelays(100L, 50L, 50L);
+        ExchangeDelays eff = delays != null ? delays : new ExchangeDelays(106L, 14L, 53L);
         String prevDateStr = LocalDate.parse(dateStr).minusDays(1).toString();
 
         Path prevUsdt = datasetService.getKrakenSpotUsdtUsdTradesFile(prevDateStr);

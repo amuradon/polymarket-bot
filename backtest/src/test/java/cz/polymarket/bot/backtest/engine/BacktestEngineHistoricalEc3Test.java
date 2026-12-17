@@ -127,20 +127,19 @@ class BacktestEngineHistoricalEc3Test {
                         probeStrategy.getName(),
                         TEST_DATE,
                         1_000.0,
-                        15L,
-                        190L,
+                        100L,
                         0L,
-                        10L,
+                        25L,
                         0L,
                         0.0,
-                        100L,
-                        50L,
-                        50L,
+                        106L,
+                        14L,
+                        53L,
                         0L
                 );
                 BacktestResult resFifo = engineFifo.runBacktest(null, new BacktestRunRequest(
                         "FIFO Run", probeStrategy.getName(), "BTCUSDT", null, TEST_DATE, TEST_DATE,
-                        false, 1_000.0, 15L, 190L, null, 10L, 0L, null, null, null, 0.0, 100L, 50L, 50L, null, true, true),
+                        false, 1_000.0, 100L, null, 25L, 0L, null, null, null, 0.0, 106L, 14L, 53L, null, true, true),
                         BacktestProgressListener.NOOP);
 
                 assertThat(resFifo.trades()).hasSize(1);
@@ -165,21 +164,20 @@ class BacktestEngineHistoricalEc3Test {
                         lbStrategy.getName(),
                         TEST_DATE,
                         1_000.0,
-                        15L,
-                        190L,
+                        100L,
                         0L,
-                        10L,
+                        25L,
                         0L,
                         0.0,
-                        100L,
-                        50L,
-                        50L,
+                        106L,
+                        14L,
+                        53L,
                         0L
                 );
                 engineLb.setDefaultHistoricalMakerFillMode(HistoricalMakerFillMode.CONSERVATIVE_LOWER_BOUND);
                 BacktestResult resLb = engineLb.runBacktest(null, new BacktestRunRequest(
                         "LB Run", lbStrategy.getName(), "BTCUSDT", null, TEST_DATE, TEST_DATE,
-                        false, 1_000.0, 15L, 190L, null, 10L, 0L, null, null, null, 0.0, 100L, 50L, 50L, null, false, false),
+                        false, 1_000.0, 100L, null, 25L, 0L, null, null, null, 0.0, 106L, 14L, 53L, null, false, false),
                         BacktestProgressListener.NOOP);
 
                 assertThat(resLb.runId()).isNotEqualTo(resFifo.runId());

@@ -395,7 +395,7 @@ public class CollectorParquetDatasetService {
                 + "FROM read_parquet(" + pathArraySql + ") "
                 + "WHERE CAST(timestampMs AS BIGINT) >= " + minTsMs
                 + " AND CAST(timestampMs AS BIGINT) <= " + maxTsMs
-                + " AND category IN ('MAKER_PLACE', 'MAKER_CANCEL', 'TAKER_ORDER') "
+                + " AND (category IN ('MAKER_PLACE', 'MAKER_CANCEL', 'TAKER_ORDER') OR (category = 'BASELINE_TIME' AND success = true)) "
                 + " AND UPPER(COALESCE(outcome, '')) <> 'EARLY_MISS' "
                 + " AND (timeframe IS NULL OR timeframe = '' OR LOWER(timeframe) = '" + tfLower + "') "
                 + "ORDER BY ts_ms ASC";
@@ -421,6 +421,8 @@ public class CollectorParquetDatasetService {
                     catCode = ReplayClobLatencyModel.CAT_MAKER_CANCEL;
                 } else if ("TAKER_ORDER".equalsIgnoreCase(catStr)) {
                     catCode = ReplayClobLatencyModel.CAT_TAKER_ORDER;
+                } else if ("BASELINE_TIME".equalsIgnoreCase(catStr)) {
+                    catCode = ReplayClobLatencyModel.CAT_BASELINE_TIME;
                 } else {
                     continue;
                 }

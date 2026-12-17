@@ -14,10 +14,10 @@ import java.util.Map;
  * <p>
  * Computes three orthogonal primitives in {@code O(1)} time per trade without heap allocations:
  * <ol>
- *   <li><b>Fast Direct-USD Micro-VWAP ({@code 40 ms})</b>: Blends {@code 50 ms}-latency Coinbase ({@code 0.70})
- *       and Kraken ({@code 0.30}) USD trades without contamination from {@code 100 ms}-delayed Binance USDT
- *       (falling back to Kraken-peg-adjusted Binance USD only if both direct-USD venues are silent
- *       beyond {@code directMaxSilenceMs}).</li>
+ *   <li><b>Fast Direct-USD Micro-VWAP ({@code 40 ms})</b>: Blends direct-USD Coinbase ({@code 0.70}, ~{@code 53 ms}
+ *       from {@code eu-west-2}) and Kraken ({@code 0.30}, ~{@code 14 ms} from {@code eu-west-2}) trades without
+ *       contamination from ~{@code 106 ms}-delayed Binance USDT (falling back to Kraken-peg-adjusted Binance USD
+ *       only if both direct-USD venues are silent beyond {@code directMaxSilenceMs}).</li>
  *   <li><b>Continuous-Time 3-Venue Signed OFI ({@code 1000 ms})</b>: Exponentially weighted net taker-buy
  *       minus taker-sell volume normalized into {@code [-1.0, +1.0]} across Coinbase, Kraken, and Binance Spot.</li>
  *   <li><b>3-Venue Synchronized Impulse ({@code 500 ms})</b>: Weighted USD deviation above/below each venue's

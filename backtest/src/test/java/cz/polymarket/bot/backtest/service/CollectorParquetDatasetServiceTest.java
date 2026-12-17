@@ -349,6 +349,9 @@ class CollectorParquetDatasetServiceTest {
                  Statement stmt = conn.createStatement()) {
                 String normLat = latencyFile.toAbsolutePath().toString().replace('\\', '/');
                 stmt.execute("COPY (SELECT * FROM (VALUES " +
+                        "(" + (baseTsMs + 500L) + "::UBIGINT, 'BASELINE_TIME'::VARCHAR, 'PROBE'::VARCHAR, ''::VARCHAR, ''::VARCHAR, -1::BIGINT, 0.0::DOUBLE, 15.6::DOUBLE, 15.6::DOUBLE, NULL::DOUBLE, -1::BIGINT, TRUE, 'OK'::VARCHAR), " +
+                        "(" + (baseTsMs + 700L) + "::UBIGINT, 'BASELINE_TIME'::VARCHAR, 'PROBE'::VARCHAR, ''::VARCHAR, ''::VARCHAR, -1::BIGINT, 0.0::DOUBLE, 3100.0::DOUBLE, 3100.0::DOUBLE, NULL::DOUBLE, -1::BIGINT, FALSE, 'ERROR'::VARCHAR), " +
+                        "(" + (baseTsMs + 800L) + "::UBIGINT, 'BASELINE_HEARTBEAT'::VARCHAR, 'PROBE'::VARCHAR, ''::VARCHAR, ''::VARCHAR, -1::BIGINT, 0.0::DOUBLE, 20.0::DOUBLE, 20.0::DOUBLE, NULL::DOUBLE, -1::BIGINT, TRUE, 'OK'::VARCHAR), " +
                         "(" + (baseTsMs + 1_000L) + "::UBIGINT, 'MAKER_CANCEL'::VARCHAR, 'LIVE_ORDER'::VARCHAR, 'inst-1'::VARCHAR, '5m'::VARCHAR, 250000::BIGINT, 0.2::DOUBLE, 31.3::DOUBLE, 31.5::DOUBLE, NULL::DOUBLE, 10::BIGINT, FALSE, 'EARLY_MISS'::VARCHAR), " +
                         "(" + (baseTsMs + 1_500L) + "::UBIGINT, 'MAKER_CANCEL'::VARCHAR, 'LIVE_ORDER'::VARCHAR, 'inst-1'::VARCHAR, '5m'::VARCHAR, 249500::BIGINT, 0.2::DOUBLE, 33.8::DOUBLE, 34.0::DOUBLE, NULL::DOUBLE, 10::BIGINT, FALSE, 'early_miss'::VARCHAR), " +
                         "(" + (baseTsMs + 2_000L) + "::UBIGINT, 'MAKER_CANCEL'::VARCHAR, 'LIVE_ORDER'::VARCHAR, 'inst-1'::VARCHAR, '5m'::VARCHAR, 249000::BIGINT, 0.2::DOUBLE, 160.5::DOUBLE, 161.0::DOUBLE, 181.0::DOUBLE, 10::BIGINT, TRUE, 'OK'::VARCHAR), " +
@@ -358,13 +361,15 @@ class CollectorParquetDatasetServiceTest {
 
             DailyOrderLatencyData loaded = service.loadDailyOrderLatencyWindow(
                     date, Timeframe.FIVE_MINUTES, baseTsMs, baseTsMs + 10_000L);
-            assertThat(loaded.size()).isEqualTo(2);
-            assertThat(loaded.catCodes()[0]).isEqualTo(ReplayClobLatencyModel.CAT_MAKER_CANCEL);
-            assertThat(loaded.totalRttMs()[0]).isEqualTo(161);
-            assertThat(loaded.wsExtraLagMs()[0]).isEqualTo(20);
-            assertThat(loaded.catCodes()[1]).isEqualTo(ReplayClobLatencyModel.CAT_MAKER_PLACE);
-            assertThat(loaded.totalRttMs()[1]).isEqualTo(1_150);
-            assertThat(loaded.outcomeFlags()[1]).isEqualTo(ReplayClobLatencyModel.OUTCOME_NORMAL);
+            assertThat(loaded.size()).isEqualTo(3);
+            assertThat(loaded.catCodes()[0]).isEqualTo(ReplayClobLatencyModel.CAT_BASELINE_TIME);
+            assertThat(loaded.totalRttMs()[0]).isEqualTo(16);
+            assertThat(loaded.catCodes()[1]).isEqualTo(ReplayClobLatencyModel.CAT_MAKER_CANCEL);
+            assertThat(loaded.totalRttMs()[1]).isEqualTo(161);
+            assertThat(loaded.wsExtraLagMs()[1]).isEqualTo(20);
+            assertThat(loaded.catCodes()[2]).isEqualTo(ReplayClobLatencyModel.CAT_MAKER_PLACE);
+            assertThat(loaded.totalRttMs()[2]).isEqualTo(1_150);
+            assertThat(loaded.outcomeFlags()[2]).isEqualTo(ReplayClobLatencyModel.OUTCOME_NORMAL);
         }
     }
 }

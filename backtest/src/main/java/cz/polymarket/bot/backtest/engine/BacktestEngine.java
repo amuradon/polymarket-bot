@@ -108,7 +108,6 @@ public class BacktestEngine {
     private final String defaultStrategy;
     private final String defaultStartDate;
     private final double defaultCapital;
-    private final long defaultNetworkLatencyMs;
     private final long defaultTakerClobLatencyMs;
     private final long defaultMaxTakerClobLatencyMs;
     private final long defaultMakerClobLatencyMs;
@@ -133,15 +132,14 @@ public class BacktestEngine {
      * @param defaultStrategy                 default trading strategy name configured in application properties
      * @param defaultStartDate                default inclusive start date ({@code yyyy-MM-dd}) configured in application properties
      * @param defaultCapital                 default initial trading balance in USD
-     * @param defaultNetworkLatencyMs        default symmetric one-way network latency in ms (default {@code 15})
-     * @param defaultTakerClobLatencyMs      default outbound Polymarket CLOB taker matching latency in ms (default {@code 190})
+     * @param defaultTakerClobLatencyMs      default outbound Polymarket CLOB taker matching latency in ms (default {@code 100})
      * @param defaultMaxTakerClobLatencyMs   default upper ceiling in ms for dynamic taker CLOB latency (default {@code 0})
-     * @param defaultMakerClobLatencyMs      default outbound Polymarket CLOB maker placement &amp; cancel latency in ms (default {@code 10})
+     * @param defaultMakerClobLatencyMs      default outbound Polymarket CLOB maker placement &amp; cancel latency in ms (default {@code 25})
      * @param defaultUserWsLatencyMs         default additional inbound {@code /ws/user} fill push latency in ms (default {@code 0})
      * @param defaultMakerFeeRate            default maker fee rate (default {@code 0.0})
-     * @param binanceDelayMs                       default simulated one-way feed delay for Binance in ms (default {@code 100})
-     * @param krakenDelayMs                        default simulated one-way feed delay for Kraken in ms (default {@code 50})
-     * @param coinbaseDelayMs                      default simulated one-way feed delay for Coinbase in ms (default {@code 50})
+     * @param binanceDelayMs                       default simulated one-way feed delay for Binance in ms (default {@code 106})
+     * @param krakenDelayMs                        default simulated one-way feed delay for Kraken in ms (default {@code 14})
+     * @param coinbaseDelayMs                      default simulated one-way feed delay for Coinbase in ms (default {@code 53})
      * @param defaultPriceToBeatFallbackDelaySeconds outage fallback delay in seconds for Gamma metadata {@code priceToBeat} when no {@code event_code = 5} confirmation exists (default {@code 25}; {@code 0} applies metadata immediately at candle open)
      */
     @Inject
@@ -160,23 +158,21 @@ public class BacktestEngine {
             String defaultStartDate,
             @ConfigProperty(name = "polymarket.backtest.initial-capital", defaultValue = "10000.0")
             double defaultCapital,
-            @ConfigProperty(name = "polymarket.backtest.network-latency-ms", defaultValue = "15")
-            long defaultNetworkLatencyMs,
-            @ConfigProperty(name = "polymarket.backtest.taker-clob-latency-ms", defaultValue = "190")
+            @ConfigProperty(name = "polymarket.backtest.taker-clob-latency-ms", defaultValue = "100")
             long defaultTakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.max-taker-clob-latency-ms", defaultValue = "0")
             long defaultMaxTakerClobLatencyMs,
-            @ConfigProperty(name = "polymarket.backtest.maker-clob-latency-ms", defaultValue = "10")
+            @ConfigProperty(name = "polymarket.backtest.maker-clob-latency-ms", defaultValue = "25")
             long defaultMakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.user-ws-latency-ms", defaultValue = "0")
             long defaultUserWsLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
             double defaultMakerFeeRate,
-            @ConfigProperty(name = "backtest.binance.delay-ms", defaultValue = "100")
+            @ConfigProperty(name = "backtest.binance.delay-ms", defaultValue = "106")
             long binanceDelayMs,
-            @ConfigProperty(name = "backtest.kraken.delay-ms", defaultValue = "50")
+            @ConfigProperty(name = "backtest.kraken.delay-ms", defaultValue = "14")
             long krakenDelayMs,
-            @ConfigProperty(name = "backtest.coinbase.delay-ms", defaultValue = "50")
+            @ConfigProperty(name = "backtest.coinbase.delay-ms", defaultValue = "53")
             long coinbaseDelayMs,
             @ConfigProperty(name = "polymarket.backtest.price-to-beat-fallback-delay-seconds", defaultValue = "25")
             long defaultPriceToBeatFallbackDelaySeconds) {
@@ -211,10 +207,6 @@ public class BacktestEngine {
         if (spotFlowToxicityIndicatorConfig == null) {
             Log.fatal("Fatal initialization error in BacktestEngine: spotFlowToxicityIndicatorConfig cannot be null");
             throw new IllegalArgumentException("spotFlowToxicityIndicatorConfig cannot be null");
-        }
-        if (defaultNetworkLatencyMs < 0L) {
-            Log.fatal("Fatal initialization error in BacktestEngine: defaultNetworkLatencyMs must be non-negative");
-            throw new IllegalArgumentException("defaultNetworkLatencyMs must be non-negative");
         }
         if (defaultTakerClobLatencyMs < 0L) {
             Log.fatal("Fatal initialization error in BacktestEngine: defaultTakerClobLatencyMs must be non-negative");
@@ -252,7 +244,6 @@ public class BacktestEngine {
                 ? defaultStartDate.trim()
                 : "2026-10-12";
         this.defaultCapital = defaultCapital;
-        this.defaultNetworkLatencyMs = defaultNetworkLatencyMs;
         this.defaultTakerClobLatencyMs = defaultTakerClobLatencyMs;
         this.defaultMaxTakerClobLatencyMs = defaultMaxTakerClobLatencyMs;
         this.defaultMakerClobLatencyMs = defaultMakerClobLatencyMs;
@@ -278,15 +269,6 @@ public class BacktestEngine {
     /** Returns the configured historical maker fill mode for untyped {@code event_code = 3} rows. */
     public HistoricalMakerFillMode getDefaultHistoricalMakerFillMode() {
         return defaultHistoricalMakerFillMode;
-    }
-
-    /**
-     * Returns the configured default symmetric one-way network latency in milliseconds.
-     *
-     * @return default one-way network latency in milliseconds
-     */
-    public long getDefaultNetworkLatencyMs() {
-        return defaultNetworkLatencyMs;
     }
 
     /**
@@ -387,15 +369,6 @@ public class BacktestEngine {
         if (Double.isNaN(capital) || Double.isInfinite(capital) || capital <= 0.0) {
             Log.errorf("Cannot start backtest: initialCapital must be greater than 0 (received %s)", capital);
             throw new IllegalArgumentException("initialCapital must be greater than 0");
-        }
-
-        long resolvedNetworkLatencyMs = (request.networkLatencyMs() != null)
-                ? request.networkLatencyMs()
-                : defaultNetworkLatencyMs;
-        if (resolvedNetworkLatencyMs < 0L) {
-            Log.errorf("Cannot start backtest: networkLatencyMs must be non-negative (received %d)",
-                    resolvedNetworkLatencyMs);
-            throw new IllegalArgumentException("networkLatencyMs must be non-negative");
         }
 
         long resolvedTakerClobLatencyMs = (request.takerClobLatencyMs() != null)
@@ -543,7 +516,6 @@ public class BacktestEngine {
                 activeStrategy.getName(),
                 sym,
                 capital,
-                resolvedNetworkLatencyMs,
                 resolvedTakerClobLatencyMs,
                 resolvedMakerClobLatencyMs,
                 resolvedUserWsLatencyMs,
@@ -573,9 +545,9 @@ public class BacktestEngine {
                                 + resolvedStartDate + " .. " + resolvedEndDate + ")");
 
         if (Log.isInfoEnabled()) {
-            Log.infof("Starting continuous backtest: runId=%s, merging=%s, overwriteExisting=%s, label=%s, strategy=%s, timeframe=%s, symbol=%s, startDate=%s, endDate=%s, initialCapital=%.2f, networkLatencyMs=%d, takerClobLatencyMs=%d, makerClobLatencyMs=%d, userWsLatencyMs=%d, clobLatencyMode=%s, clobLatencyPreset=%s, delaysMs=[binance=%d, kraken=%d, coinbase=%d]",
+            Log.infof("Starting continuous backtest: runId=%s, merging=%s, overwriteExisting=%s, label=%s, strategy=%s, timeframe=%s, symbol=%s, startDate=%s, endDate=%s, initialCapital=%.2f, takerClobLatencyMs=%d, makerClobLatencyMs=%d, userWsLatencyMs=%d, clobLatencyMode=%s, clobLatencyPreset=%s, delaysMs=[binance=%d, kraken=%d, coinbase=%d]",
                     targetRunId, merging, overwriteExisting, resolvedLabel, activeStrategy.getName(), timeframe.getCode(), sym,
-                    resolvedStartDate, resolvedEndDate, capital, resolvedNetworkLatencyMs, resolvedTakerClobLatencyMs, resolvedMakerClobLatencyMs,
+                    resolvedStartDate, resolvedEndDate, capital, resolvedTakerClobLatencyMs, resolvedMakerClobLatencyMs,
                     resolvedUserWsLatencyMs, latencyModelConfig.mode(), latencyModelConfig.preset(),
                     effectiveDelays.binanceDelayMs(), effectiveDelays.krakenDelayMs(), effectiveDelays.coinbaseDelayMs());
         }
@@ -700,7 +672,6 @@ public class BacktestEngine {
         }
         SimulatedClobExecutionEngine executionEngine = new SimulatedClobExecutionEngine(
                 orderBook,
-                resolvedNetworkLatencyMs,
                 resolvedTakerClobLatencyMs,
                 resolvedMakerClobLatencyMs,
                 resolvedUserWsLatencyMs
@@ -714,7 +685,7 @@ public class BacktestEngine {
             activeClobLatencyModel = new HeuristicClobLatencyModel(latencyModelConfig);
         } else if (latencyModelConfig.mode() == ClobLatencyMode.REPLAY_WITH_HEURISTIC_FALLBACK) {
             HeuristicClobLatencyModel fallbackHeuristic = new HeuristicClobLatencyModel(latencyModelConfig);
-            replayLatencyModel = new ReplayClobLatencyModel(fallbackHeuristic, resolvedNetworkLatencyMs);
+            replayLatencyModel = new ReplayClobLatencyModel(fallbackHeuristic);
             activeClobLatencyModel = replayLatencyModel;
         }
         if (activeClobLatencyModel != null) {
@@ -1122,7 +1093,6 @@ public class BacktestEngine {
                 resolvedStartDate,
                 resolvedEndDate,
                 capital,
-                resolvedNetworkLatencyMs,
                 resolvedTakerClobLatencyMs,
                 resolvedMakerClobLatencyMs,
                 resolvedUserWsLatencyMs,

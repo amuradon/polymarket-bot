@@ -325,6 +325,35 @@ class OrderLatencyTrackerTest {
         assertThat(events.get(5).rttMs()).isEqualTo(4_050L);
         assertThat(events.get(5).timedOut()).isTrue();
 
+        // 8. Successful BASELINE_TIME notifies fast listener immediately for live PAPER network latency tracking;
+        //    failed BASELINE_TIME and BASELINE_HEARTBEAT must NOT notify fast listener.
+        tracker.recordImmediate(new OrderLatencySample(
+                baseMs + 2_000L, OrderLatencyCategory.BASELINE_TIME, OrderLatencySource.PROBE,
+                "", "", -1L, 0.0, 16.4, 16.4, null, -1L, true, "OK"));
+        tracker.recordImmediate(new OrderLatencySample(
+                baseMs + 3_000L, OrderLatencyCategory.BASELINE_TIME, OrderLatencySource.PROBE,
+                "", "", -1L, 0.0, 4_500.0, 4_500.0, null, -1L, false, "ERROR"));
+        tracker.recordImmediate(new OrderLatencySample(
+                baseMs + 4_000L, OrderLatencyCategory.BASELINE_HEARTBEAT, OrderLatencySource.PROBE,
+                "", "", -1L, 0.0, 22.0, 22.0, null, -1L, true, "OK"));
+        tracker.recordImmediate(new OrderLatencySample(
+                baseMs + 5_000L, OrderLatencyCategory.BASELINE_TIME, OrderLatencySource.PROBE,
+                "", "", -1L, 0.0, 14.6, 14.6, null, -1L, true, "OK"));
+        assertThat(events).hasSize(8);
+        assertThat(events.get(6).cat()).isEqualTo(OrderLatencyCategory.BASELINE_TIME);
+        assertThat(events.get(6).rttMs()).isEqualTo(16L);
+        assertThat(events.get(6).timedOut()).isFalse();
+        assertThat(events.get(7).cat()).isEqualTo(OrderLatencyCategory.BASELINE_TIME);
+        assertThat(events.get(7).rttMs()).isEqualTo(15L);
+
+        // Recent successful BASELINE_TIME samples are returned in chronological order and bounded by maxCount
+        java.util.List<OrderLatencySample> recentAll = tracker.getRecentBaselineTimeSamples(10);
+        assertThat(recentAll).extracting(OrderLatencySample::timestampMs)
+                .containsExactly(baseMs + 2_000L, baseMs + 5_000L);
+        java.util.List<OrderLatencySample> recentOne = tracker.getRecentBaselineTimeSamples(1);
+        assertThat(recentOne).extracting(OrderLatencySample::timestampMs)
+                .containsExactly(baseMs + 5_000L);
+
         OrderLatencyQueryDto raw = tracker.query(baseMs - 1_000L, baseMs + 10_000L, "LIVE_ORDER", "5m", "RAW", 0, true, 10);
         assertThat(raw.points())
                 .extracting(OrderLatencyQueryDto.LatencyPointDto::cat, OrderLatencyQueryDto.LatencyPointDto::out)

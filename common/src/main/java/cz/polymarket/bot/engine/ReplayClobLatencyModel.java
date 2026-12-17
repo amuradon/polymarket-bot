@@ -18,6 +18,8 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
     public static final byte CAT_MAKER_CANCEL = 2;
     /** Category code for {@code TAKER_ORDER}. */
     public static final byte CAT_TAKER_ORDER = 3;
+    /** Category code for {@code BASELINE_TIME} ({@code GET /time}) edge RTT probes. */
+    public static final byte CAT_BASELINE_TIME = 4;
 
     /** Source code for periodic 10s canary {@code PROBE}. */
     public static final byte SRC_PROBE = 1;
@@ -33,6 +35,12 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
     public static final long LIVE_ORDER_MAX_AGE_MS = 5_000L;
     /** Causal freshness horizon for recorded 10s {@code PROBE} samples in ms. */
     public static final long PROBE_MAX_AGE_MS = 20_000L;
+    /** Rolling ring capacity of recent {@code BASELINE_TIME} probes (~5.3 minutes at 10s cadence). */
+    public static final int BASELINE_WINDOW_SIZE = 32;
+    /** Causal freshness horizon for {@code BASELINE_TIME} one-way network estimation in ms. */
+    public static final long BASELINE_MAX_AGE_MS = 300_000L;
+    /** Sanity ceiling on {@code BASELINE_TIME} RTT in ms excluding transient Cloudflare/TCP hiccups. */
+    public static final int MAX_BASELINE_RTT_MS = 200;
 
     private static final double LIVE_AFTER_TIMEOUT_PROB = 0.43;
     private static final double LIVE_AFTER_SLOW_PROB = 0.38;
@@ -47,7 +55,12 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
     private static final int[] EMPTY_INTS = new int[0];
 
     private final HeuristicClobLatencyModel fallbackModel;
-    private final long symmetricNetworkLatencyMs;
+    private final int[] baselineRttRing = new int[BASELINE_WINDOW_SIZE];
+    private final int[] baselineSortScratch = new int[BASELINE_WINDOW_SIZE];
+    private int baselineRingCursor = 0;
+    private int baselineRingCount = 0;
+    private long lastBaselineTs = Long.MIN_VALUE;
+    private long cachedBaselineOneWayMs = SimulatedClobExecutionEngine.DEFAULT_NETWORK_LATENCY_MS;
 
     private long[] tsMs = EMPTY_LONGS;
     private byte[] catCodes = EMPTY_BYTES;
@@ -80,20 +93,17 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
     private int lastWsExtraLag = -1;
 
     /**
-     * Constructs a causal replay latency model with heuristic fallback.
+     * Constructs a causal replay latency model with heuristic fallback. One-way network transit is
+     * derived automatically and causally from recorded {@code BASELINE_TIME} probes (rolling 32-sample
+     * {@code p20 / 2}, falling back to {@link SimulatedClobExecutionEngine#DEFAULT_NETWORK_LATENCY_MS}).
      *
-     * @param fallbackModel             heuristic fallback model used on dates/windows lacking recorded data
-     * @param symmetricNetworkLatencyMs symmetric one-way network latency in ms subtracted twice from recorded RTT
+     * @param fallbackModel heuristic fallback model used on dates/windows lacking recorded data
      */
-    public ReplayClobLatencyModel(HeuristicClobLatencyModel fallbackModel, long symmetricNetworkLatencyMs) {
+    public ReplayClobLatencyModel(HeuristicClobLatencyModel fallbackModel) {
         if (fallbackModel == null) {
             throw new IllegalArgumentException("fallbackModel cannot be null");
         }
-        if (symmetricNetworkLatencyMs < 0L) {
-            throw new IllegalArgumentException("symmetricNetworkLatencyMs must be non-negative");
-        }
         this.fallbackModel = fallbackModel;
-        this.symmetricNetworkLatencyMs = symmetricNetworkLatencyMs;
     }
 
     /**
@@ -101,7 +111,7 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
      * Passing empty arrays clears replay state and activates pure heuristic fallback.
      *
      * @param tsMs         submission timestamps in epoch ms UTC (monotonically non-decreasing)
-     * @param catCodes     category codes ({@link #CAT_MAKER_PLACE}, {@link #CAT_MAKER_CANCEL}, {@link #CAT_TAKER_ORDER})
+     * @param catCodes     category codes ({@link #CAT_MAKER_PLACE}, {@link #CAT_MAKER_CANCEL}, {@link #CAT_TAKER_ORDER}, {@link #CAT_BASELINE_TIME})
      * @param srcCodes     source codes ({@link #SRC_PROBE}, {@link #SRC_LIVE_ORDER})
      * @param totalRttMs   recorded total HTTP RTT in ms
      * @param wsExtraLagMs recorded {@code max(0, wsAckMs - totalRttMs)} in ms, or {@code -1} when unavailable
@@ -168,6 +178,10 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
         lastTakerTimedOut = false;
         lastWsExtraTs = Long.MIN_VALUE;
         lastWsExtraLag = -1;
+        baselineRingCursor = 0;
+        baselineRingCount = 0;
+        lastBaselineTs = Long.MIN_VALUE;
+        cachedBaselineOneWayMs = SimulatedClobExecutionEngine.DEFAULT_NETWORK_LATENCY_MS;
     }
 
     /**
@@ -175,7 +189,7 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
      * without heap allocation, updating the same causal state slots used during offline Parquet replay.
      *
      * @param tsMs         observation timestamp in epoch ms UTC
-     * @param catCode      category code ({@link #CAT_MAKER_PLACE}, {@link #CAT_MAKER_CANCEL}, {@link #CAT_TAKER_ORDER})
+     * @param catCode      category code ({@link #CAT_MAKER_PLACE}, {@link #CAT_MAKER_CANCEL}, {@link #CAT_TAKER_ORDER}, {@link #CAT_BASELINE_TIME})
      * @param srcCode      source code ({@link #SRC_PROBE}, {@link #SRC_LIVE_ORDER})
      * @param totalRttMs   recorded total HTTP RTT in ms, or {@code < 0} for WS-only updates
      * @param wsExtraLagMs recorded {@code max(0, wsAckMs - totalRttMs)} in ms, or {@code < 0} when unavailable
@@ -211,36 +225,44 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
     }
 
     @Override
-    public long sampleMakerPlaceClobMs(long nowMs, long tauMs) {
+    public long sampleNetworkOneWayMs(long nowMs) {
+        advanceTo(nowMs);
+        return isFresh(lastBaselineTs, nowMs, BASELINE_MAX_AGE_MS)
+                ? cachedBaselineOneWayMs
+                : SimulatedClobExecutionEngine.DEFAULT_NETWORK_LATENCY_MS;
+    }
+
+    @Override
+    public long sampleMakerPlaceTotalRttMs(long nowMs, long tauMs) {
         advanceTo(nowMs);
         if (isFresh(lastLivePlaceTs, nowMs, LIVE_ORDER_MAX_AGE_MS) && lastLivePlaceRtt >= 0) {
-            return toServerProcessingMs(lastLivePlaceRtt);
+            return lastLivePlaceRtt;
         }
         if (isFresh(lastProbePlaceTs, nowMs, PROBE_MAX_AGE_MS) && lastProbePlaceRtt >= 0) {
-            return toServerProcessingMs(lastProbePlaceRtt);
+            return lastProbePlaceRtt;
         }
-        return fallbackModel.sampleMakerPlaceClobMs(nowMs, tauMs);
+        return fallbackModel.sampleMakerPlaceTotalRttMs(nowMs, tauMs);
     }
 
     @Override
-    public long sampleMakerCancelClobMs(long nowMs, long tauMs) {
+    public long sampleMakerCancelTotalRttMs(long nowMs, long tauMs) {
         advanceTo(nowMs);
         if (isFresh(lastLiveCancelTs, nowMs, LIVE_ORDER_MAX_AGE_MS) && lastLiveCancelRtt >= 0) {
-            return toServerProcessingMs(lastLiveCancelRtt);
+            return lastLiveCancelRtt;
         }
         if (isFresh(lastProbeCancelTs, nowMs, PROBE_MAX_AGE_MS) && lastProbeCancelRtt >= 0) {
-            return toServerProcessingMs(lastProbeCancelRtt);
+            return lastProbeCancelRtt;
         }
-        return fallbackModel.sampleMakerCancelClobMs(nowMs, tauMs);
+        return fallbackModel.sampleMakerCancelTotalRttMs(nowMs, tauMs);
     }
 
     @Override
-    public long sampleTakerClobMs(long nowMs, long tauMs, long baseTakerClobMs) {
+    public long sampleTakerTotalRttMs(long nowMs, long tauMs, long baseTakerClobMs) {
         advanceTo(nowMs);
         if (isFresh(lastTakerTs, nowMs, PROBE_MAX_AGE_MS) && lastTakerRtt >= 0) {
-            return toServerProcessingMs(lastTakerRtt);
+            return lastTakerRtt;
         }
-        return fallbackModel.sampleTakerClobMs(nowMs, tauMs, baseTakerClobMs);
+        return fallbackModel.sampleTakerTotalRttMs(nowMs, tauMs, baseTakerClobMs);
     }
 
     @Override
@@ -305,17 +327,31 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
             return -1L;
         }
         if (recordedTimeoutRtt >= 0) {
+            long netOneWay = sampleNetworkOneWayMs(nowMs);
+            long recordedServerMs = Math.max(0L, recordedTimeoutRtt - 2L * netOneWay);
             return Math.clamp(
-                    toServerProcessingMs(recordedTimeoutRtt),
+                    recordedServerMs,
                     SERVER_ORDER_TIMEOUT_MS,
                     SERVER_ORDER_TIMEOUT_MS + MAX_REPLAY_TIMEOUT_OVERHEAD_MS);
         }
         return SERVER_ORDER_TIMEOUT_MS + HeuristicClobLatencyModel.sampleTimeoutOverheadMs(rngState);
     }
 
-    private long toServerProcessingMs(int recordedTotalRttMs) {
-        long netRoundTrip = symmetricNetworkLatencyMs * 2L;
-        return Math.max(0L, recordedTotalRttMs - netRoundTrip);
+    private void recomputeBaselineOneWayMs() {
+        int n = baselineRingCount;
+        System.arraycopy(baselineRttRing, 0, baselineSortScratch, 0, n);
+        for (int i = 1; i < n; i++) {
+            int key = baselineSortScratch[i];
+            int j = i - 1;
+            while (j >= 0 && baselineSortScratch[j] > key) {
+                baselineSortScratch[j + 1] = baselineSortScratch[j];
+                j--;
+            }
+            baselineSortScratch[j + 1] = key;
+        }
+        int p20Idx = (int) ((n - 1) * 0.20);
+        int p20Rtt = baselineSortScratch[p20Idx];
+        cachedBaselineOneWayMs = Math.max(1L, (p20Rtt + 1L) / 2L);
     }
 
     private void advanceTo(long nowMs) {
@@ -332,6 +368,18 @@ public final class ReplayClobLatencyModel implements ClobLatencyModel {
     }
 
     private void applySample(long ts, byte cat, byte src, int rtt, int wsLag, boolean timedOut) {
+        if (cat == CAT_BASELINE_TIME) {
+            if (rtt > 0 && rtt <= MAX_BASELINE_RTT_MS && ts >= lastBaselineTs) {
+                lastBaselineTs = ts;
+                baselineRttRing[baselineRingCursor] = rtt;
+                baselineRingCursor = (baselineRingCursor + 1) % BASELINE_WINDOW_SIZE;
+                if (baselineRingCount < BASELINE_WINDOW_SIZE) {
+                    baselineRingCount++;
+                }
+                recomputeBaselineOneWayMs();
+            }
+            return;
+        }
         if (rtt >= 0) {
             if (cat == CAT_MAKER_PLACE) {
                 if (src == SRC_LIVE_ORDER) {

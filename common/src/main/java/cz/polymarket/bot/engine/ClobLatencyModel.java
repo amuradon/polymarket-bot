@@ -1,9 +1,9 @@
 package cz.polymarket.bot.engine;
 
 /**
- * Zero-allocation strategy interface supplying simulated Polymarket CLOB server-side processing delays
- * (excluding symmetric one-way network transit) and additional {@code /ws/user} server-side push lag
- * to {@link SimulatedClobExecutionEngine}.
+ * Zero-allocation strategy interface supplying simulated Polymarket CLOB HTTP round-trip latencies,
+ * causal one-way network transit derived from {@code BASELINE_TIME} probes, and additional {@code /ws/user}
+ * server-side push lag to {@link SimulatedClobExecutionEngine}.
  */
 public interface ClobLatencyModel {
 
@@ -27,32 +27,44 @@ public interface ClobLatencyModel {
     long MAX_TIMEOUT_SERVER_OVERHEAD_MS = 45L;
 
     /**
-     * Samples the CLOB server-side matching/queue processing delay in ms for a maker {@code POST /order}.
+     * Returns the causal one-way network transit delay in ms at {@code nowMs} (derived from recorded
+     * {@code BASELINE_TIME} probes when available, or falling back to
+     * {@link SimulatedClobExecutionEngine#DEFAULT_NETWORK_LATENCY_MS}).
+     *
+     * @param nowMs current simulated epoch timestamp in ms UTC
+     * @return one-way network transit delay in ms ({@code >= 0})
+     */
+    default long sampleNetworkOneWayMs(long nowMs) {
+        return SimulatedClobExecutionEngine.DEFAULT_NETWORK_LATENCY_MS;
+    }
+
+    /**
+     * Samples the total HTTP round-trip latency in ms for a maker {@code POST /order}.
      *
      * @param nowMs current simulated epoch timestamp in ms UTC
      * @param tauMs remaining candle time in ms (or {@code -1} if unavailable)
-     * @return CLOB server-side processing delay in ms ({@code >= 0})
+     * @return total HTTP RTT in ms ({@code >= 0})
      */
-    long sampleMakerPlaceClobMs(long nowMs, long tauMs);
+    long sampleMakerPlaceTotalRttMs(long nowMs, long tauMs);
 
     /**
-     * Samples the CLOB server-side processing delay in ms for a maker {@code DELETE /order}.
+     * Samples the total HTTP round-trip latency in ms for a maker {@code DELETE /order}.
      *
      * @param nowMs current simulated epoch timestamp in ms UTC
      * @param tauMs remaining candle time in ms (or {@code -1} if unavailable)
-     * @return CLOB server-side processing delay in ms ({@code >= 0})
+     * @return total HTTP RTT in ms ({@code >= 0})
      */
-    long sampleMakerCancelClobMs(long nowMs, long tauMs);
+    long sampleMakerCancelTotalRttMs(long nowMs, long tauMs);
 
     /**
-     * Samples the CLOB server-side matching latency in ms for a marketable taker order.
+     * Samples the total HTTP round-trip latency in ms for a marketable taker order.
      *
-     * @param nowMs          current simulated epoch timestamp in ms UTC
-     * @param tauMs          remaining candle time in ms (or {@code -1} if unavailable)
-     * @param baseTakerClobMs configured baseline taker CLOB latency in ms
-     * @return CLOB server-side taker matching delay in ms ({@code >= 0})
+     * @param nowMs           current simulated epoch timestamp in ms UTC
+     * @param tauMs           remaining candle time in ms (or {@code -1} if unavailable)
+     * @param baseTakerClobMs configured baseline server-side taker CLOB latency in ms
+     * @return total HTTP RTT in ms ({@code >= 0})
      */
-    long sampleTakerClobMs(long nowMs, long tauMs, long baseTakerClobMs);
+    long sampleTakerTotalRttMs(long nowMs, long tauMs, long baseTakerClobMs);
 
     /**
      * Samples the additional {@code /ws/user} server-side push lag in ms beyond network transit

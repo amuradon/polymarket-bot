@@ -10,9 +10,9 @@ import {
     fetchStatus,
     renameRun,
     submitBacktest
-} from "./api.js?v=20261217";
-import { BacktestChartsController, SERIES_PALETTE } from "./charts.js?v=20261217";
-import { RunnerModalController } from "./runner-modal.js?v=20261217";
+} from "./api.js?v=20261218";
+import { BacktestChartsController, SERIES_PALETTE } from "./charts.js?v=20261218";
+import { RunnerModalController } from "./runner-modal.js?v=20261218";
 
 const state = {
     runs: [],
@@ -538,7 +538,6 @@ function renderRunsList() {
                 endDate: null,
                 fullRange: true,
                 initialCapital: cfg.initialCapital,
-                networkLatencyMs: cfg.networkLatencyMs,
                 takerClobLatencyMs: cfg.takerClobLatencyMs,
                 makerClobLatencyMs: cfg.makerClobLatencyMs,
                 userWsLatencyMs: cfg.userWsLatencyMs,

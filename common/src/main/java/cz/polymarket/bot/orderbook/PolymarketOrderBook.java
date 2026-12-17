@@ -26,7 +26,7 @@ public class PolymarketOrderBook {
     private static final int ONE_CENT_TICKS = 100;
     private static final double MIN_COMPLEMENT_PRICE = 0.0001;
     private static final double EPS = 1e-9;
-    private static final long DEFAULT_INITIAL_ONE_WAY_LATENCY_MS = 10L;
+    private static final long DEFAULT_INITIAL_ONE_WAY_LATENCY_MS = 5L;
 
     private final double[] upBids = new double[MAX_TICK + 1];
     private final double[] upAsks = new double[MAX_TICK + 1];

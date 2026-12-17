@@ -4,33 +4,34 @@ import java.util.Locale;
 
 /**
  * Empirically calibrated presets for {@link HeuristicClobLatencyModel}, grounded in
- * live Dublin-to-London Polymarket CLOB {@code order_latency} telemetry ({@code 2026-12-05..08}).
+ * live AWS {@code eu-west-2} (London) post-NEX Polymarket CLOB {@code order_latency} telemetry
+ * ({@code 2026-12-14 08:55 UTC .. 2026-12-16 23:59 UTC}).
  */
 public enum HeuristicLatencyPreset {
 
     /**
-     * Realistic profile calibrated to combined {@code 2026-12-05..08} live order and probe
-     * congestion distributions, including {@code >= 4 000 ms} tail bursts that trigger HTTP 500
-     * {@code order timed out} rejections ({@code p50 ~ 220 ms}, {@code p95 ~ 2 250 ms}, {@code p99 ~ 4 500 ms}).
+     * Realistic post-NEX profile calibrated to {@code 2026-12-14..16} London {@code LIVE_ORDER} and
+     * {@code PROBE} distributions ({@code srv p50 ~ 27 ms}, {@code p95 ~ 79 ms}, {@code p99 ~ 160 ms},
+     * {@code /ws/user p95 ~ 215 ms}, {@code 0%} HTTP 500 order timeouts).
      */
-    EMPIRICAL(0.38, 0.62, 120L, 850L, 6_000L, 250L, 2_500L, 1.0),
+    EMPIRICAL(0.15, 0.55, 25L, 60L, 250L, 160L, 1_200L, 1.0),
 
     /**
-     * Pessimistic stress-test profile matching heavy-congestion live sessions ({@code 2026-12-08} peak,
-     * {@code ~1.8%} HTTP 500 order timeout rate).
+     * Pessimistic elevated-volatility stress-test profile above NEX baseline (spikes up to {@code 1 500 ms}
+     * and heavy {@code /ws/user} push backlog up to {@code 2 500 ms}).
      */
-    PESSIMISTIC(0.50, 0.70, 170L, 1_250L, 7_500L, 450L, 3_500L, 1.4),
+    PESSIMISTIC(0.30, 0.65, 45L, 180L, 1_500L, 350L, 2_500L, 1.4),
 
     /**
-     * Severe worst-case storm profile matching sustained peak-hour matching-engine congestion
-     * ({@code ~4.5%} HTTP 500 order timeout rate).
+     * Severe worst-case degraded-exchange storm profile modeling sustained multi-second matching-engine
+     * congestion and {@code >= 4 000 ms} HTTP 500 {@code order timed out} rejections.
      */
-    SEVERE(0.65, 0.78, 240L, 1_800L, 9_000L, 800L, 5_000L, 2.0),
+    SEVERE(0.50, 0.75, 90L, 700L, 6_000L, 650L, 4_500L, 2.0),
 
     /**
      * User-specified custom heuristic parameters (defaults to {@link #EMPIRICAL} values for omitted fields).
      */
-    CUSTOM(0.38, 0.62, 120L, 850L, 6_000L, 250L, 2_500L, 1.0);
+    CUSTOM(0.15, 0.55, 25L, 60L, 250L, 160L, 1_200L, 1.0);
 
     private final double congestionProbability;
     private final double stayCongestedProb;

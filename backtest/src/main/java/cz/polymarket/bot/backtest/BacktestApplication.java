@@ -40,7 +40,6 @@ public class BacktestApplication implements QuarkusApplication {
     private final String startDate;
     private final Optional<String> endDate;
     private final double initialCapital;
-    private final long networkLatencyMs;
     private final long takerClobLatencyMs;
     private final long maxTakerClobLatencyMs;
     private final long makerClobLatencyMs;
@@ -62,10 +61,9 @@ public class BacktestApplication implements QuarkusApplication {
      * @param startDate              inclusive start date in {@code yyyy-MM-dd} format (default {@code 2026-10-12})
      * @param endDate                optional inclusive end date in {@code yyyy-MM-dd} format (defaults to current UTC date if omitted)
      * @param initialCapital        initial account balance in USD (default {@code 10000.0})
-     * @param networkLatencyMs      symmetric one-way network latency applied outbound and inbound in ms (default {@code 15})
-     * @param takerClobLatencyMs    outbound Polymarket CLOB taker matching latency in ms (default {@code 190})
+     * @param takerClobLatencyMs    outbound Polymarket CLOB taker matching latency in ms (default {@code 100})
      * @param maxTakerClobLatencyMs optional upper ceiling in ms for dynamic congestion-correlated taker CLOB latency (default {@code 0})
-     * @param makerClobLatencyMs    outbound Polymarket CLOB maker placement &amp; cancel latency in ms (default {@code 10})
+     * @param makerClobLatencyMs    outbound Polymarket CLOB maker placement &amp; cancel latency in ms (default {@code 25})
      * @param userWsLatencyMs       additional inbound {@code /ws/user} fill push latency in ms (default {@code 0})
      * @param clobLatencyMode       optional CLOB latency simulation mode override
      * @param clobLatencyPreset     optional heuristic CLOB latency preset override
@@ -90,13 +88,11 @@ public class BacktestApplication implements QuarkusApplication {
             Optional<String> endDate,
             @ConfigProperty(name = "polymarket.backtest.initial-capital", defaultValue = "10000.0")
             double initialCapital,
-            @ConfigProperty(name = "polymarket.backtest.network-latency-ms", defaultValue = "15")
-            long networkLatencyMs,
-            @ConfigProperty(name = "polymarket.backtest.taker-clob-latency-ms", defaultValue = "190")
+            @ConfigProperty(name = "polymarket.backtest.taker-clob-latency-ms", defaultValue = "100")
             long takerClobLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.max-taker-clob-latency-ms", defaultValue = "0")
             long maxTakerClobLatencyMs,
-            @ConfigProperty(name = "polymarket.backtest.maker-clob-latency-ms", defaultValue = "10")
+            @ConfigProperty(name = "polymarket.backtest.maker-clob-latency-ms", defaultValue = "25")
             long makerClobLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.user-ws-latency-ms", defaultValue = "0")
             long userWsLatencyMs,
@@ -122,7 +118,6 @@ public class BacktestApplication implements QuarkusApplication {
         this.startDate = startDate;
         this.endDate = endDate != null ? endDate : Optional.empty();
         this.initialCapital = initialCapital;
-        this.networkLatencyMs = networkLatencyMs;
         this.takerClobLatencyMs = takerClobLatencyMs;
         this.maxTakerClobLatencyMs = maxTakerClobLatencyMs;
         this.makerClobLatencyMs = makerClobLatencyMs;
@@ -187,7 +182,6 @@ public class BacktestApplication implements QuarkusApplication {
                     resolvedEndDate,
                     false,
                     initialCapital,
-                    networkLatencyMs,
                     takerClobLatencyMs,
                     maxTakerClobLatencyMs,
                     makerClobLatencyMs,

@@ -1,4 +1,4 @@
-import { submitBacktest } from "./api.js?v=20261217";
+import { submitBacktest } from "./api.js?v=20261218";
 
 export class RunnerModalController {
     constructor(onSubmitted) {
@@ -25,7 +25,6 @@ export class RunnerModalController {
         this.forceNewCheckbox = document.getElementById("run-force-new");
         this.overwriteDaysCheckbox = document.getElementById("run-overwrite-days");
         this.capitalInput = document.getElementById("run-capital");
-        this.networkLatencyInput = document.getElementById("run-network-latency");
         this.takerClobLatencyInput = document.getElementById("run-taker-clob-latency");
         this.makerClobLatencyInput = document.getElementById("run-maker-clob-latency");
         this.userWsLatencyInput = document.getElementById("run-user-ws-latency");
@@ -183,9 +182,8 @@ export class RunnerModalController {
         this.maxTauManuallyEdited = false;
 
         this.capitalInput.value = String(this.metadata.defaultInitialCapital ?? 10000);
-        this.networkLatencyInput.value = String(this.metadata.defaultNetworkLatencyMs ?? 15);
-        this.takerClobLatencyInput.value = String(this.metadata.defaultTakerClobLatencyMs ?? 190);
-        this.makerClobLatencyInput.value = String(this.metadata.defaultMakerClobLatencyMs ?? 10);
+        this.takerClobLatencyInput.value = String(this.metadata.defaultTakerClobLatencyMs ?? 100);
+        this.makerClobLatencyInput.value = String(this.metadata.defaultMakerClobLatencyMs ?? 25);
         this.userWsLatencyInput.value = String(this.metadata.defaultUserWsLatencyMs ?? 0);
         this.clobLatencyModeSelect.value = this.metadata.defaultClobLatencyMode || "REPLAY_WITH_HEURISTIC_FALLBACK";
         this.clobLatencyPresetSelect.value = this.metadata.defaultClobLatencyPreset || "EMPIRICAL";
@@ -194,9 +192,9 @@ export class RunnerModalController {
         this.syncLatencyModelUi();
         this.makerFeeRateInput.value = String(this.metadata.defaultMakerFeeRate ?? 0.0);
         const delays = this.metadata.defaultExchangeDelays || {};
-        this.binanceDelayInput.value = String(delays.binanceDelayMs ?? 100);
-        this.krakenDelayInput.value = String(delays.krakenDelayMs ?? 50);
-        this.coinbaseDelayInput.value = String(delays.coinbaseDelayMs ?? 50);
+        this.binanceDelayInput.value = String(delays.binanceDelayMs ?? 106);
+        this.krakenDelayInput.value = String(delays.krakenDelayMs ?? 14);
+        this.coinbaseDelayInput.value = String(delays.coinbaseDelayMs ?? 53);
 
         this.fullRangeCheckbox.checked = this.hasDataset(this.symbolSelect.value, this.selectedTimeframe);
         this.forceNewCheckbox.checked = false;
@@ -248,9 +246,8 @@ export class RunnerModalController {
         this.updateDatasetHintAndDates(false);
 
         this.capitalInput.value = String(cfg.initialCapital ?? 10000);
-        this.networkLatencyInput.value = String(cfg.networkLatencyMs ?? 15);
-        this.takerClobLatencyInput.value = String(cfg.takerClobLatencyMs ?? 190);
-        this.makerClobLatencyInput.value = String(cfg.makerClobLatencyMs ?? 10);
+        this.takerClobLatencyInput.value = String(cfg.takerClobLatencyMs ?? 100);
+        this.makerClobLatencyInput.value = String(cfg.makerClobLatencyMs ?? 25);
         this.userWsLatencyInput.value = String(cfg.userWsLatencyMs ?? 0);
         this.clobLatencyModeSelect.value = cfg.clobLatencyMode || "STATIC";
         this.clobLatencyPresetSelect.value = cfg.clobLatencyPreset || "EMPIRICAL";
@@ -262,9 +259,9 @@ export class RunnerModalController {
         this.heuristicParamsDetails.open = this.clobLatencyPresetSelect.value === "CUSTOM";
         this.syncLatencyModelUi();
         this.makerFeeRateInput.value = String(cfg.makerFeeRate ?? 0.0);
-        this.binanceDelayInput.value = String(cfg.binanceDelayMs ?? 100);
-        this.krakenDelayInput.value = String(cfg.krakenDelayMs ?? 50);
-        this.coinbaseDelayInput.value = String(cfg.coinbaseDelayMs ?? 50);
+        this.binanceDelayInput.value = String(cfg.binanceDelayMs ?? 106);
+        this.krakenDelayInput.value = String(cfg.krakenDelayMs ?? 14);
+        this.coinbaseDelayInput.value = String(cfg.coinbaseDelayMs ?? 53);
 
         const clonedParams = { ...(cfg.strategyParams || {}) };
         const tfParam = findTimeframeParamName(meta);
@@ -327,13 +324,13 @@ export class RunnerModalController {
         const defaultsMap = this.metadata?.clobLatencyPresetDefaults || {};
         const vals = defaultsMap[presetName] || defaultsMap.EMPIRICAL || {
             seed: 42,
-            congestionProbability: 0.30,
+            congestionProbability: 0.15,
             stayCongestedProb: 0.55,
-            calmMakerMedianMs: 100,
-            congestedMakerMedianMs: 550,
-            maxCongestedMakerMs: 3500,
-            congestedUserWsMedianMs: 220,
-            maxCongestedUserWsMs: 2000,
+            calmMakerMedianMs: 25,
+            congestedMakerMedianMs: 60,
+            maxCongestedMakerMs: 250,
+            congestedUserWsMedianMs: 160,
+            maxCongestedUserWsMs: 1200,
             takerCongestionScale: 1.0
         };
         this.setHeuristicParamInputs(vals);
@@ -341,13 +338,13 @@ export class RunnerModalController {
 
     setHeuristicParamInputs(vals) {
         this.hlSeedInput.value = String(vals.seed ?? 42);
-        this.hlCongProbInput.value = String(vals.congestionProbability ?? 0.30);
+        this.hlCongProbInput.value = String(vals.congestionProbability ?? 0.15);
         this.hlStayProbInput.value = String(vals.stayCongestedProb ?? 0.55);
-        this.hlCalmMakerInput.value = String(vals.calmMakerMedianMs ?? 100);
-        this.hlCongMakerInput.value = String(vals.congestedMakerMedianMs ?? 550);
-        this.hlMaxMakerInput.value = String(vals.maxCongestedMakerMs ?? 3500);
-        this.hlCongWsInput.value = String(vals.congestedUserWsMedianMs ?? 220);
-        this.hlMaxWsInput.value = String(vals.maxCongestedUserWsMs ?? 2000);
+        this.hlCalmMakerInput.value = String(vals.calmMakerMedianMs ?? 25);
+        this.hlCongMakerInput.value = String(vals.congestedMakerMedianMs ?? 60);
+        this.hlMaxMakerInput.value = String(vals.maxCongestedMakerMs ?? 250);
+        this.hlCongWsInput.value = String(vals.congestedUserWsMedianMs ?? 160);
+        this.hlMaxWsInput.value = String(vals.maxCongestedUserWsMs ?? 1200);
         this.hlTakerScaleInput.value = String(vals.takerCongestionScale ?? 1.0);
     }
 
@@ -603,7 +600,6 @@ export class RunnerModalController {
             endDate: fullRange ? null : (this.endDateInput.value || null),
             fullRange,
             initialCapital: Number(this.capitalInput.value),
-            networkLatencyMs: Number(this.networkLatencyInput.value),
             takerClobLatencyMs: Number(this.takerClobLatencyInput.value),
             makerClobLatencyMs: Number(this.makerClobLatencyInput.value),
             userWsLatencyMs: Number(this.userWsLatencyInput.value),

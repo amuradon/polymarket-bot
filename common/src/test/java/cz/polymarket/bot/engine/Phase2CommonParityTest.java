@@ -75,7 +75,7 @@ class Phase2CommonParityTest {
         StubStrategy strategy = new StubStrategy(reports);
         CoreTradingEngine paperCore = new CoreTradingEngine(book, List.of(), strategy, "BTCUSDT", 1_000.0);
         paperCore.setExternalLiveOwnUpDepthLookup(liveLookup);
-        SimulatedClobExecutionEngine paperSim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L, 0L);
+        SimulatedClobExecutionEngine paperSim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         paperSim.setExternalLiveOwnUpDepthLookup(liveLookup);
         paperSim.bind((ts, action) -> action.run(), paperCore::onExecutionReport);
         paperCore.setExecutionGateway(paperSim);
@@ -153,7 +153,7 @@ class Phase2CommonParityTest {
 
         StubStrategy strategy = new StubStrategy(new ArrayList<>());
         CoreTradingEngine engine = new CoreTradingEngine(book, List.of(), strategy, "BTCUSDT", 1_000.0);
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L, 0L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         sim.bind((ts, action) -> action.run(), engine::onExecutionReport);
         engine.setExecutionGateway(sim);
         engine.setTakerFeeRate(0.0);
@@ -244,7 +244,7 @@ class Phase2CommonParityTest {
 
         List<ExecutionReport> reports = new ArrayList<>();
         CoreTradingEngine paperCore = new CoreTradingEngine(paperBook, List.of(), new StubStrategy(reports), "BTCUSDT", 1_000.0);
-        SimulatedClobExecutionEngine paperSim = new SimulatedClobExecutionEngine(paperBook, 0L, 0L, 0L, 0L);
+        SimulatedClobExecutionEngine paperSim = new SimulatedClobExecutionEngine(paperBook, 0L, 0L, 0L);
         paperCore.setExternalLiveOwnUpDepthLookup(liveLookup);
         paperSim.setExternalLiveOwnUpDepthLookup(liveLookup);
         paperSim.bind((ts, action) -> action.run(), paperCore::onExecutionReport);

@@ -59,7 +59,6 @@ public class BacktestResource {
     private final String defaultStrategy;
     private final String defaultStartDate;
     private final double defaultInitialCapital;
-    private final long defaultNetworkLatencyMs;
     private final long defaultTakerClobLatencyMs;
     private final long defaultMakerClobLatencyMs;
     private final long defaultUserWsLatencyMs;
@@ -77,7 +76,6 @@ public class BacktestResource {
      * @param defaultStrategy            default trading strategy name configured in application properties
      * @param defaultStartDate           default inclusive start date ({@code yyyy-MM-dd}) configured in application properties
      * @param defaultInitialCapital     default initial capital in USD
-     * @param defaultNetworkLatencyMs   default symmetric one-way network latency in milliseconds
      * @param defaultTakerClobLatencyMs default outbound Polymarket CLOB taker matching latency in milliseconds
      * @param defaultMakerClobLatencyMs default outbound Polymarket CLOB maker placement &amp; cancel latency in milliseconds
      * @param defaultUserWsLatencyMs    default additional inbound {@code /ws/user} fill push latency in milliseconds
@@ -99,11 +97,9 @@ public class BacktestResource {
             String defaultStartDate,
             @ConfigProperty(name = "polymarket.backtest.initial-capital", defaultValue = "10000.0")
             double defaultInitialCapital,
-            @ConfigProperty(name = "polymarket.backtest.network-latency-ms", defaultValue = "15")
-            long defaultNetworkLatencyMs,
-            @ConfigProperty(name = "polymarket.backtest.taker-clob-latency-ms", defaultValue = "190")
+            @ConfigProperty(name = "polymarket.backtest.taker-clob-latency-ms", defaultValue = "100")
             long defaultTakerClobLatencyMs,
-            @ConfigProperty(name = "polymarket.backtest.maker-clob-latency-ms", defaultValue = "10")
+            @ConfigProperty(name = "polymarket.backtest.maker-clob-latency-ms", defaultValue = "25")
             long defaultMakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.backtest.user-ws-latency-ms", defaultValue = "0")
             long defaultUserWsLatencyMs,
@@ -113,11 +109,11 @@ public class BacktestResource {
             String defaultClobLatencyPreset,
             @ConfigProperty(name = "polymarket.backtest.maker-fee-rate", defaultValue = "0.0")
             double defaultMakerFeeRate,
-            @ConfigProperty(name = "backtest.binance.delay-ms", defaultValue = "100")
+            @ConfigProperty(name = "backtest.binance.delay-ms", defaultValue = "106")
             long binanceDelayMs,
-            @ConfigProperty(name = "backtest.kraken.delay-ms", defaultValue = "50")
+            @ConfigProperty(name = "backtest.kraken.delay-ms", defaultValue = "14")
             long krakenDelayMs,
-            @ConfigProperty(name = "backtest.coinbase.delay-ms", defaultValue = "50")
+            @ConfigProperty(name = "backtest.coinbase.delay-ms", defaultValue = "53")
             long coinbaseDelayMs) {
         if (jobManager == null) {
             Log.fatal("Fatal initialization error in BacktestResource: jobManager must not be null");
@@ -130,9 +126,6 @@ public class BacktestResource {
         if (datasetService == null) {
             Log.fatal("Fatal initialization error in BacktestResource: datasetService must not be null");
             throw new NullPointerException("datasetService must not be null");
-        }
-        if (defaultNetworkLatencyMs < 0L) {
-            throw new IllegalArgumentException("defaultNetworkLatencyMs must be non-negative");
         }
         if (defaultTakerClobLatencyMs < 0L) {
             throw new IllegalArgumentException("defaultTakerClobLatencyMs must be non-negative");
@@ -156,7 +149,6 @@ public class BacktestResource {
                 ? defaultStartDate.trim()
                 : "2026-10-12";
         this.defaultInitialCapital = defaultInitialCapital;
-        this.defaultNetworkLatencyMs = defaultNetworkLatencyMs;
         this.defaultTakerClobLatencyMs = defaultTakerClobLatencyMs;
         this.defaultMakerClobLatencyMs = defaultMakerClobLatencyMs;
         this.defaultUserWsLatencyMs = defaultUserWsLatencyMs;
@@ -240,7 +232,6 @@ public class BacktestResource {
                 "BTCUSDT",
                 defaultStartDate,
                 defaultInitialCapital,
-                defaultNetworkLatencyMs,
                 defaultTakerClobLatencyMs,
                 defaultMakerClobLatencyMs,
                 defaultUserWsLatencyMs,
@@ -389,11 +380,6 @@ public class BacktestResource {
                     .build();
         }
 
-        if (request.networkLatencyMs() != null && request.networkLatencyMs() < 0L) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(Map.of("error", "networkLatencyMs must be non-negative"))
-                    .build();
-        }
         if (request.takerClobLatencyMs() != null && request.takerClobLatencyMs() < 0L) {
             return Response.status(Response.Status.BAD_REQUEST)
                     .entity(Map.of("error", "takerClobLatencyMs must be non-negative"))
@@ -475,7 +461,6 @@ public class BacktestResource {
                 resolvedEndDate,
                 Boolean.TRUE.equals(request.fullRange()),
                 request.initialCapital(),
-                request.networkLatencyMs(),
                 request.takerClobLatencyMs(),
                 request.maxTakerClobLatencyMs(),
                 request.makerClobLatencyMs(),
@@ -679,7 +664,6 @@ public class BacktestResource {
             String defaultSymbol,
             String defaultStartDate,
             double defaultInitialCapital,
-            long defaultNetworkLatencyMs,
             long defaultTakerClobLatencyMs,
             long defaultMakerClobLatencyMs,
             long defaultUserWsLatencyMs,

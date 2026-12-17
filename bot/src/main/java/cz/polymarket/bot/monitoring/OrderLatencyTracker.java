@@ -18,9 +18,11 @@ import java.time.ZoneOffset;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.EnumMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -59,7 +61,7 @@ public class OrderLatencyTracker {
         /**
          * Invoked when an order or probe latency observation is available.
          *
-         * @param category     CLOB operation category ({@code MAKER_PLACE}, {@code MAKER_CANCEL}, {@code TAKER_ORDER})
+         * @param category     CLOB operation category ({@code MAKER_PLACE}, {@code MAKER_CANCEL}, {@code TAKER_ORDER}, or {@code BASELINE_TIME})
          * @param source       observation source ({@code PROBE} or {@code LIVE_ORDER})
          * @param timeframe    active timeframe code (e.g. {@code "5m"}, {@code "15m"})
          * @param timestampMs  observation timestamp in epoch ms UTC
@@ -373,13 +375,60 @@ public class OrderLatencyTracker {
     /**
      * Records a completed latency sample that does not wait on {@code /ws/user} correlation
      * (such as {@link OrderLatencyCategory#BASELINE_TIME} or {@link OrderLatencyCategory#BASELINE_HEARTBEAT}).
+     * Successful {@link OrderLatencyCategory#BASELINE_TIME} observations also notify the registered
+     * {@link FastLatencyListener} immediately so live {@code PAPER} replay models update their causal
+     * one-way network latency estimate.
      *
      * @param sample finalized latency sample
      */
     public void recordImmediate(OrderLatencySample sample) {
         if (sample != null) {
             appendAndPersist(sample);
+            if (sample.category() == OrderLatencyCategory.BASELINE_TIME
+                    && sample.success()
+                    && Double.isFinite(sample.totalRttMs())
+                    && sample.totalRttMs() > 0.0) {
+                long rttMs = Math.max(1L, Math.round(sample.totalRttMs()));
+                notifyFastListener(
+                        sample.category(),
+                        sample.source(),
+                        sample.timeframe(),
+                        sample.timestampMs(),
+                        rttMs,
+                        -1L,
+                        false);
+            }
         }
+    }
+
+    /**
+     * Returns up to {@code maxCount} most recent successful {@link OrderLatencyCategory#BASELINE_TIME}
+     * samples from today's in-memory buffer in chronological order (oldest first) for seeding newly
+     * created {@code PAPER} {@link cz.polymarket.bot.engine.ReplayClobLatencyModel} instances.
+     *
+     * @param maxCount maximum number of samples to return ({@code <= 0} returns empty list)
+     * @return chronological list of recent successful {@code BASELINE_TIME} samples
+     */
+    public List<OrderLatencySample> getRecentBaselineTimeSamples(int maxCount) {
+        if (maxCount <= 0) {
+            return List.of();
+        }
+        List<OrderLatencySample> recent = new ArrayList<>(Math.min(maxCount, 64));
+        synchronized (samplesLock) {
+            Iterator<OrderLatencySample> it = todaySamples.descendingIterator();
+            while (it.hasNext() && recent.size() < maxCount) {
+                OrderLatencySample s = it.next();
+                if (s.category() == OrderLatencyCategory.BASELINE_TIME
+                        && s.success()
+                        && Double.isFinite(s.totalRttMs())
+                        && s.totalRttMs() > 0.0) {
+                    recent.add(s);
+                }
+            }
+        }
+        Collections.reverse(recent);
+        recent.sort(Comparator.comparingLong(OrderLatencySample::timestampMs));
+        return recent;
     }
 
     private static boolean shouldNotifyFastListener(OrderLatencyCategory category, String outcome) {

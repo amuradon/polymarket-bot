@@ -62,7 +62,7 @@ class CoreTradingEngineMakerTest {
         book.applyTickDelta(true, false, 5200, 100.0, tsMs);
         book.applyTickDelta(false, true, 4800, 100.0, tsMs);
         book.applyTickDelta(false, false, 5200, 100.0, tsMs);
-        book.setLastObservedOneWayLatencyMs(12L);
+        book.setLastObservedOneWayLatencyMs(5L);
         return book;
     }
 
@@ -92,7 +92,7 @@ class CoreTradingEngineMakerTest {
                 "BTC",
                 1_000.0
         );
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L, 0L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 100L, 25L, 0L);
         PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
                 Comparator.comparingLong(ScheduledTask::tsMs).thenComparingLong(ScheduledTask::seq));
         long[] seq = {0L};
@@ -162,7 +162,7 @@ class CoreTradingEngineMakerTest {
                 "BTC",
                 1_000.0
         );
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L, 0L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 100L, 25L, 0L);
         PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
                 Comparator.comparingLong(ScheduledTask::tsMs).thenComparingLong(ScheduledTask::seq));
         long[] seq = {0L};
@@ -215,7 +215,7 @@ class CoreTradingEngineMakerTest {
                 "BTC",
                 1_000.0
         );
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L, 0L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 100L, 25L, 0L);
         simClob.bind(null, engine::onExecutionReport);
         engine.setExecutionGateway(simClob);
 
@@ -270,7 +270,7 @@ class CoreTradingEngineMakerTest {
                 100.0
         );
         engine.setMakerFeeRate(-0.02); // -2% maker rebate!
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L, 0L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 100L, 25L, 0L);
         simClob.bind(null, engine::onExecutionReport);
         engine.setExecutionGateway(simClob);
 
@@ -359,7 +359,7 @@ class CoreTradingEngineMakerTest {
                 "BTC",
                 500.0
         );
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L, 0L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 100L, 25L, 0L);
         PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
                 Comparator.comparingLong(ScheduledTask::tsMs).thenComparingLong(ScheduledTask::seq));
         long[] seq = {0L};
@@ -420,7 +420,7 @@ class CoreTradingEngineMakerTest {
                 "BTC",
                 100.0
         );
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L, 0L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         simClob.bind((ts, action) -> action.run(), engine::onExecutionReport);
         engine.setExecutionGateway(simClob);
         engine.beginCandleCycle(900L, 1_800L, 70_000.0, "UP-1", "DOWN-1", false);
@@ -500,7 +500,7 @@ class CoreTradingEngineMakerTest {
                 "BTC",
                 500.0
         );
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L, 0L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
         simClob.bind((ts, action) -> action.run(), engine::onExecutionReport);
         engine.setExecutionGateway(simClob);
         engine.beginCandleCycle(900L, 1_800L, 70_000.0, "UP-1", "DOWN-1", false);
@@ -644,7 +644,7 @@ class CoreTradingEngineMakerTest {
         RecordingStrategy simStrat = new RecordingStrategy();
         CoreTradingEngine simEngine = new CoreTradingEngine(
                 simBook, List.of(new SpotTwapIndicator()), simStrat, "BTC", 1_000.0);
-        SimulatedClobExecutionEngine simGateway = new SimulatedClobExecutionEngine(simBook, 0L, 0L, 0L, 0L);
+        SimulatedClobExecutionEngine simGateway = new SimulatedClobExecutionEngine(simBook, 0L, 0L, 0L);
         simGateway.bind((ts, act) -> act.run(), simEngine::onExecutionReport);
         simEngine.setExecutionGateway(simGateway);
         simEngine.beginCandleCycle(900L, 1_800L, 70_000.0, "UP-1", "DOWN-1", false);
@@ -701,7 +701,7 @@ class CoreTradingEngineMakerTest {
         RecordingStrategy paperStrat = new RecordingStrategy();
         CoreTradingEngine paperEngine = new CoreTradingEngine(
                 paperBook, List.of(new SpotTwapIndicator()), paperStrat, "BTC", 1_000.0);
-        SimulatedClobExecutionEngine paperSim = new SimulatedClobExecutionEngine(paperBook, 0L, 0L, 0L, 0L);
+        SimulatedClobExecutionEngine paperSim = new SimulatedClobExecutionEngine(paperBook, 0L, 0L, 0L);
         paperSim.bind((ts, act) -> act.run(), paperEngine::onExecutionReport);
         paperEngine.setExecutionGateway(new OrderExecutionGateway() {
             @Override
@@ -745,11 +745,11 @@ class CoreTradingEngineMakerTest {
                 "BTC",
                 1_000.0
         );
-        // 15ms one-way network + 970ms maker CLOB queue + 0ms extra /ws/user lag -> 985ms outbound, 15ms inbound (1000ms RTT)
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 15L, 190L, 970L, 0L);
-        assertThat(simClob.computeNetworkOneWayDelayMs()).isEqualTo(15L);
-        assertThat(simClob.computeMakerOutboundDelayMs()).isEqualTo(985L);
-        assertThat(simClob.computeTakerOutboundDelayMs(1_000L)).isEqualTo(205L);
+        // 7ms one-way static network + 986ms maker CLOB queue + 0ms extra /ws/user lag -> 993ms outbound, 7ms inbound (1000ms RTT)
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 100L, 986L, 0L);
+        assertThat(simClob.computeNetworkOneWayDelayMs(1_000L)).isEqualTo(7L);
+        assertThat(simClob.computeMakerOutboundDelayMs()).isEqualTo(993L);
+        assertThat(simClob.computeTakerOutboundDelayMs(1_000L)).isEqualTo(107L);
 
         PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
                 Comparator.comparingLong(ScheduledTask::tsMs).thenComparingLong(ScheduledTask::seq));
@@ -758,13 +758,13 @@ class CoreTradingEngineMakerTest {
         engine.setExecutionGateway(simClob);
         engine.beginCandleCycle(100L, 1_000L, 70_000.0, "UP-1", "DOWN-1", false);
 
-        // 1. Place passive maker order at t=1000ms -> rests at 1985ms (985ms outbound), NEW report at 2000ms (+15ms network)
+        // 1. Place passive maker order at t=1000ms -> rests at 1993ms (993ms outbound), NEW report at 2000ms (+7ms network)
         engine.setCurrentClockMs(1_000L);
         strategy.ctx.getExecutionRouter().submitOrder(new OrderCommand(
                 "maker-split-1", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
                 "BUY", new BigDecimal("0.480"), new BigDecimal("50"), OrderType.GTC_POST_ONLY
         ));
-        drainQueue(pq, engine, 1_984L);
+        drainQueue(pq, engine, 1_992L);
         assertThat(simClob.getRestingOrderCount()).isZero();
         drainQueue(pq, engine, 1_999L);
         assertThat(simClob.getRestingOrderCount()).isEqualTo(1);
@@ -774,19 +774,19 @@ class CoreTradingEngineMakerTest {
         assertThat(strategy.reports.getLast().status()).isEqualTo("NEW");
         assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(2_000L);
 
-        // 2. Passive maker fill arrives on trade print at t=2500ms -> pure 15ms inbound return (2515ms), NO 970ms CLOB lag
+        // 2. Passive maker fill arrives on trade print at t=2500ms -> pure 7ms inbound return (2507ms), NO 986ms CLOB lag
         simClob.onLastTrade(true, false, 4800, 120.0, 2_500L, 2_500L);
-        drainQueue(pq, engine, 2_514L);
+        drainQueue(pq, engine, 2_506L);
         assertThat(strategy.reports).hasSize(1);
-        drainQueue(pq, engine, 2_515L);
+        drainQueue(pq, engine, 2_507L);
         assertThat(strategy.reports).hasSize(2);
         assertThat(strategy.reports.getLast().status()).isEqualTo("PARTIALLY_FILLED");
-        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(2_515L);
+        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(2_507L);
 
-        // 3. Cancel remaining resting order at t=3000ms -> arrives at CLOB at 3985ms (+985ms), CANCELLED ack at 4000ms (+15ms)
+        // 3. Cancel remaining resting order at t=3000ms -> arrives at CLOB at 3993ms (+993ms), CANCELLED ack at 4000ms (+7ms)
         engine.setCurrentClockMs(3_000L);
         strategy.ctx.getExecutionRouter().cancelOrder("maker-split-1");
-        drainQueue(pq, engine, 3_984L);
+        drainQueue(pq, engine, 3_992L);
         assertThat(simClob.getRestingOrderCount()).isEqualTo(1);
         drainQueue(pq, engine, 3_999L);
         assertThat(simClob.getRestingOrderCount()).isZero();
@@ -812,8 +812,8 @@ class CoreTradingEngineMakerTest {
                 "BTC",
                 1_000.0
         );
-        // 15ms network + 150ms maker CLOB -> 165ms outbound, 15ms HTTP return (180ms RTT), 120ms /ws/user fill lag (135ms fill return)
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 15L, 190L, 150L, 120L);
+        // 7ms static network + 150ms maker CLOB -> 157ms outbound, 7ms HTTP return (164ms RTT), 120ms /ws/user fill lag (127ms fill return)
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 100L, 150L, 120L);
         PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
                 Comparator.comparingLong(ScheduledTask::tsMs).thenComparingLong(ScheduledTask::seq));
         long[] seq = {0L};
@@ -821,8 +821,8 @@ class CoreTradingEngineMakerTest {
         engine.setExecutionGateway(simClob);
         engine.beginCandleCycle(100L, 1_000L, 70_000.0, "UP-1", "DOWN-1", false);
 
-        // 1. Submit maker order A at t=1000ms -> rests at 1165ms, HTTP NEW ack at 1180ms.
-        //    Cancel requested while POST /order is still in flight at t=1030ms -> overlapped DELETE arrives at 1030 + 165 = 1195ms!
+        // 1. Submit maker order A at t=1000ms -> rests at 1157ms, HTTP NEW ack at 1164ms.
+        //    Cancel requested while POST /order is still in flight at t=1030ms -> overlapped DELETE arrives at 1030 + 157 = 1187ms!
         engine.setCurrentClockMs(1_000L);
         strategy.ctx.getExecutionRouter().submitOrder(new OrderCommand(
                 "inflight-cancel-ok", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
@@ -831,27 +831,27 @@ class CoreTradingEngineMakerTest {
         engine.setCurrentClockMs(1_030L);
         strategy.ctx.getExecutionRouter().cancelOrder("inflight-cancel-ok");
 
-        // Order rests at t=1165ms and stays exposed ONLY until overlapped DELETE arrives at t=1195ms (30ms exposure vs 180ms!)
-        drainQueue(pq, engine, 1_165L);
+        // Order rests at t=1157ms and stays exposed ONLY until overlapped DELETE arrives at t=1187ms (30ms exposure vs 164ms!)
+        drainQueue(pq, engine, 1_157L);
         assertThat(simClob.getRestingOrderCount()).isEqualTo(1);
-        drainQueue(pq, engine, 1_180L);
+        drainQueue(pq, engine, 1_164L);
         assertThat(strategy.reports).hasSize(1);
         assertThat(strategy.reports.getLast().status()).isEqualTo("NEW");
-        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(1_180L);
+        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(1_164L);
         assertThat(simClob.getRestingOrderCount()).isEqualTo(1);
 
-        // At t=1194ms (1ms before overlapped DELETE arrives at CLOB), order is still resting; at t=1195ms it is removed!
-        drainQueue(pq, engine, 1_194L);
+        // At t=1186ms (1ms before overlapped DELETE arrives at CLOB), order is still resting; at t=1187ms it is removed!
+        drainQueue(pq, engine, 1_186L);
         assertThat(simClob.getRestingOrderCount()).isEqualTo(1);
-        drainQueue(pq, engine, 1_195L);
+        drainQueue(pq, engine, 1_187L);
         assertThat(simClob.getRestingOrderCount()).isZero();
-        drainQueue(pq, engine, 1_210L);
+        drainQueue(pq, engine, 1_194L);
         assertThat(strategy.reports).hasSize(2);
         assertThat(strategy.reports.getLast().status()).isEqualTo("CANCELLED");
-        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(1_210L);
+        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(1_194L);
 
-        // 2. Second order B: submitted at t=2000ms (rests at 2165ms), cancelled in flight at t=2100ms (overlapped DELETE arrives at 2265ms),
-        //    adversely filled at t=2200ms (inside the 165..265ms race window before overlapped DELETE arrives!)
+        // 2. Second order B: submitted at t=2000ms (rests at 2157ms), cancelled in flight at t=2100ms (overlapped DELETE arrives at 2257ms),
+        //    adversely filled at t=2200ms (inside the 157..257ms race window before overlapped DELETE arrives!)
         engine.setCurrentClockMs(2_000L);
         strategy.ctx.getExecutionRouter().submitOrder(new OrderCommand(
                 "inflight-adverse", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
@@ -862,19 +862,19 @@ class CoreTradingEngineMakerTest {
         drainQueue(pq, engine, 2_190L);
         assertThat(simClob.getRestingOrderCount()).isEqualTo(1);
 
-        // Aggressive trade hits 0.490 UP at t=2200ms -> fills before overlapped DELETE arrives at 2265ms!
-        // /ws/user fill notification arrives at 2200 + 15 + 120 = 2335ms; HTTP ambiguous not_canceled arrives at 2265 + 15 = 2280ms
+        // Aggressive trade hits 0.490 UP at t=2200ms -> fills before overlapped DELETE arrives at 2257ms!
+        // /ws/user fill notification arrives at 2200 + 7 + 120 = 2327ms; HTTP ambiguous not_canceled arrives at 2257 + 7 = 2264ms
         // and holds in AWAITING_WS_RESOLUTION (emitting neither premature CANCELLED nor retry-spamming CANCEL_REJECTED).
         simClob.onLastTrade(true, false, 4900, 25.0, 2_200L, 2_200L);
         assertThat(simClob.getRestingOrderCount()).isZero();
-        drainQueue(pq, engine, 2_280L);
+        drainQueue(pq, engine, 2_264L);
         assertThat(strategy.reports.getLast().status()).isEqualTo("NEW");
         assertThat(engine.getOpenOrders()).hasSize(1);
-        drainQueue(pq, engine, 2_334L);
+        drainQueue(pq, engine, 2_326L);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isZero();
-        drainQueue(pq, engine, 2_335L);
+        drainQueue(pq, engine, 2_327L);
         assertThat(strategy.reports.getLast().status()).isEqualTo("FILLED");
-        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(2_335L);
+        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(2_327L);
         assertThat(engine.getOpenShares(TradeDirection.UP)).isCloseTo(20.0, within(1e-6));
     }
 
@@ -893,7 +893,7 @@ class CoreTradingEngineMakerTest {
                 "BTC",
                 1_000.0
         );
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 15L, 190L, 150L, 100L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 100L, 150L, 100L);
         PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
                 Comparator.comparingLong(ScheduledTask::tsMs).thenComparingLong(ScheduledTask::seq));
         long[] seq = {0L};
@@ -901,7 +901,7 @@ class CoreTradingEngineMakerTest {
         engine.setExecutionGateway(simClob);
         engine.beginCandleCycle(100L, 1_000L, 70_000.0, "UP-1", "DOWN-1", false);
 
-        // 1. Marketable POST_ONLY cancelled while in flight -> REJECTED at 1180ms, NO follow-up CANCEL_REJECTED
+        // 1. Marketable POST_ONLY cancelled while in flight -> REJECTED at 1164ms, NO follow-up CANCEL_REJECTED
         engine.setCurrentClockMs(1_000L);
         strategy.ctx.getExecutionRouter().submitOrder(new OrderCommand(
                 "rej-po-1", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
@@ -919,7 +919,7 @@ class CoreTradingEngineMakerTest {
                 "acked-1", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
                 "BUY", new BigDecimal("0.470"), new BigDecimal("10"), OrderType.GTC_POST_ONLY
         ));
-        drainQueue(pq, engine, 2_700L); // acked-1 is resting and acknowledged at 2680ms
+        drainQueue(pq, engine, 2_700L); // acked-1 is resting and acknowledged at 2664ms
 
         engine.setCurrentClockMs(3_000L);
         strategy.ctx.getExecutionRouter().submitOrder(new OrderCommand(
@@ -929,20 +929,20 @@ class CoreTradingEngineMakerTest {
         engine.setCurrentClockMs(3_020L);
         strategy.ctx.getExecutionRouter().cancelAllOrders();
 
-        // inflight-2 rests at 3165ms (acks NEW at 3180ms); bulk overlapped cancel sent at 3020ms arrives at 3020 + 165 = 3185ms
-        // and removes BOTH acked-1 and inflight-2 in one atomic batch (CANCELLED reports delivered at 3200ms)!
-        drainQueue(pq, engine, 3_180L);
+        // inflight-2 rests at 3157ms (acks NEW at 3164ms); bulk overlapped cancel sent at 3020ms arrives at 3020 + 157 = 3177ms
+        // and removes BOTH acked-1 and inflight-2 in one atomic batch (CANCELLED reports delivered at 3184ms)!
+        drainQueue(pq, engine, 3_164L);
         assertThat(simClob.getRestingOrderCount()).isEqualTo(2);
         assertThat(strategy.reports.stream().filter(r -> "inflight-2".equals(r.clientOrderId()) && "NEW".equals(r.status())).count()).isEqualTo(1);
 
-        drainQueue(pq, engine, 3_200L);
+        drainQueue(pq, engine, 3_184L);
         assertThat(simClob.getRestingOrderCount()).isZero();
         assertThat(strategy.reports.stream().filter(r -> "acked-1".equals(r.clientOrderId()) && "CANCELLED".equals(r.status())).count()).isEqualTo(1);
         assertThat(strategy.reports.stream().filter(r -> "inflight-2".equals(r.clientOrderId()) && "CANCELLED".equals(r.status())).count()).isEqualTo(1);
     }
 
     @Test
-    @DisplayName("Should apply userWsLatencyMs to L2 strict cross-through passive fills while keeping HTTP acks on networkLatencyMs")
+    @DisplayName("Should apply userWsLatencyMs to L2 strict cross-through passive fills while keeping HTTP acks on static network latency")
     void shouldApplyUserWsLatencyMsToStrictCrossThroughFills() {
         PolymarketOrderBook book = createBalancedBook(1_000L);
         RecordingStrategy strategy = new RecordingStrategy();
@@ -956,9 +956,9 @@ class CoreTradingEngineMakerTest {
                 "BTC",
                 1_000.0
         );
-        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 15L, 190L, 10L, 120L);
+        SimulatedClobExecutionEngine simClob = new SimulatedClobExecutionEngine(book, 100L, 25L, 120L);
         assertThat(simClob.getUserWsLatencyMs()).isEqualTo(120L);
-        assertThat(simClob.computeUserWsInboundDelayMs()).isEqualTo(135L);
+        assertThat(simClob.computeUserWsInboundDelayMs()).isEqualTo(127L);
 
         PriorityQueue<ScheduledTask> pq = new PriorityQueue<>(
                 Comparator.comparingLong(ScheduledTask::tsMs).thenComparingLong(ScheduledTask::seq));
@@ -972,18 +972,18 @@ class CoreTradingEngineMakerTest {
                 "cross-ws-1", "mkt-1", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
                 "BUY", new BigDecimal("0.480"), new BigDecimal("20"), OrderType.GTC_POST_ONLY
         ));
-        drainQueue(pq, engine, 1_040L); // rests at 1025ms, NEW ack at 1040ms
+        drainQueue(pq, engine, 1_039L); // rests at 1032ms (7+25), NEW ack at 1039ms (+7)
         assertThat(strategy.reports).hasSize(1);
-        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(1_040L);
+        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(1_039L);
 
-        // Strict cross-through at t=2000ms (ask drops to 0.470 < 0.480) -> /ws/user fill arrives at 2000 + 15 + 120 = 2135ms
+        // Strict cross-through at t=2000ms (ask drops to 0.470 < 0.480) -> /ws/user fill arrives at 2000 + 7 + 120 = 2127ms
         book.applyTickDelta(true, false, 4700, 30.0, 2_000L);
         simClob.onOrderBookMutated(2_000L);
-        drainQueue(pq, engine, 2_134L);
+        drainQueue(pq, engine, 2_126L);
         assertThat(strategy.reports).hasSize(1);
-        drainQueue(pq, engine, 2_135L);
+        drainQueue(pq, engine, 2_127L);
         assertThat(strategy.reports).hasSize(2);
         assertThat(strategy.reports.getLast().status()).isEqualTo("FILLED");
-        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(2_135L);
+        assertThat(strategy.reports.getLast().timestampMs()).isEqualTo(2_127L);
     }
 }

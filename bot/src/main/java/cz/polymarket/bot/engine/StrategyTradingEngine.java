@@ -43,6 +43,7 @@ import cz.polymarket.bot.engine.LiveOrderExecutionManager.LocalRestFill;
 import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireUserOrderEvent;
 import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireUserTradeEvent;
 import cz.polymarket.bot.monitoring.OrderLatencyCategory;
+import cz.polymarket.bot.monitoring.OrderLatencySample;
 import cz.polymarket.bot.monitoring.OrderLatencySource;
 import cz.polymarket.bot.monitoring.OrderLatencyTracker;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor;
@@ -157,7 +158,6 @@ public class StrategyTradingEngine {
     private final double defaultMakerFeeRate;
     private final long defaultMaxQuoteAgeMs;
     private final double defaultPaperCapital;
-    private final long defaultPaperNetworkLatencyMs;
     private final long defaultPaperTakerClobLatencyMs;
     private final long defaultPaperMaxTakerClobLatencyMs;
     private final long defaultPaperMakerClobLatencyMs;
@@ -313,10 +313,9 @@ public class StrategyTradingEngine {
             @ConfigProperty(name = "polymarket.trading.maker-fee-rate", defaultValue = "0.0") double defaultMakerFeeRate,
             @ConfigProperty(name = "polymarket.trading.max-quote-age-ms", defaultValue = "250") long defaultMaxQuoteAgeMs,
             @ConfigProperty(name = "polymarket.paper.initial-capital", defaultValue = "10000.0") double defaultPaperCapital,
-            @ConfigProperty(name = "polymarket.paper.network-latency-ms", defaultValue = "15") long defaultPaperNetworkLatencyMs,
-            @ConfigProperty(name = "polymarket.paper.taker-clob-latency-ms", defaultValue = "190") long defaultPaperTakerClobLatencyMs,
+            @ConfigProperty(name = "polymarket.paper.taker-clob-latency-ms", defaultValue = "100") long defaultPaperTakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.paper.max-taker-clob-latency-ms", defaultValue = "0") long defaultPaperMaxTakerClobLatencyMs,
-            @ConfigProperty(name = "polymarket.paper.maker-clob-latency-ms", defaultValue = "10") long defaultPaperMakerClobLatencyMs,
+            @ConfigProperty(name = "polymarket.paper.maker-clob-latency-ms", defaultValue = "25") long defaultPaperMakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.paper.user-ws-latency-ms", defaultValue = "0") long defaultPaperUserWsLatencyMs,
             @ConfigProperty(name = "polymarket.paper.clob-latency-mode", defaultValue = "REPLAY_WITH_HEURISTIC_FALLBACK") String defaultPaperClobLatencyMode,
             @ConfigProperty(name = "polymarket.paper.clob-latency-preset", defaultValue = "EMPIRICAL") String defaultPaperClobLatencyPreset,
@@ -357,9 +356,6 @@ public class StrategyTradingEngine {
         this.defaultMaxQuoteAgeMs = Math.max(10L, defaultMaxQuoteAgeMs);
         this.defaultPaperCapital = (Double.isFinite(defaultPaperCapital) && defaultPaperCapital > 0.0)
                 ? defaultPaperCapital : 10_000.0;
-        if (defaultPaperNetworkLatencyMs < 0L) {
-            throw new IllegalArgumentException("defaultPaperNetworkLatencyMs must be non-negative");
-        }
         if (defaultPaperTakerClobLatencyMs < 0L) {
             throw new IllegalArgumentException("defaultPaperTakerClobLatencyMs must be non-negative");
         }
@@ -372,7 +368,6 @@ public class StrategyTradingEngine {
         if (defaultPaperUserWsLatencyMs < 0L) {
             throw new IllegalArgumentException("defaultPaperUserWsLatencyMs must be non-negative");
         }
-        this.defaultPaperNetworkLatencyMs = defaultPaperNetworkLatencyMs;
         this.defaultPaperTakerClobLatencyMs = defaultPaperTakerClobLatencyMs;
         this.defaultPaperMaxTakerClobLatencyMs = defaultPaperMaxTakerClobLatencyMs;
         this.defaultPaperMakerClobLatencyMs = defaultPaperMakerClobLatencyMs;
@@ -3300,7 +3295,6 @@ public class StrategyTradingEngine {
         double capital = req.allocatedCapitalUsd() != null ? req.allocatedCapitalUsd() : defaultPaperCapital;
         double makerFee = req.makerFeeRate() != null ? req.makerFeeRate() : defaultMakerFeeRate;
         long quoteAgeMs = req.maxQuoteAgeMs() != null ? req.maxQuoteAgeMs() : defaultMaxQuoteAgeMs;
-        long networkLatencyMs = req.paperNetworkLatencyMs() != null ? req.paperNetworkLatencyMs() : defaultPaperNetworkLatencyMs;
         long takerClobLatencyMs = req.paperTakerClobLatencyMs() != null ? req.paperTakerClobLatencyMs() : defaultPaperTakerClobLatencyMs;
         long makerClobLatencyMs = req.paperMakerClobLatencyMs() != null ? req.paperMakerClobLatencyMs() : defaultPaperMakerClobLatencyMs;
         long userWsLatencyMs = req.paperUserWsLatencyMs() != null ? req.paperUserWsLatencyMs() : defaultPaperUserWsLatencyMs;
@@ -3315,7 +3309,6 @@ public class StrategyTradingEngine {
                 capital,
                 makerFee,
                 quoteAgeMs,
-                networkLatencyMs,
                 takerClobLatencyMs,
                 makerClobLatencyMs,
                 userWsLatencyMs,
@@ -3342,7 +3335,6 @@ public class StrategyTradingEngine {
             instanceBook = privatePaperBook;
             paperSim = new SimulatedClobExecutionEngine(
                     privatePaperBook,
-                    config.paperNetworkLatencyMs(),
                     config.paperTakerClobLatencyMs(),
                     config.paperMakerClobLatencyMs(),
                     config.paperUserWsLatencyMs()
@@ -3356,9 +3348,19 @@ public class StrategyTradingEngine {
             if (latencyCfg.mode() == ClobLatencyMode.HEURISTIC_ONLY) {
                 activeLatencyModel = new HeuristicClobLatencyModel(latencyCfg);
             } else if (latencyCfg.mode() == ClobLatencyMode.REPLAY_WITH_HEURISTIC_FALLBACK) {
-                paperReplayLatencyModel = new ReplayClobLatencyModel(
-                        new HeuristicClobLatencyModel(latencyCfg),
-                        config.paperNetworkLatencyMs());
+                paperReplayLatencyModel = new ReplayClobLatencyModel(new HeuristicClobLatencyModel(latencyCfg));
+                List<OrderLatencySample> recentBaselines = latencyTracker.getRecentBaselineTimeSamples(
+                        ReplayClobLatencyModel.BASELINE_WINDOW_SIZE);
+                for (OrderLatencySample b : recentBaselines) {
+                    int rttMs = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, Math.round(b.totalRttMs())));
+                    paperReplayLatencyModel.recordObservedSample(
+                            b.timestampMs(),
+                            ReplayClobLatencyModel.CAT_BASELINE_TIME,
+                            ReplayClobLatencyModel.SRC_PROBE,
+                            rttMs,
+                            -1,
+                            ReplayClobLatencyModel.OUTCOME_NORMAL);
+                }
                 activeLatencyModel = paperReplayLatencyModel;
             }
             if (activeLatencyModel != null) {
@@ -3715,6 +3717,7 @@ public class StrategyTradingEngine {
             case MAKER_PLACE -> ReplayClobLatencyModel.CAT_MAKER_PLACE;
             case MAKER_CANCEL -> ReplayClobLatencyModel.CAT_MAKER_CANCEL;
             case TAKER_ORDER -> ReplayClobLatencyModel.CAT_TAKER_ORDER;
+            case BASELINE_TIME -> ReplayClobLatencyModel.CAT_BASELINE_TIME;
             default -> 0;
         };
     }

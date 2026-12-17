@@ -89,13 +89,16 @@ class BacktestEngineLatencyReplayTest {
                         ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
 
                 // Write synthetic order_latency Parquet with:
-                // 1) BASELINE_TIME (must be filtered out)
-                // 2) 15m probe (must be filtered out for 5m)
-                // 3) 5m PROBE MAKER_PLACE at cStartMs + 2_000ms with totalRttMs=2200ms (completes at +4_200ms -> trips breaker before +5_000ms quote!)
-                // 4) 5m LIVE_ORDER MAKER_PLACE HTTP 500 timeout at cStartMs + 20_000ms (outcome=REJECTED, totalRttMs=4040ms)
+                // 1) BASELINE_TIME success=true (must load as CAT_BASELINE_TIME for causal one-way network latency without tripping breaker)
+                // 2) BASELINE_TIME success=false and BASELINE_HEARTBEAT (must be filtered out)
+                // 3) 15m probe (must be filtered out for 5m)
+                // 4) 5m PROBE MAKER_PLACE at cStartMs + 2_000ms with totalRttMs=2200ms (completes at +4_200ms -> trips breaker before +5_000ms quote!)
+                // 5) 5m LIVE_ORDER MAKER_PLACE HTTP 500 timeout at cStartMs + 20_000ms (outcome=REJECTED, totalRttMs=4040ms)
                 String normLat = latencyFile.toAbsolutePath().toString().replace('\\', '/');
                 stmt.execute("COPY (SELECT * FROM (VALUES " +
-                        "(" + (cStartMs + 1_000L) + "::UBIGINT, 'BASELINE_TIME'::VARCHAR, 'PROBE'::VARCHAR, ''::VARCHAR, ''::VARCHAR, -1::BIGINT, 0.0::DOUBLE, 25.0::DOUBLE, 25.0::DOUBLE, NULL::DOUBLE, -1::BIGINT, TRUE, 'OK'::VARCHAR), " +
+                        "(" + (cStartMs + 1_000L) + "::UBIGINT, 'BASELINE_TIME'::VARCHAR, 'PROBE'::VARCHAR, ''::VARCHAR, ''::VARCHAR, -1::BIGINT, 0.0::DOUBLE, 16.0::DOUBLE, 16.0::DOUBLE, NULL::DOUBLE, -1::BIGINT, TRUE, 'OK'::VARCHAR), " +
+                        "(" + (cStartMs + 1_100L) + "::UBIGINT, 'BASELINE_TIME'::VARCHAR, 'PROBE'::VARCHAR, ''::VARCHAR, ''::VARCHAR, -1::BIGINT, 0.0::DOUBLE, 4500.0::DOUBLE, 4500.0::DOUBLE, NULL::DOUBLE, -1::BIGINT, FALSE, 'ERROR'::VARCHAR), " +
+                        "(" + (cStartMs + 1_200L) + "::UBIGINT, 'BASELINE_HEARTBEAT'::VARCHAR, 'PROBE'::VARCHAR, ''::VARCHAR, ''::VARCHAR, -1::BIGINT, 0.0::DOUBLE, 18.0::DOUBLE, 18.0::DOUBLE, NULL::DOUBLE, -1::BIGINT, TRUE, 'OK'::VARCHAR), " +
                         "(" + (cStartMs + 1_500L) + "::UBIGINT, 'MAKER_PLACE'::VARCHAR, 'PROBE'::VARCHAR, ''::VARCHAR, '15m'::VARCHAR, 60000::BIGINT, 1.0::DOUBLE, 100.0::DOUBLE, 101.0::DOUBLE, 110.0::DOUBLE, 10::BIGINT, TRUE, 'OK'::VARCHAR), " +
                         "(" + (cStartMs + 2_000L) + "::UBIGINT, 'MAKER_PLACE'::VARCHAR, 'PROBE'::VARCHAR, ''::VARCHAR, '5m'::VARCHAR, 298000::BIGINT, 1.0::DOUBLE, 2199.0::DOUBLE, 2200.0::DOUBLE, 2600.0::DOUBLE, 12::BIGINT, TRUE, 'OK'::VARCHAR), " +
                         "(" + (cStartMs + 20_000L) + "::UBIGINT, 'MAKER_PLACE'::VARCHAR, 'LIVE_ORDER'::VARCHAR, 'inst-1'::VARCHAR, '5m'::VARCHAR, 280000::BIGINT, 1.0::DOUBLE, 4039.0::DOUBLE, 4040.0::DOUBLE, NULL::DOUBLE, 15::BIGINT, FALSE, 'REJECTED'::VARCHAR)" +
@@ -113,20 +116,23 @@ class BacktestEngineLatencyReplayTest {
                 );
             }
 
-            // 1. Verify CollectorParquetDatasetService.loadDailyOrderLatencyWindow filters category & timeframe cleanly
+            // 1. Verify CollectorParquetDatasetService.loadDailyOrderLatencyWindow loads successful BASELINE_TIME and filters category & timeframe cleanly
             DailyOrderLatencyData loaded = datasetService.loadDailyOrderLatencyWindow(
                     TEST_DATE, Timeframe.FIVE_MINUTES, cStartMs, cEndMs);
-            assertThat(loaded.size()).isEqualTo(2);
-            assertThat(loaded.tsMs()[0]).isEqualTo(cStartMs + 2_000L);
-            assertThat(loaded.catCodes()[0]).isEqualTo(ReplayClobLatencyModel.CAT_MAKER_PLACE);
-            assertThat(loaded.srcCodes()[0]).isEqualTo(ReplayClobLatencyModel.SRC_PROBE);
-            assertThat(loaded.totalRttMs()[0]).isEqualTo(2_200);
-            assertThat(loaded.wsExtraLagMs()[0]).isEqualTo(400);
-            assertThat(loaded.outcomeFlags()[0]).isEqualTo(ReplayClobLatencyModel.OUTCOME_NORMAL);
-            assertThat(loaded.tsMs()[1]).isEqualTo(cStartMs + 20_000L);
-            assertThat(loaded.srcCodes()[1]).isEqualTo(ReplayClobLatencyModel.SRC_LIVE_ORDER);
-            assertThat(loaded.totalRttMs()[1]).isEqualTo(4_040);
-            assertThat(loaded.outcomeFlags()[1]).isEqualTo(ReplayClobLatencyModel.OUTCOME_TIMEOUT_500);
+            assertThat(loaded.size()).isEqualTo(3);
+            assertThat(loaded.tsMs()[0]).isEqualTo(cStartMs + 1_000L);
+            assertThat(loaded.catCodes()[0]).isEqualTo(ReplayClobLatencyModel.CAT_BASELINE_TIME);
+            assertThat(loaded.totalRttMs()[0]).isEqualTo(16);
+            assertThat(loaded.tsMs()[1]).isEqualTo(cStartMs + 2_000L);
+            assertThat(loaded.catCodes()[1]).isEqualTo(ReplayClobLatencyModel.CAT_MAKER_PLACE);
+            assertThat(loaded.srcCodes()[1]).isEqualTo(ReplayClobLatencyModel.SRC_PROBE);
+            assertThat(loaded.totalRttMs()[1]).isEqualTo(2_200);
+            assertThat(loaded.wsExtraLagMs()[1]).isEqualTo(400);
+            assertThat(loaded.outcomeFlags()[1]).isEqualTo(ReplayClobLatencyModel.OUTCOME_NORMAL);
+            assertThat(loaded.tsMs()[2]).isEqualTo(cStartMs + 20_000L);
+            assertThat(loaded.srcCodes()[2]).isEqualTo(ReplayClobLatencyModel.SRC_LIVE_ORDER);
+            assertThat(loaded.totalRttMs()[2]).isEqualTo(4_040);
+            assertThat(loaded.outcomeFlags()[2]).isEqualTo(ReplayClobLatencyModel.OUTCOME_TIMEOUT_500);
 
             PerformanceMetricsCalculator calc = new PerformanceMetricsCalculator();
             try (BacktestHistoryRepository history = new BacktestHistoryRepository(
@@ -138,9 +144,9 @@ class BacktestEngineLatencyReplayTest {
                 BacktestEngine engine = createEngine(datasetService, history, calc, replayStrategy);
                 BacktestResult replayRes = engine.runBacktest(null, new BacktestRunRequest(
                         "Replay Run", replayStrategy.getName(), "BTCUSDT", "5m", TEST_DATE, TEST_DATE,
-                        false, 10_000.0, 15L, 190L, null, 10L, 0L,
+                        false, 10_000.0, 100L, null, 25L, 0L,
                         "REPLAY_WITH_HEURISTIC_FALLBACK", "EMPIRICAL", null,
-                        0.0, 100L, 50L, 50L, null, false, false), BacktestProgressListener.NOOP);
+                        0.0, 106L, 14L, 53L, null, false, false), BacktestProgressListener.NOOP);
 
                 assertThat(replayOrders.get()).isZero();
                 assertThat(replayRes.config().clobLatencyMode()).isEqualTo("REPLAY_WITH_HEURISTIC_FALLBACK");
@@ -152,9 +158,9 @@ class BacktestEngineLatencyReplayTest {
                 BacktestEngine staticEngine = createEngine(datasetService, history, calc, staticStrategy);
                 BacktestResult staticRes = staticEngine.runBacktest(null, new BacktestRunRequest(
                         "Static Run", staticStrategy.getName(), "BTCUSDT", "5m", TEST_DATE, TEST_DATE,
-                        false, 10_000.0, 15L, 190L, null, 10L, 0L,
+                        false, 10_000.0, 100L, null, 25L, 0L,
                         "STATIC", "EMPIRICAL", null,
-                        0.0, 100L, 50L, 50L, null, false, false), BacktestProgressListener.NOOP);
+                        0.0, 106L, 14L, 53L, null, false, false), BacktestProgressListener.NOOP);
 
                 assertThat(staticOrders.get()).isEqualTo(1);
                 assertThat(staticRes.runId()).isNotEqualTo(replayRes.runId());
@@ -166,9 +172,9 @@ class BacktestEngineLatencyReplayTest {
                 BacktestEngine heuristicEngine = createEngine(datasetService, history, calc, heuristicStrategy);
                 BacktestResult heuristicRes = heuristicEngine.runBacktest(null, new BacktestRunRequest(
                         "Severe Heuristic Run", heuristicStrategy.getName(), "BTCUSDT", "5m", TEST_DATE, TEST_DATE,
-                        false, 10_000.0, 15L, 190L, null, 10L, 0L,
+                        false, 10_000.0, 100L, null, 25L, 0L,
                         "HEURISTIC_ONLY", "SEVERE", Map.of("seed", 99L),
-                        0.0, 100L, 50L, 50L, null, false, false), BacktestProgressListener.NOOP);
+                        0.0, 106L, 14L, 53L, null, false, false), BacktestProgressListener.NOOP);
 
                 assertThat(heuristicRes.runId()).isNotEqualTo(replayRes.runId());
                 assertThat(heuristicRes.runId()).isNotEqualTo(staticRes.runId());
@@ -196,15 +202,14 @@ class BacktestEngineLatencyReplayTest {
                 strategy.getName(),
                 TEST_DATE,
                 10_000.0,
-                15L,
-                190L,
+                100L,
                 0L,
-                10L,
+                25L,
                 0L,
                 0.0,
-                100L,
-                50L,
-                50L,
+                106L,
+                14L,
+                53L,
                 0L
         );
     }

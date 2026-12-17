@@ -83,8 +83,8 @@ class ClobClientProtocolCoordinatorTest {
                 "BTCUSDT",
                 2_500.0);
 
-        // Fast 35ms DELETE RTT vs slow 450ms /ws/user TRADE push lag — the exact race that caused 7,945 live orphans!
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 15L, 190L, 20L, 435L);
+        // Fast 34ms DELETE RTT (7+20+7) vs slow 442ms /ws/user TRADE push lag (7+435) — the exact race that caused 7,945 live orphans!
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 100L, 20L, 435L);
         PriorityQueue<ScheduledEvent> pq = new PriorityQueue<>(
                 Comparator.comparingLong(ScheduledEvent::tsMs).thenComparingLong(ScheduledEvent::seq));
         long[] seq = {0L};
@@ -481,7 +481,7 @@ class ClobClientProtocolCoordinatorTest {
         PolymarketOrderBook book = new PolymarketOrderBook();
         book.setMarketTokenIds("UP-TOK", "DOWN-TOK");
         setTwoSidedBook(book, 1_000L, 4800, 5200, 0.0);
-        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 15L, 190L, 20L, 300L);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 100L, 20L, 300L);
         PriorityQueue<ScheduledEvent> pq = new PriorityQueue<>(
                 Comparator.comparingLong(ScheduledEvent::tsMs).thenComparingLong(ScheduledEvent::seq));
         long[] seq = {0L};
