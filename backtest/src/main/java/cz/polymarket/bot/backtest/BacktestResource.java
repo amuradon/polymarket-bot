@@ -15,6 +15,7 @@ import cz.polymarket.bot.engine.ClobLatencyModelConfig;
 import cz.polymarket.bot.engine.HeuristicLatencyPreset;
 import cz.polymarket.bot.strategy.StrategyParameterService;
 import cz.polymarket.bot.strategy.StrategyParameterService.ConfiguredStrategy;
+import cz.polymarket.bot.calculator.ExecutionMetrics;
 import cz.polymarket.bot.calculator.PerformanceMetrics;
 import io.quarkus.logging.Log;
 import jakarta.inject.Inject;
@@ -612,6 +613,7 @@ public class BacktestResource {
                 ? job.result().trades().size()
                 : null;
         PerformanceMetrics metrics = (job.result() != null) ? job.result().metrics() : null;
+        ExecutionMetrics executionMetrics = (job.result() != null) ? job.result().executionMetrics() : null;
         String completedAtStr = (job.completedAt() != null) ? job.completedAt().toString() : null;
         Long durationMs = job.durationMs() > 0 ? job.durationMs() : null;
 
@@ -650,7 +652,8 @@ public class BacktestResource {
                 job.mergedIntoExisting(),
                 job.skippedDays(),
                 tradeCount,
-                metrics
+                metrics,
+                executionMetrics
         );
     }
 
@@ -741,6 +744,7 @@ public class BacktestResource {
             boolean mergedIntoExisting,
             int skippedDays,
             Integer tradeCount,
-            PerformanceMetrics metrics
+            PerformanceMetrics metrics,
+            ExecutionMetrics executionMetrics
     ) {}
 }

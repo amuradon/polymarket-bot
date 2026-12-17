@@ -1,4 +1,4 @@
-import { submitBacktest } from "./api.js?v=20261207";
+import { submitBacktest } from "./api.js?v=20261217";
 
 export class RunnerModalController {
     constructor(onSubmitted) {

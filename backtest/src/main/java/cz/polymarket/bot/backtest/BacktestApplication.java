@@ -206,17 +206,20 @@ public class BacktestApplication implements QuarkusApplication {
             BacktestResult result = backtestEngine.runBacktest(null, request, BacktestProgressListener.NOOP);
             if (Log.isInfoEnabled()) {
                 Log.infof(
-                        "Startup batch backtest finished: runId=%s, strategy=%s, markets=%d, trades=%d, netPnl=%.2f, finalBal=%.2f, winRate=%.2f%%, sharpe=%.2f, profitFactor=%.2f, maxDd=%.2f%%. Shutting down...",
+                        "Startup batch backtest finished: runId=%s, strategy=%s, markets=%d, tradedCandles=%d, fills=%d, netPnl=%.2f, finalBal=%.2f, winRate=%.2f%%, sharpe=%.2f, sortino=%.2f, profitFactor=%.2f, maxDd=%.2f%%, avgEdge=%.4f. Shutting down...",
                         result.runId(),
                         result.strategyName(),
                         result.totalMarkets(),
-                        result.trades() != null ? result.trades().size() : 0,
+                        result.metrics().tradedCandles(),
+                        result.metrics().totalFills(),
                         result.metrics().totalNetPnl(),
                         result.metrics().finalBalance(),
                         result.metrics().winRatePct(),
                         result.metrics().sharpeRatio(),
+                        result.metrics().sortinoRatio(),
                         result.metrics().profitFactor(),
-                        result.metrics().maxDrawdownPct());
+                        result.metrics().maxDrawdownPct(),
+                        result.metrics().avgEdgeAtFill());
             }
             return 0;
         } catch (Throwable t) {

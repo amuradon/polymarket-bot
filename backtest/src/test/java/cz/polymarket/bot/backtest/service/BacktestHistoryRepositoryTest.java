@@ -5,11 +5,12 @@ import cz.polymarket.bot.backtest.data.BacktestRunConfig;
 import cz.polymarket.bot.backtest.data.MarketEquityPoint;
 import cz.polymarket.bot.backtest.engine.BacktestResult;
 import cz.polymarket.bot.backtest.service.BacktestHistoryRepository.ComparisonResponse;
+import cz.polymarket.bot.backtest.service.BacktestHistoryRepository.EquityCurvePointDto;
 import cz.polymarket.bot.backtest.service.BacktestHistoryRepository.EquityGranularity;
 import cz.polymarket.bot.backtest.service.BacktestHistoryRepository.RunDetailDto;
 import cz.polymarket.bot.backtest.service.BacktestHistoryRepository.RunSummaryDto;
 import cz.polymarket.bot.backtest.service.BacktestHistoryRepository.TradesPageResponse;
-import cz.polymarket.bot.calculator.PerformanceMetrics;
+import cz.polymarket.bot.calculator.ExecutionMetrics;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
 import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.strategy.TradeDirection;
@@ -35,7 +36,7 @@ class BacktestHistoryRepositoryTest {
     private static final PerformanceMetricsCalculator CALC = new PerformanceMetricsCalculator();
 
     @Test
-    @DisplayName("Should persist runs in DuckDB across reopen, support rename/delete, and rebase time-slices from zero")
+    @DisplayName("Should persist clean Wave B runs in DuckDB across reopen, rebase slices with exact MARKET DD parity, slice ExecutionMetrics, and filter PAIRED trades")
     void shouldPersistCompareRebaseAndQueryTradesAcrossReopen(@TempDir Path tempDir) {
         Path dbFile = tempDir.resolve("history.duckdb");
 
@@ -44,16 +45,21 @@ class BacktestHistoryRepositoryTest {
         long day2T1 = 1785628800L; // 2026-08-02T00:00:00Z
         long day3T1 = 1785715200L; // 2026-08-03T00:00:00Z
 
-        TradeRecord r1t1 = new TradeRecord("2026-08-01T00:10:00Z", day1T1, TradeDirection.UP, 0.50, 1.00, 100.0, 200.0, 2.0, 98.0, "Resolution", 0.70, 0.50, 0.20, true, 10098.0);
+        // Day 1 has a hedged 2-sided candle (losing DOWN leg first, winning UP leg second -> net +$98)
+        // to prove sliceMetrics.maxDrawdown matches MARKET curve with zero phantom intra-resolution DD!
+        TradeRecord r1t1LossLeg = new TradeRecord("2026-08-01T00:05:00Z", day1T1, TradeDirection.DOWN, 0.45, 0.00, 45.0, 100.0, 0.0, -45.0, "Resolution", 0.48, 0.46, 0.03, false, 9955.0);
+        TradeRecord r1t1WinLeg = new TradeRecord("2026-08-01T00:06:00Z", day1T1, TradeDirection.UP, 0.45, 1.00, 117.0, 260.0, 2.0, 143.0, "Resolution", 0.65, 0.46, 0.20, true, 10098.0);
         TradeRecord r1t2 = new TradeRecord("2026-08-02T00:10:00Z", day2T1, TradeDirection.DOWN, 0.60, 0.00, 120.0, 200.0, 2.0, -122.0, "Resolution", 0.65, 0.60, 0.05, false, 9976.0);
-        TradeRecord r1t3 = new TradeRecord("2026-08-03T00:10:00Z", day3T1, TradeDirection.UP, 0.40, 1.00, 80.0, 200.0, 2.0, 118.0, "Resolution", 0.75, 0.40, 0.35, true, 10094.0);
+        TradeRecord r1t3 = new TradeRecord("2026-08-03T00:10:00Z", day3T1, TradeDirection.PAIRED, 0.90, 1.00, 1080.0, 1200.0, 2.0, 118.0, "Paired Merge ($1.00)", 1.00, 0.90, 0.10, true, 10094.0);
+        List<TradeRecord> r1Trades = List.of(r1t1LossLeg, r1t1WinLeg, r1t2, r1t3);
 
         List<MarketEquityPoint> r1Points = List.of(
-                new MarketEquityPoint(day1T1, "2026-08-01", 1, 1, 98.0, 2.0, 0.09, true, 10098.0),
-                new MarketEquityPoint(day1T2, "2026-08-01", 0, 0, 0.0, 0.0, 0.25, true, 10098.0),
-                new MarketEquityPoint(day2T1, "2026-08-02", 1, 0, -122.0, 2.0, 0.36, true, 9976.0),
-                new MarketEquityPoint(day3T1, "2026-08-03", 1, 1, 118.0, 2.0, 0.04, true, 10094.0)
+                new MarketEquityPoint(day1T1, "2026-08-01", 2, 1, 98.0, 2.0, 5, 2, 3, 2, 1, 1, 0, true, 10098.0),
+                new MarketEquityPoint(day1T2, "2026-08-01", 0, 0, 0.0, 0.0, 2, 0, 0, 2, 0, 0, 0, true, 10098.0),
+                new MarketEquityPoint(day2T1, "2026-08-02", 1, 0, -122.0, 2.0, 4, 1, 1, 3, 0, 1, 1, true, 9976.0),
+                new MarketEquityPoint(day3T1, "2026-08-03", 1, 1, 118.0, 2.0, 6, 2, 2, 4, 0, 1, 0, true, 10094.0)
         );
+        ExecutionMetrics em1 = new ExecutionMetrics(17L, 5L, 6L, 11L, 1L, 3L, 1L);
         BacktestRunConfig cfg1 = new BacktestRunConfig(
                 "AlmachMakerStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-03",
                 10000.0, 15L, 190L, 10L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 100L, 50L, 50L,
@@ -63,17 +69,19 @@ class BacktestHistoryRepositoryTest {
         BacktestResult res1 = new BacktestResult(
                 "run-1", "Almach Default", "AlmachMakerStrategy", "BTCUSDT",
                 Instant.parse("2026-08-04T10:00:00Z"), 150L, 4, cfg1,
-                CALC.calculate(List.of(r1t1, r1t2, r1t3), 10000.0, 0.185, 3.0),
-                r1Points, List.of(r1t1, r1t2, r1t3), false, 0
+                CALC.calculate(r1Trades, 10000.0, 3.0),
+                em1,
+                r1Points, r1Trades, false, 0
         );
 
         TradeRecord r2t1 = new TradeRecord("2026-08-02T00:10:00Z", day2T1, TradeDirection.UP, 0.50, 1.00, 100.0, 200.0, 2.0, 98.0, "Resolution", 0.72, 0.50, 0.22, true, 10098.0);
         List<MarketEquityPoint> r2Points = List.of(
-                new MarketEquityPoint(day1T1, "2026-08-01", 0, 0, 0.0, 0.0, 0.25, true, 10000.0),
-                new MarketEquityPoint(day1T2, "2026-08-01", 0, 0, 0.0, 0.0, 0.25, true, 10000.0),
-                new MarketEquityPoint(day2T1, "2026-08-02", 1, 1, 98.0, 2.0, 0.09, true, 10098.0),
-                new MarketEquityPoint(day3T1, "2026-08-03", 0, 0, 0.0, 0.0, 0.25, true, 10098.0)
+                new MarketEquityPoint(day1T1, "2026-08-01", 0, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0, true, 10000.0),
+                new MarketEquityPoint(day1T2, "2026-08-01", 0, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0, true, 10000.0),
+                new MarketEquityPoint(day2T1, "2026-08-02", 1, 1, 98.0, 2.0, 2, 1, 1, 1, 0, 0, 0, true, 10098.0),
+                new MarketEquityPoint(day3T1, "2026-08-03", 0, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0, true, 10098.0)
         );
+        ExecutionMetrics em2 = new ExecutionMetrics(2L, 1L, 1L, 1L, 0L, 0L, 0L);
         BacktestRunConfig cfg2 = new BacktestRunConfig(
                 "AlmachMakerStrategy", "BTCUSDT", "5m", "2026-08-01", "2026-08-03",
                 10000.0, 15L, 220L, 10L, 120L, "HEURISTIC_ONLY", "PESSIMISTIC", Map.of("seed", 42L), 0.0, 100L, 50L, 50L,
@@ -83,7 +91,8 @@ class BacktestHistoryRepositoryTest {
         BacktestResult res2 = new BacktestResult(
                 "run-2", "Almach Tau 5s", "AlmachMakerStrategy", "BTCUSDT",
                 Instant.parse("2026-08-04T11:00:00Z"), 120L, 4, cfg2,
-                CALC.calculate(List.of(r2t1), 10000.0, 0.21, 3.0),
+                CALC.calculate(List.of(r2t1), 10000.0, 3.0),
+                em2,
                 r2Points, List.of(r2t1), false, 0
         );
 
@@ -100,6 +109,7 @@ class BacktestHistoryRepositoryTest {
             assertThat(runs.get(0).timeframe()).isEqualTo("5m");
             assertThat(runs.get(1).runId()).isEqualTo("run-1");
             assertThat(runs.get(1).timeframe()).isEqualTo("15m");
+            assertThat(runs.get(1).executionMetrics()).isEqualTo(em1);
 
             assertThat(reopened.listRuns(null, null, "5m")).extracting(RunSummaryDto::runId).containsExactly("run-2");
             assertThat(reopened.listRuns(null, null, "15m")).extracting(RunSummaryDto::runId).containsExactly("run-1");
@@ -115,13 +125,21 @@ class BacktestHistoryRepositoryTest {
             assertThat(detail.config().clobLatencyParams()).containsEntry("seed", 42);
             assertThat(detail.config().strategyOverrides()).containsEntry("minTauMs", 5000);
 
-            // MARKET granularity across full range includes 0-trade markets (4 points)
+            // MARKET granularity across full range includes 0-trade markets (4 points) and matches sliceMetrics DD 100%
             ComparisonResponse fullMarket = reopened.compareRuns(
                     List.of("run-1", "run-2"), EquityGranularity.MARKET, null, null);
             assertThat(fullMarket.series()).hasSize(2);
-            assertThat(fullMarket.series().get(0).points()).hasSize(4);
-            assertThat(fullMarket.series().get(0).points().get(1).tradesCount()).isZero();
-            assertThat(fullMarket.series().get(0).points().get(1).cumulativePnlUsd()).isCloseTo(98.0, within(1e-6));
+            var run1Full = fullMarket.series().get(0);
+            assertThat(run1Full.points()).hasSize(4);
+            assertThat(run1Full.points().get(1).tradesCount()).isZero();
+            assertThat(run1Full.points().get(1).cumulativePnlUsd()).isCloseTo(98.0, within(1e-6));
+            double maxCurveDdUsd = run1Full.points().stream().mapToDouble(EquityCurvePointDto::drawdownUsd).max().orElse(0.0);
+            double maxCurveDdPct = run1Full.points().stream().mapToDouble(EquityCurvePointDto::drawdownPct).max().orElse(0.0);
+            assertThat(run1Full.sliceMetrics().maxDrawdownUsd()).isCloseTo(maxCurveDdUsd, within(1e-9));
+            assertThat(run1Full.sliceMetrics().maxDrawdownPct()).isCloseTo(maxCurveDdPct, within(1e-9));
+            assertThat(run1Full.sliceMetrics().tradedCandles()).isEqualTo(3);
+            assertThat(run1Full.sliceMetrics().totalFills()).isEqualTo(4);
+            assertThat(run1Full.sliceExecutionMetrics()).isEqualTo(em1);
 
             // Parameter diff highlights timeframe, takerClobLatencyMs, and minTauMs, while maxSpread is identical
             assertThat(fullMarket.parameterDiffs())
@@ -147,24 +165,30 @@ class BacktestHistoryRepositoryTest {
                         assertThat(row.differs()).isFalse();
                     });
 
-            // Time-slice [2026-08-02 .. 2026-08-03] MUST rebase equity from 0.0 and recalculate slice metrics!
+            // Time-slice [2026-08-02 .. 2026-08-03] rebases equity from 0.0 and slices ExecutionMetrics cleanly
             ComparisonResponse slicedDay = reopened.compareRuns(
                     List.of("run-1", "run-2"), EquityGranularity.DAY, "2026-08-02", "2026-08-03");
             var run1Slice = slicedDay.series().get(0);
             assertThat(run1Slice.points()).hasSize(2);
-            // Day 2 PnL is -122.0 (rebased from 0, NOT 98 - 122 = -24!)
             assertThat(run1Slice.points().get(0).cumulativePnlUsd()).isCloseTo(-122.0, within(1e-6));
-            // Day 3 PnL is +118.0 -> cumulative slice PnL = -4.0
             assertThat(run1Slice.points().get(1).cumulativePnlUsd()).isCloseTo(-4.0, within(1e-6));
-            assertThat(run1Slice.sliceMetrics().totalTrades()).isEqualTo(2);
-            assertThat(run1Slice.sliceMetrics().winningTrades()).isEqualTo(1);
+            assertThat(run1Slice.sliceMetrics().tradedCandles()).isEqualTo(2);
+            assertThat(run1Slice.sliceMetrics().winningCandles()).isEqualTo(1);
+            assertThat(run1Slice.sliceMetrics().losingCandles()).isEqualTo(1);
+            assertThat(run1Slice.sliceMetrics().totalFills()).isEqualTo(2);
             assertThat(run1Slice.sliceMetrics().totalNetPnl()).isCloseTo(-4.0, within(1e-6));
+            assertThat(run1Slice.sliceExecutionMetrics().ordersSubmitted()).isEqualTo(10L);
+            assertThat(run1Slice.sliceExecutionMetrics().ordersFilled()).isEqualTo(3L);
+            assertThat(run1Slice.sliceExecutionMetrics().ordersCancelled()).isEqualTo(7L);
+            assertThat(run1Slice.sliceExecutionMetrics().ordersRejectedLocal()).isEqualTo(2L);
+            assertThat(run1Slice.sliceExecutionMetrics().latePostCancelFills()).isEqualTo(1L);
 
-            // Trade query inside slice with filter
-            TradesPageResponse tradesPage = reopened.queryTrades(
-                    "run-1", "2026-08-02", "2026-08-03", "UP", "WIN", null, 50, 0).orElseThrow();
-            assertThat(tradesPage.totalCount()).isEqualTo(1);
-            assertThat(tradesPage.trades().get(0).netPnl()).isCloseTo(118.0, within(1e-6));
+            // Trade query inside slice supports PAIRED side filter
+            TradesPageResponse pairedPage = reopened.queryTrades(
+                    "run-1", "2026-08-02", "2026-08-03", "PAIRED", "WIN", null, 50, 0).orElseThrow();
+            assertThat(pairedPage.totalCount()).isEqualTo(1);
+            assertThat(pairedPage.trades().get(0).side()).isEqualTo(TradeDirection.PAIRED);
+            assertThat(pairedPage.trades().get(0).netPnl()).isCloseTo(118.0, within(1e-6));
 
             // Rename and delete
             assertThat(reopened.updateLabel("run-1", "Renamed Oracle")).isTrue();
@@ -221,8 +245,9 @@ class BacktestHistoryRepositoryTest {
         BacktestResult initialRes = new BacktestResult(
                 "run-merge", "AlmachMakerStrategy (2026-08-02 .. 2026-08-02)", "AlmachMakerStrategy", "BTCUSDT",
                 Instant.parse("2026-08-02T23:00:00Z"), 50L, 1, initialCfg,
-                CALC.calculate(List.of(day2Trade), 10000.0, 0.09, 1.0),
-                List.of(new MarketEquityPoint(day2T1, "2026-08-02", 1, 1, 100.0, 2.0, 0.09, true, 10100.0)),
+                CALC.calculate(List.of(day2Trade), 10000.0, 1.0),
+                new ExecutionMetrics(3L, 1L, 1L, 2L, 0L, 1L, 0L),
+                List.of(new MarketEquityPoint(day2T1, "2026-08-02", 1, 1, 100.0, 2.0, 3, 1, 1, 2, 0, 1, 0, true, 10100.0)),
                 List.of(day2Trade), false, 0
         );
 
@@ -240,8 +265,8 @@ class BacktestHistoryRepositoryTest {
                     null,
                     initialCfg,
                     List.of(
-                            new MarketEquityPoint(day3T1, "2026-08-03", 1, 0, -40.0, 1.0, 0.36, true, 9960.0),
-                            new MarketEquityPoint(day1T1, "2026-08-01", 1, 1, 50.0, 2.0, 0.04, true, 10050.0)
+                            new MarketEquityPoint(day3T1, "2026-08-03", 1, 0, -40.0, 1.0, 4, 1, 1, 3, 0, 2, 1, true, 9960.0),
+                            new MarketEquityPoint(day1T1, "2026-08-01", 1, 1, 50.0, 2.0, 2, 1, 1, 1, 0, 1, 0, true, 10050.0)
                     ),
                     List.of(day3Trade, day1Trade),
                     java.util.Set.of(),
@@ -254,48 +279,41 @@ class BacktestHistoryRepositoryTest {
             assertThat(merged.label()).isEqualTo("AlmachMakerStrategy [15m] (2026-08-01 .. 2026-08-03)");
             assertThat(merged.config().startDate()).isEqualTo("2026-08-01");
             assertThat(merged.config().endDate()).isEqualTo("2026-08-03");
-            // Chronological balance replay: 10000 + 50 (day1) + 100 (day2) - 40 (day3) = 10110
             assertThat(merged.trades()).hasSize(3);
             assertThat(merged.trades().get(0).balanceAfterTrade()).isCloseTo(10050.0, within(1e-6));
             assertThat(merged.trades().get(1).balanceAfterTrade()).isCloseTo(10150.0, within(1e-6));
             assertThat(merged.trades().get(2).balanceAfterTrade()).isCloseTo(10110.0, within(1e-6));
             assertThat(merged.metrics().finalBalance()).isCloseTo(10110.0, within(1e-6));
+            assertThat(merged.executionMetrics().ordersSubmitted()).isEqualTo(9L);
+            assertThat(merged.executionMetrics().ordersCancelled()).isEqualTo(6L);
+            assertThat(merged.executionMetrics().ordersRejectedLocal()).isEqualTo(4L);
+            assertThat(merged.executionMetrics().latePostCancelFills()).isEqualTo(1L);
             assertThat(repo.getStoredDatesForRun("run-merge")).containsExactlyInAnyOrder("2026-08-01", "2026-08-02", "2026-08-03");
 
-            // Overwrite day 2 with -20 netPnL
+            // Overwrite day 2 with -20 netPnL and different execution counts (must replace day 2 counts & retain day 1+3 counts)
             TradeRecord newDay2Trade = new TradeRecord("2026-08-02T00:10:00Z", day2T1, TradeDirection.DOWN, 0.50, 0.00, 20.0, 40.0, 1.0, -20.0, "Resolution", 0.55, 0.50, 0.05, false, 9980.0);
             BacktestResult overwritten = repo.mergeRunDays(
                     "run-merge",
                     null,
                     initialCfg,
-                    List.of(new MarketEquityPoint(day2T1, "2026-08-02", 1, 0, -20.0, 1.0, 0.25, true, 9980.0)),
+                    List.of(new MarketEquityPoint(day2T1, "2026-08-02", 1, 0, -20.0, 1.0, 5, 1, 1, 4, 0, 3, 0, true, 9980.0)),
                     List.of(newDay2Trade),
                     java.util.Set.of("2026-08-02"),
                     30L,
                     0
             );
             assertThat(overwritten.trades()).hasSize(3);
-            // 10000 + 50 (day1) - 20 (day2 overwritten) - 40 (day3) = 9990
             assertThat(overwritten.metrics().finalBalance()).isCloseTo(9990.0, within(1e-6));
+            // Day 1 (2) + overwritten Day 2 (5) + Day 3 (4) = 11 submitted; Day 1 (1) + Day 2 (3) + Day 3 (2) = 6 local rejects
+            assertThat(overwritten.executionMetrics().ordersSubmitted()).isEqualTo(11L);
+            assertThat(overwritten.executionMetrics().ordersRejectedLocal()).isEqualTo(6L);
         }
     }
 
     @Test
-    @DisplayName("Should automatically drop legacy secondary ART indexes and cleanly merge/delete runs with 600+ trades")
-    void shouldDropLegacyArtIndexesAndDeleteHighTradeCountRunsCleanly(@TempDir Path tempDir) throws Exception {
-        Path dbFile = tempDir.resolve("legacy-indexed-history.duckdb");
-
-        // Simulate a legacy DB that still carries secondary ART indexes idx_bt_points_run and idx_bt_trades_run
-        // as well as the removed latency_factor column
-        try (BacktestHistoryRepository bootstrap = new BacktestHistoryRepository(dbFile, new ObjectMapper(), CALC)) {
-            assertThat(bootstrap.listRuns(null, null, null)).isEmpty();
-        }
-        try (Connection rawConn = DriverManager.getConnection("jdbc:duckdb:" + dbFile);
-             Statement stmt = rawConn.createStatement()) {
-            stmt.execute("ALTER TABLE backtest_runs ADD COLUMN latency_factor DOUBLE DEFAULT 1.0");
-            stmt.execute("CREATE INDEX idx_bt_points_run ON backtest_market_points (run_id, market_idx)");
-            stmt.execute("CREATE INDEX idx_bt_trades_run ON backtest_trades (run_id, trade_idx)");
-        }
+    @DisplayName("Should create clean schema without Brier or legacy columns and cleanly merge/delete runs with 600+ trades")
+    void shouldCreateCleanSchemaAndDeleteHighTradeCountRunsCleanly(@TempDir Path tempDir) throws Exception {
+        Path dbFile = tempDir.resolve("clean-high-volume.duckdb");
 
         long baseEpoch = 1785542400L; // 2026-08-01T00:00:00Z
         List<MarketEquityPoint> points600 = new ArrayList<>(600);
@@ -323,14 +341,14 @@ class BacktestHistoryRepositoryTest {
                     pnl > 0,
                     bal1
             ));
-            points600.add(new MarketEquityPoint(tStart, dateUtc, 1, pnl > 0 ? 1 : 0, pnl, 0.2, 0.12, true, bal1));
+            points600.add(new MarketEquityPoint(tStart, dateUtc, 1, pnl > 0 ? 1 : 0, pnl, 0.2, 2, 1, 1, 1, 0, 0, 0, true, bal1));
         }
 
         List<MarketEquityPoint> points350 = points600.subList(0, 350);
         List<TradeRecord> trades350 = trades600.subList(0, 350);
 
         BacktestRunConfig cfg = new BacktestRunConfig(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-03",
+                "AlmachMakerStrategy", "BTCUSDT", "5m", "2026-08-01", "2026-08-03",
                 10000.0, 15L, 190L, 10L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 100L, 50L, 50L,
                 Map.of("minTauMs", 2000L), Map.of()
         );
@@ -343,7 +361,8 @@ class BacktestHistoryRepositoryTest {
                 250L,
                 points600.size(),
                 cfg,
-                CALC.calculate(trades600, 10000.0, 0.12, 3.0),
+                CALC.calculate(trades600, 10000.0, 3.0),
+                new ExecutionMetrics(1200L, 600L, 600L, 600L, 0L, 0L, 0L),
                 points600,
                 trades600,
                 false,
@@ -358,7 +377,8 @@ class BacktestHistoryRepositoryTest {
                 190L,
                 points350.size(),
                 cfg,
-                CALC.calculate(trades350, 10000.0, 0.12, 2.0),
+                CALC.calculate(trades350, 10000.0, 2.0),
+                new ExecutionMetrics(700L, 350L, 350L, 350L, 0L, 0L, 0L),
                 points350,
                 trades350,
                 false,
@@ -369,16 +389,15 @@ class BacktestHistoryRepositoryTest {
             repo.saveRun(largeRun1);
             repo.saveRun(largeRun2);
 
-            // Merge an extra day into the 600-trade run (exercises DELETE + UPDATE + batch re-insert)
             long extraEpoch = 1785801600L; // 2026-08-04T00:00:00Z
             TradeRecord extraTrade = new TradeRecord(
-                    "2026-08-04T00:01:00Z", extraEpoch, TradeDirection.UP,
-                    0.50, 1.0, 10.0, 20.0, 0.2, 9.8, "Resolution", 0.7, 0.5, 0.2, true, bal1 + 9.8);
+                    "2026-08-04T00:01:00Z", extraEpoch, TradeDirection.PAIRED,
+                    0.90, 1.0, 18.0, 20.0, 0.0, 2.0, "Paired Merge ($1.00)", 1.0, 0.90, 0.10, true, bal1 + 2.0);
             BacktestResult merged = repo.mergeRunDays(
                     largeRun1.runId(),
                     null,
                     cfg,
-                    List.of(new MarketEquityPoint(extraEpoch, "2026-08-04", 1, 1, 9.8, 0.2, 0.09, true, bal1 + 9.8)),
+                    List.of(new MarketEquityPoint(extraEpoch, "2026-08-04", 1, 1, 2.0, 0.0, 2, 1, 1, 1, 0, 0, 0, true, bal1 + 2.0)),
                     List.of(extraTrade),
                     java.util.Set.of(),
                     40L,
@@ -386,7 +405,6 @@ class BacktestHistoryRepositoryTest {
             );
             assertThat(merged.trades()).hasSize(601);
 
-            // Deleting the 601-trade run must succeed without DuckDB ART index error
             assertThat(repo.deleteRun(largeRun1.runId())).isTrue();
             assertThat(repo.listRuns(null, null, null)).hasSize(1);
             assertThat(repo.queryTrades(largeRun2.runId(), null, null, "ALL", "ALL", null, 10, 0))
@@ -395,12 +413,11 @@ class BacktestHistoryRepositoryTest {
                     .extracting(TradesPageResponse::totalCount)
                     .isEqualTo(350);
 
-            // Bulk deleteAllRuns clears remaining history cleanly
             assertThat(repo.deleteAllRuns()).isEqualTo(1);
             assertThat(repo.listRuns(null, null, null)).isEmpty();
         }
 
-        // Verify secondary ART indexes and legacy latency_factor column remain absent on disk
+        // Verify clean DuckDB schema contains zero Brier or legacy columns and zero secondary ART indexes
         try (Connection rawConn = DriverManager.getConnection("jdbc:duckdb:" + dbFile);
              Statement stmt = rawConn.createStatement()) {
             try (ResultSet rs = stmt.executeQuery(
@@ -409,133 +426,8 @@ class BacktestHistoryRepositoryTest {
                 assertThat(rs.getInt(1)).isZero();
             }
             try (ResultSet rs = stmt.executeQuery(
-                    "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'backtest_runs' AND column_name = 'latency_factor'")) {
-                assertThat(rs.next()).isTrue();
-                assertThat(rs.getInt(1)).isZero();
-            }
-        }
-    }
-
-    @Test
-    @DisplayName("Should backfill timeframe from strategy_params_json when migrating legacy DuckDB without timeframe column")
-    void shouldBackfillTimeframeFromStrategyParamsJsonOnLegacySchema(@TempDir Path tempDir) throws Exception {
-        Path dbFile = tempDir.resolve("legacy-no-tf.duckdb");
-        try (BacktestHistoryRepository bootstrap = new BacktestHistoryRepository(dbFile, new ObjectMapper(), CALC)) {
-            assertThat(bootstrap.listRuns(null, null, null)).isEmpty();
-        }
-        try (Connection rawConn = DriverManager.getConnection("jdbc:duckdb:" + dbFile);
-             Statement stmt = rawConn.createStatement()) {
-            stmt.execute("ALTER TABLE backtest_runs DROP COLUMN timeframe");
-            stmt.execute("""
-                    INSERT INTO backtest_runs (
-                        run_id, label, strategy_name, symbol, start_date, end_date,
-                        initial_capital, binance_delay_ms, kraken_delay_ms, coinbase_delay_ms,
-                        strategy_params_json, strategy_overrides_json,
-                        total_markets, total_trades, winning_trades, losing_trades,
-                        win_rate_pct, total_net_pnl, total_fees, gross_pnl, gross_profit, gross_loss,
-                        profit_factor, max_drawdown_usd, max_drawdown_pct, expected_value_per_trade,
-                        sharpe_ratio, sortino_ratio, brier_score, final_balance,
-                        execution_time_utc, duration_ms, config_hash
-                    ) VALUES (
-                        'legacy-5m', 'Legacy 5m', 'AlmachMakerStrategy', 'BTCUSDT', '2026-08-01', '2026-08-01',
-                        10000.0, 100, 50, 50,
-                        '{"timeframeCode":"5m","maxTauMs":285000}', '{"timeframeCode":"5m"}',
-                        1, 0, 0, 0,
-                        0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                        0.0, 0.0, 0.0, 0.0,
-                        0.0, 0.0, 0.25, 10000.0,
-                        '2026-08-02T00:00:00Z', 10, 'abc'
-                    )
-                    """);
-        }
-
-        try (BacktestHistoryRepository migrated = new BacktestHistoryRepository(dbFile, new ObjectMapper(), CALC)) {
-            List<RunSummaryDto> fiveMinRuns = migrated.listRuns(null, null, "5m");
-            assertThat(fiveMinRuns).hasSize(1);
-            assertThat(fiveMinRuns.get(0).runId()).isEqualTo("legacy-5m");
-            assertThat(fiveMinRuns.get(0).timeframe()).isEqualTo("5m");
-        }
-    }
-
-    @Test
-    @DisplayName("Should migrate legacy order_gateway_delay_ms and maker_order_latency_ms rows without hash collisions and drop legacy columns")
-    void shouldMigrateLegacyLatencyColumnsWithoutHashCollisionAndDropLegacyColumns(@TempDir Path tempDir) throws Exception {
-        Path dbFile = tempDir.resolve("legacy-split-latency.duckdb");
-        try (BacktestHistoryRepository bootstrap = new BacktestHistoryRepository(dbFile, new ObjectMapper(), CALC)) {
-            assertThat(bootstrap.listRuns(null, null, null)).isEmpty();
-        }
-        try (Connection rawConn = DriverManager.getConnection("jdbc:duckdb:" + dbFile);
-             Statement stmt = rawConn.createStatement()) {
-            stmt.execute("ALTER TABLE backtest_runs DROP COLUMN network_latency_ms");
-            stmt.execute("ALTER TABLE backtest_runs DROP COLUMN taker_clob_latency_ms");
-            stmt.execute("ALTER TABLE backtest_runs DROP COLUMN maker_clob_latency_ms");
-            stmt.execute("ALTER TABLE backtest_runs DROP COLUMN user_ws_latency_ms");
-            stmt.execute("ALTER TABLE backtest_runs ADD COLUMN order_gateway_delay_ms BIGINT DEFAULT 220");
-            stmt.execute("ALTER TABLE backtest_runs ADD COLUMN maker_order_latency_ms BIGINT DEFAULT 40");
-
-            String insertPrefix = """
-                    INSERT INTO backtest_runs (
-                        run_id, label, strategy_name, symbol, timeframe, start_date, end_date,
-                        initial_capital, order_gateway_delay_ms, maker_order_latency_ms, maker_fee_rate,
-                        binance_delay_ms, kraken_delay_ms, coinbase_delay_ms,
-                        strategy_params_json, strategy_overrides_json,
-                        total_markets, total_trades, winning_trades, losing_trades,
-                        win_rate_pct, total_net_pnl, total_fees, gross_pnl, gross_profit, gross_loss,
-                        profit_factor, max_drawdown_usd, max_drawdown_pct, expected_value_per_trade,
-                        sharpe_ratio, sortino_ratio, brier_score, final_balance,
-                        execution_time_utc, duration_ms, config_hash
-                    ) VALUES (
-                    """;
-            stmt.execute(insertPrefix + """
-                        'leg-def', 'Legacy 220/40', 'AlmachMakerStrategy', 'BTCUSDT', '15m', '2026-08-01', '2026-08-01',
-                        10000.0, 220, 40, 0.0, 100, 50, 50, '{}', '{}',
-                        1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                        0.0, 0.0, 0.25, 10000.0, '2026-08-02T00:00:00Z', 10, 'old1'
-                    )""");
-            stmt.execute(insertPrefix + """
-                        'leg-350-25', 'Legacy 350/25', 'AlmachMakerStrategy', 'BTCUSDT', '15m', '2026-08-01', '2026-08-01',
-                        10000.0, 350, 25, 0.0, 100, 50, 50, '{}', '{}',
-                        1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                        0.0, 0.0, 0.25, 10000.0, '2026-08-02T00:01:00Z', 10, 'old2'
-                    )""");
-            stmt.execute(insertPrefix + """
-                        'leg-zero', 'Legacy 0/0', 'AlmachMakerStrategy', 'BTCUSDT', '15m', '2026-08-01', '2026-08-01',
-                        10000.0, 0, 0, 0.0, 100, 50, 50, '{}', '{}',
-                        1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                        0.0, 0.0, 0.25, 10000.0, '2026-08-02T00:02:00Z', 10, 'old3'
-                    )""");
-        }
-
-        try (BacktestHistoryRepository migrated = new BacktestHistoryRepository(dbFile, new ObjectMapper(), CALC)) {
-            RunDetailDto def = migrated.getRun("leg-def").orElseThrow();
-            assertThat(def.config().networkLatencyMs()).isEqualTo(15L);
-            assertThat(def.config().takerClobLatencyMs()).isEqualTo(190L);
-            assertThat(def.config().makerClobLatencyMs()).isEqualTo(10L);
-            assertThat(def.config().userWsLatencyMs()).isZero();
-
-            RunDetailDto custom = migrated.getRun("leg-350-25").orElseThrow();
-            assertThat(custom.config().networkLatencyMs()).isEqualTo(12L);
-            assertThat(custom.config().takerClobLatencyMs()).isEqualTo(326L);
-            assertThat(custom.config().makerClobLatencyMs()).isEqualTo(1L);
-
-            RunDetailDto zero = migrated.getRun("leg-zero").orElseThrow();
-            assertThat(zero.config().networkLatencyMs()).isZero();
-            assertThat(zero.config().takerClobLatencyMs()).isZero();
-            assertThat(zero.config().makerClobLatencyMs()).isZero();
-
-            assertThat(def.config().configHash())
-                    .isNotEqualTo(custom.config().configHash())
-                    .isNotEqualTo(zero.config().configHash());
-            assertThat(migrated.findLatestRunByConfigHash(custom.config().configHash()))
-                    .isPresent().get().extracting(RunSummaryDto::runId).isEqualTo("leg-350-25");
-            assertThat(migrated.findLatestRunByConfigHash(zero.config().configHash()))
-                    .isPresent().get().extracting(RunSummaryDto::runId).isEqualTo("leg-zero");
-        }
-
-        try (Connection rawConn = DriverManager.getConnection("jdbc:duckdb:" + dbFile);
-             Statement stmt = rawConn.createStatement()) {
-            try (ResultSet rs = stmt.executeQuery(
-                    "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'backtest_runs' AND column_name IN ('order_gateway_delay_ms', 'maker_order_latency_ms')")) {
+                    "SELECT COUNT(*) FROM information_schema.columns WHERE table_name IN ('backtest_runs', 'backtest_market_points') " +
+                            "AND column_name IN ('brier_score', 'brier_diff_sq', 'latency_factor', 'order_gateway_delay_ms', 'maker_order_latency_ms', 'total_trades')")) {
                 assertThat(rs.next()).isTrue();
                 assertThat(rs.getInt(1)).isZero();
             }

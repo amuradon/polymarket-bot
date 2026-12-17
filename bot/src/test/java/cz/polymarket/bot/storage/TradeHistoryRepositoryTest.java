@@ -139,8 +139,8 @@ class TradeHistoryRepositoryTest {
     }
 
     @Test
-    @DisplayName("Should persist Brier score and atomically compact trades.jsonl.zst during Gamma outcome reconciliation")
-    void shouldPersistBrierAndCompactZstdOnGammaReconciliation() throws IOException {
+    @DisplayName("Should atomically compact trades.jsonl.zst and recompute per-candle metrics during Gamma outcome reconciliation without creating brier.json")
+    void shouldCompactZstdAndRecomputeMetricsOnGammaReconciliationWithoutBrierFile() throws IOException {
         TradeHistoryRepository repo1 = new TradeHistoryRepository(
                 tempDir.resolve("recon").toString(), 1_000.0, objectMapper, metricsCalculator);
         repo1.getOrCreateStore("inst-recon", StrategyMode.LIVE, 1_000.0);
@@ -152,16 +152,15 @@ class TradeHistoryRepositoryTest {
                 "Resolution (TWAP Oracle)", 0.75, 0.40, 0.35, false, 996.0
         );
         repo1.recordTrade("inst-recon", StrategyMode.LIVE, initialLoss);
-        repo1.recordCandleOutcome("inst-recon", StrategyMode.LIVE, candle1Sec, 0.75, TradeDirection.DOWN);
 
         TradeRecord flippedWin = new TradeRecord(
                 "2026-12-01T23:45:00Z", candle1Sec, TradeDirection.UP,
                 0.40, 1.00, 4.0, 10.0, 0.0, 6.0,
                 "Resolution (Gamma Reconciled)", 0.75, 0.40, 0.35, true, 1_006.0
         );
-        repo1.reconcileCandleOutcome(
-                "inst-recon", StrategyMode.LIVE, candle1Sec,
-                TradeDirection.DOWN, TradeDirection.UP, 0.75, List.of(flippedWin));
+        repo1.reconcileCandleOutcome("inst-recon", StrategyMode.LIVE, candle1Sec, List.of(flippedWin));
+
+        assertThat(Files.exists(tempDir.resolve("recon/live/inst-recon/brier.json"))).isFalse();
 
         TradeHistoryRepository repo2 = new TradeHistoryRepository(
                 tempDir.resolve("recon").toString(), 1_000.0, objectMapper, metricsCalculator);
@@ -169,8 +168,12 @@ class TradeHistoryRepositoryTest {
         assertThat(reloaded).hasSize(1);
         assertThat(reloaded.getFirst().netPnl()).isCloseTo(6.0, within(1e-9));
         assertThat(reloaded.getFirst().balanceAfterTrade()).isCloseTo(1_006.0, within(1e-9));
-        assertThat(repo2.getMetricsReadOnly("inst-recon", StrategyMode.LIVE, 1_000.0).brierScore())
-                .isCloseTo(0.0625, within(1e-9)); // (0.75 - 1.0)^2 = 0.0625
+        PerformanceMetrics metrics = repo2.getMetricsReadOnly("inst-recon", StrategyMode.LIVE, 1_000.0);
+        assertThat(metrics.tradedCandles()).isEqualTo(1);
+        assertThat(metrics.winningCandles()).isEqualTo(1);
+        assertThat(metrics.totalFills()).isEqualTo(1);
+        assertThat(metrics.winRatePct()).isEqualTo(100.0);
+        assertThat(metrics.avgEdgeAtFill()).isCloseTo(0.35, within(1e-9));
     }
 
     private static List<String> readZstdLines(Path file) throws IOException {

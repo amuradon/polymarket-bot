@@ -1,5 +1,6 @@
 package cz.polymarket.bot.engine;
 
+import cz.polymarket.bot.calculator.ExecutionMetrics;
 import cz.polymarket.bot.domain.OrderBookQuote;
 import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import cz.polymarket.bot.domain.TradeRecord;
@@ -103,13 +104,11 @@ public class CoreTradingEngine implements
          * @param candleStartSec settled candle start in epoch seconds UTC
          * @param actualOutcome  winning binary outcome direction
          * @param settledTrades  trades finalized during settlement (excluding earlier {@code SELL} exits)
-         * @param modelProbUp    final estimated UP probability before resolution in {@code (0.0, 1.0)}
          */
         default void onCandleSettled(
                 long candleStartSec,
                 TradeDirection actualOutcome,
-                List<TradeRecord> settledTrades,
-                double modelProbUp) {
+                List<TradeRecord> settledTrades) {
         }
 
         /**
@@ -150,19 +149,17 @@ public class CoreTradingEngine implements
      * against Polymarket's authoritative Gamma resolution so {@code LIVE} and {@code PAPER} ledgers
      * match the Polymarket account to the exact cent.
      *
-     * @param candleStartSec         reconciled candle start timestamp in epoch seconds UTC
-     * @param previousOutcome        locally applied PolyBolt outcome that was flipped
-     * @param authoritativeOutcome   authoritative Gamma resolution outcome
-     * @param modelProbUpBeforeReset captured model UP probability prior to candle reset (for Brier correction)
-     * @param correctedTrades        recomputed resolution {@link TradeRecord}s replacing prior candle records
-     * @param payoutDeltaUsd         signed USD payout adjustment ({@code newPayout - oldPayout})
-     * @param newTotalPayoutUsd      total authoritative winning payout in USD for this candle
+     * @param candleStartSec       reconciled candle start timestamp in epoch seconds UTC
+     * @param previousOutcome      locally applied PolyBolt outcome that was flipped
+     * @param authoritativeOutcome authoritative Gamma resolution outcome
+     * @param correctedTrades      recomputed resolution {@link TradeRecord}s replacing prior candle records
+     * @param payoutDeltaUsd       signed USD payout adjustment ({@code newPayout - oldPayout})
+     * @param newTotalPayoutUsd    total authoritative winning payout in USD for this candle
      */
     public record CandleReconciliationResult(
             long candleStartSec,
             TradeDirection previousOutcome,
             TradeDirection authoritativeOutcome,
-            double modelProbUpBeforeReset,
             List<TradeRecord> correctedTrades,
             double payoutDeltaUsd,
             double newTotalPayoutUsd
@@ -172,35 +169,29 @@ public class CoreTradingEngine implements
     private static final class SettledCandleRecord {
         final long candleStartSec;
         TradeDirection outcome;
-        final double modelProbUpBeforeReset;
         final List<Position> settledPositions;
         final List<TradeRecord> lateSoldTrades = new ArrayList<>();
 
         SettledCandleRecord(
                 long candleStartSec,
                 TradeDirection outcome,
-                double modelProbUpBeforeReset,
                 List<Position> settledPositions) {
             this.candleStartSec = candleStartSec;
             this.outcome = outcome;
-            this.modelProbUpBeforeReset = modelProbUpBeforeReset;
             this.settledPositions = new ArrayList<>(settledPositions);
         }
     }
 
     private static final class PendingMissedRolloverCandle {
         final long candleStartSec;
-        final double modelProbUpBeforeReset;
         final double deferredUnmergedPayoutUsd;
         final List<Position> positions;
 
         PendingMissedRolloverCandle(
                 long candleStartSec,
-                double modelProbUpBeforeReset,
                 double deferredUnmergedPayoutUsd,
                 List<Position> positions) {
             this.candleStartSec = candleStartSec;
-            this.modelProbUpBeforeReset = modelProbUpBeforeReset;
             this.deferredUnmergedPayoutUsd = deferredUnmergedPayoutUsd;
             this.positions = new ArrayList<>(positions);
         }
@@ -213,7 +204,7 @@ public class CoreTradingEngine implements
         final int limitPriceMc;
         final double originalShares;
         final double modelProbSide;
-        final double marketAskAtSubmit;
+        final double marketRefPriceAtSubmit;
         final long candleStartSec;
         final long submitTimestampMs;
         String clobOrderId = "";
@@ -233,7 +224,7 @@ public class CoreTradingEngine implements
                 double reservedCollateralUsd,
                 double reservedShares,
                 double modelProbSide,
-                double marketAskAtSubmit,
+                double marketRefPriceAtSubmit,
                 long candleStartSec,
                 long submitTimestampMs) {
             this.command = command;
@@ -245,7 +236,7 @@ public class CoreTradingEngine implements
             this.reservedCollateralUsd = reservedCollateralUsd;
             this.reservedShares = reservedShares;
             this.modelProbSide = modelProbSide;
-            this.marketAskAtSubmit = marketAskAtSubmit;
+            this.marketRefPriceAtSubmit = marketRefPriceAtSubmit;
             this.candleStartSec = candleStartSec;
             this.submitTimestampMs = submitTimestampMs;
         }
@@ -274,7 +265,7 @@ public class CoreTradingEngine implements
         final long candleStartSec;
         final String clobTokenId;
         final double modelProbSide;
-        final double marketAskAtSubmit;
+        final double marketRefPriceAtSubmit;
         String clobOrderId;
         double filledShares;
         boolean hadAnyFill;
@@ -287,7 +278,7 @@ public class CoreTradingEngine implements
             this.candleStartSec = tracked.candleStartSec;
             this.clobTokenId = resolvedClobTokenId != null ? resolvedClobTokenId : "";
             this.modelProbSide = tracked.modelProbSide;
-            this.marketAskAtSubmit = tracked.marketAskAtSubmit;
+            this.marketRefPriceAtSubmit = tracked.marketRefPriceAtSubmit;
             this.clobOrderId = tracked.clobOrderId != null ? tracked.clobOrderId : "";
             this.filledShares = tracked.filledShares;
             this.hadAnyFill = tracked.hadAnyFill;
@@ -402,6 +393,7 @@ public class CoreTradingEngine implements
     private long fillEvents = 0L;
     private long ordersCancelled = 0L;
     private long ordersRejected = 0L;
+    private long ordersRejectedLocal = 0L;
     private long latePostCancelFills = 0L;
     private long lastOrderRttMs = 0L;
     private long maxOrderRttMs = 0L;
@@ -738,6 +730,7 @@ public class CoreTradingEngine implements
         this.fillEvents = 0L;
         this.ordersCancelled = 0L;
         this.ordersRejected = 0L;
+        this.ordersRejectedLocal = 0L;
         this.latePostCancelFills = 0L;
         this.lastOrderRttMs = 0L;
         this.maxOrderRttMs = 0L;
@@ -1775,7 +1768,7 @@ public class CoreTradingEngine implements
         long submitTs = currentClockMs > 0L ? currentClockMs : System.currentTimeMillis();
         flushMaturedSettlements();
         if (activeOrders.containsKey(command.clientOrderId())) {
-            ordersRejected++;
+            ordersRejectedLocal++;
             activeStrategy.onExecutionReport(new ExecutionReport(
                     command.clientOrderId(),
                     "",
@@ -1800,7 +1793,7 @@ public class CoreTradingEngine implements
             if (wholeShares <= 0L
                     || (enforceClobMinimums && (wholeShares < MIN_CLOB_BUY_SHARES
                     || (requiresDollarNotional && (wholeShares * limitPriceMc) < MIN_CLOB_BUY_MC_SHARES)))) {
-                ordersRejected++;
+                ordersRejectedLocal++;
                 String reason = requiresDollarNotional
                         ? "Order below Polymarket minimum (5 shares and $1.00 notional)"
                         : "Order below Polymarket minimum (5 shares)";
@@ -1818,7 +1811,7 @@ public class CoreTradingEngine implements
             double requiredCollateralUsd = wholeShares * limitPrice + worstFee;
             double availableUsd = cashBalanceUsd - reservedBuyUsd;
             if (availableUsd + 1e-6 < requiredCollateralUsd) {
-                ordersRejected++;
+                ordersRejectedLocal++;
                 if (Log.isDebugEnabled()) {
                     Log.debugf("Rejected BUY %s: available=$%.2f < required=$%.2f",
                             command.clientOrderId(), availableUsd, requiredCollateralUsd);
@@ -1830,7 +1823,7 @@ public class CoreTradingEngine implements
             }
             if (collateralReservationGuard != null && collateralInstanceId != null
                     && !collateralReservationGuard.tryReserveBuyCollateral(collateralInstanceId, requiredCollateralUsd)) {
-                ordersRejected++;
+                ordersRejectedLocal++;
                 if (Log.isDebugEnabled()) {
                     Log.debugf("Rejected BUY %s: shared wallet available=$%.2f < required=$%.2f",
                             command.clientOrderId(), collateralReservationGuard.getAvailableGlobalUsd(), requiredCollateralUsd);
@@ -1842,13 +1835,12 @@ public class CoreTradingEngine implements
             }
 
             double pUp = activeStrategy.getLastModelProbabilityUp();
-            double marketAsk = resolveCurrentMarketAsk(side, limitPrice);
-            double modelProbSide;
-            if (Double.isFinite(pUp) && pUp > 0.0 && pUp < 1.0) {
-                modelProbSide = side == TradeDirection.UP ? pUp : (1.0 - pUp);
-            } else {
-                modelProbSide = Math.min(0.95, marketAsk + 0.10);
-            }
+            double marketRef = command.orderType() == OrderType.GTC_POST_ONLY
+                    ? resolveCurrentMarketMid(side, limitPrice)
+                    : resolveCurrentMarketAsk(side, limitPrice);
+            double modelProbSide = (Double.isFinite(pUp) && pUp > 0.0 && pUp < 1.0)
+                    ? (side == TradeDirection.UP ? pUp : (1.0 - pUp))
+                    : Double.NaN;
 
             long candleSec = activeCandleStartSec > 0L
                     ? activeCandleStartSec
@@ -1857,7 +1849,7 @@ public class CoreTradingEngine implements
 
             TrackedOrder tracked = new TrackedOrder(
                     command, side, true, limitPriceMc, wholeShares, requiredCollateralUsd, 0.0,
-                    modelProbSide, marketAsk, candleSec, submitTs);
+                    modelProbSide, marketRef, candleSec, submitTs);
             reservedBuyUsd += requiredCollateralUsd;
             activeOrders.put(command.clientOrderId(), tracked);
             openOrdersSnapshotDirty = true;
@@ -1867,7 +1859,7 @@ public class CoreTradingEngine implements
         } else {
             double availableSellShares = getAvailableSharesToSell(side);
             if (availableSellShares <= EPS) {
-                ordersRejected++;
+                ordersRejectedLocal++;
                 activeStrategy.onExecutionReport(new ExecutionReport(
                         command.clientOrderId(), "", "REJECTED", BigDecimal.ZERO, BigDecimal.ZERO,
                         submitTs, "Insufficient available shares", false));
@@ -1877,7 +1869,7 @@ public class CoreTradingEngine implements
             long candleSec = activeCandleStartSec;
             TrackedOrder tracked = new TrackedOrder(
                     command, side, false, limitPriceMc, sellShares, 0.0, sellShares,
-                    0.50, limitPriceMc * 1e-3, candleSec, submitTs);
+                    Double.NaN, limitPriceMc * 1e-3, candleSec, submitTs);
             addReservedSellShares(side, sellShares);
             activeOrders.put(command.clientOrderId(), tracked);
             openOrdersSnapshotDirty = true;
@@ -1908,12 +1900,24 @@ public class CoreTradingEngine implements
         double netPnl = payoutUsd - combinedCostUsd - combinedFeeUsd;
         realizedEquityUsd += netPnl;
 
-        long candleSec = activeCandleStartSec > 0L ? activeCandleStartSec : upLeg.intervalStartSec;
+        long candleSec = activeCandleStartSec > 0L
+                ? activeCandleStartSec
+                : (upLeg.intervalStartSec > 0L ? upLeg.intervalStartSec : downLeg.intervalStartSec);
+        long earliestTs;
+        if (upLeg.earliestEntryTsMs > 0L && downLeg.earliestEntryTsMs > 0L) {
+            earliestTs = Math.min(upLeg.earliestEntryTsMs, downLeg.earliestEntryTsMs);
+        } else if (upLeg.earliestEntryTsMs > 0L) {
+            earliestTs = upLeg.earliestEntryTsMs;
+        } else if (downLeg.earliestEntryTsMs > 0L) {
+            earliestTs = downLeg.earliestEntryTsMs;
+        } else {
+            earliestTs = ts;
+        }
         double combinedEntryPrice = combinedCostUsd / mergeShares;
         TradeRecord mergeRecord = new TradeRecord(
-                Instant.ofEpochMilli(upLeg.earliestEntryTsMs > 0L ? upLeg.earliestEntryTsMs : ts).toString(),
+                Instant.ofEpochMilli(earliestTs).toString(),
                 candleSec,
-                TradeDirection.UP,
+                TradeDirection.PAIRED,
                 combinedEntryPrice,
                 1.00,
                 combinedCostUsd,
@@ -2296,7 +2300,15 @@ public class CoreTradingEngine implements
                     if (collateralReservationGuard != null && collateralInstanceId != null) {
                         collateralReservationGuard.onBuyFillSettled(collateralInstanceId, totalCostUsd);
                     }
-                    double edge = tracked.modelProbSide - executedPrice;
+                    boolean onActiveCandle = tracked.candleStartSec <= 0L
+                            || activeCandleStartSec <= 0L
+                            || tracked.candleStartSec == activeCandleStartSec;
+                    double fillMarketPrice = resolveFillMarketPrice(
+                            tracked.side, report.makerFill(), onActiveCandle,
+                            tracked.marketRefPriceAtSubmit, executedPrice);
+                    double fillModelProb = resolveFillModelProb(
+                            tracked.side, onActiveCandle, tracked.modelProbSide, fillMarketPrice);
+                    double edge = fillModelProb - executedPrice;
                     String clobTokenId = tracked.side == TradeDirection.UP
                             ? orderBook.getUpTokenId()
                             : orderBook.getDownTokenId();
@@ -2313,8 +2325,8 @@ public class CoreTradingEngine implements
                             tracked.candleStartSec,
                             tracked.command.token(),
                             clobTokenId,
-                            tracked.modelProbSide,
-                            tracked.marketAskAtSubmit > 0.0 ? tracked.marketAskAtSubmit : executedPrice,
+                            fillModelProb,
+                            fillMarketPrice,
                             edge,
                             executedPrice,
                             false
@@ -2372,7 +2384,15 @@ public class CoreTradingEngine implements
                         if (collateralReservationGuard != null && collateralInstanceId != null) {
                             collateralReservationGuard.onBuyFillSettled(collateralInstanceId, totalCostUsd);
                         }
-                        double edge = closed.modelProbSide - executedPrice;
+                        boolean onActiveCandle = closed.candleStartSec <= 0L
+                                || activeCandleStartSec <= 0L
+                                || closed.candleStartSec == activeCandleStartSec;
+                        double fillMarketPrice = resolveFillMarketPrice(
+                                closed.side, report.makerFill(), onActiveCandle,
+                                closed.marketRefPriceAtSubmit, executedPrice);
+                        double fillModelProb = resolveFillModelProb(
+                                closed.side, onActiveCandle, closed.modelProbSide, fillMarketPrice);
+                        double edge = fillModelProb - executedPrice;
                         String clobTokenId = !closed.clobTokenId.isEmpty()
                                 ? closed.clobTokenId
                                 : (closed.side == TradeDirection.UP
@@ -2390,8 +2410,8 @@ public class CoreTradingEngine implements
                                 closed.candleStartSec,
                                 closed.command.token(),
                                 clobTokenId,
-                                closed.modelProbSide,
-                                closed.marketAskAtSubmit > 0.0 ? closed.marketAskAtSubmit : executedPrice,
+                                fillModelProb,
+                                fillMarketPrice,
                                 edge,
                                 executedPrice,
                                 false
@@ -2429,7 +2449,7 @@ public class CoreTradingEngine implements
                                 existingCandleRec.settledPositions.add(pos);
                             } else if (closed.candleStartSec > 0L) {
                                 recentSettledCandles.put(closed.candleStartSec,
-                                        new SettledCandleRecord(closed.candleStartSec, settledOutcome, 0.5, List.of(pos)));
+                                        new SettledCandleRecord(closed.candleStartSec, settledOutcome, List.of(pos)));
                             }
                             if (tradeLifecycleListener != null && !warmupMode) {
                                 tradeLifecycleListener.onTradeClosed(record);
@@ -2453,7 +2473,6 @@ public class CoreTradingEngine implements
                             if (pending == null) {
                                 pending = new PendingMissedRolloverCandle(
                                         closed.candleStartSec,
-                                        estimateCurrentModelProbUp(),
                                         0.0,
                                         List.of()
                                 );
@@ -2511,7 +2530,7 @@ public class CoreTradingEngine implements
                                     sellFee,
                                     netAdjustment,
                                     "Resolution (Late /ws/user SELL Adjustment)",
-                                    closed.modelProbSide,
+                                    Double.isFinite(closed.modelProbSide) ? closed.modelProbSide : Math.clamp(executedPrice, 0.001, 0.999),
                                     executedPrice,
                                     0.0,
                                     netAdjustment > 0.0,
@@ -2577,11 +2596,10 @@ public class CoreTradingEngine implements
             double finalReferencePrice,
             long settlementTimeMs) {
         advanceClock(settlementTimeMs);
-        TradeDirection resolvedOutcome = (actualOutcome == null || actualOutcome == TradeDirection.NO_TRADE)
+        TradeDirection resolvedOutcome = (actualOutcome == null || !actualOutcome.isDirectional())
                 ? TradeDirection.UP
                 : actualOutcome;
 
-        double modelProbUpBeforeReset = estimateCurrentModelProbUp();
         if (activeCandleStartSec > 0L) {
             recentSettledOutcomes.put(activeCandleStartSec, resolvedOutcome);
         }
@@ -2596,7 +2614,7 @@ public class CoreTradingEngine implements
         if (openPositions.isEmpty()) {
             if (activeCandleStartSec > 0L) {
                 recentSettledCandles.put(activeCandleStartSec,
-                        new SettledCandleRecord(activeCandleStartSec, resolvedOutcome, modelProbUpBeforeReset, List.of()));
+                        new SettledCandleRecord(activeCandleStartSec, resolvedOutcome, List.of()));
             }
             if (deferredUnmergedPayoutUsd > EPS && activeCandleStartSec > 0L) {
                 if (executionGateway != null && executionGateway.supportsLivePositionSettlement() && !warmupMode) {
@@ -2608,7 +2626,7 @@ public class CoreTradingEngine implements
             }
             if (tradeLifecycleListener != null && !warmupMode && activeCandleStartSec > 0L) {
                 tradeLifecycleListener.onCandleSettled(
-                        activeCandleStartSec, resolvedOutcome, List.of(), modelProbUpBeforeReset);
+                        activeCandleStartSec, resolvedOutcome, List.of());
             }
             return List.of();
         }
@@ -2654,7 +2672,7 @@ public class CoreTradingEngine implements
                 : settledRecords.getFirst().intervalStartSec();
         if (settledCandleSec > 0L) {
             recentSettledCandles.put(settledCandleSec,
-                    new SettledCandleRecord(settledCandleSec, resolvedOutcome, modelProbUpBeforeReset, settledPositionsCopy));
+                    new SettledCandleRecord(settledCandleSec, resolvedOutcome, settledPositionsCopy));
         }
         if (totalPayoutUsd > EPS) {
             if (executionGateway != null && executionGateway.supportsLivePositionSettlement() && !warmupMode) {
@@ -2668,31 +2686,9 @@ public class CoreTradingEngine implements
         List<TradeRecord> immutableSettled = Collections.unmodifiableList(settledRecords);
         if (tradeLifecycleListener != null && !warmupMode) {
             tradeLifecycleListener.onCandleSettled(
-                    settledCandleSec, resolvedOutcome, immutableSettled, modelProbUpBeforeReset);
+                    settledCandleSec, resolvedOutcome, immutableSettled);
         }
         return immutableSettled;
-    }
-
-    /**
-     * Estimates the current {@link TradeDirection#UP} probability for Brier calibration, preferring
-     * {@link TradingStrategy#getLastModelProbabilityUp()} and falling back to opening-TWAP distance.
-     *
-     * @return estimated {@code UP} probability in {@code (0.0, 1.0)}
-     */
-    public double estimateCurrentModelProbUp() {
-        double pUp = activeStrategy.getLastModelProbabilityUp();
-        if (Double.isFinite(pUp) && pUp > 0.0 && pUp < 1.0) {
-            return pUp;
-        }
-        if (twapOpenPrice > 0.0 && currentSpotPrice > 0.0) {
-            double dist = currentSpotPrice - twapOpenPrice;
-            if (dist > 80.0) {
-                return 0.94;
-            } else if (dist < -80.0) {
-                return 0.06;
-            }
-        }
-        return 0.50;
     }
 
     /** Returns an unmodifiable view of currently open positions. */
@@ -2795,14 +2791,36 @@ public class CoreTradingEngine implements
         return ordersCancelled;
     }
 
-    /** Returns total count of rejected orders. */
+    /** Returns total count of submitted orders rejected or expired by the exchange / execution gateway. */
     public long getOrdersRejected() {
         return ordersRejected;
+    }
+
+    /** Returns total count of orders blocked locally before submission (balance, minimum size, duplicate ID). */
+    public long getOrdersRejectedLocal() {
+        return ordersRejectedLocal;
     }
 
     /** Returns total count of late maker fills booked after prior cancellation or candle rollover. */
     public long getLatePostCancelFills() {
         return latePostCancelFills;
+    }
+
+    /**
+     * Returns an immutable {@link ExecutionMetrics} snapshot of order lifecycle counters for this engine session.
+     *
+     * @return current {@link ExecutionMetrics}
+     */
+    public ExecutionMetrics getExecutionMetrics() {
+        return new ExecutionMetrics(
+                ordersSubmitted,
+                ordersFilled,
+                fillEvents,
+                ordersCancelled,
+                ordersRejected,
+                ordersRejectedLocal,
+                latePostCancelFills
+        );
     }
 
     /** Returns most recent order round-trip latency in milliseconds. */
@@ -3142,7 +3160,7 @@ public class CoreTradingEngine implements
             long candleStartSec,
             TradeDirection authoritativeOutcome,
             long nowMs) {
-        if (candleStartSec <= 0L || authoritativeOutcome == null || authoritativeOutcome == TradeDirection.NO_TRADE) {
+        if (candleStartSec <= 0L || authoritativeOutcome == null || !authoritativeOutcome.isDirectional()) {
             return Optional.empty();
         }
         advanceClock(nowMs);
@@ -3256,7 +3274,6 @@ public class CoreTradingEngine implements
                 candleStartSec,
                 previousOutcome,
                 authoritativeOutcome,
-                rec.modelProbUpBeforeReset,
                 Collections.unmodifiableList(corrected),
                 payoutDeltaUsd,
                 newTotalPayoutUsd
@@ -3276,7 +3293,7 @@ public class CoreTradingEngine implements
             long candleStartSec,
             TradeDirection authoritativeOutcome,
             long settlementTimeMs) {
-        if (candleStartSec <= 0L || authoritativeOutcome == null || authoritativeOutcome == TradeDirection.NO_TRADE) {
+        if (candleStartSec <= 0L || authoritativeOutcome == null || !authoritativeOutcome.isDirectional()) {
             return List.of();
         }
         advanceClock(settlementTimeMs);
@@ -3319,7 +3336,7 @@ public class CoreTradingEngine implements
             }
         }
         recentSettledCandles.put(candleStartSec,
-                new SettledCandleRecord(candleStartSec, authoritativeOutcome, pending.modelProbUpBeforeReset, pending.positions));
+                new SettledCandleRecord(candleStartSec, authoritativeOutcome, pending.positions));
 
         if (totalPayoutUsd > EPS) {
             if (executionGateway != null && executionGateway.supportsLivePositionSettlement() && !warmupMode) {
@@ -3332,7 +3349,7 @@ public class CoreTradingEngine implements
         List<TradeRecord> immutable = Collections.unmodifiableList(settledRecords);
         if (tradeLifecycleListener != null && !warmupMode) {
             tradeLifecycleListener.onCandleSettled(
-                    candleStartSec, authoritativeOutcome, immutable, pending.modelProbUpBeforeReset);
+                    candleStartSec, authoritativeOutcome, immutable);
         }
         return immutable;
     }
@@ -3393,14 +3410,12 @@ public class CoreTradingEngine implements
 
     private void deferMissedRolloverCandle() {
         long missedStartSec = activeCandleStartSec;
-        double modelProbUpBeforeReset = estimateCurrentModelProbUp();
         clearAndCancelActiveOrdersAtBoundary(currentClockMs);
         double deferredUnmergedPayoutUsd = this.unmergedPairedPayoutUsd;
         this.unmergedPairedPayoutUsd = 0.0;
         if (!openPositions.isEmpty() && missedStartSec > 0L && !warmupMode) {
             pendingMissedRolloverCandles.put(missedStartSec, new PendingMissedRolloverCandle(
                     missedStartSec,
-                    modelProbUpBeforeReset,
                     deferredUnmergedPayoutUsd,
                     openPositions
             ));
@@ -3515,13 +3530,81 @@ public class CoreTradingEngine implements
         }
     }
 
+    private double resolveFillMarketPrice(
+            TradeDirection side,
+            boolean makerFill,
+            boolean onActiveCandle,
+            double submitMarketRefPrice,
+            double executedPrice) {
+        if (onActiveCandle) {
+            return makerFill
+                    ? resolveCurrentMarketMid(side, executedPrice)
+                    : resolveCurrentMarketAsk(side, executedPrice);
+        }
+        return (Double.isFinite(submitMarketRefPrice) && submitMarketRefPrice > 0.0 && submitMarketRefPrice <= 1.0)
+                ? submitMarketRefPrice
+                : executedPrice;
+    }
+
+    private double resolveFillModelProb(
+            TradeDirection side,
+            boolean onActiveCandle,
+            double submitModelProb,
+            double fallbackMarketRefPrice) {
+        if (onActiveCandle) {
+            double pUp = activeStrategy.getLastModelProbabilityUp();
+            if (Double.isFinite(pUp) && pUp > 0.0 && pUp < 1.0) {
+                return side == TradeDirection.UP ? pUp : (1.0 - pUp);
+            }
+        }
+        if (Double.isFinite(submitModelProb) && submitModelProb > 0.0 && submitModelProb < 1.0) {
+            return submitModelProb;
+        }
+        return Math.clamp(fallbackMarketRefPrice, 0.001, 0.999);
+    }
+
+    private double resolveCurrentMarketMid(TradeDirection side, double fallbackPrice) {
+        double bid = side == TradeDirection.UP ? orderBook.getBestBidUp() : orderBook.getBestBidDown();
+        double ask = side == TradeDirection.UP ? orderBook.getBestAskUp() : orderBook.getBestAskDown();
+        boolean validBid = Double.isFinite(bid) && bid > 0.0 && bid <= 1.0;
+        boolean validAsk = Double.isFinite(ask) && ask > 0.0 && ask <= 1.0;
+        if (validBid && validAsk) {
+            return 0.5 * (bid + ask);
+        }
+        if (validBid) {
+            return bid;
+        }
+        if (validAsk) {
+            return ask;
+        }
+        if (latestDispatchedQuote != null) {
+            double qBid = side == TradeDirection.UP ? latestDispatchedQuote.bestBidUp() : latestDispatchedQuote.bestBidDown();
+            double qAsk = side == TradeDirection.UP ? latestDispatchedQuote.bestAskUp() : latestDispatchedQuote.bestAskDown();
+            boolean validQBid = Double.isFinite(qBid) && qBid > 0.0 && qBid <= 1.0;
+            boolean validQAsk = Double.isFinite(qAsk) && qAsk > 0.0 && qAsk <= 1.0;
+            if (validQBid && validQAsk) {
+                return 0.5 * (qBid + qAsk);
+            }
+            if (validQBid) {
+                return qBid;
+            }
+            if (validQAsk) {
+                return qAsk;
+            }
+        }
+        return fallbackPrice;
+    }
+
     private double resolveCurrentMarketAsk(TradeDirection side, double fallbackLimitPrice) {
         double ask = side == TradeDirection.UP ? orderBook.getBestAskUp() : orderBook.getBestAskDown();
         if (Double.isFinite(ask) && ask > 0.0 && ask <= 1.0) {
             return ask;
         }
         if (latestDispatchedQuote != null) {
-            return side == TradeDirection.UP ? latestDispatchedQuote.bestAskUp() : latestDispatchedQuote.bestAskDown();
+            double qAsk = side == TradeDirection.UP ? latestDispatchedQuote.bestAskUp() : latestDispatchedQuote.bestAskDown();
+            if (Double.isFinite(qAsk) && qAsk > 0.0 && qAsk <= 1.0) {
+                return qAsk;
+            }
         }
         return fallbackLimitPrice;
     }

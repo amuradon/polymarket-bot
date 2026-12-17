@@ -8,7 +8,6 @@ import cz.polymarket.bot.calculator.PerformanceMetrics;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
 import cz.polymarket.bot.domain.TradeRecord;
 import cz.polymarket.bot.engine.StrategyMode;
-import cz.polymarket.bot.strategy.TradeDirection;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -28,7 +27,6 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -42,8 +40,8 @@ import java.util.stream.Stream;
  * <p>
  * Persists per-instance trade executions into separate mode lanes:
  * <ul>
- *   <li>{@code <dataDir>/paper/<instanceId>/trades.jsonl.zst} (+ {@code metrics.json}, {@code brier.json})</li>
- *   <li>{@code <dataDir>/live/<instanceId>/trades.jsonl.zst} (+ {@code metrics.json}, {@code brier.json})</li>
+ *   <li>{@code <dataDir>/paper/<instanceId>/trades.jsonl.zst} (+ {@code metrics.json})</li>
+ *   <li>{@code <dataDir>/live/<instanceId>/trades.jsonl.zst} (+ {@code metrics.json})</li>
  * </ul>
  * Each appended trade is compressed as an independent standard Zstandard frame ({@link Zstd#compress(byte[], int)})
  * and appended atomically so abrupt process termination can never corrupt previously committed frames;
@@ -54,19 +52,7 @@ public class TradeHistoryRepository {
 
     static final String TRADES_FILENAME = "trades.jsonl.zst";
     static final String METRICS_FILENAME = "metrics.json";
-    static final String BRIER_FILENAME = "brier.json";
     private static final int ZSTD_COMPRESSION_LEVEL = 3;
-    private static final double DEFAULT_UNINFORMATIVE_BRIER = 0.25;
-
-    /**
-     * Crash-resilient per-instance Brier score accumulator persisted atomically to {@code brier.json}.
-     *
-     * @param brierSum           cumulative squared probability error {@code sum((pModelUp - actualUp)^2)}
-     * @param evaluatedCandles   number of distinct settled candles included in {@code brierSum}
-     * @param lastCandleStartSec latest settled candle start epoch second (for idempotent deduplication)
-     */
-    record BrierAccumulatorState(double brierSum, long evaluatedCandles, long lastCandleStartSec) {
-    }
 
     private final Path baseDataDirectory;
     private final double defaultInitialCapital;
@@ -143,47 +129,21 @@ public class TradeHistoryRepository {
     }
 
     /**
-     * Records a settled candle outcome for {@code (instanceId, executionMode)}, updating the persisted
-     * Brier score accumulator and recomputing performance metrics identically to {@code BacktestEngine}.
+     * Atomically reconciles a previously settled candle's ledger entries when Polymarket's
+     * authoritative Gamma resolution disagrees with local PolyBolt TWAP settlement.
      *
-     * @param instanceId     unique strategy instance identifier
-     * @param executionMode  immutable execution lane ({@link StrategyMode#PAPER} or {@link StrategyMode#LIVE})
-     * @param candleStartSec settled candle start timestamp in epoch seconds UTC
-     * @param modelProbUp    model probability of UP outcome captured before candle reset
-     * @param outcome        actual candle resolution direction
-     */
-    public void recordCandleOutcome(
-            String instanceId,
-            StrategyMode executionMode,
-            long candleStartSec,
-            double modelProbUp,
-            TradeDirection outcome) {
-        getOrCreateStore(instanceId, executionMode, defaultInitialCapital)
-                .recordCandleOutcome(candleStartSec, modelProbUp, outcome);
-    }
-
-    /**
-     * Atomically reconciles a previously settled candle's ledger entries and Brier score when
-     * Polymarket's authoritative Gamma resolution disagrees with local PolyBolt TWAP settlement.
-     *
-     * @param instanceId           unique strategy instance identifier
-     * @param executionMode        immutable execution lane ({@link StrategyMode#PAPER} or {@link StrategyMode#LIVE})
-     * @param candleStartSec       reconciled candle start epoch second UTC
-     * @param previousOutcome      locally settled outcome that was flipped
-     * @param authoritativeOutcome authoritative Gamma resolution outcome
-     * @param modelProbUp          model UP probability prior to candle reset
-     * @param correctedTrades      recomputed resolution {@link TradeRecord}s for {@code candleStartSec}
+     * @param instanceId      unique strategy instance identifier
+     * @param executionMode   immutable execution lane ({@link StrategyMode#PAPER} or {@link StrategyMode#LIVE})
+     * @param candleStartSec  reconciled candle start timestamp in epoch seconds UTC
+     * @param correctedTrades recomputed resolution {@link TradeRecord}s for {@code candleStartSec}
      */
     public void reconcileCandleOutcome(
             String instanceId,
             StrategyMode executionMode,
             long candleStartSec,
-            TradeDirection previousOutcome,
-            TradeDirection authoritativeOutcome,
-            double modelProbUp,
             List<TradeRecord> correctedTrades) {
-        getOrCreateStore(instanceId, executionMode, defaultInitialCapital).reconcileCandleOutcome(
-                candleStartSec, previousOutcome, authoritativeOutcome, modelProbUp, correctedTrades);
+        getOrCreateStore(instanceId, executionMode, defaultInitialCapital)
+                .reconcileCandleOutcome(candleStartSec, correctedTrades);
     }
 
     /**
@@ -314,7 +274,7 @@ public class TradeHistoryRepository {
 
     private boolean hasPersistedHistoryOnDisk(String id, StrategyMode lane) {
         Path dir = resolveInstanceDirectory(id, lane);
-        return Files.exists(dir.resolve(TRADES_FILENAME)) || Files.exists(dir.resolve(BRIER_FILENAME));
+        return Files.exists(dir.resolve(TRADES_FILENAME));
     }
 
     private double resolveCapital(double requestedCapital) {
@@ -364,8 +324,7 @@ public class TradeHistoryRepository {
     }
 
     /**
-     * Isolated per-instance trade ledger backed by multi-frame {@code trades.jsonl.zst},
-     * {@code metrics.json}, and {@code brier.json}.
+     * Isolated per-instance trade ledger backed by multi-frame {@code trades.jsonl.zst} and {@code metrics.json}.
      */
     public static final class InstanceTradeStore {
 
@@ -379,15 +338,6 @@ public class TradeHistoryRepository {
         private volatile double initialCapital;
         private volatile double currentBalance;
         private volatile PerformanceMetrics currentMetrics;
-        private double brierSum = 0.0;
-        private long evaluatedCandles = 0L;
-        private long lastBrierCandleStartSec = 0L;
-        private final Map<Long, Double> recentCandleBrierDiffSq = new LinkedHashMap<>(32, 0.75f, false) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<Long, Double> eldest) {
-                return size() > 64;
-            }
-        };
 
         private InstanceTradeStore(
                 String instanceId,
@@ -432,24 +382,6 @@ public class TradeHistoryRepository {
                     trades.addAll(loaded);
                     Log.infof("Restored %d %s trade(s) for instance %s from %s",
                             trades.size(), executionMode, instanceId, tradesFile);
-                }
-
-                Path brierFile = instanceDir.resolve(BRIER_FILENAME);
-                if (Files.exists(brierFile)) {
-                    try {
-                        BrierAccumulatorState restoredBrier =
-                                objectMapper.readValue(Files.readString(brierFile), BrierAccumulatorState.class);
-                        if (restoredBrier != null
-                                && Double.isFinite(restoredBrier.brierSum())
-                                && restoredBrier.brierSum() >= 0.0
-                                && restoredBrier.evaluatedCandles() >= 0L) {
-                            this.brierSum = restoredBrier.brierSum();
-                            this.evaluatedCandles = restoredBrier.evaluatedCandles();
-                            this.lastBrierCandleStartSec = Math.max(0L, restoredBrier.lastCandleStartSec());
-                        }
-                    } catch (Exception e) {
-                        Log.warnf("Ignoring malformed Brier accumulator in %s: %s", brierFile, e.getMessage());
-                    }
                 }
 
                 if (trades.isEmpty()) {
@@ -497,76 +429,18 @@ public class TradeHistoryRepository {
         }
 
         /**
-         * Records a settled candle's Brier squared error, persists {@code brier.json}, and refreshes metrics.
-         *
-         * @param candleStartSec settled candle start epoch second UTC
-         * @param modelProbUp    model UP probability prior to candle reset
-         * @param outcome        realized candle outcome direction
-         */
-        public synchronized void recordCandleOutcome(long candleStartSec, double modelProbUp, TradeDirection outcome) {
-            if (outcome == null || outcome == TradeDirection.NO_TRADE || !Double.isFinite(modelProbUp)) {
-                return;
-            }
-            if (candleStartSec > 0L
-                    && (recentCandleBrierDiffSq.containsKey(candleStartSec)
-                    || (recentCandleBrierDiffSq.isEmpty() && candleStartSec <= lastBrierCandleStartSec))) {
-                return;
-            }
-            double clampedProb = Math.clamp(modelProbUp, 0.0, 1.0);
-            double actualUp = (outcome == TradeDirection.UP) ? 1.0 : 0.0;
-            double diff = clampedProb - actualUp;
-            double diffSq = diff * diff;
-            this.brierSum += diffSq;
-            this.evaluatedCandles++;
-            if (candleStartSec > 0L) {
-                this.lastBrierCandleStartSec = Math.max(this.lastBrierCandleStartSec, candleStartSec);
-                this.recentCandleBrierDiffSq.put(candleStartSec, diffSq);
-            }
-            if (!trades.isEmpty()) {
-                recomputeMetricsLocked();
-                writeMetricsSnapshot();
-            }
-            writeBrierSnapshot();
-        }
-
-        /**
          * Atomically replaces flipped resolution trades for {@code candleStartSec}, recalculates
-         * {@code balanceAfterTrade} across the full ledger from {@code initialCapital}, corrects
-         * the candle's Brier score contribution, and atomically rewrites {@code trades.jsonl.zst},
-         * {@code brier.json}, and {@code metrics.json}.
+         * {@code balanceAfterTrade} across the full ledger from {@code initialCapital}, and atomically
+         * rewrites {@code trades.jsonl.zst} and {@code metrics.json}.
          *
-         * @param candleStartSec       reconciled candle start epoch second UTC
-         * @param previousOutcome      locally settled outcome that was flipped
-         * @param authoritativeOutcome authoritative Gamma resolution outcome
-         * @param modelProbUp          model UP probability prior to candle reset
-         * @param correctedTrades      recomputed resolution trades replacing prior candle records
+         * @param candleStartSec  reconciled candle start epoch second UTC
+         * @param correctedTrades recomputed resolution trades replacing prior candle records
          */
         public synchronized void reconcileCandleOutcome(
                 long candleStartSec,
-                TradeDirection previousOutcome,
-                TradeDirection authoritativeOutcome,
-                double modelProbUp,
                 List<TradeRecord> correctedTrades) {
-            if (candleStartSec <= 0L
-                    || authoritativeOutcome == null
-                    || authoritativeOutcome == TradeDirection.NO_TRADE) {
+            if (candleStartSec <= 0L) {
                 return;
-            }
-            if (Double.isFinite(modelProbUp)) {
-                double clampedProb = Math.clamp(modelProbUp, 0.0, 1.0);
-                double newActualUp = (authoritativeOutcome == TradeDirection.UP) ? 1.0 : 0.0;
-                double newDiff = clampedProb - newActualUp;
-                double newDiffSq = newDiff * newDiff;
-                Double prevDiffSq = recentCandleBrierDiffSq.get(candleStartSec);
-                if (prevDiffSq != null) {
-                    this.brierSum = Math.max(0.0, this.brierSum - prevDiffSq + newDiffSq);
-                    recentCandleBrierDiffSq.put(candleStartSec, newDiffSq);
-                } else if (previousOutcome != null && previousOutcome != TradeDirection.NO_TRADE && evaluatedCandles > 0L) {
-                    double oldActualUp = (previousOutcome == TradeDirection.UP) ? 1.0 : 0.0;
-                    double oldDiff = clampedProb - oldActualUp;
-                    this.brierSum = Math.max(0.0, this.brierSum - (oldDiff * oldDiff) + newDiffSq);
-                    recentCandleBrierDiffSq.put(candleStartSec, newDiffSq);
-                }
             }
 
             List<TradeRecord> rebuilt = new ArrayList<>(trades.size() + (correctedTrades != null ? correctedTrades.size() : 0));
@@ -620,7 +494,6 @@ public class TradeHistoryRepository {
                 recomputeMetricsLocked();
             }
             rewriteTradesAtomically();
-            writeBrierSnapshot();
             writeMetricsSnapshot();
         }
 
@@ -660,15 +533,10 @@ public class TradeHistoryRepository {
         public synchronized void reset(double newCapital) {
             this.initialCapital = newCapital;
             trades.clear();
-            this.brierSum = 0.0;
-            this.evaluatedCandles = 0L;
-            this.lastBrierCandleStartSec = 0L;
-            this.recentCandleBrierDiffSq.clear();
             this.currentBalance = newCapital;
             this.currentMetrics = PerformanceMetrics.empty(newCapital);
             try {
                 Files.deleteIfExists(instanceDir.resolve(TRADES_FILENAME));
-                Files.deleteIfExists(instanceDir.resolve(BRIER_FILENAME));
             } catch (IOException e) {
                 Log.warnf("Failed deleting %s history for %s during reset: %s",
                         executionMode, instanceId, e.getMessage());
@@ -677,9 +545,8 @@ public class TradeHistoryRepository {
         }
 
         private void recomputeMetricsLocked() {
-            double avgBrier = evaluatedCandles > 0L ? (brierSum / evaluatedCandles) : DEFAULT_UNINFORMATIVE_BRIER;
-            double durationDays = PerformanceMetricsCalculator.computeUtcDurationDays(trades);
-            this.currentMetrics = metricsCalculator.calculate(trades, initialCapital, avgBrier, durationDays);
+            double durationDays = PerformanceMetricsCalculator.computeElapsedDurationDays(trades);
+            this.currentMetrics = metricsCalculator.calculate(trades, initialCapital, durationDays);
         }
 
         /** Returns recorded trades for this instance. */
@@ -714,22 +581,6 @@ public class TradeHistoryRepository {
             } catch (IOException e) {
                 Log.warnf("Failed to write %s metrics snapshot for %s: %s",
                         executionMode, instanceId, e.getMessage());
-            }
-        }
-
-        private void writeBrierSnapshot() {
-            Path brierFile = instanceDir.resolve(BRIER_FILENAME);
-            Path tempFile = instanceDir.resolve(BRIER_FILENAME + ".tmp");
-            try {
-                BrierAccumulatorState state = new BrierAccumulatorState(
-                        brierSum, evaluatedCandles, lastBrierCandleStartSec);
-                Files.writeString(tempFile, objectMapper.writeValueAsString(state),
-                        StandardOpenOption.CREATE,
-                        StandardOpenOption.TRUNCATE_EXISTING,
-                        StandardOpenOption.WRITE);
-                moveAtomically(tempFile, brierFile);
-            } catch (IOException e) {
-                Log.warnf("Failed to write Brier accumulator snapshot for %s: %s", instanceId, e.getMessage());
             }
         }
 

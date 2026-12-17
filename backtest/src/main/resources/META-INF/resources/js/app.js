@@ -10,9 +10,9 @@ import {
     fetchStatus,
     renameRun,
     submitBacktest
-} from "./api.js?v=20261207";
-import { BacktestChartsController, SERIES_PALETTE } from "./charts.js?v=20261207";
-import { RunnerModalController } from "./runner-modal.js?v=20261207";
+} from "./api.js?v=20261217";
+import { BacktestChartsController, SERIES_PALETTE } from "./charts.js?v=20261217";
+import { RunnerModalController } from "./runner-modal.js?v=20261217";
 
 const state = {
     runs: [],
@@ -614,7 +614,7 @@ function renderRunsList() {
 
         const detailSpan = document.createElement("span");
         detailSpan.className = "muted";
-        detailSpan.textContent = `${run.metrics?.totalTrades ?? 0} obch. · WR ${(run.metrics?.winRatePct ?? 0).toFixed(1)}% · DD ${(run.metrics?.maxDrawdownPct ?? 0).toFixed(1)}%`;
+        detailSpan.textContent = `${run.metrics?.tradedCandles ?? 0} svíček (${run.metrics?.totalFills ?? 0} fillů) · WR ${(run.metrics?.winRatePct ?? 0).toFixed(1)}% · DD ${(run.metrics?.maxDrawdownPct ?? 0).toFixed(1)}%`;
 
         stats.append(pnlSpan, detailSpan);
         card.append(top, meta, stats);
@@ -698,7 +698,7 @@ function renderMetricsTable(seriesList) {
     const tbody = document.getElementById("metrics-tbody");
     tbody.innerHTML = "";
     if (!seriesList || seriesList.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="16" class="empty-cell">Žádná data k zobrazení.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="18" class="empty-cell">Žádná data k zobrazení.</td></tr>';
         return;
     }
 
@@ -709,6 +709,9 @@ function renderMetricsTable(seriesList) {
 
     for (const s of seriesList) {
         const m = s.sliceMetrics;
+        const em = s.sliceExecutionMetrics || s.run.executionMetrics || {
+            ordersSubmitted: 0, ordersFilled: 0, fillEvents: 0, ordersCancelled: 0, ordersRejected: 0, ordersRejectedLocal: 0, latePostCancelFills: 0
+        };
         const retPct = m.initialCapital > 0 ? (m.totalNetPnl / m.initialCapital) * 100 : 0;
         const tr = document.createElement("tr");
 
@@ -727,7 +730,9 @@ function renderMetricsTable(seriesList) {
         tfTd.appendChild(createTimeframeBadge(s.run.timeframe || "15m"));
         tr.appendChild(tfTd);
         appendNumCell(tr, String(s.sliceMarketsCount));
-        appendNumCell(tr, `${m.totalTrades} (${m.winningTrades}W/${m.losingTrades}L)`);
+        const beSuffix = m.breakevenCandles > 0 ? `/${m.breakevenCandles}BE` : "";
+        appendNumCell(tr, `${m.tradedCandles} (${m.winningCandles}W/${m.losingCandles}L${beSuffix})`);
+        appendNumCell(tr, String(m.totalFills));
         appendNumCell(tr, `${m.winRatePct.toFixed(1)}%`, seriesList.length > 1 && m.winRatePct === bestWinRate ? "best-val" : "");
         appendNumCell(
             tr,
@@ -740,8 +745,15 @@ function renderMetricsTable(seriesList) {
         appendNumCell(tr, `-${m.maxDrawdownPct.toFixed(2)}%`);
         appendNumCell(tr, m.sharpeRatio.toFixed(2), seriesList.length > 1 && m.sharpeRatio === bestSharpe ? "best-val" : "");
         appendNumCell(tr, m.sortinoRatio.toFixed(2));
-        appendNumCell(tr, `$${m.totalFees.toFixed(2)}`);
-        appendNumCell(tr, m.brierScore.toFixed(4));
+        const avgEdgeCents = (Number.isFinite(m.avgEdgeAtFill) ? m.avgEdgeAtFill : 0) * 100;
+        appendNumCell(tr, `${avgEdgeCents >= 0 ? "+" : ""}${avgEdgeCents.toFixed(2)}¢`, avgEdgeCents >= 0 ? "pos" : "neg");
+        const ordTd = document.createElement("td");
+        ordTd.className = "num";
+        ordTd.textContent = `${em.ordersSubmitted}/${em.ordersFilled}/${em.ordersCancelled}/${em.ordersRejected}`;
+        const cfRatio = em.ordersFilled > 0 ? (em.ordersCancelled / em.ordersFilled).toFixed(2) : "0.00";
+        ordTd.title = `Fill events: ${em.fillEvents} | Local rejected: ${em.ordersRejectedLocal || 0} | Late post-cancel fills: ${em.latePostCancelFills} | Cancel/Fill: ${cfRatio}`;
+        tr.appendChild(ordTd);
+        appendNumCell(tr, formatUsd(m.totalFees, 2));
 
         tbody.appendChild(tr);
     }
@@ -893,16 +905,16 @@ function renderTradesTable(page) {
 
         const sideTd = document.createElement("td");
         const sideBadge = document.createElement("span");
-        sideBadge.className = `badge ${t.side === "UP" ? "badge-ok" : "badge-err"}`;
+        sideBadge.className = `badge ${t.side === "UP" ? "badge-ok" : (t.side === "PAIRED" ? "badge-info" : "badge-err")}`;
         sideBadge.textContent = t.side;
         sideTd.appendChild(sideBadge);
         tr.appendChild(sideTd);
 
         appendNumCell(tr, t.entryPrice.toFixed(4));
         appendNumCell(tr, t.exitPrice.toFixed(4));
-        appendNumCell(tr, `$${t.sizeUsd.toFixed(2)}`);
+        appendNumCell(tr, formatUsd(t.sizeUsd, 2));
         appendNumCell(tr, t.shares.toFixed(2));
-        appendNumCell(tr, `$${t.feeUsd.toFixed(4)}`);
+        appendNumCell(tr, formatUsd(t.feeUsd, 4));
         appendNumCell(tr, formatSignedUsd(t.netPnl), t.netPnl >= 0 ? "pos" : "neg");
         const edgeVal = Number.isFinite(t.edge) ? t.edge : 0;
         const edgeText = edgeVal >= 0 ? `+${edgeVal.toFixed(4)}` : edgeVal.toFixed(4);
@@ -954,6 +966,11 @@ function formatSignedUsd(val) {
     const num = Number(val) || 0;
     const sign = num >= 0 ? "+" : "-";
     return `${sign}$${Math.abs(num).toFixed(2)}`;
+}
+
+function formatUsd(val, digits = 2) {
+    const num = Number(val) || 0;
+    return num < 0 ? `-$${Math.abs(num).toFixed(digits)}` : `$${num.toFixed(digits)}`;
 }
 
 init();

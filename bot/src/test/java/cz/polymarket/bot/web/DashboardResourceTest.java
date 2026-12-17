@@ -243,7 +243,18 @@ class DashboardResourceTest {
                     .when().get("/api/strategies/" + inst15mId + "/paper/metrics")
                     .then()
                     .statusCode(200)
-                    .body("totalTrades", equalTo(0));
+                    .body("tradedCandles", equalTo(0))
+                    .body("totalFills", equalTo(0));
+
+            given()
+                    .when().get("/api/strategies/" + inst15mId)
+                    .then()
+                    .statusCode(200)
+                    .body("metrics.tradedCandles", equalTo(0))
+                    .body("ordersCancelled", equalTo(0))
+                    .body("ordersRejectedLocal", equalTo(0))
+                    .body("fillEvents", equalTo(0))
+                    .body("latePostCancelFills", equalTo(0));
 
             given()
                     .when().get("/api/strategies/" + inst15mId + "/paper/trades")

@@ -276,7 +276,10 @@ class BacktestEngineTest {
         assertThat(result.marketPoints()).extracting(MarketEquityPoint::evaluated).containsOnly(true);
 
         assertThat(result.trades()).isNotEmpty();
-        assertThat(result.metrics().totalTrades()).isEqualTo(result.trades().size());
+        assertThat(result.metrics().totalFills()).isEqualTo(result.trades().size());
+        assertThat(result.metrics().tradedCandles()).isEqualTo(3);
+        assertThat(result.executionMetrics()).isNotNull();
+        assertThat(result.executionMetrics().ordersSubmitted()).isGreaterThanOrEqualTo(result.executionMetrics().ordersFilled());
         assertThat(result.metrics().totalNetPnl()).isGreaterThan(0.0);
         assertThat(historyRepository.getRun(result.runId())).isPresent();
     }
@@ -301,7 +304,7 @@ class BacktestEngineTest {
     }
 
     @Test
-    @DisplayName("Zero-Discrepancy: Bounded 76s CLOB lookback window must produce 100% identical trades, PnL, and Brier score as full 15m CLOB replay")
+    @DisplayName("Zero-Discrepancy: Bounded 76s CLOB lookback window must produce 100% identical trades and PnL as full 15m CLOB replay")
     void shouldProduceZeroDiscrepancyBetweenBoundedClobWindowAndFullCandleReplay(@TempDir Path tempDir) throws Exception {
         try (DuckDbSessionManager localDuckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
             Path collectorDir = tempDir.resolve("collector_equivalence");
@@ -2298,13 +2301,235 @@ class BacktestEngineTest {
                 assertThat(res.trades().get(1).isWin()).isFalse();
                 assertThat(res.trades().get(1).netPnl()).isCloseTo(-9.0, within(1e-6));
 
-                // MarketEquityPoints attribute each late trade back to its originating candle
+                // MarketEquityPoints attribute each late trade AND drained execution counters back to its originating candle
                 assertThat(res.marketPoints()).hasSize(2);
                 assertThat(res.marketPoints().get(0).tradesCount()).isEqualTo(1);
                 assertThat(res.marketPoints().get(0).netPnl()).isCloseTo(11.0, within(1e-6));
+                assertThat(res.marketPoints().get(0).ordersSubmitted()).isEqualTo(1);
+                assertThat(res.marketPoints().get(0).ordersFilled()).isEqualTo(1);
+                assertThat(res.marketPoints().get(0).fillEvents()).isEqualTo(1);
+                assertThat(res.marketPoints().get(0).latePostCancelFills()).isEqualTo(1);
                 assertThat(res.marketPoints().get(1).tradesCount()).isEqualTo(1);
                 assertThat(res.marketPoints().get(1).netPnl()).isCloseTo(-9.0, within(1e-6));
+                assertThat(res.marketPoints().get(1).ordersSubmitted()).isEqualTo(1);
+                assertThat(res.marketPoints().get(1).ordersFilled()).isEqualTo(1);
+                assertThat(res.marketPoints().get(1).fillEvents()).isEqualTo(1);
+                assertThat(res.marketPoints().get(1).latePostCancelFills()).isEqualTo(1);
                 assertThat(res.metrics().totalNetPnl()).isCloseTo(2.0, within(1e-6));
+
+                // Exact conservation between SUM(marketPoints.*), result.executionMetrics(), and DuckDB compareRuns()
+                var em = res.executionMetrics();
+                assertThat(res.marketPoints().stream().mapToLong(MarketEquityPoint::ordersSubmitted).sum()).isEqualTo(em.ordersSubmitted());
+                assertThat(res.marketPoints().stream().mapToLong(MarketEquityPoint::ordersFilled).sum()).isEqualTo(em.ordersFilled());
+                assertThat(res.marketPoints().stream().mapToLong(MarketEquityPoint::fillEvents).sum()).isEqualTo(em.fillEvents());
+                assertThat(res.marketPoints().stream().mapToLong(MarketEquityPoint::ordersCancelled).sum()).isEqualTo(em.ordersCancelled());
+                assertThat(res.marketPoints().stream().mapToLong(MarketEquityPoint::ordersRejected).sum()).isEqualTo(em.ordersRejected());
+                assertThat(res.marketPoints().stream().mapToLong(MarketEquityPoint::ordersRejectedLocal).sum()).isEqualTo(em.ordersRejectedLocal());
+                assertThat(res.marketPoints().stream().mapToLong(MarketEquityPoint::latePostCancelFills).sum()).isEqualTo(em.latePostCancelFills());
+
+                var compared = localHistory.compareRuns(
+                        List.of(res.runId()),
+                        BacktestHistoryRepository.EquityGranularity.MARKET,
+                        null,
+                        null);
+                assertThat(compared.series().get(0).sliceExecutionMetrics()).isEqualTo(em);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Should reconcile drained execution counters across inter-market gaps, local rejects, and post-final-candle drains")
+    void shouldReconcileDrainedExecutionCountersAcrossInterMarketGapAndPostFinalCandle(@TempDir Path tempDir) throws Exception {
+        try (DuckDbSessionManager localDuckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
+            Path collectorDir = tempDir.resolve("collector_gap_drain");
+            CollectorParquetDatasetService localDataset =
+                    new CollectorParquetDatasetService(collectorDir.toString(), localDuckDb);
+
+            String curDate = "2026-08-01";
+            long c1Start = BASE_START;
+            long c1End = c1Start + 300L;
+            // Deliberate 5-minute inter-market gap so drainScheduledActionsAndReconcile executes before C3 warm-up
+            long c3Start = c1End + 300L;
+            long c3End = c3Start + 300L;
+            long c1StartMs = c1Start * 1_000L;
+            long c1EndMs = c1End * 1_000L;
+            long c3StartMs = c3Start * 1_000L;
+            long c3EndMs = c3End * 1_000L;
+
+            Path pm5File1 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, c1Start);
+            Path pm5File3 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, c3Start);
+            Path twapFile = localDataset.getPolymarketCryptoTwap60sFile("BTCUSDT", curDate);
+            Files.createDirectories(pm5File1.getParent());
+            Files.createDirectories(twapFile.getParent());
+
+            try (Connection conn = localDuckDb.openSession();
+                 Statement stmt = conn.createStatement()) {
+                TypedClobParquetTestHelper.writeParquet(stmt, pm5File1, List.of(
+                        ClobRow.discovered(c1StartMs - 2_000L, "up-gap-1", "dn-gap-1"),
+                        ClobRow.bookLevel(c1StartMs + 5_000L, c1StartMs + 4_990L, 1, true, true, 4400, 100.0),
+                        ClobRow.bookLevel(c1StartMs + 5_000L, c1StartMs + 4_990L, 1, true, false, 5200, 100.0),
+                        ClobRow.lastTrade(c1EndMs - 5L, c1EndMs - 10L, 2, true, false, 4500, 20.0)
+                ));
+                TypedClobParquetTestHelper.writeParquet(stmt, pm5File3, List.of(
+                        ClobRow.discovered(c3StartMs - 2_000L, "up-gap-3", "dn-gap-3"),
+                        ClobRow.bookLevel(c3StartMs + 5_000L, c3StartMs + 4_990L, 1, true, true, 4400, 100.0),
+                        ClobRow.bookLevel(c3StartMs + 5_000L, c3StartMs + 4_990L, 1, true, false, 5200, 100.0),
+                        ClobRow.lastTrade(c3EndMs - 5L, c3EndMs - 10L, 2, true, false, 4500, 20.0)
+                ));
+
+                String normTwap = twapFile.toAbsolutePath().toString().replace('\\', '/');
+                stmt.execute("COPY (SELECT * FROM (VALUES "
+                        + "(" + c1StartMs + "::UBIGINT, 1::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60000.0::DOUBLE, '60000.0'::VARCHAR, 60::INT, " + c1StartMs + "::UBIGINT), "
+                        + "(" + c1EndMs + "::UBIGINT, 2::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60100.0::DOUBLE, '60100.0'::VARCHAR, 60::INT, " + c1EndMs + "::UBIGINT), "
+                        + "(" + c3StartMs + "::UBIGINT, 3::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60100.0::DOUBLE, '60100.0'::VARCHAR, 60::INT, " + c3StartMs + "::UBIGINT), "
+                        + "(" + c3EndMs + "::UBIGINT, 4::UBIGINT, 'btcusd'::VARCHAR, 'chainlink'::VARCHAR, 60200.0::DOUBLE, '60200.0'::VARCHAR, 60::INT, " + c3EndMs + "::UBIGINT)"
+                        + ") AS t(ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp)) TO '" + normTwap + "' (FORMAT PARQUET)");
+
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        localDataset,
+                        "BTCUSDT",
+                        Timeframe.FIVE_MINUTES,
+                        curDate,
+                        (c1Start - 7_200L) * 1_000L,
+                        60_000.0,
+                        List.of(
+                                GammaMetadataRow.of("BTCUSDT", c1Start, 300L, "up-gap-1", "dn-gap-1", 60_000.0, 60_100.0),
+                                GammaMetadataRow.of("BTCUSDT", c3Start, 300L, "up-gap-3", "dn-gap-3", 60_100.0, 60_200.0)
+                        )
+                );
+            }
+
+            TradingStrategy gapDrainStrategy = new TradingStrategy() {
+                private StrategyContext ctx;
+                private boolean placedInCandle = false;
+
+                @Override
+                public String getName() {
+                    return "GapDrainMakerProbeStrategy";
+                }
+
+                @Override
+                public Timeframe getTimeframe() {
+                    return Timeframe.FIVE_MINUTES;
+                }
+
+                @Override
+                public void init(StrategyContext context) {
+                    this.ctx = context;
+                }
+
+                @Override
+                public void reset() {
+                    this.placedInCandle = false;
+                }
+
+                @Override
+                public void onCandleResolution(TradeDirection actualOutcome) {
+                    this.placedInCandle = false;
+                }
+
+                @Override
+                public void onOrderBookQuote(OrderBookQuote quote) {
+                    if (placedInCandle || ctx == null) {
+                        return;
+                    }
+                    placedInCandle = true;
+                    boolean firstCandle = quote.timestampMs() < c3StartMs;
+                    String tokenId = firstCandle ? "up-gap-1" : "up-gap-3";
+                    if (firstCandle) {
+                        // Intentionally below Polymarket 5-share minimum to trigger pre-submit local reject
+                        ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                                "local-rej-" + quote.timestampMs(),
+                                "pm-btc-5m",
+                                tokenId,
+                                Timeframe.FIVE_MINUTES,
+                                "BUY",
+                                BigDecimal.valueOf(0.45),
+                                BigDecimal.valueOf(2.0),
+                                OrderType.GTC_POST_ONLY
+                        ));
+                    }
+                    ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                            "gap-mk-" + quote.timestampMs(),
+                            "pm-btc-5m",
+                            tokenId,
+                            Timeframe.FIVE_MINUTES,
+                            "BUY",
+                            BigDecimal.valueOf(0.45),
+                            BigDecimal.valueOf(20.0),
+                            OrderType.GTC_POST_ONLY
+                    ));
+                }
+
+                @Override
+                public void onExecutionReport(ExecutionReport report) {
+                }
+            };
+
+            PerformanceMetricsCalculator calc = new PerformanceMetricsCalculator();
+            try (BacktestHistoryRepository localHistory = new BacktestHistoryRepository(
+                    tempDir.resolve("history_gap_drain.duckdb"), new ObjectMapper(), calc)) {
+                BacktestEngine localEngine = new BacktestEngine(
+                        localDataset,
+                        new StrategyParameterService(new StrategyRegistry(Map.of(gapDrainStrategy.getName(), gapDrainStrategy))),
+                        calc,
+                        localHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
+                        gapDrainStrategy.getName(),
+                        curDate,
+                        1_000.0,
+                        15L,
+                        190L,
+                        0L,
+                        10L,
+                        80L,
+                        0.0,
+                        0L,
+                        0L,
+                        0L,
+                        0L);
+
+                BacktestResult res = localEngine.runBacktest(null, new BacktestRunRequest(
+                        "Gap Drain Run", gapDrainStrategy.getName(), "BTCUSDT", "5m", null, null,
+                        true, 1_000.0, 15L, 190L, null, 10L, 80L, "STATIC", null, null, 0.0, 0L, 0L, 0L, null, false, false),
+                        BacktestProgressListener.NOOP);
+
+                assertThat(res.trades()).hasSize(2);
+                assertThat(res.marketPoints()).hasSize(2);
+                MarketEquityPoint p1 = res.marketPoints().get(0);
+                MarketEquityPoint p3 = res.marketPoints().get(1);
+
+                // Candle 1: drained across inter-market gap (plus 1 pre-submit local reject)
+                assertThat(p1.ordersSubmitted()).isEqualTo(1);
+                assertThat(p1.ordersFilled()).isEqualTo(1);
+                assertThat(p1.fillEvents()).isEqualTo(1);
+                assertThat(p1.ordersRejectedLocal()).isEqualTo(1);
+                assertThat(p1.latePostCancelFills()).isEqualTo(1);
+
+                // Candle 3: drained after final candle
+                assertThat(p3.ordersSubmitted()).isEqualTo(1);
+                assertThat(p3.ordersFilled()).isEqualTo(1);
+                assertThat(p3.fillEvents()).isEqualTo(1);
+                assertThat(p3.ordersRejectedLocal()).isZero();
+                assertThat(p3.latePostCancelFills()).isEqualTo(1);
+
+                var em = res.executionMetrics();
+                assertThat(em.ordersSubmitted()).isEqualTo(2L);
+                assertThat(em.ordersFilled()).isEqualTo(2L);
+                assertThat(em.fillEvents()).isEqualTo(2L);
+                assertThat(em.ordersRejectedLocal()).isEqualTo(1L);
+                assertThat(em.latePostCancelFills()).isEqualTo(2L);
+
+                var compared = localHistory.compareRuns(
+                        List.of(res.runId()),
+                        BacktestHistoryRepository.EquityGranularity.MARKET,
+                        null,
+                        null);
+                assertThat(compared.series().get(0).sliceExecutionMetrics()).isEqualTo(em);
             }
         }
     }

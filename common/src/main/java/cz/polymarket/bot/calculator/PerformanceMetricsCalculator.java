@@ -3,93 +3,167 @@ package cz.polymarket.bot.calculator;
 import cz.polymarket.bot.domain.TradeRecord;
 import jakarta.enterprise.context.ApplicationScoped;
 
-import java.time.Instant;
-import java.time.LocalDate;
-import java.time.ZoneOffset;
-import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
- * Calculates quantitative performance metrics from trade records and model predictions.
- * Reusable across backtesting, paper trading, and live trading to ensure zero metric discrepancy.
+ * Calculates quantitative performance metrics from closed {@link TradeRecord} histories using each traded
+ * market candle ({@link TradeRecord#intervalStartSec()}) as the primary economic risk/return unit.
+ * <p>
+ * Shared identically across backtesting, paper trading, and live trading so multi-fill maker strategies
+ * (partial clips, 2-sided ladders, and paired merges) produce exact per-candle Win Rate, Profit Factor,
+ * Max Drawdown, equity-normalized Sharpe Ratio, and true downside semi-deviation Sortino Ratio.
  */
 @ApplicationScoped
 public class PerformanceMetricsCalculator {
 
+    private static final double PNL_EPS = 1e-9;
+    private static final double STAT_EPS = 1e-12;
+    private static final double RATIO_CAP = 999.99;
+    private static final double SECONDS_PER_DAY = 86_400.0;
+    private static final double DAYS_PER_YEAR = 365.25;
+    private static final long MIN_INFERRED_STEP_SEC = 60L;
+    private static final long DEFAULT_INFERRED_STEP_SEC = 300L;
+    private static final long MAX_INFERRED_STEP_SEC = 900L;
+
     /**
-     * Computes the inclusive UTC calendar day span covered by {@code trades} using
-     * {@link TradeRecord#intervalStartSec()}, floored at {@code 1.0} day — matching
-     * {@code BacktestEngine} and {@code BacktestHistoryRepository} annualization.
+     * Computes the elapsed observation window in fractional days covered by {@code trades} using exact
+     * {@link TradeRecord#intervalStartSec()} epoch seconds (plus one inferred candle duration), avoiding
+     * UTC-midnight calendar-day inflation on short overnight sessions.
      *
      * @param trades recorded trades
-     * @return inclusive UTC calendar day span ({@code >= 1.0})
+     * @return elapsed observation window in days ({@code > 0.0})
      */
-    public static double computeUtcDurationDays(List<TradeRecord> trades) {
+    public static double computeElapsedDurationDays(List<TradeRecord> trades) {
         if (trades == null || trades.isEmpty()) {
             return 1.0;
         }
-        long minStartSec = Long.MAX_VALUE;
-        long maxStartSec = Long.MIN_VALUE;
+        TreeMap<Long, Boolean> uniqueStarts = new TreeMap<>();
         for (int i = 0, n = trades.size(); i < n; i++) {
             long startSec = trades.get(i).intervalStartSec();
             if (startSec > 0L) {
-                if (startSec < minStartSec) {
-                    minStartSec = startSec;
-                }
-                if (startSec > maxStartSec) {
-                    maxStartSec = startSec;
-                }
+                uniqueStarts.put(startSec, Boolean.TRUE);
             }
         }
-        if (minStartSec == Long.MAX_VALUE) {
+        if (uniqueStarts.size() < 2) {
             return 1.0;
         }
-        LocalDate firstDay = Instant.ofEpochSecond(minStartSec).atZone(ZoneOffset.UTC).toLocalDate();
-        LocalDate lastDay = Instant.ofEpochSecond(maxStartSec).atZone(ZoneOffset.UTC).toLocalDate();
-        return Math.max(1.0, ChronoUnit.DAYS.between(firstDay, lastDay) + 1.0);
+        long minStartSec = uniqueStarts.firstKey();
+        long maxStartSec = uniqueStarts.lastKey();
+        long minPositiveStep = Long.MAX_VALUE;
+        long prev = -1L;
+        for (Long ts : uniqueStarts.keySet()) {
+            if (prev >= 0L) {
+                long diff = ts - prev;
+                if (diff > 0L && diff < minPositiveStep) {
+                    minPositiveStep = diff;
+                }
+            }
+            prev = ts;
+        }
+        long inferredStepSec = (minPositiveStep == Long.MAX_VALUE)
+                ? DEFAULT_INFERRED_STEP_SEC
+                : Math.clamp(minPositiveStep, MIN_INFERRED_STEP_SEC, MAX_INFERRED_STEP_SEC);
+        long elapsedSec = Math.max(inferredStepSec, (maxStartSec - minStartSec) + inferredStepSec);
+        return elapsedSec / SECONDS_PER_DAY;
     }
 
     /**
-     * Computes quantitative performance metrics over {@code trades}.
+     * Computes quantitative performance metrics over {@code trades}, grouping multi-fill records chronologically
+     * by {@link TradeRecord#intervalStartSec()} before calculating candle-level PnL, Drawdown, Sharpe, and Sortino.
      *
-     * @param trades         chronological list of closed trades
+     * @param trades         list of closed trade records
      * @param initialCapital starting capital in USD
-     * @param brierScore     average candle Brier score (defaults to {@code 0.25} if non-finite)
-     * @param durationDays   inclusive observation window in days ({@code <= 0} derives from {@link #computeUtcDurationDays(List)})
+     * @param durationDays   elapsed observation window in days ({@code <= 0} derives from {@link #computeElapsedDurationDays(List)})
      * @return aggregated {@link PerformanceMetrics}
      */
-    public PerformanceMetrics calculate(List<TradeRecord> trades, double initialCapital, double brierScore, double durationDays) {
+    public PerformanceMetrics calculate(List<TradeRecord> trades, double initialCapital, double durationDays) {
+        double safeInitialCapital = sanitizeDouble(initialCapital, 10_000.0);
         if (trades == null || trades.isEmpty()) {
-            return PerformanceMetrics.empty(initialCapital);
+            return PerformanceMetrics.empty(safeInitialCapital);
         }
 
-        int totalTrades = trades.size();
-        int winningTrades = 0;
+        int totalFills = trades.size();
         double totalNetPnl = 0.0;
         double totalFees = 0.0;
-        double grossProfit = 0.0;
-        double grossLoss = 0.0;
+        double weightedEdgeSum = 0.0;
+        double weightedEdgeShares = 0.0;
 
-        double currentBalance = initialCapital;
-        double peakBalance = initialCapital;
-        double maxDrawdownUsd = 0.0;
-        double maxDrawdownPct = 0.0;
+        TreeMap<Long, CandleBucket> timedBuckets = new TreeMap<>();
+        List<CandleBucket> untimedBuckets = null;
 
-        double[] pnlReturns = new double[totalTrades];
-
-        for (int i = 0; i < totalTrades; i++) {
+        for (int i = 0; i < totalFills; i++) {
             TradeRecord t = trades.get(i);
-            if (t.isWin()) {
-                winningTrades++;
-                grossProfit += t.netPnl();
-            } else {
-                grossLoss += Math.abs(t.netPnl());
-            }
-
             totalNetPnl += t.netPnl();
             totalFees += t.feeUsd();
 
-            currentBalance += t.netPnl();
+            if (Double.isFinite(t.edge()) && Double.isFinite(t.shares()) && t.shares() > 0.0) {
+                weightedEdgeSum += t.edge() * t.shares();
+                weightedEdgeShares += t.shares();
+            }
+
+            long startSec = t.intervalStartSec();
+            if (startSec > 0L) {
+                CandleBucket bucket = timedBuckets.get(startSec);
+                if (bucket == null) {
+                    bucket = new CandleBucket();
+                    timedBuckets.put(startSec, bucket);
+                }
+                bucket.netPnl += t.netPnl();
+            } else {
+                if (untimedBuckets == null) {
+                    untimedBuckets = new ArrayList<>(4);
+                }
+                CandleBucket synthetic = new CandleBucket();
+                synthetic.netPnl = t.netPnl();
+                untimedBuckets.add(synthetic);
+            }
+        }
+
+        int untimedCount = untimedBuckets != null ? untimedBuckets.size() : 0;
+        int tradedCandles = timedBuckets.size() + untimedCount;
+
+        double[] candlePnls = new double[tradedCandles];
+        int fillIdx = 0;
+        for (Map.Entry<Long, CandleBucket> entry : timedBuckets.entrySet()) {
+            candlePnls[fillIdx++] = entry.getValue().netPnl;
+        }
+        if (untimedBuckets != null) {
+            for (int i = 0; i < untimedCount; i++) {
+                candlePnls[fillIdx++] = untimedBuckets.get(i).netPnl;
+            }
+        }
+
+        int winningCandles = 0;
+        int losingCandles = 0;
+        int breakevenCandles = 0;
+        double grossProfit = 0.0;
+        double grossLoss = 0.0;
+
+        double currentBalance = safeInitialCapital;
+        double peakBalance = safeInitialCapital;
+        double maxDrawdownUsd = 0.0;
+        double maxDrawdownPct = 0.0;
+        double returnDenomFloor = Math.max(safeInitialCapital * 0.01, 1.0);
+
+        double[] candleReturns = new double[tradedCandles];
+
+        for (int i = 0; i < tradedCandles; i++) {
+            double candlePnl = candlePnls[i];
+            if (candlePnl > PNL_EPS) {
+                winningCandles++;
+                grossProfit += candlePnl;
+            } else if (candlePnl < -PNL_EPS) {
+                losingCandles++;
+                grossLoss += -candlePnl;
+            } else {
+                breakevenCandles++;
+            }
+
+            double equityBefore = currentBalance;
+            currentBalance += candlePnl;
             if (currentBalance > peakBalance) {
                 peakBalance = currentBalance;
             }
@@ -102,79 +176,69 @@ public class PerformanceMetricsCalculator {
                 maxDrawdownPct = ddPct;
             }
 
-            double safeSize = Math.max(t.sizeUsd(), 1.0);
-            pnlReturns[i] = t.netPnl() / safeSize;
+            double denom = Math.max(equityBefore, returnDenomFloor);
+            candleReturns[i] = candlePnl / denom;
         }
 
-        int losingTrades = totalTrades - winningTrades;
-        double winRatePct = totalTrades > 0 ? ((double) winningTrades / totalTrades * 100.0) : 0.0;
+        int decidedCandles = winningCandles + losingCandles;
+        double winRatePct = decidedCandles > 0 ? ((double) winningCandles / decidedCandles * 100.0) : 0.0;
         double grossPnl = totalNetPnl + totalFees;
 
         double profitFactor;
-        if (grossLoss > 0.0) {
+        if (grossLoss > PNL_EPS) {
             profitFactor = grossProfit / grossLoss;
-        } else if (grossProfit > 0.0) {
-            profitFactor = 999.99;
+        } else if (grossProfit > PNL_EPS) {
+            profitFactor = RATIO_CAP;
         } else {
             profitFactor = 0.0;
         }
 
-        double evPerTrade = totalTrades > 0 ? (totalNetPnl / totalTrades) : 0.0;
+        double expectedValuePerCandle = tradedCandles > 0 ? (totalNetPnl / tradedCandles) : 0.0;
+        double avgEdgeAtFill = weightedEdgeShares > 0.0 ? (weightedEdgeSum / weightedEdgeShares) : 0.0;
 
         double sharpe = 0.0;
         double sortino = 0.0;
-        if (totalTrades > 1) {
+        if (tradedCandles > 1) {
             double sumRet = 0.0;
-            for (double r : pnlReturns) {
+            for (double r : candleReturns) {
                 sumRet += r;
             }
-            double meanRet = sumRet / totalTrades;
+            double meanRet = sumRet / tradedCandles;
 
             double varRet = 0.0;
-            for (double r : pnlReturns) {
-                varRet += (r - meanRet) * (r - meanRet);
-            }
-            double stdRet = Math.sqrt(varRet / (totalTrades - 1));
-
-            int downsideCount = 0;
-            for (double r : pnlReturns) {
+            double downsideSumSq = 0.0;
+            for (double r : candleReturns) {
+                double d = r - meanRet;
+                varRet += d * d;
                 if (r < 0.0) {
-                    downsideCount++;
+                    downsideSumSq += r * r;
                 }
             }
-
-            double downsideStd = stdRet;
-            if (downsideCount > 1) {
-                double downsideMean = 0.0;
-                for (double r : pnlReturns) {
-                    if (r < 0.0) downsideMean += r;
-                }
-                downsideMean /= downsideCount;
-                double dVar = 0.0;
-                for (double r : pnlReturns) {
-                    if (r < 0.0) dVar += (r - downsideMean) * (r - downsideMean);
-                }
-                downsideStd = Math.sqrt(dVar / (downsideCount - 1));
-            }
+            double stdRet = Math.sqrt(varRet / (tradedCandles - 1));
+            double downsideSemiDev = Math.sqrt(downsideSumSq / tradedCandles);
 
             double days = (Double.isFinite(durationDays) && durationDays > 0.0)
                     ? durationDays
-                    : computeUtcDurationDays(trades);
-            double tradesPerYear = totalTrades * (365.25 / days);
-            double annualizationFactor = Math.sqrt(tradesPerYear);
+                    : computeElapsedDurationDays(trades);
+            double candlesPerYear = tradedCandles * (DAYS_PER_YEAR / days);
+            double annualizationFactor = Math.sqrt(candlesPerYear);
 
-            if (stdRet > 0.0) {
+            if (stdRet > STAT_EPS) {
                 sharpe = (meanRet / stdRet) * annualizationFactor;
             }
-            if (downsideStd > 0.0) {
-                sortino = (meanRet / downsideStd) * annualizationFactor;
+            if (downsideSemiDev > STAT_EPS) {
+                sortino = (meanRet / downsideSemiDev) * annualizationFactor;
+            } else if (meanRet > STAT_EPS) {
+                sortino = RATIO_CAP;
             }
         }
 
         return new PerformanceMetrics(
-                totalTrades,
-                winningTrades,
-                losingTrades,
+                tradedCandles,
+                winningCandles,
+                losingCandles,
+                breakevenCandles,
+                totalFills,
                 sanitizeDouble(winRatePct, 0.0),
                 sanitizeDouble(totalNetPnl, 0.0),
                 sanitizeDouble(totalFees, 0.0),
@@ -184,12 +248,12 @@ public class PerformanceMetricsCalculator {
                 sanitizeDouble(profitFactor, 0.0),
                 sanitizeDouble(maxDrawdownUsd, 0.0),
                 sanitizeDouble(maxDrawdownPct, 0.0),
-                sanitizeDouble(evPerTrade, 0.0),
+                sanitizeDouble(expectedValuePerCandle, 0.0),
+                sanitizeDouble(avgEdgeAtFill, 0.0),
                 sanitizeDouble(sharpe, 0.0),
                 sanitizeDouble(sortino, 0.0),
-                sanitizeDouble(brierScore, 0.25),
-                sanitizeDouble(initialCapital, 10000.0),
-                sanitizeDouble(currentBalance, initialCapital)
+                safeInitialCapital,
+                sanitizeDouble(currentBalance, safeInitialCapital)
         );
     }
 
@@ -198,5 +262,9 @@ public class PerformanceMetricsCalculator {
             return defaultValue;
         }
         return val;
+    }
+
+    private static final class CandleBucket {
+        double netPnl;
     }
 }

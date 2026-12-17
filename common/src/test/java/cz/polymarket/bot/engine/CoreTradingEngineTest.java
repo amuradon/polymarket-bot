@@ -179,7 +179,8 @@ class CoreTradingEngineTest {
         ));
 
         assertThat(engine.getOrdersFilled()).isEqualTo(2L);
-        assertThat(engine.getOrdersRejected()).isEqualTo(1L);
+        assertThat(engine.getOrdersRejected()).isZero();
+        assertThat(engine.getOrdersRejectedLocal()).isEqualTo(1L);
         assertThat(engine.getOpenPositions()).hasSize(2);
         assertThat(engine.getOpenPositions().getFirst().modelProbability()).isCloseTo(0.68, within(1e-6));
 
@@ -587,6 +588,7 @@ class CoreTradingEngineTest {
                 "BUY", new BigDecimal("0.52"), new BigDecimal("10"), OrderType.FAK));
         assertThat(engine.requestMergePairedPositions()).isEqualTo(10L);
         TradeRecord profitMerge = engine.getCompletedTradesHistory().getLast();
+        assertThat(profitMerge.side()).isEqualTo(TradeDirection.PAIRED);
         assertThat(profitMerge.exitReason()).isEqualTo("Paired Merge ($1.00)");
         assertThat(profitMerge.modelProbability()).isCloseTo(1.00, within(1e-9));
         assertThat(profitMerge.edge()).isCloseTo(0.03, within(1e-9));
@@ -605,6 +607,7 @@ class CoreTradingEngineTest {
                 "BUY", new BigDecimal("0.52"), new BigDecimal("10"), OrderType.FAK));
         assertThat(engine.requestMergePairedPositions()).isEqualTo(10L);
         TradeRecord lossMerge = engine.getCompletedTradesHistory().getLast();
+        assertThat(lossMerge.side()).isEqualTo(TradeDirection.PAIRED);
         assertThat(lossMerge.exitReason()).isEqualTo("Paired Merge ($1.00)");
         assertThat(lossMerge.modelProbability()).isCloseTo(1.00, within(1e-9));
         assertThat(lossMerge.edge()).isCloseTo(-0.03, within(1e-9));

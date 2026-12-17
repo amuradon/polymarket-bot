@@ -8,6 +8,7 @@ import cz.polymarket.bot.backtest.data.BacktestRunRequest;
 import cz.polymarket.bot.backtest.engine.BacktestCancelledException;
 import cz.polymarket.bot.backtest.engine.BacktestEngine;
 import cz.polymarket.bot.backtest.engine.BacktestResult;
+import cz.polymarket.bot.calculator.ExecutionMetrics;
 import cz.polymarket.bot.calculator.PerformanceMetrics;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -96,6 +97,7 @@ class BacktestJobManagerTest {
                     new BacktestRunConfig("AlmachMakerStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-05",
                             10000.0, 15L, 190L, 10L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 100L, 50L, 50L, Map.of(), Map.of()),
                     PerformanceMetrics.empty(10000.0),
+                    ExecutionMetrics.EMPTY,
                     List.of(),
                     List.of(),
                     false,

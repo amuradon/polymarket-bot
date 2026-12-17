@@ -2801,7 +2801,12 @@ public class StrategyTradingEngine {
 
         long submitted = 0L;
         long filled = 0L;
+        long fillEvents = 0L;
+        long cancelled = 0L;
         long rejected = 0L;
+        long rejectedLocal = 0L;
+        long lateFills = 0L;
+        double pendingSettlementUsd = 0.0;
         long staleSkipped = 0L;
         long lastAgeMs = 0L;
         long maxAgeMs = 0L;
@@ -2814,7 +2819,12 @@ public class StrategyTradingEngine {
                 }
                 submitted += inst.coreEngine.getOrdersSubmitted();
                 filled += inst.coreEngine.getOrdersFilled();
+                fillEvents += inst.coreEngine.getFillEvents();
+                cancelled += inst.coreEngine.getOrdersCancelled();
                 rejected += inst.coreEngine.getOrdersRejected();
+                rejectedLocal += inst.coreEngine.getOrdersRejectedLocal();
+                lateFills += inst.coreEngine.getLatePostCancelFills();
+                pendingSettlementUsd += inst.coreEngine.getPendingSettlementUsd();
                 staleSkipped += inst.coreEngine.getStaleQuotesSkipped();
                 lastAgeMs = Math.max(lastAgeMs, inst.coreEngine.getLastQuoteAgeMs());
                 maxAgeMs = Math.max(maxAgeMs, inst.coreEngine.getMaxQuoteAgeMsObserved());
@@ -2845,7 +2855,12 @@ public class StrategyTradingEngine {
                 sys.maxHeapMb(),
                 submitted,
                 filled,
+                fillEvents,
+                cancelled,
                 rejected,
+                rejectedLocal,
+                lateFills,
+                pendingSettlementUsd,
                 staleSkipped,
                 conflatedQuotesCount.get(),
                 lastAgeMs,
@@ -3733,10 +3748,8 @@ public class StrategyTradingEngine {
     }
 
     private StrategyInstanceStatusDto toInstanceStatusDtoLocked(ManagedStrategyInstance inst) {
-        PerformanceMetrics metrics = (inst.config.mode() == StrategyMode.PAPER || inst.config.mode() == StrategyMode.LIVE)
-                ? tradeHistoryRepository.getMetricsReadOnly(
-                        inst.config.instanceId(), inst.config.executionMode(), inst.config.allocatedCapitalUsd())
-                : null;
+        PerformanceMetrics metrics = tradeHistoryRepository.getMetricsReadOnly(
+                inst.config.instanceId(), inst.config.executionMode(), inst.config.allocatedCapitalUsd());
         return new StrategyInstanceStatusDto(
                 inst.config,
                 inst.runtimeState,
@@ -3745,12 +3758,17 @@ public class StrategyTradingEngine {
                 inst.coreEngine.getCashBalanceUsd(),
                 inst.coreEngine.getRealizedEquityUsd(),
                 inst.coreEngine.getReservedBuyCollateralUsd(),
+                inst.coreEngine.getPendingSettlementUsd(),
                 List.copyOf(inst.coreEngine.getOpenPositions()),
                 inst.coreEngine.getOpenOrders(),
                 metrics,
                 inst.coreEngine.getOrdersSubmitted(),
                 inst.coreEngine.getOrdersFilled(),
+                inst.coreEngine.getFillEvents(),
+                inst.coreEngine.getOrdersCancelled(),
                 inst.coreEngine.getOrdersRejected(),
+                inst.coreEngine.getOrdersRejectedLocal(),
+                inst.coreEngine.getLatePostCancelFills(),
                 inst.coreEngine.getLastOrderRttMs(),
                 inst.coreEngine.isClobCongestionTripped(),
                 inst.coreEngine.getClobEmaRttMs(),
@@ -4441,13 +4459,7 @@ public class StrategyTradingEngine {
         public void onCandleSettled(
                 long candleStartSec,
                 TradeDirection outcome,
-                List<TradeRecord> settledTrades,
-                double modelProbUpBeforeReset) {
-            if (inst.config.mode() == StrategyMode.PAPER || inst.config.mode() == StrategyMode.LIVE) {
-                tradeHistoryRepository.recordCandleOutcome(
-                        inst.config.instanceId(), inst.config.executionMode(),
-                        candleStartSec, modelProbUpBeforeReset, outcome);
-            }
+                List<TradeRecord> settledTrades) {
             if (inst.paperExecutionEngine != null) {
                 long activeSec = inst.coreEngine.getActiveCandleStartSec();
                 if (activeSec <= 0L || candleStartSec == activeSec) {
@@ -4595,7 +4607,7 @@ public class StrategyTradingEngine {
         if (timeframe == null
                 || candleStartSec <= 0L
                 || authoritativeOutcome == null
-                || authoritativeOutcome == TradeDirection.NO_TRADE) {
+                || !authoritativeOutcome.isDirectional()) {
             return 0;
         }
         TimeframeMarketContext tfCtx = timeframeContexts.get(timeframe);
@@ -4639,9 +4651,6 @@ public class StrategyTradingEngine {
                     inst.config.instanceId(),
                     inst.config.executionMode(),
                     candleStartSec,
-                    recon.previousOutcome(),
-                    recon.authoritativeOutcome(),
-                    recon.modelProbUpBeforeReset(),
                     recon.correctedTrades());
             Log.warnf("[%s][%s] Reconciled candle %d outcome flip (%s -> %s, payoutDelta=$%+.2f, newPayout=$%.2f)",
                     inst.config.instanceId(), timeframe.getCode(), candleStartSec,

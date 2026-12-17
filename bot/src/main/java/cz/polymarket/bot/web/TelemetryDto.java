@@ -31,10 +31,15 @@ import java.util.List;
  * @param totalGcPauseMs         total GC pause duration in milliseconds
  * @param usedHeapMb             used JVM heap memory in MiB
  * @param maxHeapMb              max JVM heap memory in MiB
- * @param ordersSubmitted        total orders submitted in current session
- * @param ordersFilled           total orders matched/filled in current session
- * @param ordersRejected         total orders rejected or unfilled in current session
- * @param staleQuotesSkipped     total quotes skipped due to exceeding {@code maxQuoteAgeMs}
+ * @param ordersSubmitted        total LIVE orders submitted in current session
+ * @param ordersFilled           total distinct LIVE orders filled in current session
+ * @param fillEvents             total LIVE individual fill / partial-fill execution events
+ * @param ordersCancelled        total LIVE submitted orders cancelled cleanly
+ * @param ordersRejected         total LIVE submitted orders rejected or expired by the exchange
+ * @param ordersRejectedLocal    total LIVE orders blocked locally before submission
+ * @param latePostCancelFills    total LIVE maker fills booked after cancel or candle rollover
+ * @param pendingSettlementUsd   total LIVE pending on-chain merge/redeem settlement USD
+ * @param staleQuotesSkipped     total LIVE quotes skipped due to exceeding {@code maxQuoteAgeMs}
  * @param conflatedQuotesCount   total intermediate orderbook quotes overwritten in {@code stagedQuoteSlot}
  * @param lastQuoteAgeMs         age in milliseconds of the most recently evaluated orderbook quote
  * @param maxQuoteAgeMsObserved  maximum observed age in milliseconds of an evaluated orderbook quote
@@ -67,7 +72,12 @@ public record TelemetryDto(
         long maxHeapMb,
         long ordersSubmitted,
         long ordersFilled,
+        long fillEvents,
+        long ordersCancelled,
         long ordersRejected,
+        long ordersRejectedLocal,
+        long latePostCancelFills,
+        double pendingSettlementUsd,
         long staleQuotesSkipped,
         long conflatedQuotesCount,
         long lastQuoteAgeMs,

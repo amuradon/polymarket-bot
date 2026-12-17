@@ -16,6 +16,7 @@ import cz.polymarket.bot.strategy.StrategyParameterService;
 import cz.polymarket.bot.strategy.StrategyParameterService.ConfiguredStrategy;
 import cz.polymarket.bot.backtest.stream.BacktestEvent;
 import cz.polymarket.bot.backtest.stream.ChronologicalEventStreamer;
+import cz.polymarket.bot.calculator.ExecutionMetrics;
 import cz.polymarket.bot.calculator.PerformanceMetrics;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
 import cz.polymarket.bot.domain.PolymarketFeeSchedule;
@@ -727,7 +728,6 @@ public class BacktestEngine {
         List<TradeRecord> trades = new ArrayList<>();
         List<MarketEquityPoint> marketPoints = new ArrayList<>(remainingMarketCount);
         Map<Long, Integer> candleStartToPointIdx = new HashMap<>(Math.max(16, remainingMarketCount));
-        double brierSum = 0.0;
         int evaluatedCount = 0;
         int completedDays = 0;
         int completedMarkets = 0;
@@ -841,8 +841,8 @@ public class BacktestEngine {
                         // Drain pending cross-candle /ws/user fills and delayed settlements up to tStartMs before warm-up mode
                         currentMarketTrades.clear();
                         coreEngine.setWarmupMode(false);
-                        drainScheduledActionsUpTo(streamer, coreEngine, tStartMs);
-                        applyLateTradesToPriorMarkets(
+                        drainScheduledActionsAndReconcile(
+                                streamer, coreEngine, tStartMs,
                                 currentMarketTrades, trades, marketPoints, candleStartToPointIdx, traceEnabled);
                         currentMarketTrades.clear();
                     }
@@ -870,9 +870,15 @@ public class BacktestEngine {
                     scheduleRecordedProbesForSlice(
                             streamer, coreEngine, dayOrderLatency, dayProbeCursor, tStartMs, tEndMs);
 
-                    double brierDiffSq = 0.0;
                     boolean evaluated = false;
                     long lastSeededClobTs = -1L;
+                    long subBeforeCandle = coreEngine.getOrdersSubmitted();
+                    long filBeforeCandle = coreEngine.getOrdersFilled();
+                    long fevBeforeCandle = coreEngine.getFillEvents();
+                    long canBeforeCandle = coreEngine.getOrdersCancelled();
+                    long rejBeforeCandle = coreEngine.getOrdersRejected();
+                    long lrejBeforeCandle = coreEngine.getOrdersRejectedLocal();
+                    long latBeforeCandle = coreEngine.getLatePostCancelFills();
                     boolean quoteWindowEntered = !windowedClob;
                     final boolean[] priceToBeatConfirmedInCandle = new boolean[]{false};
 
@@ -935,18 +941,45 @@ public class BacktestEngine {
                                         }
                                     }
                                 } else if (e.type() == BacktestEvent.CandleLifecycleType.CANDLE_CLOSE) {
-                                    double pModelUp = coreEngine.estimateCurrentModelProbUp();
                                     coreEngine.resolveCandle(actualOutcome, market.twapClose(), evTs);
                                     executionEngine.clearAllRestingOrders();
-                                    double actualUp = (actualOutcome == TradeDirection.UP) ? 1.0 : 0.0;
-                                    double diff = pModelUp - actualUp;
-                                    brierDiffSq = diff * diff;
                                     evaluated = true;
                                 }
                             }
                             case BacktestEvent.ScheduledEngineActionEvent e -> {
+                                int tradesBeforeAction = currentMarketTrades.size();
+                                long subBeforeAction = coreEngine.getOrdersSubmitted();
+                                long filBeforeAction = coreEngine.getOrdersFilled();
+                                long fevBeforeAction = coreEngine.getFillEvents();
+                                long canBeforeAction = coreEngine.getOrdersCancelled();
+                                long rejBeforeAction = coreEngine.getOrdersRejected();
+                                long lrejBeforeAction = coreEngine.getOrdersRejectedLocal();
+                                long latBeforeAction = coreEngine.getLatePostCancelFills();
                                 coreEngine.setCurrentClockMs(evTs);
                                 e.action().run();
+                                if (currentMarketTrades.size() > tradesBeforeAction) {
+                                    Integer priorIdx = findPriorCandlePointIndex(
+                                            currentMarketTrades, tradesBeforeAction, tStart, candleStartToPointIdx);
+                                    if (priorIdx != null) {
+                                        int dSub = (int) Math.max(0L, coreEngine.getOrdersSubmitted() - subBeforeAction);
+                                        int dFil = (int) Math.max(0L, coreEngine.getOrdersFilled() - filBeforeAction);
+                                        int dFev = (int) Math.max(0L, coreEngine.getFillEvents() - fevBeforeAction);
+                                        int dCan = (int) Math.max(0L, coreEngine.getOrdersCancelled() - canBeforeAction);
+                                        int dRej = (int) Math.max(0L, coreEngine.getOrdersRejected() - rejBeforeAction);
+                                        int dLrej = (int) Math.max(0L, coreEngine.getOrdersRejectedLocal() - lrejBeforeAction);
+                                        int dLat = (int) Math.max(0L, coreEngine.getLatePostCancelFills() - latBeforeAction);
+                                        if (addExecutionDeltasToPoint(
+                                                marketPoints, priorIdx, dSub, dFil, dFev, dCan, dRej, dLrej, dLat)) {
+                                            subBeforeCandle += dSub;
+                                            filBeforeCandle += dFil;
+                                            fevBeforeCandle += dFev;
+                                            canBeforeCandle += dCan;
+                                            rejBeforeCandle += dRej;
+                                            lrejBeforeCandle += dLrej;
+                                            latBeforeCandle += dLat;
+                                        }
+                                    }
+                                }
                             }
                             case BacktestEvent.PolymarketClobFrameEvent e -> {
                                 coreEngine.setCurrentClockMs(evTs);
@@ -1030,8 +1063,14 @@ public class BacktestEngine {
                     }
 
                     if (evaluated) {
-                        brierSum += brierDiffSq;
                         evaluatedCount++;
+                        int marketOrdersSubmitted = (int) Math.max(0L, coreEngine.getOrdersSubmitted() - subBeforeCandle);
+                        int marketOrdersFilled = (int) Math.max(0L, coreEngine.getOrdersFilled() - filBeforeCandle);
+                        int marketFillEvents = (int) Math.max(0L, coreEngine.getFillEvents() - fevBeforeCandle);
+                        int marketOrdersCancelled = (int) Math.max(0L, coreEngine.getOrdersCancelled() - canBeforeCandle);
+                        int marketOrdersRejected = (int) Math.max(0L, coreEngine.getOrdersRejected() - rejBeforeCandle);
+                        int marketOrdersRejectedLocal = (int) Math.max(0L, coreEngine.getOrdersRejectedLocal() - lrejBeforeCandle);
+                        int marketLateFills = (int) Math.max(0L, coreEngine.getLatePostCancelFills() - latBeforeCandle);
                         candleStartToPointIdx.put(tStart, marketPoints.size());
                         marketPoints.add(new MarketEquityPoint(
                                 tStart,
@@ -1040,16 +1079,22 @@ public class BacktestEngine {
                                 marketWinningTrades,
                                 marketNetPnl,
                                 marketFees,
-                                brierDiffSq,
+                                marketOrdersSubmitted,
+                                marketOrdersFilled,
+                                marketFillEvents,
+                                marketOrdersCancelled,
+                                marketOrdersRejected,
+                                marketOrdersRejectedLocal,
+                                marketLateFills,
                                 true,
                                 coreEngine.getRealizedEquityUsd()
                         ));
                     }
 
                     if (Log.isDebugEnabled()) {
-                        Log.debugf("Market summary at %d (%s): outcome=%s, trades=%d, wins=%d, netPnl=%.2f, brierDiffSq=%.4f",
+                        Log.debugf("Market summary at %d (%s): outcome=%s, fills=%d, wins=%d, netPnl=%.2f",
                                 tStart, market.datetimeUtc(), actualOutcome,
-                                marketTradesCount, marketWinningTrades, marketNetPnl, brierDiffSq);
+                                marketTradesCount, marketWinningTrades, marketNetPnl);
                     }
                 }
 
@@ -1062,8 +1107,8 @@ public class BacktestEngine {
             // Drain any remaining post-final-candle /ws/user late fills and delayed settlements
             currentMarketTrades.clear();
             coreEngine.setWarmupMode(false);
-            drainScheduledActionsUpTo(streamer, coreEngine, Long.MAX_VALUE);
-            applyLateTradesToPriorMarkets(
+            drainScheduledActionsAndReconcile(
+                    streamer, coreEngine, Long.MAX_VALUE,
                     currentMarketTrades, trades, marketPoints, candleStartToPointIdx, Log.isTraceEnabled());
             currentMarketTrades.clear();
         }
@@ -1092,6 +1137,8 @@ public class BacktestEngine {
                 effectiveAppliedOverrides
         );
 
+        ExecutionMetrics executionMetrics = coreEngine.getExecutionMetrics();
+
         if (merging) {
             return historyRepository.mergeRunDays(
                     targetRunId,
@@ -1105,9 +1152,9 @@ public class BacktestEngine {
             );
         }
 
-        double avgBrier = evaluatedCount > 0 ? (brierSum / evaluatedCount) : 0.25;
-        double durationDays = Math.max(1.0, ChronoUnit.DAYS.between(parsedStart, parsedEnd) + 1.0);
-        PerformanceMetrics metrics = metricsCalculator.calculate(trades, capital, avgBrier, durationDays);
+        double durationDays = computeEvaluatedDurationDays(
+                marketPoints, timeframe.getDurationSeconds(), parsedStart, parsedEnd);
+        PerformanceMetrics metrics = metricsCalculator.calculate(trades, capital, durationDays);
 
         BacktestResult result = new BacktestResult(
                 targetRunId,
@@ -1119,6 +1166,7 @@ public class BacktestEngine {
                 markets.size(),
                 runConfig,
                 metrics,
+                executionMetrics,
                 Collections.unmodifiableList(marketPoints),
                 Collections.unmodifiableList(trades),
                 false,
@@ -1127,17 +1175,42 @@ public class BacktestEngine {
 
         historyRepository.saveRun(result);
         if (Log.isInfoEnabled()) {
-            Log.infof("Completed backtest runId=%s for strategy=%s on %s: totalMarkets=%d, evaluatedMarkets=%d, totalTrades=%d, netPnl=%.2f, winRate=%.2f%%, ordersSubmitted=%d, ordersFilled=%d, fillEvents=%d, ordersCancelled=%d, ordersRejected=%d, ambiguousCancels=%d, latePostCancelFills=%d, clobLatencyMode=%s, replayCoveredDays=%d/%d, clobBreakerTrips=%d, durationMs=%d",
-                    targetRunId, activeStrategy.getName(), sym, markets.size(), evaluatedCount, trades.size(),
+            Log.infof("Completed backtest runId=%s for strategy=%s on %s: totalMarkets=%d, evaluatedMarkets=%d, tradedCandles=%d, totalFills=%d, netPnl=%.2f, winRate=%.2f%%, ordersSubmitted=%d, ordersFilled=%d, fillEvents=%d, ordersCancelled=%d, ordersRejected=%d, ordersRejectedLocal=%d, ambiguousCancels=%d, latePostCancelFills=%d, clobLatencyMode=%s, replayCoveredDays=%d/%d, clobBreakerTrips=%d, durationMs=%d",
+                    targetRunId, activeStrategy.getName(), sym, markets.size(), evaluatedCount,
+                    metrics.tradedCandles(), metrics.totalFills(),
                     metrics.totalNetPnl(), metrics.winRatePct(),
-                    coreEngine.getOrdersSubmitted(), coreEngine.getOrdersFilled(), coreEngine.getFillEvents(),
-                    coreEngine.getOrdersCancelled(), coreEngine.getOrdersRejected(),
+                    executionMetrics.ordersSubmitted(), executionMetrics.ordersFilled(), executionMetrics.fillEvents(),
+                    executionMetrics.ordersCancelled(), executionMetrics.ordersRejected(),
+                    executionMetrics.ordersRejectedLocal(),
                     executionEngine.getProtocolCoordinator().getAmbiguousCancelCount(),
-                    coreEngine.getLatePostCancelFills(),
+                    executionMetrics.latePostCancelFills(),
                     latencyModelConfig.mode(), replayCoveredDays, completedDays,
                     coreEngine.getClobCongestionTripCount(), durationMs);
         }
         return result;
+    }
+
+    private static double computeEvaluatedDurationDays(
+            List<MarketEquityPoint> marketPoints,
+            long timeframeSeconds,
+            LocalDate fallbackStart,
+            LocalDate fallbackEnd) {
+        if (marketPoints != null && !marketPoints.isEmpty()) {
+            long minStart = Long.MAX_VALUE;
+            long maxStart = Long.MIN_VALUE;
+            for (int i = 0, n = marketPoints.size(); i < n; i++) {
+                long ts = marketPoints.get(i).tStart();
+                if (ts > 0L) {
+                    if (ts < minStart) minStart = ts;
+                    if (ts > maxStart) maxStart = ts;
+                }
+            }
+            if (minStart != Long.MAX_VALUE) {
+                long step = Math.max(60L, timeframeSeconds);
+                return Math.max(step / 86_400.0, ((maxStart - minStart) + step) / 86_400.0);
+            }
+        }
+        return Math.max(1.0, ChronoUnit.DAYS.between(fallbackStart, fallbackEnd) + 1.0);
     }
 
     private BacktestEvent[] loadPolyBoltWindowWithCache(
@@ -1201,26 +1274,105 @@ public class BacktestEngine {
         streamer.clearCandleSlice();
     }
 
-    private static void drainScheduledActionsUpTo(
+    private static void drainScheduledActionsAndReconcile(
             ChronologicalEventStreamer streamer,
             CoreTradingEngine coreEngine,
-            long maxTimestampMs) {
-        BacktestEvent.ScheduledEngineActionEvent action;
-        while ((action = streamer.pollNextScheduledActionUpTo(maxTimestampMs)) != null) {
-            coreEngine.setCurrentClockMs(action.timestampMs());
-            action.action().run();
-        }
-    }
-
-    private static void applyLateTradesToPriorMarkets(
-            List<TradeRecord> lateTrades,
+            long maxTimestampMs,
+            List<TradeRecord> currentMarketTrades,
             List<TradeRecord> allTrades,
             List<MarketEquityPoint> marketPoints,
             Map<Long, Integer> candleStartToPointIdx,
             boolean traceEnabled) {
-        for (int i = 0, n = lateTrades.size(); i < n; i++) {
-            recordLateTradeOnPriorPoint(lateTrades.get(i), allTrades, marketPoints, candleStartToPointIdx, traceEnabled);
+        BacktestEvent.ScheduledEngineActionEvent action;
+        while ((action = streamer.pollNextScheduledActionUpTo(maxTimestampMs)) != null) {
+            int tradesBefore = currentMarketTrades.size();
+            long subBefore = coreEngine.getOrdersSubmitted();
+            long filBefore = coreEngine.getOrdersFilled();
+            long fevBefore = coreEngine.getFillEvents();
+            long canBefore = coreEngine.getOrdersCancelled();
+            long rejBefore = coreEngine.getOrdersRejected();
+            long lrejBefore = coreEngine.getOrdersRejectedLocal();
+            long latBefore = coreEngine.getLatePostCancelFills();
+
+            coreEngine.setCurrentClockMs(action.timestampMs());
+            action.action().run();
+
+            Integer targetIdx = null;
+            for (int i = tradesBefore, n = currentMarketTrades.size(); i < n; i++) {
+                TradeRecord lateTrade = currentMarketTrades.get(i);
+                recordLateTradeOnPriorPoint(lateTrade, allTrades, marketPoints, candleStartToPointIdx, traceEnabled);
+                Integer matchedIdx = candleStartToPointIdx.get(lateTrade.intervalStartSec());
+                if (matchedIdx != null) {
+                    targetIdx = matchedIdx;
+                }
+            }
+            int dSub = (int) Math.max(0L, coreEngine.getOrdersSubmitted() - subBefore);
+            int dFil = (int) Math.max(0L, coreEngine.getOrdersFilled() - filBefore);
+            int dFev = (int) Math.max(0L, coreEngine.getFillEvents() - fevBefore);
+            int dCan = (int) Math.max(0L, coreEngine.getOrdersCancelled() - canBefore);
+            int dRej = (int) Math.max(0L, coreEngine.getOrdersRejected() - rejBefore);
+            int dLrej = (int) Math.max(0L, coreEngine.getOrdersRejectedLocal() - lrejBefore);
+            int dLat = (int) Math.max(0L, coreEngine.getLatePostCancelFills() - latBefore);
+            if (dSub > 0 || dFil > 0 || dFev > 0 || dCan > 0 || dRej > 0 || dLrej > 0 || dLat > 0) {
+                int resolvedIdx = (targetIdx != null) ? targetIdx : (marketPoints.size() - 1);
+                addExecutionDeltasToPoint(marketPoints, resolvedIdx, dSub, dFil, dFev, dCan, dRej, dLrej, dLat);
+            }
         }
+    }
+
+    private static Integer findPriorCandlePointIndex(
+            List<TradeRecord> currentMarketTrades,
+            int fromIndex,
+            long activeCandleStartSec,
+            Map<Long, Integer> candleStartToPointIdx) {
+        Integer matched = null;
+        for (int i = fromIndex, n = currentMarketTrades.size(); i < n; i++) {
+            long tradeCandleStart = currentMarketTrades.get(i).intervalStartSec();
+            if (tradeCandleStart != activeCandleStartSec) {
+                Integer idx = candleStartToPointIdx.get(tradeCandleStart);
+                if (idx != null) {
+                    matched = idx;
+                }
+            }
+        }
+        return matched;
+    }
+
+    private static boolean addExecutionDeltasToPoint(
+            List<MarketEquityPoint> marketPoints,
+            int pointIdx,
+            int dSub,
+            int dFil,
+            int dFev,
+            int dCan,
+            int dRej,
+            int dLrej,
+            int dLat) {
+        if (pointIdx < 0 || pointIdx >= marketPoints.size()) {
+            return false;
+        }
+        if (dSub == 0 && dFil == 0 && dFev == 0 && dCan == 0 && dRej == 0 && dLrej == 0 && dLat == 0) {
+            return false;
+        }
+        MarketEquityPoint prev = marketPoints.get(pointIdx);
+        marketPoints.set(pointIdx, new MarketEquityPoint(
+                prev.tStart(),
+                prev.dateUtc(),
+                prev.tradesCount(),
+                prev.winningTrades(),
+                prev.netPnl(),
+                prev.feesUsd(),
+                prev.ordersSubmitted() + dSub,
+                prev.ordersFilled() + dFil,
+                prev.fillEvents() + dFev,
+                prev.ordersCancelled() + dCan,
+                prev.ordersRejected() + dRej,
+                prev.ordersRejectedLocal() + dLrej,
+                prev.latePostCancelFills() + dLat,
+                prev.evaluated(),
+                prev.balanceAfter()
+        ));
+        return true;
     }
 
     private static void recordLateTradeOnPriorPoint(
@@ -1240,7 +1392,13 @@ public class BacktestEngine {
                     prev.winningTrades() + (finalizedTrade.isWin() ? 1 : 0),
                     prev.netPnl() + finalizedTrade.netPnl(),
                     prev.feesUsd() + finalizedTrade.feeUsd(),
-                    prev.brierDiffSq(),
+                    prev.ordersSubmitted(),
+                    prev.ordersFilled(),
+                    prev.fillEvents(),
+                    prev.ordersCancelled(),
+                    prev.ordersRejected(),
+                    prev.ordersRejectedLocal(),
+                    prev.latePostCancelFills(),
                     prev.evaluated(),
                     prev.balanceAfter() + finalizedTrade.netPnl()
             ));

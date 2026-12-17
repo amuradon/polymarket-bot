@@ -1352,10 +1352,21 @@ class StrategyTradingEngineTest {
                 BigDecimal.valueOf(0.52), BigDecimal.valueOf(10.0), OrderType.FAK));
         assertThat(paperCore.getOrdersSubmitted()).isEqualTo(1L);
 
-        // Global TelemetryDto must NOT be polluted by PAPER orders/RTTs
+        // Global TelemetryDto must NOT be polluted by PAPER orders/RTTs/maker counters
         cz.polymarket.bot.web.TelemetryDto telemetry = engine.getTelemetry();
         assertThat(telemetry.ordersSubmitted()).isZero();
         assertThat(telemetry.ordersFilled()).isZero();
+        assertThat(telemetry.fillEvents()).isZero();
+        assertThat(telemetry.ordersCancelled()).isZero();
+        assertThat(telemetry.ordersRejectedLocal()).isZero();
+        assertThat(telemetry.latePostCancelFills()).isZero();
+        assertThat(telemetry.pendingSettlementUsd()).isZero();
+
+        // Instance status exposes maker counters and metrics even while PAPER/OFF
+        cz.polymarket.bot.web.StrategyInstanceStatusDto paperStatus = engine.getInstanceStatus("paper-only-15m");
+        assertThat(paperStatus.ordersSubmitted()).isEqualTo(1L);
+        assertThat(paperStatus.metrics()).isNotNull();
+        assertThat(paperStatus.pendingSettlementUsd()).isGreaterThanOrEqualTo(0.0);
 
         // Record a trade, turn instance OFF, then resetInstance(..., true) MUST wipe persisted Zstd history in OFF mode
         tradeHistoryRepository.recordTrade("paper-only-15m", StrategyMode.PAPER, new cz.polymarket.bot.domain.TradeRecord(

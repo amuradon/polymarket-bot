@@ -173,7 +173,7 @@ export class BacktestChartsController {
                 axisLabel: {
                     color: "#475569",
                     fontSize: 11,
-                    formatter: (val) => isPct ? `${val.toFixed(1)}%` : `$${formatCompactNum(val)}`
+                    formatter: (val) => isPct ? `${val.toFixed(1)}%` : formatCompactUsd(val)
                 },
                 splitLine: { lineStyle: { color: "#f1f5f9" } }
             },
@@ -252,7 +252,7 @@ export class BacktestChartsController {
                 axisLabel: {
                     color: "#475569",
                     fontSize: 11,
-                    formatter: (val) => isDrawdown ? `${val.toFixed(1)}%` : `$${formatCompactNum(val)}`
+                    formatter: (val) => isDrawdown ? `${val.toFixed(1)}%` : formatCompactUsd(val)
                 },
                 splitLine: { lineStyle: { color: "#f1f5f9" } }
             },
@@ -293,15 +293,14 @@ function formatMainTooltip(params, isPct, isDay, timeframeBySeriesName) {
         const tf = timeframeBySeriesName ? timeframeBySeriesName.get(item.seriesName) : null;
         const tfLabel = tf && !String(item.seriesName).includes(`[${tf}]`) ? ` [${tf}]` : "";
         const primary = isPct
-            ? `${pt.returnPct >= 0 ? "+" : ""}${pt.returnPct.toFixed(2)}% ($${pt.cumulativePnlUsd.toFixed(2)})`
-            : `${pt.cumulativePnlUsd >= 0 ? "+" : ""}$${pt.cumulativePnlUsd.toFixed(2)} (${pt.returnPct >= 0 ? "+" : ""}${pt.returnPct.toFixed(2)}%)`;
-        const periodSign = pt.periodPnlUsd >= 0 ? "+" : "";
+            ? `${pt.returnPct >= 0 ? "+" : ""}${pt.returnPct.toFixed(2)}% (${formatSignedUsd(pt.cumulativePnlUsd)})`
+            : `${formatSignedUsd(pt.cumulativePnlUsd)} (${pt.returnPct >= 0 ? "+" : ""}${pt.returnPct.toFixed(2)}%)`;
         html += `<div style="display:flex;justify-content:space-between;gap:14px;margin:2px 0;">
             <span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${item.color};margin-right:6px;"></span>${escapeHtml(item.seriesName)}${escapeHtml(tfLabel)}</span>
             <strong>${primary}</strong>
         </div>
         <div style="font-size:11px;color:#64748b;margin-bottom:4px;padding-left:14px;">
-            Období: ${periodSign}$${pt.periodPnlUsd.toFixed(2)} · Obchody: ${pt.tradesCount} (výhry: ${pt.winningTrades}) · DD: -${pt.drawdownPct.toFixed(2)}%
+            Období: ${formatSignedUsd(pt.periodPnlUsd)} · Filly: ${pt.tradesCount} (výhry: ${pt.winningTrades}) · DD: -${pt.drawdownPct.toFixed(2)}%
         </div>`;
     }
     return html;
@@ -317,13 +316,23 @@ function formatSubTooltip(params, isDrawdown) {
         if (!pt) continue;
         const text = isDrawdown
             ? `-${pt.drawdownPct.toFixed(2)}% (-$${pt.drawdownUsd.toFixed(2)})`
-            : `${pt.periodPnlUsd >= 0 ? "+" : ""}$${pt.periodPnlUsd.toFixed(2)} (${pt.tradesCount} obch.)`;
+            : `${formatSignedUsd(pt.periodPnlUsd)} (${pt.tradesCount} fillů)`;
         html += `<div style="display:flex;justify-content:space-between;gap:12px;">
             <span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${item.color};margin-right:6px;"></span>${escapeHtml(item.seriesName)}</span>
             <strong>${text}</strong>
         </div>`;
     }
     return html;
+}
+
+function formatSignedUsd(val) {
+    const num = Number(val) || 0;
+    return `${num >= 0 ? "+" : "-"}$${Math.abs(num).toFixed(2)}`;
+}
+
+function formatCompactUsd(val) {
+    const num = Number(val) || 0;
+    return `${num < 0 ? "-" : ""}$${formatCompactNum(Math.abs(num))}`;
 }
 
 function formatCompactNum(val) {

@@ -761,7 +761,7 @@
                     <th>State</th>
                     <th>Cash / Equity</th>
                     <th>Positions / Orders</th>
-                    <th>Orders (S / F / R)</th>
+                    <th>Orders (S / F / C / R)</th>
                     <th>Actions</th>
                 </tr>
                 </thead>
@@ -799,14 +799,14 @@
                         </td>
                         <td data-label="Cash / Equity">
                             <div>${inst.cashBalanceUsd} / ${inst.realizedEquityUsd}</div>
-                            <div style="font-size: 11px; color: var(--text-secondary);">Reserved: ${inst.reservedBuyUsd}</div>
+                            <div style="font-size: 11px; color: var(--text-secondary);">Reserved: ${inst.reservedBuyUsd}{#if inst.pendingSettlementUsd > 0} · Pending: ${inst.pendingSettlementUsd}{/if}</div>
                         </td>
                         <td data-label="Positions / Orders">
                             {inst.openPositions.size} pos / {inst.openOrders.size} ord
                         </td>
-                        <td data-label="Orders (S/F/R)">
-                            {inst.ordersSubmitted} / {inst.ordersFilled} / {inst.ordersRejected}
-                            <div style="font-size: 11px; color: var(--text-secondary);">RTT: {inst.lastOrderRttMs} ms</div>
+                        <td data-label="Orders (S/F/C/R)">
+                            {inst.ordersSubmitted} / {inst.ordersFilled} / {inst.ordersCancelled} / {inst.ordersRejected}
+                            <div style="font-size: 11px; color: var(--text-secondary);">Fills: {inst.fillEvents}{#if inst.latePostCancelFills > 0} · Late: {inst.latePostCancelFills}{/if}{#if inst.ordersRejectedLocal > 0} · LocalRej: {inst.ordersRejectedLocal}{/if} · RTT: {inst.lastOrderRttMs} ms</div>
                             {#if inst.clobCongested}
                                 <span class="badge badge-stopping" style="margin-top:2px;">CLOB CONGESTED</span>
                             {/if}
@@ -1147,6 +1147,14 @@
     function fmtNum(n, digits) {
         if (n === null || n === undefined || isNaN(Number(n))) return '0';
         return Number(n).toFixed(digits === undefined ? 2 : digits);
+    }
+
+    function fmtUsd(n, digits, forcePlus) {
+        var num = Number(n);
+        if (!isFinite(num)) num = 0;
+        var d = digits === undefined ? 2 : digits;
+        if (num < 0) return '-$' + Math.abs(num).toFixed(d);
+        return (forcePlus && num > 0 ? '+$' : '$') + num.toFixed(d);
     }
 
     async function ensureCatalogLoaded() {
@@ -1555,6 +1563,15 @@
             var primaryModeBtn = execLane === 'LIVE'
                 ? '<button type="button" class="mode-btn ' + (cfg.mode === 'LIVE' ? 'active-live' : '') + '" onclick="switchInstanceMode(\'' + escapeHtml(id) + '\', \'LIVE\')">LIVE</button>'
                 : '<button type="button" class="mode-btn ' + (cfg.mode === 'PAPER' ? 'active-paper' : '') + '" onclick="switchInstanceMode(\'' + escapeHtml(id) + '\', \'PAPER\')">PAPER</button>';
+            var pendingHtml = (inst.pendingSettlementUsd || 0) > 0.005
+                ? ' · Pending: ' + fmtUsd(inst.pendingSettlementUsd, 2, false)
+                : '';
+            var lateHtml = (inst.latePostCancelFills || 0) > 0
+                ? ' · Late: ' + inst.latePostCancelFills
+                : '';
+            var localRejHtml = (inst.ordersRejectedLocal || 0) > 0
+                ? ' · LocalRej: ' + inst.ordersRejectedLocal
+                : '';
             tbodyHtml += '<tr class="' + (isSel ? 'selected-row' : '') + '" data-instance-id="' + escapeHtml(id) + '">'
                 + '<td data-label="Instance"><strong>' + escapeHtml(cfg.label) + '</strong><div style="font-size:11px;color:var(--text-secondary);">' + escapeHtml(id) + '</div>' + warnHtml + errHtml + '</td>'
                 + '<td data-label="Strategy & TF"><div>' + escapeHtml(cfg.strategyName) + '</div><span class="badge badge-blue">' + escapeHtml(cfg.timeframe) + '</span></td>'
@@ -1563,9 +1580,9 @@
                 + '<button type="button" class="mode-btn ' + (cfg.mode === 'OFF' ? 'active-off' : '') + '" onclick="switchInstanceMode(\'' + escapeHtml(id) + '\', \'OFF\')">OFF</button>'
                 + '</div></td>'
                 + '<td data-label="State"><span class="badge ' + stateBadgeClass(inst.runtimeState) + '">' + escapeHtml(inst.runtimeState) + '</span></td>'
-                + '<td data-label="Cash / Equity"><div>$' + fmtNum(inst.cashBalanceUsd, 2) + ' / $' + fmtNum(inst.realizedEquityUsd, 2) + '</div><div style="font-size:11px;color:var(--text-secondary);">Reserved: $' + fmtNum(inst.reservedBuyUsd, 2) + '</div></td>'
+                + '<td data-label="Cash / Equity"><div>' + fmtUsd(inst.cashBalanceUsd, 2, false) + ' / ' + fmtUsd(inst.realizedEquityUsd, 2, false) + '</div><div style="font-size:11px;color:var(--text-secondary);">Reserved: ' + fmtUsd(inst.reservedBuyUsd, 2, false) + pendingHtml + '</div></td>'
                 + '<td data-label="Positions / Orders">' + (inst.openPositions || []).length + ' pos / ' + (inst.openOrders || []).length + ' ord</td>'
-                + '<td data-label="Orders (S/F/R)">' + inst.ordersSubmitted + ' / ' + inst.ordersFilled + ' / ' + inst.ordersRejected + '<div style="font-size:11px;color:var(--text-secondary);">RTT: ' + inst.lastOrderRttMs + ' ms</div>' + congHtml + '</td>'
+                + '<td data-label="Orders (S/F/C/R)">' + inst.ordersSubmitted + ' / ' + inst.ordersFilled + ' / ' + (inst.ordersCancelled || 0) + ' / ' + inst.ordersRejected + '<div style="font-size:11px;color:var(--text-secondary);">Fills: ' + (inst.fillEvents || 0) + lateHtml + localRejHtml + ' · RTT: ' + inst.lastOrderRttMs + ' ms</div>' + congHtml + '</td>'
                 + '<td data-label="Actions"><div class="actions-cell">'
                 + '<button type="button" class="btn btn-sm" onclick="selectInstance(\'' + escapeHtml(id) + '\')">Inspect</button>'
                 + '<button type="button" class="btn btn-sm" onclick="openEditStrategyDialog(\'' + escapeHtml(id) + '\')">Edit</button>'
@@ -1614,8 +1631,8 @@
                     + '<td data-label="Side">' + escapeHtml(p.side) + '</td>'
                     + '<td data-label="Entry">' + fmtNum(p.entryPrice, 4) + '</td>'
                     + '<td data-label="Shares">' + fmtNum(p.shares, 2) + '</td>'
-                    + '<td data-label="Size USD">$' + fmtNum(p.sizeUsd, 2) + '</td>'
-                    + '<td data-label="Fee">$' + fmtNum(p.entryFee, 4) + '</td></tr>';
+                    + '<td data-label="Size USD">' + fmtUsd(p.sizeUsd, 2, false) + '</td>'
+                    + '<td data-label="Fee">' + fmtUsd(p.entryFee, 4, false) + '</td></tr>';
             }
             posRows += '</tbody></table></div>';
         }
@@ -1643,12 +1660,15 @@
         }
 
         var metricsHtml = '';
-        if (inst.paperMetrics) {
-            var m = inst.paperMetrics;
+        if (inst.metrics) {
+            var m = inst.metrics;
+            var edgeCents = (Number(m.avgEdgeAtFill || 0) * 100.0);
+            var edgeStr = (edgeCents >= 0 ? '+' : '') + edgeCents.toFixed(2) + 'c';
             metricsHtml = '<div class="inspector-grid">'
-                + '<div class="stat-box"><div class="stat-label">Paper Closed Trades</div><div class="stat-val">' + m.totalTrades + '</div><div class="stat-sub">Win rate: ' + fmtNum(m.winRatePct, 1) + '%</div></div>'
-                + '<div class="stat-box"><div class="stat-label">Net PnL</div><div class="stat-val ' + (m.totalNetPnl >= 0 ? 'text-green' : 'text-red') + '">$' + fmtNum(m.totalNetPnl, 2) + '</div><div class="stat-sub">Sharpe: ' + fmtNum(m.sharpeRatio, 2) + '</div></div>'
-                + '<div class="stat-box"><div class="stat-label">Max Drawdown</div><div class="stat-val text-orange">' + fmtNum(m.maxDrawdownPct, 2) + '%</div><div class="stat-sub">Profit Factor: ' + fmtNum(m.profitFactor, 2) + '</div></div>'
+                + '<div class="stat-box"><div class="stat-label">Traded Candles (W / L)</div><div class="stat-val">' + m.tradedCandles + ' <span style="font-size:13px;color:var(--text-secondary);">(' + m.winningCandles + 'W/' + m.losingCandles + 'L)</span></div><div class="stat-sub">Win rate: ' + fmtNum(m.winRatePct, 1) + '% · Fills: ' + m.totalFills + '</div></div>'
+                + '<div class="stat-box"><div class="stat-label">Net PnL</div><div class="stat-val ' + (m.totalNetPnl >= 0 ? 'text-green' : 'text-red') + '">' + fmtUsd(m.totalNetPnl, 2, true) + '</div><div class="stat-sub">Gross: ' + fmtUsd(m.grossPnl, 2, true) + ' · Fees: ' + fmtUsd(m.totalFees, 2, false) + '</div></div>'
+                + '<div class="stat-box"><div class="stat-label">Sharpe / Sortino</div><div class="stat-val">' + fmtNum(m.sharpeRatio, 2) + ' / ' + fmtNum(m.sortinoRatio, 2) + '</div><div class="stat-sub">Avg Edge: ' + edgeStr + ' · EV/Candle: ' + fmtUsd(m.expectedValuePerCandle, 2, true) + '</div></div>'
+                + '<div class="stat-box"><div class="stat-label">Max Drawdown</div><div class="stat-val text-orange">-' + fmtNum(m.maxDrawdownPct, 2) + '% (' + fmtUsd(-Math.abs(m.maxDrawdownUsd || 0), 2, false) + ')</div><div class="stat-sub">Profit Factor: ' + fmtNum(m.profitFactor, 2) + '</div></div>'
                 + '</div>';
         }
 

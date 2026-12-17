@@ -143,7 +143,8 @@
                             <th>Symbol</th>
                             <th>Interval</th>
                             <th class="num">Trhy</th>
-                            <th class="num">Obchody</th>
+                            <th class="num">Svíčky (W/L)</th>
+                            <th class="num">Filly</th>
                             <th class="num">Win Rate</th>
                             <th class="num">Net PnL</th>
                             <th class="num">Výnos</th>
@@ -152,12 +153,13 @@
                             <th class="num">Max DD (%)</th>
                             <th class="num">Sharpe</th>
                             <th class="num">Sortino</th>
+                            <th class="num">Avg Edge</th>
+                            <th class="num">Objednávky (S/F/C/R)</th>
                             <th class="num">Poplatky</th>
-                            <th class="num">Brier</th>
                         </tr>
                         </thead>
                         <tbody id="metrics-tbody">
-                        <tr><td colspan="16" class="empty-cell">Žádná data k zobrazení.</td></tr>
+                        <tr><td colspan="18" class="empty-cell">Žádná data k zobrazení.</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -194,6 +196,7 @@
                             <option value="ALL">Směr: Vše</option>
                             <option value="UP">UP</option>
                             <option value="DOWN">DOWN</option>
+                            <option value="PAIRED">PAIRED (Merge)</option>
                         </select>
                         <select id="trades-outcome-filter" class="select select-sm" aria-label="Filtr výsledku">
                             <option value="ALL">Výsledek: Vše</option>
@@ -463,6 +466,6 @@
 </dialog>
 
 <script src="/vendor/echarts.min.js"></script>
-<script type="module" src="/js/app.js?v=20261207"></script>
+<script type="module" src="/js/app.js?v=20261217"></script>
 </body>
 </html>

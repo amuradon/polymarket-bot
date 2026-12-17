@@ -18,9 +18,9 @@ import cz.polymarket.bot.strategy.TradeDirection;
  * @param intervalStartSec  market cycle start timestamp in epoch seconds UTC
  * @param token             strategy token label (e.g. {@code "BTC-UP"} or {@code "BTC-DOWN"})
  * @param clobTokenId       256-bit decimal Polymarket conditional token ID (or {@code ""} in simulation)
- * @param modelProbability  strategy directional probability of {@code $1.00} payout captured at order submission
- * @param marketPrice       market best ask price at order submission
- * @param edge              signed expected probability edge over execution price ({@code modelProbability - entryPrice}; negative on adverse fills/slippage)
+ * @param modelProbability  strategy directional probability of {@code $1.00} payout evaluated at execution fill time
+ * @param marketPrice       CLOB reference price at execution fill time (mid for maker fills, ask for taker fills)
+ * @param edge              signed expected probability edge at fill ({@code modelProbability - entryPrice}; negative on adverse fills/slippage)
  * @param maxObservedPrice  highest observed bid price since entry
  * @param trailingStopArmed whether trailing stop has been armed
  */
@@ -51,7 +51,7 @@ public record Position(
         if (clientOrderId == null || clientOrderId.isBlank()) {
             throw new IllegalArgumentException("clientOrderId cannot be null or blank");
         }
-        if (side == null || side == TradeDirection.NO_TRADE) {
+        if (side == null || !side.isDirectional()) {
             throw new IllegalArgumentException("side must be UP or DOWN");
         }
         if (!Double.isFinite(entryPrice) || entryPrice <= 0.0
