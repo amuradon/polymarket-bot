@@ -1,7 +1,5 @@
 package cz.polymarket.bot.domain;
 
-import java.util.Map;
-
 /**
  * Canonical zero-allocation fee schedule and calculation utility for Polymarket {@code 5m} and {@code 15m}
  * crypto binary option markets, shared across {@code LIVE}, {@code PAPER}, and {@code BACKTEST}.
@@ -36,8 +34,6 @@ public final class PolymarketFeeSchedule {
     /** Maximum allowed maker fee rate fraction ({@code 0.10}). */
     public static final double MAX_MAKER_FEE_RATE = 0.10;
 
-    private static final int MAX_MC = 1_000;
-
     private PolymarketFeeSchedule() {
     }
 
@@ -58,47 +54,6 @@ public final class PolymarketFeeSchedule {
                             + "], got: " + makerFeeRate);
         }
         return makerFeeRate;
-    }
-
-    /**
-     * Extracts an optional explicit taker fee rate override ({@code takerFeeRate} or {@code takerFeeRateBps / 10_000})
-     * from strategy parameters so {@code LIVE}, {@code PAPER}, and {@code BACKTEST} apply identical fee overrides.
-     *
-     * @param strategyParams optional strategy parameter override map
-     * @return resolved non-negative taker fee rate fraction, or {@code null} when not specified
-     */
-    public static Double resolveExplicitTakerFeeRate(Map<String, Object> strategyParams) {
-        if (strategyParams == null || strategyParams.isEmpty()) {
-            return null;
-        }
-        Object rawRate = strategyParams.get("takerFeeRate");
-        if (rawRate != null) {
-            double parsed = parseFiniteDoubleParam(rawRate);
-            return (!Double.isNaN(parsed) && parsed >= 0.0) ? parsed : null;
-        }
-        Object rawBps = strategyParams.get("takerFeeRateBps");
-        if (rawBps != null) {
-            double parsedBps = parseFiniteDoubleParam(rawBps);
-            return (!Double.isNaN(parsedBps) && parsedBps >= 0.0) ? (parsedBps / 10_000.0) : null;
-        }
-        return null;
-    }
-
-    private static double parseFiniteDoubleParam(Object value) {
-        if (value instanceof Number n) {
-            double d = n.doubleValue();
-            return Double.isFinite(d) ? d : Double.NaN;
-        }
-        String text = value.toString().trim();
-        if (text.isEmpty()) {
-            return Double.NaN;
-        }
-        try {
-            double d = Double.parseDouble(text);
-            return Double.isFinite(d) ? d : Double.NaN;
-        } catch (NumberFormatException e) {
-            return Double.NaN;
-        }
     }
 
     /**
@@ -142,35 +97,5 @@ public final class PolymarketFeeSchedule {
             return 0.0;
         }
         return feeRate * price * (1.0 - price);
-    }
-
-    /**
-     * Computes the nearest-integer rounded per-share fee in milli-cents ({@code 1_000 mc = $1.00})
-     * using exact integer arithmetic with zero floating-point operations.
-     *
-     * @param priceMc    execution price in milli-cents ({@code 1..999})
-     * @param feeRateBps parabolic fee rate in basis points (e.g. {@code 500} for {@code 5.00%})
-     * @return rounded per-share fee in milli-cents
-     */
-    public static int computeFeeMcRound(int priceMc, int feeRateBps) {
-        if (priceMc <= 0 || priceMc >= MAX_MC || feeRateBps <= 0) {
-            return 0;
-        }
-        return (int) (((long) feeRateBps * priceMc * (MAX_MC - priceMc) + 5_000_000L) / 10_000_000L);
-    }
-
-    /**
-     * Computes the conservative ceiling per-share fee in milli-cents ({@code 1_000 mc = $1.00}).
-     *
-     * @param priceMc execution price in milli-cents ({@code 1..999})
-     * @param feeRate parabolic fee rate fraction (e.g. {@code 0.05})
-     * @return ceiling per-share fee in milli-cents
-     */
-    public static int computeFeeMcCeil(int priceMc, double feeRate) {
-        if (priceMc <= 0 || priceMc >= MAX_MC || !(feeRate > 0.0) || !Double.isFinite(feeRate)) {
-            return 0;
-        }
-        double p = priceMc * 1e-3;
-        return (int) Math.ceil(feeRate * p * (1.0 - p) * 1_000.0);
     }
 }

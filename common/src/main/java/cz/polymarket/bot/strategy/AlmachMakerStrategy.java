@@ -333,7 +333,6 @@ public class AlmachMakerStrategy
 
     private String inFlightTakerId = "";
     private boolean inFlightTakerIsUp = false;
-    private boolean inFlightTakerPairing = false;
     private int inFlightTakerShares = 0;
     private double inFlightTakerPrice = 0.0;
     private long inFlightTakerSinceMs = -10_000L;
@@ -2690,7 +2689,6 @@ public class AlmachMakerStrategy
     private void clearInFlightTaker() {
         inFlightTakerId = "";
         inFlightTakerIsUp = false;
-        inFlightTakerPairing = false;
         inFlightTakerShares = 0;
         inFlightTakerPrice = 0.0;
         inFlightTakerSinceMs = -10_000L;
@@ -2818,7 +2816,7 @@ public class AlmachMakerStrategy
             return false;
         }
 
-        submitTakerBuyOrder(nowMs, oppIsUp, limitMc, reqShares, true);
+        submitTakerBuyOrder(nowMs, oppIsUp, limitMc, reqShares);
         return false;
     }
 
@@ -2945,7 +2943,7 @@ public class AlmachMakerStrategy
             return;
         }
 
-        submitTakerBuyOrder(nowMs, buyUp, limitMc, reqShares, false);
+        submitTakerBuyOrder(nowMs, buyUp, limitMc, reqShares);
     }
 
     private static int computeMaxTakerPairLimitMc(
@@ -3020,12 +3018,10 @@ public class AlmachMakerStrategy
             long nowMs,
             boolean isUp,
             int limitPriceMc,
-            int shares,
-            boolean isPairing) {
+            int shares) {
         String cid = "almach-tk-" + (isUp ? "u-" : "d-") + (++orderSequence);
         inFlightTakerId = cid;
         inFlightTakerIsUp = isUp;
-        inFlightTakerPairing = isPairing;
         inFlightTakerShares = shares;
         inFlightTakerPrice = limitPriceMc * 1e-3;
         inFlightTakerSinceMs = nowMs;

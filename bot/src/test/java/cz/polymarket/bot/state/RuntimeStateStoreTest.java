@@ -46,9 +46,7 @@ class RuntimeStateStoreTest {
                 "50942702967128588059751532145364262040082665861951814492817689719364041142318",
                 0.70,
                 0.56,
-                0.14,
-                0.58,
-                true
+                0.14
         );
 
         StrategyInstanceConfig cfg5m = new StrategyInstanceConfig(
@@ -95,7 +93,7 @@ class RuntimeStateStoreTest {
         assertThat(loaded.instances().getFirst().unmergedPairedPayoutUsd()).isEqualTo(4.0);
         assertThat(loaded.instances().getFirst().queuedSettlementUsd()).isEqualTo(2.5);
         assertThat(loaded.instances().getFirst().openPositions()).hasSize(1);
-        assertThat(loaded.instances().getFirst().openPositions().getFirst().trailingStopArmed()).isTrue();
+        assertThat(loaded.instances().getFirst().openPositions().getFirst().edge()).isEqualTo(0.14);
     }
 
     @Test
@@ -188,6 +186,8 @@ class RuntimeStateStoreTest {
         assertThat(loaded).isPresent();
         assertThat(loaded.get().schemaVersion()).isEqualTo(2);
         assertThat(loaded.get().timeframes().get("15m").twapOpenPrice()).isEqualTo(91_000.0);
+        assertThat(loaded.get().instances().getFirst().openPositions()).hasSize(1);
+        assertThat(loaded.get().instances().getFirst().openPositions().getFirst().clientOrderId()).isEqualTo("ord-1");
         assertThat(loaded.get().instances()).hasSize(1);
         assertThat(loaded.get().instances().getFirst().config().instanceId()).isEqualTo("inst-5m");
         assertThat(loaded.get().instances().getFirst().openPositions()).hasSize(1);

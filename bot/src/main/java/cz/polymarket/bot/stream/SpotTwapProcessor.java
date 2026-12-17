@@ -3,7 +3,6 @@ package cz.polymarket.bot.stream;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import cz.polymarket.bot.connector.binance.BinanceStreamType;
 import cz.polymarket.bot.connector.kraken.KrakenStreamConnector;
 import cz.polymarket.bot.connector.polymarket.PolymarketMarketInfo;
 import cz.polymarket.bot.connector.polymarket.stream.PolymarketStreamParser;
@@ -245,51 +244,6 @@ public class SpotTwapProcessor {
     /** Returns the observed Coinbase one-way latency EMA in ms ({@code < 0} if no samples yet). */
     public double getCoinbaseOneWayLatencyEmaMs() {
         return coinbaseOneWayEmaMs;
-    }
-
-    /**
-     * Parses and processes a Binance WebSocket text frame if it belongs to {@link BinanceStreamType#SPOT_AGG_TRADES}.
-     *
-     * @param streamType      Binance stream type
-     * @param rawJson         raw JSON text frame
-     * @param recvTimestampMs local receipt timestamp in milliseconds UTC
-     */
-    public void processBinanceFrame(
-            BinanceStreamType streamType,
-            String rawJson,
-            long recvTimestampMs) {
-        if (streamType != BinanceStreamType.SPOT_AGG_TRADES || rawJson == null || rawJson.isBlank()) {
-            return;
-        }
-        processBinanceFrameBytes(
-                streamType,
-                rawJson.getBytes(StandardCharsets.UTF_8),
-                recvTimestampMs
-        );
-    }
-
-    /**
-     * Parses and processes a raw UTF-8 {@code byte[]} Binance WebSocket frame if it belongs to
-     * {@link BinanceStreamType#SPOT_AGG_TRADES}.
-     *
-     * @param streamType      Binance stream type
-     * @param rawUtf8Bytes    raw UTF-8 JSON bytes
-     * @param recvTimestampMs local receipt timestamp in milliseconds UTC
-     */
-    public void processBinanceFrameBytes(
-            BinanceStreamType streamType,
-            byte[] rawUtf8Bytes,
-            long recvTimestampMs) {
-        if (streamType != BinanceStreamType.SPOT_AGG_TRADES
-                || rawUtf8Bytes == null
-                || rawUtf8Bytes.length == 0
-                || recvTimestampMs <= 0L) {
-            return;
-        }
-        if (!spotFeedDispatcher.hasActiveListeners()) {
-            return;
-        }
-        dispatchBinanceAggTradeBytes(rawUtf8Bytes, recvTimestampMs, null);
     }
 
     /**

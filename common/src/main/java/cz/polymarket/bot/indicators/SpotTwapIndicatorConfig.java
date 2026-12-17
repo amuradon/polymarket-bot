@@ -12,8 +12,8 @@ import java.util.Map;
  * Immutable configuration bean for {@link SpotTwapIndicator}.
  * <p>
  * Encapsulates all structural venue liquidity weights, exponential decay time constants,
- * staleness bounds, outlier tolerance parameters, rolling TWAP window length, and backtest
- * warm-up durations so indicator settings can be deterministically hashed and serialized.
+ * staleness bounds, outlier tolerance parameters, and rolling TWAP window length
+ * so indicator settings can be deterministically hashed and serialized.
  */
 @ApplicationScoped
 public class SpotTwapIndicatorConfig {
@@ -31,8 +31,6 @@ public class SpotTwapIndicatorConfig {
     private final double volumeWeightShare;
     private final double outlierToleranceRatio;
     private final long twapWindowMs;
-    private final long spotWarmupMs;
-    private final long krakenUsdtWarmupMs;
     private final Map<String, Object> parameterMap;
 
     /**
@@ -51,8 +49,6 @@ public class SpotTwapIndicatorConfig {
      * @param volumeWeightShare share of 10-second rolling volume share in venue liquidity blend (default {@code 0.30})
      * @param outlierToleranceRatio relative deviation band around 3-venue median before Cauchy down-weighting (default {@code 0.0010})
      * @param twapWindowMs rolling window length in milliseconds for calculated USD TWAP (default {@code 60000})
-     * @param spotWarmupMs pre-day / pre-session spot trade warm-up window in milliseconds (default {@code 65000})
-     * @param krakenUsdtWarmupMs pre-day / pre-session Kraken {@code USDT/USD} peg warm-up window in milliseconds (default {@code 1800000})
      */
     @Inject
     public SpotTwapIndicatorConfig(
@@ -81,11 +77,7 @@ public class SpotTwapIndicatorConfig {
             @ConfigProperty(name = "polymarket.indicator.spot-twap.outlier-tolerance-ratio", defaultValue = "0.0010")
             double outlierToleranceRatio,
             @ConfigProperty(name = "polymarket.indicator.spot-twap.twap-window-ms", defaultValue = "60000")
-            long twapWindowMs,
-            @ConfigProperty(name = "polymarket.indicator.spot-twap.spot-warmup-ms", defaultValue = "65000")
-            long spotWarmupMs,
-            @ConfigProperty(name = "polymarket.indicator.spot-twap.kraken-usdt-warmup-ms", defaultValue = "1800000")
-            long krakenUsdtWarmupMs) {
+            long twapWindowMs) {
 
         if (Double.isNaN(binanceBaseWeight) || binanceBaseWeight <= 0.0
                 || Double.isNaN(coinbaseBaseWeight) || coinbaseBaseWeight <= 0.0
@@ -115,9 +107,6 @@ public class SpotTwapIndicatorConfig {
         if (twapWindowMs <= 0L) {
             throw new IllegalArgumentException("twapWindowMs must be positive");
         }
-        if (spotWarmupMs < 0L || krakenUsdtWarmupMs < 0L) {
-            throw new IllegalArgumentException("Warm-up durations must be non-negative");
-        }
 
         this.binanceBaseWeight = binanceBaseWeight;
         this.coinbaseBaseWeight = coinbaseBaseWeight;
@@ -132,21 +121,17 @@ public class SpotTwapIndicatorConfig {
         this.volumeWeightShare = volumeWeightShare;
         this.outlierToleranceRatio = outlierToleranceRatio;
         this.twapWindowMs = twapWindowMs;
-        this.spotWarmupMs = spotWarmupMs;
-        this.krakenUsdtWarmupMs = krakenUsdtWarmupMs;
 
         Map<String, Object> params = new LinkedHashMap<>();
         params.put("baseWeightShare", baseWeightShare);
         params.put("binanceBaseWeight", binanceBaseWeight);
         params.put("coinbaseBaseWeight", coinbaseBaseWeight);
         params.put("krakenBaseWeight", krakenBaseWeight);
-        params.put("krakenUsdtWarmupMs", krakenUsdtWarmupMs);
         params.put("maxVenueAgeMs", maxVenueAgeMs);
         params.put("microVwapTauMs", microVwapTauMs);
         params.put("minStalenessFactor", minStalenessFactor);
         params.put("outlierToleranceRatio", outlierToleranceRatio);
         params.put("rollingVolTauMs", rollingVolTauMs);
-        params.put("spotWarmupMs", spotWarmupMs);
         params.put("stalenessTauMs", stalenessTauMs);
         params.put("twapWindowMs", twapWindowMs);
         params.put("usdtEmaTauMs", usdtEmaTauMs);
@@ -173,9 +158,7 @@ public class SpotTwapIndicatorConfig {
                 SpotTwapIndicator.BASE_WEIGHT_SHARE,
                 SpotTwapIndicator.VOLUME_WEIGHT_SHARE,
                 SpotTwapIndicator.OUTLIER_TOLERANCE_RATIO,
-                SpotTwapIndicator.TWAP_WINDOW_MS,
-                SpotTwapIndicator.DEFAULT_SPOT_WARMUP_MS,
-                SpotTwapIndicator.DEFAULT_KRAKEN_USDT_WARMUP_MS
+                SpotTwapIndicator.TWAP_WINDOW_MS
         );
     }
 
@@ -204,9 +187,7 @@ public class SpotTwapIndicatorConfig {
                         config.baseWeightShare(),
                         config.volumeWeightShare(),
                         config.outlierToleranceRatio(),
-                        config.twapWindowMs(),
-                        config.spotWarmupMs(),
-                        config.krakenUsdtWarmupMs());
+                        config.twapWindowMs());
     }
 
     /** Baseline structural liquidity weight for Binance Spot. */
@@ -272,16 +253,6 @@ public class SpotTwapIndicatorConfig {
     /** Rolling window length in milliseconds for the calculated USD TWAP. */
     public long twapWindowMs() {
         return twapWindowMs;
-    }
-
-    /** Pre-day spot trade warm-up window in milliseconds. */
-    public long spotWarmupMs() {
-        return spotWarmupMs;
-    }
-
-    /** Pre-day Kraken {@code USDT/USD} peg warm-up window in milliseconds. */
-    public long krakenUsdtWarmupMs() {
-        return krakenUsdtWarmupMs;
     }
 
     /**

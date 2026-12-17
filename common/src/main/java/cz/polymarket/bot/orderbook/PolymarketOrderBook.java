@@ -1,7 +1,6 @@
 package cz.polymarket.bot.orderbook;
 
 import cz.polymarket.bot.domain.OrderBookQuote;
-import cz.polymarket.bot.domain.PolymarketFeeSchedule;
 import io.quarkus.logging.Log;
 
 import java.util.Locale;
@@ -13,7 +12,7 @@ import java.util.Locale;
  * Represents prices on a 1-bps integer tick grid ({@code 0..10_000} corresponding to {@code 0.0000..1.0000})
  * backed by compact 64-bit active-tick and consumed-tick bitsets ({@code long[157]}), symmetric binary
  * complementarity ({@code P_up + P_down = 1.0}), per-side monotonic server timestamp guards, non-fabricating
- * BBO crossed-level pruning, dirty-flag 1-cent depth caching, and zero-allocation on-demand VWAP sweep queries.
+ * BBO crossed-level pruning, zero-scan 1-cent band mutation tracking, and zero-allocation on-demand VWAP sweep queries.
  */
 public class PolymarketOrderBook {
 
@@ -50,19 +49,8 @@ public class PolymarketOrderBook {
     private int bestDownBidTick = -1;
     private int bestDownAskTick = MAX_TICK + 1;
 
-    // Symmetric dirty-flag caches for 1-cent ask depth
-    private boolean upCacheDirty = true;
-    private int upAskWatchMaxTick = MAX_TICK;
-    private int downBidWatchMinTick = 0;
-    private double cachedDepth1cUp = 0.0;
-
-    private boolean downCacheDirty = true;
-    private int downAskWatchMaxTick = MAX_TICK;
-    private int upBidWatchMinTick = 0;
-    private double cachedDepth1cDown = 0.0;
-
-    private String upTokenId = "BTC-UP";
-    private String downTokenId = "BTC-DOWN";
+    private String upTokenId = "UP";
+    private String downTokenId = "DOWN";
     private long lastUpdateTimeMs = 0L;
     private long lastUpServerTimestampMs = -1L;
     private long lastDownServerTimestampMs = -1L;
@@ -70,6 +58,7 @@ public class PolymarketOrderBook {
     private long lastTradeReceiptTsMs = Long.MIN_VALUE;
     private long lastObservedOneWayLatencyMs = DEFAULT_INITIAL_ONE_WAY_LATENCY_MS;
     private long mutationVersion = 0L;
+    private long nearBboBandVersion = 0L;
 
     /**
      * Clears all bids, asks, consumed liquidity memory, and per-side server timestamp watermarks.
@@ -83,7 +72,7 @@ public class PolymarketOrderBook {
         lastTradeServerTsMs = Long.MIN_VALUE;
         lastTradeReceiptTsMs = Long.MIN_VALUE;
         lastObservedOneWayLatencyMs = DEFAULT_INITIAL_ONE_WAY_LATENCY_MS;
-        invalidateQuoteCache();
+        invalidateBookVersions();
     }
 
     /**
@@ -98,7 +87,7 @@ public class PolymarketOrderBook {
         bestUpAskTick = findNextAskFrom(0, upAsks, upAskMask, upAsksConsumed);
         bestDownBidTick = findNextBidFrom(MAX_TICK, downBids, downBidMask, downBidsConsumed);
         bestDownAskTick = findNextAskFrom(0, downAsks, downAskMask, downAsksConsumed);
-        invalidateQuoteCache();
+        invalidateBookVersions();
     }
 
     /**
@@ -133,7 +122,7 @@ public class PolymarketOrderBook {
         this.lastTradeServerTsMs = source.lastTradeServerTsMs;
         this.lastTradeReceiptTsMs = source.lastTradeReceiptTsMs;
         this.lastObservedOneWayLatencyMs = source.lastObservedOneWayLatencyMs;
-        invalidateQuoteCache();
+        invalidateBookVersions();
     }
 
     /**
@@ -143,8 +132,8 @@ public class PolymarketOrderBook {
      * @param downTokenId token ID for the DOWN ("Down" / NO) outcome
      */
     public void setMarketTokenIds(String upTokenId, String downTokenId) {
-        this.upTokenId = (upTokenId != null && !upTokenId.isBlank()) ? upTokenId : "BTC-UP";
-        this.downTokenId = (downTokenId != null && !downTokenId.isBlank()) ? downTokenId : "BTC-DOWN";
+        this.upTokenId = (upTokenId != null && !upTokenId.isBlank()) ? upTokenId : "UP";
+        this.downTokenId = (downTokenId != null && !downTokenId.isBlank()) ? downTokenId : "DOWN";
     }
 
     /**
@@ -260,6 +249,16 @@ public class PolymarketOrderBook {
     }
 
     /**
+     * Returns the monotonic counter incremented in {@code O(1)} (zero bitset scan) whenever BBO shifts or
+     * effective resting depth changes within the 1-cent ({@code 100}-tick) band around effective BBO on either side.
+     *
+     * @return monotonic near-BBO 1-cent band version
+     */
+    public long getNearBboBandVersion() {
+        return nearBboBandVersion;
+    }
+
+    /**
      * Returns the timestamp of the most recent book mutation in epoch milliseconds UTC.
      *
      * @return last book update timestamp in ms
@@ -327,9 +326,8 @@ public class PolymarketOrderBook {
      */
     public void clearSideForSnapshot(boolean isUp) {
         mutationVersion++;
+        nearBboBandVersion++;
         clearSideInternal(isUp, false);
-        upCacheDirty = true;
-        downCacheDirty = true;
     }
 
     /**
@@ -407,6 +405,7 @@ public class PolymarketOrderBook {
      */
     public void finishBookSnapshot(boolean isUp, long timestampMs) {
         mutationVersion++;
+        nearBboBandVersion++;
         if (timestampMs > 0L) {
             this.lastUpdateTimeMs = timestampMs;
         }
@@ -421,8 +420,6 @@ public class PolymarketOrderBook {
             bestDownBidTick = findNextBidFrom(MAX_TICK, downBids, downBidMask, downBidsConsumed);
             bestDownAskTick = findNextAskFrom(0, downAsks, downAskMask, downAsksConsumed);
         }
-        upCacheDirty = true;
-        downCacheDirty = true;
     }
 
     /**
@@ -449,22 +446,18 @@ public class PolymarketOrderBook {
             this.lastUpdateTimeMs = timestampMs;
         }
         double cleanSize = size > 0.0 ? size : 0.0;
+        double prevEffDepth = getRestingDepthAtTick(isUp, isBid, tick);
+        int prevEffBest = isBid ? getEffectiveBestBidTick(isUp) : getEffectiveBestAskTick(isUp);
         if (isUp) {
             if (isBid) {
                 setBidLevel(upBids, upBidMask, upBidsConsumed, upBidConsumedMask, tick, cleanSize, true);
                 if (cleanSize > 0.0 && bestUpAskTick <= tick) {
                     pruneRawAsksBelowTick(upAsks, upAskMask, upAsksConsumed, upAskConsumedMask, tick + 1, true);
                 }
-                if (tick >= upBidWatchMinTick) {
-                    downCacheDirty = true;
-                }
             } else {
                 setAskLevel(upAsks, upAskMask, upAsksConsumed, upAskConsumedMask, tick, cleanSize, true);
                 if (cleanSize > 0.0 && bestUpBidTick >= tick) {
                     pruneRawBidsAboveTick(upBids, upBidMask, upBidsConsumed, upBidConsumedMask, tick - 1, true);
-                }
-                if (tick <= upAskWatchMaxTick) {
-                    upCacheDirty = true;
                 }
             }
         } else {
@@ -473,18 +466,22 @@ public class PolymarketOrderBook {
                 if (cleanSize > 0.0 && bestDownAskTick <= tick) {
                     pruneRawAsksBelowTick(downAsks, downAskMask, downAsksConsumed, downAskConsumedMask, tick + 1, false);
                 }
-                if (tick >= downBidWatchMinTick) {
-                    upCacheDirty = true;
-                }
             } else {
                 setAskLevel(downAsks, downAskMask, downAsksConsumed, downAskConsumedMask, tick, cleanSize, false);
                 if (cleanSize > 0.0 && bestDownBidTick >= tick) {
                     pruneRawBidsAboveTick(downBids, downBidMask, downBidsConsumed, downBidConsumedMask, tick - 1, false);
                 }
-                if (tick <= downAskWatchMaxTick) {
-                    downCacheDirty = true;
-                }
             }
+        }
+        int newEffBest = isBid ? getEffectiveBestBidTick(isUp) : getEffectiveBestAskTick(isUp);
+        boolean bestMoved = (newEffBest != prevEffBest);
+        boolean inBand = isBid
+                ? ((newEffBest >= 0 && tick >= newEffBest - ONE_CENT_TICKS)
+                        || (prevEffBest >= 0 && tick >= prevEffBest - ONE_CENT_TICKS))
+                : ((newEffBest <= MAX_TICK && tick <= newEffBest + ONE_CENT_TICKS)
+                        || (prevEffBest <= MAX_TICK && tick <= prevEffBest + ONE_CENT_TICKS));
+        if (bestMoved || (inBand && Math.abs(getRestingDepthAtTick(isUp, isBid, tick) - prevEffDepth) > EPS)) {
+            nearBboBandVersion++;
         }
     }
 
@@ -578,46 +575,6 @@ public class PolymarketOrderBook {
             return Double.NaN;
         }
         return (bestTick == 0 && bestDownAskTick > MAX_TICK) ? MIN_COMPLEMENT_PRICE : (bestTick * TICK_INV);
-    }
-
-    /**
-     * Returns top-of-book effective bid size for UP across both explicit and complementary legs.
-     *
-     * @return top-of-book UP bid size in shares
-     */
-    public double getBestBidSizeUp() {
-        int bestTick = getEffectiveBestBidTick(true);
-        return bestTick >= 0 ? getRestingDepthAtTick(true, true, bestTick) : 0.0;
-    }
-
-    /**
-     * Returns top-of-book effective ask size for UP across both explicit and complementary legs.
-     *
-     * @return top-of-book UP ask size in shares
-     */
-    public double getBestAskSizeUp() {
-        int bestTick = getEffectiveBestAskTick(true);
-        return bestTick <= MAX_TICK ? getRestingDepthAtTick(true, false, bestTick) : 0.0;
-    }
-
-    /**
-     * Returns top-of-book effective bid size for DOWN across both explicit and complementary legs.
-     *
-     * @return top-of-book DOWN bid size in shares
-     */
-    public double getBestBidSizeDown() {
-        int bestTick = getEffectiveBestBidTick(false);
-        return bestTick >= 0 ? getRestingDepthAtTick(false, true, bestTick) : 0.0;
-    }
-
-    /**
-     * Returns top-of-book effective ask size for DOWN across both explicit and complementary legs.
-     *
-     * @return top-of-book DOWN ask size in shares
-     */
-    public double getBestAskSizeDown() {
-        int bestTick = getEffectiveBestAskTick(false);
-        return bestTick <= MAX_TICK ? getRestingDepthAtTick(false, false, bestTick) : 0.0;
     }
 
     /**
@@ -935,29 +892,37 @@ public class PolymarketOrderBook {
     }
 
     /**
-     * Calculates cumulative effective liquidity depth within 1 cent of best ask for UP
+     * Calculates cumulative effective liquidity depth within 1 cent of best ask for UP on demand
      * (falling back symmetrically to DOWN bids when explicit UP asks are empty).
+     * Intended for cold-path telemetry/UI snapshots rather than per-frame hot-path polling.
      *
      * @return 1-cent effective ask depth for UP in shares
      */
     public double getDepth1cUp() {
-        if (upCacheDirty) {
-            refreshUpQuoteCache();
+        int effUpAsk = getEffectiveBestAskTick(true);
+        if (effUpAsk > MAX_TICK) {
+            return 0.0;
         }
-        return cachedDepth1cUp;
+        int depthLimitTick = Math.min(MAX_TICK, effUpAsk + ONE_CENT_TICKS);
+        return sumCanonicalUpAskDepth(effUpAsk, depthLimitTick, null);
     }
 
     /**
-     * Calculates cumulative effective liquidity depth within 1 cent of best ask for DOWN
+     * Calculates cumulative effective liquidity depth within 1 cent of best ask for DOWN on demand
      * (falling back symmetrically to UP bids when explicit DOWN asks are empty).
+     * Intended for cold-path telemetry/UI snapshots rather than per-frame hot-path polling.
      *
      * @return 1-cent effective ask depth for DOWN in shares
      */
     public double getDepth1cDown() {
-        if (downCacheDirty) {
-            refreshDownQuoteCache();
+        int effDownAsk = getEffectiveBestAskTick(false);
+        if (effDownAsk > MAX_TICK) {
+            return 0.0;
         }
-        return cachedDepth1cDown;
+        int depthLimitTick = Math.min(MAX_TICK, effDownAsk + ONE_CENT_TICKS);
+        int startUpBid = MAX_TICK - effDownAsk;
+        int minUpBid = MAX_TICK - depthLimitTick;
+        return sumCanonicalUpBidDepth(startUpBid, minUpBid, null);
     }
 
     /**
@@ -978,7 +943,7 @@ public class PolymarketOrderBook {
     }
 
     /**
-     * Converts current book state into a unified {@link OrderBookQuote} snapshot using cached 1-cent depths,
+     * Converts current top-of-book state into a unified {@link OrderBookQuote} snapshot with zero bitset scans,
      * or returns {@code null} if {@link #hasValidTwoSidedQuote()} is {@code false}.
      *
      * @param timestampMs current clock timestamp in milliseconds UTC
@@ -995,44 +960,11 @@ public class PolymarketOrderBook {
                 || !Double.isFinite(bBidDown) || bBidDown <= 0.0) {
             return null;
         }
-        if (upCacheDirty) {
-            refreshUpQuoteCache();
-        }
-        if (downCacheDirty) {
-            refreshDownQuoteCache();
-        }
         return new OrderBookQuote(
                 bAskUp,
                 bBidUp,
                 bAskDown,
                 bBidDown,
-                cachedDepth1cUp,
-                cachedDepth1cDown,
-                timestampMs > 0L ? timestampMs : lastUpdateTimeMs
-        );
-    }
-
-    /**
-     * Converts current book state into a unified {@link OrderBookQuote} snapshot, throwing
-     * {@link IllegalArgumentException} if two-sided BBO prices are not yet populated.
-     *
-     * @param timestampMs current clock timestamp in milliseconds UTC
-     * @return constructed {@link OrderBookQuote}
-     */
-    public OrderBookQuote toOrderBookQuote(long timestampMs) {
-        if (upCacheDirty) {
-            refreshUpQuoteCache();
-        }
-        if (downCacheDirty) {
-            refreshDownQuoteCache();
-        }
-        return new OrderBookQuote(
-                getBestAskUp(),
-                getBestBidUp(),
-                getBestAskDown(),
-                getBestBidDown(),
-                cachedDepth1cUp,
-                cachedDepth1cDown,
                 timestampMs > 0L ? timestampMs : lastUpdateTimeMs
         );
     }
@@ -1163,7 +1095,7 @@ public class PolymarketOrderBook {
             if (consumedTotal > 0.0) {
                 advanceBestUpAsk();
                 advanceBestDownBid();
-                invalidateQuoteCache();
+                invalidateBookVersions();
             }
         } else {
             int minBidTick = makerCanonicalUpTick + 1;
@@ -1191,24 +1123,10 @@ public class PolymarketOrderBook {
             if (consumedTotal > 0.0) {
                 advanceBestUpBid();
                 advanceBestDownAsk();
-                invalidateQuoteCache();
+                invalidateBookVersions();
             }
         }
         return consumedTotal;
-    }
-
-    /**
-     * Read-only simulation of order execution against current effective book depth without mutating
-     * consumed liquidity arrays.
-     *
-     * @param isUpToken       {@code true} for UP contract, {@code false} for DOWN contract
-     * @param isBuy           {@code true} for BUY (taker buying), {@code false} for SELL (taker selling)
-     * @param requestedShares desired volume
-     * @param limitPrice      maximum price for BUY or minimum price for SELL
-     * @return execution details including average price, executed shares, and fee
-     */
-    public FillResult simulateFill(boolean isUpToken, boolean isBuy, double requestedShares, double limitPrice) {
-        return fillOrder(isUpToken, isBuy, requestedShares, limitPrice, false, null);
     }
 
     /**
@@ -1221,7 +1139,7 @@ public class PolymarketOrderBook {
      * @param requestedShares  desired volume
      * @param limitPrice       maximum price for BUY or minimum price for SELL
      * @param ownUpDepthLookup optional own/LIVE resting depth subtractor, or {@code null}
-     * @return execution details including average price, executed shares, and fee
+     * @return execution details including average price and executed shares
      */
     public FillResult executeFill(
             boolean isUpToken,
@@ -1229,28 +1147,9 @@ public class PolymarketOrderBook {
             double requestedShares,
             double limitPrice,
             OwnDepthLookup ownUpDepthLookup) {
-        return fillOrder(isUpToken, isBuy, requestedShares, limitPrice, true, ownUpDepthLookup);
-    }
-
-    private double getEffectiveCanonicalDepth(boolean isUpBid, int upTick, OwnDepthLookup ownUpDepthLookup) {
-        double raw = getRestingDepthAtTick(true, isUpBid, upTick);
-        if (ownUpDepthLookup != null && raw > EPS) {
-            return Math.max(0.0, raw - ownUpDepthLookup.getOwnRestingSharesOnUpBook(isUpBid, upTick));
-        }
-        return raw;
-    }
-
-    private FillResult fillOrder(
-            boolean isUpToken,
-            boolean isBuy,
-            double requestedShares,
-            double limitPrice,
-            boolean consumeLiquidity,
-            OwnDepthLookup ownUpDepthLookup) {
-
         if (!Double.isFinite(requestedShares) || requestedShares <= 0.0
                 || !Double.isFinite(limitPrice) || limitPrice <= 0.0) {
-            return new FillResult(0.0, 0.0, 0.0);
+            return new FillResult(0.0, 0.0);
         }
 
         double remainingShares = requestedShares;
@@ -1280,16 +1179,14 @@ public class PolymarketOrderBook {
                     cost += take * price;
                     executedShares += take;
                     remainingShares -= take;
-                    if (consumeLiquidity) {
-                        consumeCanonicalUpTick(false, t, take);
-                    }
+                    consumeCanonicalUpTick(false, t, take);
                 }
                 cur = t + 1;
             }
-            if (consumeLiquidity && executedShares > 0.0) {
+            if (executedShares > 0.0) {
                 advanceBestUpAsk();
                 advanceBestDownBid();
-                invalidateQuoteCache();
+                invalidateBookVersions();
             }
         } else {
             int minUpTick = isUpToken ? Math.max(0, limitTick) : Math.max(0, MAX_TICK - limitTick);
@@ -1311,23 +1208,27 @@ public class PolymarketOrderBook {
                     cost += take * price;
                     executedShares += take;
                     remainingShares -= take;
-                    if (consumeLiquidity) {
-                        consumeCanonicalUpTick(true, t, take);
-                    }
+                    consumeCanonicalUpTick(true, t, take);
                 }
                 cur = t - 1;
             }
-            if (consumeLiquidity && executedShares > 0.0) {
+            if (executedShares > 0.0) {
                 advanceBestUpBid();
                 advanceBestDownAsk();
-                invalidateQuoteCache();
+                invalidateBookVersions();
             }
         }
 
         double avgPrice = executedShares > 0.0 ? (cost / executedShares) : 0.0;
-        double fee = PolymarketFeeSchedule.computeFeeUsd(
-                executedShares, avgPrice, PolymarketFeeSchedule.CURRENT_TAKER_FEE_RATE);
-        return new FillResult(avgPrice, executedShares, fee);
+        return new FillResult(avgPrice, executedShares);
+    }
+
+    private double getEffectiveCanonicalDepth(boolean isUpBid, int upTick, OwnDepthLookup ownUpDepthLookup) {
+        double raw = getRestingDepthAtTick(true, isUpBid, upTick);
+        if (ownUpDepthLookup != null && raw > EPS) {
+            return Math.max(0.0, raw - ownUpDepthLookup.getOwnRestingSharesOnUpBook(isUpBid, upTick));
+        }
+        return raw;
     }
 
     private void consumeCanonicalUpTick(boolean isUpBid, int upTick, double take) {
@@ -1457,44 +1358,9 @@ public class PolymarketOrderBook {
         return executed > EPS ? (cost / executed) : Double.NaN;
     }
 
-    private void refreshUpQuoteCache() {
-        int effUpAsk = getEffectiveBestAskTick(true);
-        if (effUpAsk > MAX_TICK) {
-            cachedDepth1cUp = 0.0;
-            upAskWatchMaxTick = MAX_TICK;
-            downBidWatchMinTick = 0;
-            upCacheDirty = false;
-            return;
-        }
-        int depthLimitTick = Math.min(MAX_TICK, effUpAsk + ONE_CENT_TICKS);
-        cachedDepth1cUp = sumCanonicalUpAskDepth(effUpAsk, depthLimitTick, null);
-        upAskWatchMaxTick = depthLimitTick;
-        downBidWatchMinTick = MAX_TICK - depthLimitTick;
-        upCacheDirty = false;
-    }
-
-    private void refreshDownQuoteCache() {
-        int effDownAsk = getEffectiveBestAskTick(false);
-        if (effDownAsk > MAX_TICK) {
-            cachedDepth1cDown = 0.0;
-            downAskWatchMaxTick = MAX_TICK;
-            upBidWatchMinTick = 0;
-            downCacheDirty = false;
-            return;
-        }
-        int depthLimitTick = Math.min(MAX_TICK, effDownAsk + ONE_CENT_TICKS);
-        int startUpBid = MAX_TICK - effDownAsk;
-        int minUpBid = MAX_TICK - depthLimitTick;
-        cachedDepth1cDown = sumCanonicalUpBidDepth(startUpBid, minUpBid, null);
-        downAskWatchMaxTick = depthLimitTick;
-        upBidWatchMinTick = minUpBid;
-        downCacheDirty = false;
-    }
-
-    private void invalidateQuoteCache() {
+    private void invalidateBookVersions() {
         mutationVersion++;
-        upCacheDirty = true;
-        downCacheDirty = true;
+        nearBboBandVersion++;
     }
 
     private void pruneRawBidsAboveTick(
@@ -1537,7 +1403,7 @@ public class PolymarketOrderBook {
             } else {
                 bestDownBidTick = findNextBidFrom(maxAllowedTick, bids, bidMask, consumed);
             }
-            invalidateQuoteCache();
+            invalidateBookVersions();
         }
     }
 
@@ -1584,7 +1450,7 @@ public class PolymarketOrderBook {
             } else {
                 bestDownAskTick = findNextAskFrom(minAllowedTick, asks, askMask, consumed);
             }
-            invalidateQuoteCache();
+            invalidateBookVersions();
         }
     }
 
@@ -1805,7 +1671,6 @@ public class PolymarketOrderBook {
      *
      * @param avgPrice       volume-weighted average fill price
      * @param executedShares total executed contract shares
-     * @param fee            calculated taker fee in USD
      */
-    public record FillResult(double avgPrice, double executedShares, double fee) {}
+    public record FillResult(double avgPrice, double executedShares) {}
 }

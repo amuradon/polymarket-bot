@@ -614,8 +614,6 @@ public class BacktestEngine {
         }
         listener.onDiscovered(marketsByDay.size(), remainingMarketCount);
 
-        long clobLookbackMs = activeStrategy.getRequiredClobLookbackMs();
-
         PolymarketOrderBook orderBook = new PolymarketOrderBook();
         SpotTwapIndicator spotTwapIndicator = new SpotTwapIndicator(spotTwapIndicatorConfig);
         FastSpotMicroIndicator fastSpotMicroIndicator = new FastSpotMicroIndicator(fastSpotMicroIndicatorConfig);
@@ -647,10 +645,6 @@ public class BacktestEngine {
         coreEngine.setMakerFeeRate(resolvedMakerFeeRate);
         coreEngine.setMergeSettlementDelayMs(CoreTradingEngine.DEFAULT_MERGE_SETTLEMENT_DELAY_MS);
         coreEngine.setRedeemSettlementDelayMs(CoreTradingEngine.DEFAULT_REDEEM_SETTLEMENT_DELAY_MS);
-        Double explicitTakerFeeRate = PolymarketFeeSchedule.resolveExplicitTakerFeeRate(request.strategyParams());
-        if (explicitTakerFeeRate != null) {
-            coreEngine.setTakerFeeRate(explicitTakerFeeRate);
-        }
         SimulatedClobExecutionEngine executionEngine = new SimulatedClobExecutionEngine(
                 orderBook,
                 resolvedTakerClobLatencyMs,
@@ -815,17 +809,11 @@ public class BacktestEngine {
                     coreEngine.setWarmupMode(false);
                     executionEngine.setActiveCandleEndMs(tEndMs);
 
-                    boolean windowedClob = clobLookbackMs > 0L && clobLookbackMs < (tEndMs - tStartMs);
-                    long quoteStartMs = windowedClob
-                            ? Math.max(tStartMs, tEndMs - clobLookbackMs)
-                            : 0L;
-
-                    streamer.loadCandleEvents(market, polyBoltWindowEvents, clobLookbackMs);
+                    streamer.loadCandleEvents(market, polyBoltWindowEvents);
                     scheduleRecordedProbesForSlice(
                             streamer, coreEngine, dayOrderLatency, dayProbeCursor, tStartMs, tEndMs);
 
                     boolean evaluated = false;
-                    long lastSeededClobTs = -1L;
                     long subBeforeCandle = coreEngine.getOrdersSubmitted();
                     long filBeforeCandle = coreEngine.getOrdersFilled();
                     long fevBeforeCandle = coreEngine.getFillEvents();
@@ -833,7 +821,6 @@ public class BacktestEngine {
                     long rejBeforeCandle = coreEngine.getOrdersRejected();
                     long lrejBeforeCandle = coreEngine.getOrdersRejectedLocal();
                     long latBeforeCandle = coreEngine.getLatePostCancelFills();
-                    boolean quoteWindowEntered = !windowedClob;
                     final boolean[] priceToBeatConfirmedInCandle = new boolean[]{false};
 
                     while (streamer.hasNext()) {
@@ -842,16 +829,6 @@ public class BacktestEngine {
                         }
                         BacktestEvent event = streamer.next();
                         long evTs = event.timestampMs();
-
-                        if (!quoteWindowEntered && evTs >= quoteStartMs) {
-                            quoteWindowEntered = true;
-                            boolean isNonBookFrame = !(event instanceof BacktestEvent.PolymarketClobFrameEvent clobEv)
-                                    || clobEv.eventCode() == BacktestEvent.PolymarketClobFrameEvent.EVENT_PRICE_TO_BEAT_CONFIRMED;
-                            if (isNonBookFrame && lastSeededClobTs >= 0L) {
-                                coreEngine.publishSeededOrderBook(lastSeededClobTs);
-                                lastSeededClobTs = -1L;
-                            }
-                        }
 
                         switch (event) {
                             case BacktestEvent.CandleLifecycleEvent e -> {
@@ -961,21 +938,14 @@ public class BacktestEngine {
                                             executionEngine.onLastTrade(
                                                     isUpFlags[idx], isBidFlags[idx], ticks[idx], sizes[idx], serverTs, evTs);
                                         }
-                                    } else if (evTs >= quoteStartMs) {
-                                        executionEngine.onUntypedLastTradeTimestamp(e.serverTimestampMs(), evTs);
                                     } else {
-                                        orderBook.recordTradeTimestamp(e.serverTimestampMs(), evTs);
+                                        executionEngine.onUntypedLastTradeTimestamp(e.serverTimestampMs(), evTs);
                                     }
                                 } else {
                                     boolean mutated = applyClobFrameBatch(streamer, orderBook, e);
                                     if (mutated) {
-                                        if (evTs >= quoteStartMs) {
-                                            executionEngine.onOrderBookMutated(evTs);
-                                            lastSeededClobTs = -1L;
-                                            coreEngine.onOrderBookUpdated(evTs);
-                                        } else {
-                                            lastSeededClobTs = evTs;
-                                        }
+                                        executionEngine.onOrderBookMutated(evTs);
+                                        coreEngine.onOrderBookUpdated(evTs);
                                     }
                                 }
                             }

@@ -539,14 +539,12 @@ public class StrategyParameterService {
 
     private static String classifyGroup(String paramName) {
         String lower = paramName.toLowerCase(Locale.ROOT);
-        if (lower.contains("tau") || lower.contains("cooldown") || lower.contains("warmup")
-                || lower.contains("quoteage") || lower.contains("timeframe") || lower.contains("window")
+        if (lower.contains("tau") || lower.contains("cooldown")
+                || lower.contains("quoteage") || lower.contains("timeframe")
                 || lower.contains("leadms")) {
             return "Timing";
         }
-        if (lower.contains("edge") || lower.contains("prob") || lower.contains("cushion")
-                || lower.contains("impulse") || lower.contains("sweep") || lower.contains("wall")
-                || lower.contains("jump") || lower.contains("lead") || lower.contains("drift")
+        if (lower.contains("edge") || lower.contains("impulse") || lower.contains("lead")
                 || (lower.contains("ofi") && !lower.contains("profit")) || lower.contains("sync")
                 || lower.contains("imbalance") || lower.contains("logit") || lower.contains("minz")
                 || lower.contains("maxz") || lower.contains("bankedsigma")
@@ -556,16 +554,12 @@ public class StrategyParameterService {
                 || lower.contains("overmid") || lower.contains("microprice")) {
             return "Signal & Edge";
         }
-        if (lower.contains("risk") || lower.contains("kelly") || lower.contains("share")
-                || lower.contains("clip") || lower.contains("inventory") || lower.contains("orders")
-                || lower.contains("burst") || lower.contains("flip")
-                || lower.contains("compound") || lower.contains("equity") || lower.contains("ladder")
-                || lower.contains("sizing")) {
+        if (lower.contains("share") || lower.contains("clip") || lower.contains("inventory")
+                || lower.contains("flip") || lower.contains("compound") || lower.contains("equity")
+                || lower.contains("ladder") || lower.contains("sizing")) {
             return "Risk & Sizing";
         }
-        if (lower.contains("sigma") || lower.contains("vol") || lower.contains("range")
-                || lower.contains("whipsaw") || lower.contains("parkinson") || lower.contains("bridge")
-                || lower.contains("basis") || lower.contains("return") || lower.contains("twap")) {
+        if (lower.contains("sigma") || lower.contains("vol") || lower.contains("twap")) {
             return "Volatility & Model";
         }
         return "Market & Fees";

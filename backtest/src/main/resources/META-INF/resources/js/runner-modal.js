@@ -596,9 +596,12 @@ export class RunnerModalController {
                     overrides[k] = v;
                     continue;
                 }
+                const effectiveDefault = k === "maxTauMs"
+                    ? adaptMaxTauMs(Number(desc.defaultValue), meta.timeframe || "15m", this.selectedTimeframe)
+                    : desc.defaultValue;
                 const same = (desc.type === "double" || desc.type === "int" || desc.type === "long")
-                    ? Number(desc.defaultValue) === Number(v)
-                    : String(desc.defaultValue) === String(v);
+                    ? Number(effectiveDefault) === Number(v)
+                    : String(effectiveDefault) === String(v);
                 if (!same) {
                     overrides[k] = v;
                 }

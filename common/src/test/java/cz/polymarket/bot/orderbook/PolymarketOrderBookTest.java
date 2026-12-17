@@ -24,13 +24,14 @@ class PolymarketOrderBookTest {
         upOnly.setSnapshotLevel(true, false, 5400, 250.0);
         upOnly.finishBookSnapshot(true, 1_000L);
 
-        OrderBookQuote qFromUp = upOnly.toOrderBookQuote(1_000L);
+        OrderBookQuote qFromUp = upOnly.toOrderBookQuoteOrNull(1_000L);
+        assertThat(qFromUp).isNotNull();
         assertThat(qFromUp.bestBidUp()).isCloseTo(0.51, within(1e-6));
         assertThat(qFromUp.bestAskUp()).isCloseTo(0.53, within(1e-6));
         assertThat(qFromUp.bestBidDown()).isCloseTo(0.47, within(1e-6));
         assertThat(qFromUp.bestAskDown()).isCloseTo(0.49, within(1e-6));
-        assertThat(qFromUp.depth1cUp()).isCloseTo(400.0, within(1e-6));
-        assertThat(qFromUp.depth1cDown()).isCloseTo(300.0, within(1e-6));
+        assertThat(upOnly.getDepth1cUp()).isCloseTo(400.0, within(1e-6));
+        assertThat(upOnly.getDepth1cDown()).isCloseTo(300.0, within(1e-6));
 
         // Symmetric test: ONLY DOWN side populated -> UP must derive cleanly without Double.NaN
         PolymarketOrderBook downOnly = new PolymarketOrderBook();
@@ -41,26 +42,64 @@ class PolymarketOrderBookTest {
         downOnly.setSnapshotLevel(false, false, 5000, 100.0);
         downOnly.finishBookSnapshot(false, 1_000L);
 
-        OrderBookQuote qFromDown = downOnly.toOrderBookQuote(1_000L);
+        OrderBookQuote qFromDown = downOnly.toOrderBookQuoteOrNull(1_000L);
+        assertThat(qFromDown).isNotNull();
         assertThat(qFromDown.bestAskUp()).isCloseTo(0.53, within(1e-6));
         assertThat(qFromDown.bestBidUp()).isCloseTo(0.51, within(1e-6));
         assertThat(qFromDown.bestAskDown()).isCloseTo(0.49, within(1e-6));
         assertThat(qFromDown.bestBidDown()).isCloseTo(0.47, within(1e-6));
-        assertThat(qFromDown.depth1cUp()).isCloseTo(400.0, within(1e-6));
-        assertThat(qFromDown.depth1cDown()).isCloseTo(300.0, within(1e-6));
+        assertThat(downOnly.getDepth1cUp()).isCloseTo(400.0, within(1e-6));
+        assertThat(downOnly.getDepth1cDown()).isCloseTo(300.0, within(1e-6));
     }
 
     @Test
-    @DisplayName("Should reject Double.NaN and Infinity in OrderBookQuote validation")
+    @DisplayName("Should reject Double.NaN, Infinity, and non-positive BBO prices in OrderBookQuote validation")
     void shouldRejectNaNAndInfinityInOrderBookQuote() {
-        assertThatThrownBy(() -> new OrderBookQuote(Double.NaN, 0.49, 0.51, 0.49, 100.0, 100.0, 1_000L))
+        assertThatThrownBy(() -> new OrderBookQuote(Double.NaN, 0.49, 0.51, 0.49, 1_000L))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new OrderBookQuote(0.51, 0.49, Double.POSITIVE_INFINITY, 0.49, 100.0, 100.0, 1_000L))
+        assertThatThrownBy(() -> new OrderBookQuote(0.51, 0.49, Double.POSITIVE_INFINITY, 0.49, 1_000L))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new OrderBookQuote(0.51, 0.49, 0.51, 0.49, Double.NaN, 100.0, 1_000L))
+        assertThatThrownBy(() -> new OrderBookQuote(0.51, 0.0, 0.51, 0.49, 1_000L))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new OrderBookQuote(0.51, 0.49, 0.51, 0.49, -1.0, 100.0, 1_000L))
+        assertThatThrownBy(() -> new OrderBookQuote(0.51, 0.49, 0.51, -0.01, 1_000L))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @DisplayName("Should increment nearBboBandVersion in O(1) only on effective 1-cent band or BBO changes")
+    void shouldIncrementNearBboBandVersionOnlyOnEffectiveDepthChangesWithinOneCent() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        assertThat(book.getUpTokenId()).isEqualTo("UP");
+        assertThat(book.getDownTokenId()).isEqualTo("DOWN");
+        book.applyTickDelta(true, true, 4900, 100.0, 1_000L);
+        book.applyTickDelta(true, false, 5100, 100.0, 1_000L);
+        book.applyTickDelta(false, true, 4900, 100.0, 1_000L);
+        book.applyTickDelta(false, false, 5100, 100.0, 1_000L);
+        long v0 = book.getNearBboBandVersion();
+        long m0 = book.getMutationVersion();
+
+        // Deep level outside 1c (0.80 vs bestAsk 0.51) must NOT bump nearBboBandVersion
+        book.applyTickDelta(true, false, 8000, 250.0, 1_010L);
+        assertThat(book.getMutationVersion()).isGreaterThan(m0);
+        assertThat(book.getNearBboBandVersion()).isEqualTo(v0);
+
+        // Identical-size re-touch at BBO must NOT bump nearBboBandVersion
+        book.applyTickDelta(true, true, 4900, 100.0, 1_020L);
+        assertThat(book.getNearBboBandVersion()).isEqualTo(v0);
+
+        // Effective 1c depth change at 0.515 MUST bump nearBboBandVersion
+        book.applyTickDelta(true, false, 5150, 75.0, 1_030L);
+        long v1 = book.getNearBboBandVersion();
+        assertThat(v1).isGreaterThan(v0);
+        assertThat(book.getDepth1cUp()).isCloseTo(175.0, within(1e-6));
+
+        // Redundant complementary mirror delta (DOWN bid @ 0.485 = 75.0) leaves effective depth unchanged -> no bump
+        book.applyTickDelta(false, true, 4850, 75.0, 1_035L);
+        assertThat(book.getNearBboBandVersion()).isEqualTo(v1);
+
+        // BBO improvement MUST bump nearBboBandVersion
+        book.applyTickDelta(true, false, 5050, 20.0, 1_040L);
+        assertThat(book.getNearBboBandVersion()).isGreaterThan(v1);
     }
 
     @Test
@@ -229,7 +268,7 @@ class PolymarketOrderBookTest {
         book.applyTickDelta(false, true, 4900, 30.0, 1_000L);
 
         assertThat(book.getBestAskUp()).isCloseTo(0.51, within(1e-6));
-        assertThat(book.getBestAskSizeUp()).isCloseTo(30.0, within(1e-6));
+        assertThat(book.getRestingDepthAtTick(true, false, book.getEffectiveBestAskTick(true))).isCloseTo(30.0, within(1e-6));
         assertThat(book.estimateBuyFillableShares(true, 0.52, null)).isCloseTo(30.0, within(1e-6));
         assertThat(book.estimateBuyFillVwap(true, 50.0, 0.60, null))
                 .isCloseTo((30.0 * 0.51 + 20.0 * 0.58) / 50.0, within(1e-6));
@@ -261,7 +300,7 @@ class PolymarketOrderBookTest {
         PolymarketOrderBook edgeBook = new PolymarketOrderBook();
         edgeBook.applyTickDelta(false, true, PolymarketOrderBook.MAX_TICK, 42.0, 2_000L);
         assertThat(edgeBook.getEffectiveBestAskTick(true)).isEqualTo(0);
-        assertThat(edgeBook.getBestAskSizeUp()).isCloseTo(42.0, within(1e-9));
+        assertThat(edgeBook.getRestingDepthAtTick(true, false, 0)).isCloseTo(42.0, within(1e-9));
         assertThat(edgeBook.getBestAskUp()).isCloseTo(0.0001, within(1e-9));
         assertThat(edgeBook.consumeMakerCrossedLiquidity(true, 100, 100.0, null)).isCloseTo(42.0, within(1e-9));
     }

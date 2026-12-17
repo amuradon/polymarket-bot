@@ -31,7 +31,7 @@ import java.util.Set;
  *       distinct Tokyo edge IPv4 addresses ({@code slot 0} and {@code slot 1}) paired with a zero-allocation
  *       monotonic {@code aggTradeId} ({@code "a"}) fast-forward filter, drained lock-free on {@code CPU #2}.</li>
  *   <li><b>Collector {@code bookTicker} streams</b> ({@code SPOT_BOOK_TICKER}, {@code FUTURES_BOOK_TICKER}):
- *       Optional single-leg archival streams drained on {@code CPU #0} (inactive by default), completely
+ *       Configurable single-leg archival streams drained on {@code CPU #0} (enabled by default in production), completely
  *       isolated from Strategy's dual {@code SPOT_AGG_TRADES} lifecycle so zero duplicate frames can ever
  *       enter the Data Collector.</li>
  * </ul>

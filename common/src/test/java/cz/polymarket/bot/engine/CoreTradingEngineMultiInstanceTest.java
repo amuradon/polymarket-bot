@@ -104,7 +104,7 @@ class CoreTradingEngineMultiInstanceTest {
         engineA.beginCandleCycle(candleStart, candleStart + 300, 90_000.0, "tok-up", "tok-down", false);
         engineB.beginCandleCycle(candleStart, candleStart + 900, 90_000.0, "tok-up", "tok-down", false);
 
-        OrderBookQuote quote = new OrderBookQuote(0.70, 0.50, 0.31, 0.29, 500.0, 500.0, ts);
+        OrderBookQuote quote = new OrderBookQuote(0.70, 0.50, 0.31, 0.29, ts);
         engineA.onDirectOrderBookQuote(quote);
         engineB.onDirectOrderBookQuote(quote);
 

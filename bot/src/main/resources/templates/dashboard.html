@@ -1462,11 +1462,12 @@
             } else {
                 parsed = raw;
             }
-            if (name === 'maxTauMs' && !maxTauManuallyEdited) {
+            if (name === 'maxTauMs') {
                 var expected = adaptMaxTauMs(Number(defRaw), defaultTf, selectedTf);
-                if (Number(parsed) === expected) {
-                    continue;
+                if (Number(parsed) !== expected) {
+                    params[name] = parsed;
                 }
+                continue;
             }
             var sameAsDefault = (ptype === 'int' || ptype === 'long' || ptype === 'double')
                 ? Number(parsed) === Number(defRaw)

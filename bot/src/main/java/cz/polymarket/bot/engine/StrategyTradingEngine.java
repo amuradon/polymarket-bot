@@ -2614,15 +2614,15 @@ public class StrategyTradingEngine {
         if (Double.isFinite(quote.bestBidUp()) && quote.bestBidUp() > 0.0
                 && Double.isFinite(quote.bestAskUp()) && quote.bestAskUp() > 0.0) {
             book.clearSideForSnapshot(true);
-            book.setSnapshotLevel(true, true, toTick(quote.bestBidUp()), Math.max(1.0, quote.depth1cUp()));
-            book.setSnapshotLevel(true, false, toTick(quote.bestAskUp()), Math.max(1.0, quote.depth1cUp()));
+            book.setSnapshotLevel(true, true, toTick(quote.bestBidUp()), 100.0);
+            book.setSnapshotLevel(true, false, toTick(quote.bestAskUp()), 100.0);
             book.finishBookSnapshot(true, ts);
         }
         if (Double.isFinite(quote.bestBidDown()) && quote.bestBidDown() > 0.0
                 && Double.isFinite(quote.bestAskDown()) && quote.bestAskDown() > 0.0) {
             book.clearSideForSnapshot(false);
-            book.setSnapshotLevel(false, true, toTick(quote.bestBidDown()), Math.max(1.0, quote.depth1cDown()));
-            book.setSnapshotLevel(false, false, toTick(quote.bestAskDown()), Math.max(1.0, quote.depth1cDown()));
+            book.setSnapshotLevel(false, true, toTick(quote.bestBidDown()), 100.0);
+            book.setSnapshotLevel(false, false, toTick(quote.bestAskDown()), 100.0);
             book.finishBookSnapshot(false, ts);
         }
     }
@@ -3425,10 +3425,6 @@ public class StrategyTradingEngine {
         core.setInitialCapitalUsd(config.allocatedCapitalUsd());
         core.setMaxQuoteAgeMs(config.maxQuoteAgeMs());
         core.setMakerFeeRate(config.makerFeeRate());
-        Double explicitTakerFeeRate = PolymarketFeeSchedule.resolveExplicitTakerFeeRate(config.strategyParams());
-        if (explicitTakerFeeRate != null) {
-            core.setTakerFeeRate(explicitTakerFeeRate);
-        }
         core.setEnforceClobMinimums(true);
         core.setTradingEnabled(config.mode() != StrategyMode.OFF);
         if (isPaper) {

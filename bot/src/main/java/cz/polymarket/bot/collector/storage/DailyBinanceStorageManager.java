@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Manages daily Zstandard streaming JSONL files ({@code .jsonl.zst}) for Binance Spot and USD-M Futures
  * {@code bookTicker} streams ({@link BinanceStreamType#SPOT_BOOK_TICKER} and
- * {@link BinanceStreamType#FUTURES_BOOK_TICKER}, preserved and inactive by default), automatically rotating
+ * {@link BinanceStreamType#FUTURES_BOOK_TICKER}, configurable via {@code polymarket.collector.binance.*.enabled}), automatically rotating
  * files at UTC midnight with per-stream lock isolation and zero-decode {@code byte[]} writing.
  */
 @ApplicationScoped

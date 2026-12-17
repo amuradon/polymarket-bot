@@ -6,7 +6,6 @@ import jakarta.inject.Inject;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Zero-allocation real-time spot microstructure indicator extracting low-latency direct-USD price
@@ -106,11 +105,6 @@ public class FastSpotMicroIndicator implements SpotFeedIndicator<FastSpotMicroLi
     @Override
     public Class<FastSpotMicroListener> getListenerType() {
         return FastSpotMicroListener.class;
-    }
-
-    @Override
-    public Map<String, Object> getConfigurationParameters() {
-        return config.toParameterMap();
     }
 
     /**
@@ -244,32 +238,6 @@ public class FastSpotMicroIndicator implements SpotFeedIndicator<FastSpotMicroLi
             return Double.NaN;
         }
         return updateVenue(IDX_BN, timestampMs, usdtPrice * usdtUsdEma, quantity, isTakerBuy);
-    }
-
-    /**
-     * Generic entry point dispatching a constituent {@link SpotTwapIndicator.SpotVenue} trade.
-     *
-     * @param venue       constituent spot venue
-     * @param timestampMs effective arrival timestamp in milliseconds UTC
-     * @param rawPrice    raw trade price (USDT for Binance, USD for Coinbase and Kraken)
-     * @param quantity    executed base-asset quantity
-     * @param isTakerBuy  {@code true} when buyer is the aggressor
-     * @return updated {@code fastDirectUsd} price, or {@link Double#NaN} if invalid
-     */
-    public double onVenueTrade(
-            SpotTwapIndicator.SpotVenue venue,
-            long timestampMs,
-            double rawPrice,
-            double quantity,
-            boolean isTakerBuy) {
-        if (venue == null) {
-            return Double.NaN;
-        }
-        return switch (venue) {
-            case COINBASE -> onCoinbaseUsdTrade(timestampMs, rawPrice, quantity, isTakerBuy);
-            case KRAKEN -> onKrakenUsdTrade(timestampMs, rawPrice, quantity, isTakerBuy);
-            case BINANCE -> onBinanceUsdtTrade(timestampMs, rawPrice, quantity, isTakerBuy);
-        };
     }
 
     private double updateVenue(int vIdx, long timestampMs, double priceUsd, double quantity, boolean isTakerBuy) {

@@ -612,7 +612,6 @@ class CoreTradingEngineMakerTest {
         // Simulate mid-candle LIVE MERGE failure -> unmerged pair stays in pendingSettlementUsd and schedules $5.00 REDEEM at T_end!
         engine.onLiveMergeCompleted(5.00, false);
         assertThat(engine.getPendingSettlementUsd()).isCloseTo(5.00, within(1e-9));
-        engine.syncLiveCollateralBalanceUsd(95.20);
         assertThat(engine.getRealizedEquityUsd()).isCloseTo(100.20, within(1e-9));
 
         // Resolve candle with empty openPositions -> must still schedule $5.00 REDEEM and keep pendingSettlementUsd = $5.00 across flushes!
@@ -623,7 +622,6 @@ class CoreTradingEngineMakerTest {
         // Advancing clock (triggering flushMaturedSettlements) must NOT wipe LIVE pendingSettlementUsd!
         engine.advanceAndFlushSettlements(1_805_000L);
         assertThat(engine.getPendingSettlementUsd()).isCloseTo(5.00, within(1e-9));
-        engine.syncLiveCollateralBalanceUsd(95.20);
         assertThat(engine.getRealizedEquityUsd()).isCloseTo(100.20, within(1e-9));
 
         // Completing LIVE REDEEM releases $5.00 to cashBalanceUsd ($100.20) and clears pendingSettlementUsd

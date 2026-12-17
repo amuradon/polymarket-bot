@@ -259,12 +259,12 @@ class CoreTradingEngineTest {
         engine.onOrderBookUpdated(1_520L);
         assertThat(delivered).hasSize(1);
 
-        // 1c depth mutation at 0.515 changes depth1cUp -> must dispatch!
+        // 1c depth mutation at 0.515 increments nearBboBandVersion -> must dispatch!
         book.applyTickDelta(true, false, 5150, 75.0, 1_530L);
         engine.setCurrentClockMs(1_530L);
         engine.onOrderBookUpdated(1_530L);
         assertThat(delivered).hasSize(2);
-        assertThat(delivered.getLast().depth1cUp()).isCloseTo(175.0, within(1e-6));
+        assertThat(book.getDepth1cUp()).isCloseTo(175.0, within(1e-6));
 
         // Advance clock 400ms ahead of book timestamp (age 400ms > 250ms) -> must skip stale quote!
         book.applyTickDelta(true, false, 5150, 90.0, 1_600L);

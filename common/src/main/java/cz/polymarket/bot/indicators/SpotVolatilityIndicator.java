@@ -6,7 +6,6 @@ import jakarta.inject.Inject;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Derived second-layer indicator ({@code Indicator-over-Indicator}) computing continuous cross-candle
@@ -135,11 +134,6 @@ public class SpotVolatilityIndicator implements Indicator<SpotVolatilityIndicato
     @Override
     public Class<SpotVolatilityIndicatorListener> getListenerType() {
         return SpotVolatilityIndicatorListener.class;
-    }
-
-    @Override
-    public Map<String, Object> getConfigurationParameters() {
-        return config.toParameterMap();
     }
 
     /** Returns the immutable configuration governing this indicator. */

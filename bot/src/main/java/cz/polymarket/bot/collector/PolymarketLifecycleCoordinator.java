@@ -25,6 +25,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -395,7 +396,11 @@ public class PolymarketLifecycleCoordinator {
         if (stopped.get() || lifecycleRefreshExecutor.isShutdown()) {
             return;
         }
-        lifecycleRefreshExecutor.execute(() -> handleMarketClosedByServerAsync(slug, telemetry));
+        try {
+            lifecycleRefreshExecutor.execute(() -> handleMarketClosedByServerAsync(slug, telemetry));
+        } catch (RejectedExecutionException ignored) {
+            Log.debugf("Skipping async market-closed cleanup for %s during shutdown", slug);
+        }
     }
 
     private synchronized void handleMarketClosedByServerAsync(String slug, WebSocketStreamTelemetry telemetry) {

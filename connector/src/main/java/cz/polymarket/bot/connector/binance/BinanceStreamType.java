@@ -1,14 +1,12 @@
 package cz.polymarket.bot.connector.binance;
 
 /**
- * Enumeration of Binance Spot and USD-M Futures {@code aggTrades} and {@code bookTicker} WebSocket streams
- * collected for backtesting and live execution.
+ * Enumeration of Binance Spot and USD-M Futures WebSocket streams collected for backtesting and live execution.
  */
 public enum BinanceStreamType {
 
     SPOT_AGG_TRADES("spot", "aggTrades", "", "@aggTrade", true),
     SPOT_BOOK_TICKER("spot", "bookTicker", "", "@bookTicker", true),
-    FUTURES_AGG_TRADES("futures", "aggTrades", "/market/ws", "@aggTrade", false),
     FUTURES_BOOK_TICKER("futures", "bookTicker", "/public/ws", "@bookTicker", false);
 
     private final String marketCategory;
@@ -63,7 +61,7 @@ public enum BinanceStreamType {
 
     /**
      * Builds the full WebSocket URL for the given trading pair symbol, applying the routed
-     * {@code /market/ws} or {@code /public/ws} path for Binance USD-M Futures streams.
+     * {@code /public/ws} path for Binance USD-M Futures {@code bookTicker} streams.
      *
      * @param spotWsBaseUrl    base WebSocket URL for Binance Spot (e.g. wss://stream.binance.com:9443/ws)
      * @param futuresWsBaseUrl base WebSocket URL for Binance Futures (e.g. wss://fstream.binance.com)

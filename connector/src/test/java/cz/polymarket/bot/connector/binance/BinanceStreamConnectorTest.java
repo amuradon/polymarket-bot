@@ -65,8 +65,6 @@ class BinanceStreamConnectorTest {
                 .isEqualTo("wss://stream.binance.com:9443/ws/btcusdt@aggTrade");
         assertThat(BinanceStreamType.SPOT_BOOK_TICKER.buildWsUrl(spotBase, futuresBase, "BTCUSDT"))
                 .isEqualTo("wss://stream.binance.com:9443/ws/btcusdt@bookTicker");
-        assertThat(BinanceStreamType.FUTURES_AGG_TRADES.buildWsUrl(spotBase, futuresBase, "BTCUSDT"))
-                .isEqualTo("wss://fstream.binance.com/market/ws/btcusdt@aggTrade");
         assertThat(BinanceStreamType.FUTURES_BOOK_TICKER.buildWsUrl(spotBase, futuresBase, "BTCUSDT"))
                 .isEqualTo("wss://fstream.binance.com/public/ws/btcusdt@bookTicker");
     }

@@ -848,7 +848,7 @@ class StrategyTradingEngineUserWsMakerTest {
 
         // Simulate realized profit (+$12.50 -> $112.50) and snapshot restore on a subsequent candle
         CoreTradingEngine core = engine.getCoreEngine(instId);
-        core.applyLiveBalanceDeltaUsd(12.50);
+        core.restoreAccountBalances(112.50, 112.50);
         RuntimeStateSnapshot snap = engine.captureStateSnapshot();
 
         StrategyTradingEngine restoredEngine = createEngine();

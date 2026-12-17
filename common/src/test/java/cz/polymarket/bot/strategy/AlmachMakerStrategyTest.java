@@ -982,9 +982,9 @@ class AlmachMakerStrategyTest {
 
         // Simulate persisted PAPER/LIVE restart where cash starts at $15k (+50% profit) while allocated base is $10k:
         ncEngine.setInitialCapitalUsd(10_000.0);
-        ncEngine.syncLiveCollateralBalanceUsd(15_000.0);
+        ncEngine.restoreAccountBalances(15_000.0, 15_000.0);
         cpEngine.setInitialCapitalUsd(10_000.0);
-        cpEngine.syncLiveCollateralBalanceUsd(15_000.0);
+        cpEngine.restoreAccountBalances(15_000.0, 15_000.0);
 
         for (long ts = cEndMs - 95_000L; ts <= cEndMs - 30_000L; ts += 1_000L) {
             ncEngine.onCoinbaseUsdTrade(ts, 90_009.5, 0.5, true);
@@ -1013,7 +1013,7 @@ class AlmachMakerStrategyTest {
         assertThat(cpSharesAt15k).isCloseTo(ncSharesAt15k * 1.5, within(1.5));
 
         // In drawdown ($5,000 < $10,000 initial), compoundProfits=false safely scales down to actual $5,000 equity!
-        ncEngine.syncLiveCollateralBalanceUsd(5_000.0);
+        ncEngine.restoreAccountBalances(5_000.0, 5_000.0);
         ncEngine.cancelAllOrders();
         double ncSharesAt5k = ncEngine.getOpenOrders().getFirst().originalShares();
         assertThat(ncSharesAt5k).isCloseTo(ncSharesAt15k * 0.5, within(1.5));
@@ -1332,7 +1332,7 @@ class AlmachMakerStrategyTest {
         // and trigger adverse spot drop with DOWN bestBid = $0.20 so DOWN Profit-Merge @ $0.20 is active:
         cSim.onLastTrade(true, false, 7800, 150.0, t0 + 320L, t0 + 320L);
         assertThat(cEng.getOpenShares(TradeDirection.UP)).isCloseTo(15.0, within(1e-6));
-        cEng.syncLiveCollateralBalanceUsd(1.00);
+        cEng.restoreAccountBalances(1.00, 1.00 + 15.0 * 0.78);
 
         long tPair = t0 + 400L;
         cBook.applyTickDelta(false, true, 2000, 100.0, tPair);

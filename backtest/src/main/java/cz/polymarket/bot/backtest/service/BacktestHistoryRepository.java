@@ -1967,7 +1967,7 @@ public class BacktestHistoryRepository implements AutoCloseable {
             return explicitTimeframe.trim();
         }
         if (strategyParams != null) {
-            for (String key : List.of("timeframe", "timeframeCode", "timeframeLabel", "_timeframe")) {
+            for (String key : List.of("timeframe", "timeframeCode", "timeframeLabel")) {
                 Object val = strategyParams.get(key);
                 if (val != null) {
                     String s = String.valueOf(val).trim();

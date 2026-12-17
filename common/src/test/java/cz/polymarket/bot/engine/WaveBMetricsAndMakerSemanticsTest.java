@@ -196,7 +196,7 @@ class WaveBMetricsAndMakerSemanticsTest {
 
         // Position itself must still reject TradeDirection.PAIRED (only directional UP/DOWN tokens can be open positions)
         assertThatThrownBy(() -> new Position(
-                "c1", "", TradeDirection.PAIRED, 0.5, 10.0, 5.0, 0.0, downTsMs, c1Start, "BTC", "", 0.5, 0.5, 0.0, 0.5, false))
+                "c1", "", TradeDirection.PAIRED, 0.5, 10.0, 5.0, 0.0, downTsMs, c1Start, "BTC", "", 0.5, 0.5, 0.0))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 

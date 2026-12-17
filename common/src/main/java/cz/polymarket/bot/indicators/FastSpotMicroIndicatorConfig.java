@@ -12,8 +12,8 @@ import java.util.Map;
  * Immutable configuration bean for {@link FastSpotMicroIndicator}.
  * <p>
  * Encapsulates direct-USD venue weights, micro-VWAP decay constants, 3-venue signed order flow
- * imbalance (OFI) parameters, 3-venue synchronized impulse time constants, staleness fallbacks,
- * and backtest warm-up durations for deterministic SHA-256 cache hashing.
+ * imbalance (OFI) parameters, 3-venue synchronized impulse time constants, and staleness fallbacks
+ * for deterministic configuration hashing.
  */
 @ApplicationScoped
 public class FastSpotMicroIndicatorConfig {
@@ -33,9 +33,6 @@ public class FastSpotMicroIndicatorConfig {
     private final double syncEmaTauMs;
     private final double directStalenessTauMs;
     private final long directMaxSilenceMs;
-    private final long coalesceWindowMs;
-    private final long spotWarmupMs;
-    private final long krakenUsdtWarmupMs;
     private final Map<String, Object> parameterMap;
 
     /**
@@ -56,9 +53,6 @@ public class FastSpotMicroIndicatorConfig {
      * @param syncEmaTauMs         per-venue baseline EMA time constant for 3-venue sync in ms (default {@code 500.0})
      * @param directStalenessTauMs staleness decay time constant for direct-USD venues in ms (default {@code 1500.0})
      * @param directMaxSilenceMs   max silence of both direct-USD venues before Binance USD fallback in ms (default {@code 30000})
-     * @param coalesceWindowMs     backtest cache coalescing bucket width in ms (default {@code 25})
-     * @param spotWarmupMs         pre-day spot trade warm-up duration in ms (default {@code 65000})
-     * @param krakenUsdtWarmupMs   pre-day Kraken {@code USDT/USD} warm-up duration in ms (default {@code 1800000})
      */
     @Inject
     public FastSpotMicroIndicatorConfig(
@@ -91,13 +85,7 @@ public class FastSpotMicroIndicatorConfig {
             @ConfigProperty(name = "polymarket.indicator.fast-spot-micro.direct-staleness-tau-ms", defaultValue = "1500.0")
             double directStalenessTauMs,
             @ConfigProperty(name = "polymarket.indicator.fast-spot-micro.direct-max-silence-ms", defaultValue = "30000")
-            long directMaxSilenceMs,
-            @ConfigProperty(name = "polymarket.indicator.fast-spot-micro.coalesce-window-ms", defaultValue = "25")
-            long coalesceWindowMs,
-            @ConfigProperty(name = "polymarket.indicator.fast-spot-micro.spot-warmup-ms", defaultValue = "65000")
-            long spotWarmupMs,
-            @ConfigProperty(name = "polymarket.indicator.fast-spot-micro.kraken-usdt-warmup-ms", defaultValue = "1800000")
-            long krakenUsdtWarmupMs) {
+            long directMaxSilenceMs) {
 
         if (!Double.isFinite(coinbaseDirectWeight) || coinbaseDirectWeight <= 0.0
                 || !Double.isFinite(krakenDirectWeight) || krakenDirectWeight <= 0.0) {
@@ -123,11 +111,8 @@ public class FastSpotMicroIndicatorConfig {
         if (!Double.isFinite(ofiRegularizationUsd) || ofiRegularizationUsd < 0.0) {
             throw new IllegalArgumentException("ofiRegularizationUsd must be finite and non-negative");
         }
-        if (directMaxSilenceMs <= 0L || coalesceWindowMs <= 0L) {
-            throw new IllegalArgumentException("directMaxSilenceMs and coalesceWindowMs must be positive");
-        }
-        if (spotWarmupMs < 0L || krakenUsdtWarmupMs < 0L) {
-            throw new IllegalArgumentException("Warm-up durations must be non-negative");
+        if (directMaxSilenceMs <= 0L) {
+            throw new IllegalArgumentException("directMaxSilenceMs must be positive");
         }
 
         this.coinbaseDirectWeight = coinbaseDirectWeight;
@@ -145,14 +130,10 @@ public class FastSpotMicroIndicatorConfig {
         this.syncEmaTauMs = syncEmaTauMs;
         this.directStalenessTauMs = directStalenessTauMs;
         this.directMaxSilenceMs = directMaxSilenceMs;
-        this.coalesceWindowMs = coalesceWindowMs;
-        this.spotWarmupMs = spotWarmupMs;
-        this.krakenUsdtWarmupMs = krakenUsdtWarmupMs;
 
         Map<String, Object> params = new LinkedHashMap<>();
         params.put("binanceOfiWeight", binanceOfiWeight);
         params.put("binanceSyncWeight", binanceSyncWeight);
-        params.put("coalesceWindowMs", coalesceWindowMs);
         params.put("coinbaseDirectWeight", coinbaseDirectWeight);
         params.put("coinbaseOfiWeight", coinbaseOfiWeight);
         params.put("coinbaseSyncWeight", coinbaseSyncWeight);
@@ -161,11 +142,9 @@ public class FastSpotMicroIndicatorConfig {
         params.put("krakenDirectWeight", krakenDirectWeight);
         params.put("krakenOfiWeight", krakenOfiWeight);
         params.put("krakenSyncWeight", krakenSyncWeight);
-        params.put("krakenUsdtWarmupMs", krakenUsdtWarmupMs);
         params.put("microVwapTauMs", microVwapTauMs);
         params.put("ofiRegularizationUsd", ofiRegularizationUsd);
         params.put("ofiTauMs", ofiTauMs);
-        params.put("spotWarmupMs", spotWarmupMs);
         params.put("syncEmaTauMs", syncEmaTauMs);
         params.put("usdtEmaTauMs", usdtEmaTauMs);
         this.parameterMap = Collections.unmodifiableMap(params);
@@ -182,7 +161,7 @@ public class FastSpotMicroIndicatorConfig {
                 1.00, 1.00, 1.00,
                 0.50, 0.20, 0.30,
                 5_000.0, 40.0, 1_000.0, 6_400.0, 500.0, 1_500.0,
-                30_000L, 25L, 65_000L, 1_800_000L
+                30_000L
         );
     }
 
@@ -213,10 +192,7 @@ public class FastSpotMicroIndicatorConfig {
                         config.ofiRegularizationUsd(),
                         config.syncEmaTauMs(),
                         config.directStalenessTauMs(),
-                        config.directMaxSilenceMs(),
-                        config.coalesceWindowMs(),
-                        config.spotWarmupMs(),
-                        config.krakenUsdtWarmupMs());
+                        config.directMaxSilenceMs());
     }
 
     /** Direct-USD price weight for Coinbase Spot. */
@@ -263,15 +239,6 @@ public class FastSpotMicroIndicatorConfig {
 
     /** Maximum silence of both direct-USD venues in ms before falling back to Binance USD. */
     public long directMaxSilenceMs() { return directMaxSilenceMs; }
-
-    /** Coalescing bucket width in ms for backtest Parquet caching. */
-    public long coalesceWindowMs() { return coalesceWindowMs; }
-
-    /** Pre-day spot trade warm-up duration in ms. */
-    public long spotWarmupMs() { return spotWarmupMs; }
-
-    /** Pre-day Kraken {@code USDT/USD} peg warm-up duration in ms. */
-    public long krakenUsdtWarmupMs() { return krakenUsdtWarmupMs; }
 
     /**
      * Returns an immutable, lexicographically ordered map of all indicator parameters.

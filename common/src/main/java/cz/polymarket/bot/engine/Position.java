@@ -21,8 +21,6 @@ import cz.polymarket.bot.strategy.TradeDirection;
  * @param modelProbability  strategy directional probability of {@code $1.00} payout evaluated at execution fill time
  * @param marketPrice       CLOB reference price at execution fill time (mid for maker fills, ask for taker fills)
  * @param edge              signed expected probability edge at fill ({@code modelProbability - entryPrice}; negative on adverse fills/slippage)
- * @param maxObservedPrice  highest observed bid price since entry
- * @param trailingStopArmed whether trailing stop has been armed
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record Position(
@@ -39,9 +37,7 @@ public record Position(
         String clobTokenId,
         double modelProbability,
         double marketPrice,
-        double edge,
-        double maxObservedPrice,
-        boolean trailingStopArmed
+        double edge
 ) {
 
     /**
@@ -62,35 +58,6 @@ public record Position(
         clobOrderId = clobOrderId != null ? clobOrderId : "";
         token = token != null ? token : "";
         clobTokenId = clobTokenId != null ? clobTokenId : "";
-    }
-
-    /**
-     * Returns an updated position copy recording a new observed bid price and trailing stop state.
-     *
-     * @param currentPrice latest observed bid price for this outcome token
-     * @param armed        whether trailing stop is armed
-     * @return updated {@link Position}
-     */
-    public Position withPriceObservation(double currentPrice, boolean armed) {
-        double newMax = Math.max(this.maxObservedPrice, currentPrice);
-        return new Position(
-                clientOrderId,
-                clobOrderId,
-                side,
-                entryPrice,
-                shares,
-                sizeUsd,
-                entryFee,
-                entryTimestampMs,
-                intervalStartSec,
-                token,
-                clobTokenId,
-                modelProbability,
-                marketPrice,
-                edge,
-                newMax,
-                armed || trailingStopArmed
-        );
     }
 
     /**
@@ -115,9 +82,7 @@ public record Position(
                 clobTokenId,
                 modelProbability,
                 marketPrice,
-                edge,
-                maxObservedPrice,
-                trailingStopArmed
+                edge
         );
     }
 }

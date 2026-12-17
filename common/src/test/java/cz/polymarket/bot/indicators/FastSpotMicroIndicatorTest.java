@@ -29,14 +29,15 @@ class FastSpotMicroIndicatorTest {
         FastSpotMicroIndicatorConfig defaults = FastSpotMicroIndicatorConfig.defaults();
         assertThat(FastSpotMicroIndicatorConfig.unwrap(defaults)).isSameAs(defaults);
         assertThat(indicator.getName()).isEqualTo("FastSpotMicroIndicator");
-        assertThat(new ArrayList<>(indicator.getConfigurationParameters().keySet()))
-                .isSorted();
+        assertThat(new ArrayList<>(indicator.getConfig().toParameterMap().keySet()))
+                .isSorted()
+                .doesNotContain("coalesceWindowMs", "spotWarmupMs", "krakenUsdtWarmupMs");
 
         assertThatThrownBy(() -> FastSpotMicroIndicatorConfig.unwrap(null))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new FastSpotMicroIndicatorConfig(
                 0.0, 0.30, 1.0, 1.0, 1.0, 0.50, 0.20, 0.30,
-                5000.0, 40.0, 1000.0, 6400.0, 500.0, 1500.0, 30000L, 25L, 65000L, 1800000L))
+                5000.0, 40.0, 1000.0, 6400.0, 500.0, 1500.0, 30000L))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 

@@ -45,7 +45,6 @@ public class ChronologicalEventStreamer implements AutoCloseable {
     private static final boolean[] EMPTY_BOOLEANS = new boolean[0];
     private static final int[] EMPTY_INTS = new int[0];
     private static final double[] EMPTY_DOUBLES = new double[0];
-    private static final long FAST_SNAPSHOT_LOOKBACK_MS = 30_000L;
     private static final int CLOB_RING_SLOTS = 4;
     private static final int CLOB_RING_MASK = CLOB_RING_SLOTS - 1;
     private static final int INITIAL_CLOB_LEVEL_CAP = 128;
@@ -574,18 +573,16 @@ public class ChronologicalEventStreamer implements AutoCloseable {
     }
 
     /**
-     * Loads all chronological events for a 15-minute Polymarket market over half-open {@code [tStartMs, tEndMs)}
+     * Loads all chronological events for a Polymarket market over half-open {@code [tStartMs, tEndMs)}
      * using pre-loaded PolyBolt stream events, the open daily CEX spot cursor, and lazy streaming of the
-     * Polymarket CLOB Parquet archive (optionally pruned to {@code clobLookbackMs}).
+     * full Polymarket CLOB Parquet archive.
      *
      * @param metadata             market metadata descriptor
      * @param polyBoltWindowEvents pre-loaded sorted PolyBolt stream events covering the market's window
-     * @param clobLookbackMs       lookback window before {@code tEndMs} in ms (or {@link Long#MAX_VALUE} for full stream)
      */
     public void loadCandleEvents(
             CollectorMarketMetadata metadata,
-            BacktestEvent[] polyBoltWindowEvents,
-            long clobLookbackMs) {
+            BacktestEvent[] polyBoltWindowEvents) {
         clearCandleSlice();
         if (metadata == null) {
             return;
@@ -600,7 +597,7 @@ public class ChronologicalEventStreamer implements AutoCloseable {
         scheduleMandatoryLifecycleEvents(tStart, tEnd, tStartMs, tEndMs, actualOutcome);
         prepareDailySlice(polyBoltWindowEvents, tStartMs, tEndMs);
         prepareSpotSlice(tStartMs, tEndMs);
-        openPolymarketClobStream(metadata.marketParquetFile(), tStartMs, tEndMs, clobLookbackMs);
+        openPolymarketClobStream(metadata.marketParquetFile(), tStartMs, tEndMs);
     }
 
     private void prepareSpotSlice(long sliceStartMs, long sliceEndMs) {
@@ -651,7 +648,7 @@ public class ChronologicalEventStreamer implements AutoCloseable {
         this.dailyEndIdx = endIdx;
     }
 
-    private void openPolymarketClobStream(Path marketFile, long tStartMs, long tEndMs, long clobLookbackMs) {
+    private void openPolymarketClobStream(Path marketFile, long tStartMs, long tEndMs) {
         closeClobStream();
         if (marketFile == null || !Files.exists(marketFile)) {
             Log.warnf("Polymarket CLOB market file does not exist: %s", marketFile);
@@ -661,15 +658,9 @@ public class ChronologicalEventStreamer implements AutoCloseable {
 
         try {
             Statement stmt = getOrCreateClobStatement();
-            long seedStartTs = 0L;
-            if (clobLookbackMs > 0L && clobLookbackMs < (tEndMs - tStartMs)) {
-                long clobWindowStartMs = Math.max(tStartMs, tEndMs - clobLookbackMs);
-                seedStartTs = resolveClobSeedStartTs(stmt, normPath, clobWindowStartMs);
-            }
-
             String sql = "SELECT ts, server_ts, frame_id, event_code, is_up, is_bid, tick, size "
                     + "FROM read_parquet('" + normPath + "') "
-                    + "WHERE ((ts >= " + seedStartTs + " AND event_code > 0) "
+                    + "WHERE ((ts >= 0 AND event_code > 0) "
                     + "OR (event_code = " + BacktestEvent.PolymarketClobFrameEvent.EVENT_PRICE_TO_BEAT_CONFIRMED
                     + " AND ts >= " + tStartMs + ")) AND ts <= " + tEndMs;
 
@@ -684,63 +675,6 @@ public class ChronologicalEventStreamer implements AutoCloseable {
             Log.warnf("Could not stream Polymarket CLOB events from %s: %s", marketFile, e.getMessage());
             closeClobStream();
         }
-    }
-
-    private static long resolveClobSeedStartTs(Statement stmt, String normPath, long clobWindowStartMs) throws SQLException {
-        long fastFloorMs = Math.max(0L, clobWindowStartMs - FAST_SNAPSHOT_LOOKBACK_MS);
-        String fastSql = "SELECT MAX(ts) FILTER (WHERE is_up = true), MAX(ts) FILTER (WHERE is_up = false) "
-                + "FROM read_parquet('" + normPath + "') "
-                + "WHERE ts >= " + fastFloorMs + " AND ts <= " + clobWindowStartMs + " AND event_code = 1";
-
-        try (ResultSet rs = stmt.executeQuery(fastSql)) {
-            if (rs.next()) {
-                long upTs = rs.getLong(1);
-                boolean upNull = rs.wasNull();
-                long downTs = rs.getLong(2);
-                boolean downNull = rs.wasNull();
-                if (!upNull && !downNull && upTs > 0L && downTs > 0L) {
-                    return Math.min(upTs, downTs);
-                }
-            }
-        }
-
-        String fullPreSql = "SELECT "
-                + "MAX(ts) FILTER (WHERE event_code = 1 AND is_up = true), "
-                + "BOOL_OR(is_up = true), "
-                + "MAX(ts) FILTER (WHERE event_code = 1 AND is_up = false), "
-                + "BOOL_OR(is_up = false) "
-                + "FROM read_parquet('" + normPath + "') "
-                + "WHERE ts <= " + clobWindowStartMs + " AND event_code IN (1, 2, 4)";
-
-        try (ResultSet rs = stmt.executeQuery(fullPreSql)) {
-            if (rs.next()) {
-                long upBookTs = rs.getLong(1);
-                boolean upBookNull = rs.wasNull();
-                boolean hasUp = rs.getBoolean(2) && !rs.wasNull();
-                long downBookTs = rs.getLong(3);
-                boolean downBookNull = rs.wasNull();
-                boolean hasDown = rs.getBoolean(4) && !rs.wasNull();
-
-                if (!hasUp && !hasDown) {
-                    return clobWindowStartMs;
-                }
-                long reqTs = clobWindowStartMs;
-                if (hasUp) {
-                    if (upBookNull || upBookTs <= 0L) {
-                        return 0L;
-                    }
-                    reqTs = Math.min(reqTs, upBookTs);
-                }
-                if (hasDown) {
-                    if (downBookNull || downBookTs <= 0L) {
-                        return 0L;
-                    }
-                    reqTs = Math.min(reqTs, downBookTs);
-                }
-                return reqTs;
-            }
-        }
-        return 0L;
     }
 
     private boolean readNextClobRowIntoLookahead() throws SQLException {

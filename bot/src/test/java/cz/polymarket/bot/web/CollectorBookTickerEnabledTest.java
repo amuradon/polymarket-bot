@@ -75,7 +75,6 @@ class CollectorBookTickerEnabledTest {
                         .body("binanceStreams.SPOT_BOOK_TICKER", equalTo("CONNECTED"))
                         .body("binanceStreams.FUTURES_BOOK_TICKER", equalTo("CONNECTED"))
                         .body("binanceStreams.SPOT_AGG_TRADES", nullValue())
-                        .body("binanceStreams.FUTURES_AGG_TRADES", nullValue())
                         .body("polymarketPolyBoltTwapState", equalTo("CONNECTED"))
                         .body("polymarketPolyBoltCryptoPriceState", equalTo("CONNECTED"))
                         .body("trackedPolymarketSlugs", hasSize(4))

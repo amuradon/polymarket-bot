@@ -2,8 +2,6 @@ package cz.polymarket.bot.domain;
 
 import org.junit.jupiter.api.Test;
 
-import java.util.Map;
-
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
@@ -54,32 +52,7 @@ class PolymarketFeeScheduleTest {
     }
 
     @Test
-    void computesMilliCentRoundedAndCeilingFeesZeroAllocation() {
-        // At 0.05 (500 bps): 500 mc -> 0.05 * 0.5 * 0.5 * 1000 = 12.5 mc -> round=13, ceil=13
-        assertThat(PolymarketFeeSchedule.computeFeeMcRound(500, 500)).isEqualTo(13);
-        assertThat(PolymarketFeeSchedule.computeFeeMcCeil(500, 0.05)).isEqualTo(13);
-
-        // At 0.05 (500 bps): 900 mc -> 0.05 * 0.9 * 0.1 * 1000 = 4.5 mc -> round=5, ceil=5
-        assertThat(PolymarketFeeSchedule.computeFeeMcRound(900, 500)).isEqualTo(5);
-        assertThat(PolymarketFeeSchedule.computeFeeMcCeil(900, 0.05)).isEqualTo(5);
-
-        // At legacy 0.07 (700 bps): 500 mc -> 17.5 -> 18; 900 mc -> 6.3 -> round=6, ceil=7
-        assertThat(PolymarketFeeSchedule.computeFeeMcRound(500, 700)).isEqualTo(18);
-        assertThat(PolymarketFeeSchedule.computeFeeMcRound(900, 700)).isEqualTo(6);
-        assertThat(PolymarketFeeSchedule.computeFeeMcCeil(500, 0.07)).isEqualTo(18);
-        assertThat(PolymarketFeeSchedule.computeFeeMcCeil(900, 0.07)).isEqualTo(7);
-
-        // Boundaries
-        assertThat(PolymarketFeeSchedule.computeFeeMcRound(0, 500)).isZero();
-        assertThat(PolymarketFeeSchedule.computeFeeMcRound(1_000, 500)).isZero();
-        assertThat(PolymarketFeeSchedule.computeFeeMcRound(500, 0)).isZero();
-        assertThat(PolymarketFeeSchedule.computeFeeMcCeil(0, 0.05)).isZero();
-        assertThat(PolymarketFeeSchedule.computeFeeMcCeil(1_000, 0.05)).isZero();
-        assertThat(PolymarketFeeSchedule.computeFeeMcCeil(500, 0.0)).isZero();
-    }
-
-    @Test
-    void validatesMakerFeeRateBoundsAndResolvesExplicitTakerFeeOverrides() {
+    void validatesMakerFeeRateBounds() {
         assertThat(PolymarketFeeSchedule.validateMakerFeeRate(-0.10)).isEqualTo(-0.10);
         assertThat(PolymarketFeeSchedule.validateMakerFeeRate(-0.005)).isEqualTo(-0.005);
         assertThat(PolymarketFeeSchedule.validateMakerFeeRate(0.0)).isZero();
@@ -91,14 +64,5 @@ class PolymarketFeeScheduleTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> PolymarketFeeSchedule.validateMakerFeeRate(Double.NaN))
                 .isInstanceOf(IllegalArgumentException.class);
-
-        assertThat(PolymarketFeeSchedule.resolveExplicitTakerFeeRate(null)).isNull();
-        assertThat(PolymarketFeeSchedule.resolveExplicitTakerFeeRate(Map.of())).isNull();
-        assertThat(PolymarketFeeSchedule.resolveExplicitTakerFeeRate(Map.of("takerFeeRate", 0.04)))
-                .isCloseTo(0.04, within(1e-12));
-        assertThat(PolymarketFeeSchedule.resolveExplicitTakerFeeRate(Map.of("takerFeeRateBps", "600")))
-                .isCloseTo(0.06, within(1e-12));
-        assertThat(PolymarketFeeSchedule.resolveExplicitTakerFeeRate(Map.of("takerFeeRate", -0.01)))
-                .isNull();
     }
 }

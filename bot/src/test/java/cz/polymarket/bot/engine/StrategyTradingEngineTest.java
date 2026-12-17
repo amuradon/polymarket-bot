@@ -598,7 +598,7 @@ class StrategyTradingEngineTest {
         Position restoredPos = new Position(
                 "client-restored-1", "0xclob-r1", TradeDirection.UP, 0.55, 100.0, 55.0, 0.0,
                 cycleSec * 1_000L + 5_000L, cycleSec, "BTC-UP", TEST_TOKEN_UP_15M,
-                0.70, 0.55, 0.15, 0.56, false
+                0.70, 0.55, 0.15
         );
         StrategyInstanceConfig cfgB = new StrategyInstanceConfig(
                 "live-mismatch", "Live-Mismatch", "AlmachMakerStrategy", Timeframe.FIFTEEN_MINUTES,

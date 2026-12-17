@@ -1,21 +1,17 @@
 package cz.polymarket.bot.indicators;
 
-import java.util.Map;
-
 /**
  * Common contract implemented by real-time and historical market indicators.
  * <p>
- * Provides a canonical indicator identifier, a deterministic map of configuration parameters
- * used by the backtesting engine to compute repeatable cache hashes and persist indicator metadata,
- * and a typed listener lifecycle for hot-path dispatch and inactive-indicator short-circuiting.
+ * Provides a canonical indicator identifier and a typed listener lifecycle for hot-path dispatch
+ * and inactive-indicator short-circuiting.
  *
  * @param <L> listener type notified when this indicator emits updates
  */
 public interface Indicator<L> {
 
     /**
-     * Returns the canonical name of the indicator used as its cache directory identifier
-     * (e.g. {@code "SpotTwapIndicator"}).
+     * Returns the canonical name of the indicator (e.g. {@code "SpotTwapIndicator"}).
      *
      * @return non-blank indicator name
      */
@@ -59,14 +55,6 @@ public interface Indicator<L> {
         }
         return false;
     }
-
-    /**
-     * Returns an immutable, deterministically ordered map of all algorithm parameters
-     * governing this indicator's output values.
-     *
-     * @return deterministically ordered parameter map
-     */
-    Map<String, Object> getConfigurationParameters();
 
     /**
      * Resets all internal state of the indicator.

@@ -1,7 +1,6 @@
 package cz.polymarket.bot.stream;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import cz.polymarket.bot.connector.binance.BinanceStreamType;
 import cz.polymarket.bot.connector.spot.SpotHistoryBackfillClient;
 import cz.polymarket.bot.connector.ws.TimestampedFrame;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
@@ -75,16 +74,10 @@ class SpotTwapProcessorTest {
         assertThat(recordedSpotTwap).isEmpty();
         assertThat(secondarySpotTwap).isEmpty();
 
-        byte[] bookTickerBytes = """
-                {"u":400900217,"s":"BTCUSDT","b":"70000.00","B":"1.25","a":"70000.10","A":"0.80"}
-                """.getBytes(StandardCharsets.UTF_8);
-        processor.processBinanceFrameBytes(BinanceStreamType.SPOT_BOOK_TICKER, bookTickerBytes, 1_000L);
-        assertThat(recordedSpotTwap).isEmpty();
-
         byte[] binanceAggTradeBytes = """
                 {"e":"aggTrade","E":1000,"s":"BTCUSDT","a":1001,"p":"70070.07007007","q":"1.00000000","m":true}
                 """.getBytes(StandardCharsets.UTF_8);
-        processor.processBinanceFrameBytes(BinanceStreamType.SPOT_AGG_TRADES, binanceAggTradeBytes, 1_000L);
+        processor.processBinanceFrameBatch(List.of(new TimestampedFrame(binanceAggTradeBytes, 1_000L)), null);
         assertThat(recordedSpotTwap).hasSize(1);
         assertThat(secondarySpotTwap).hasSize(1);
         assertThat(recordedSymbols).containsExactly("btcusd");
@@ -221,11 +214,10 @@ class SpotTwapProcessorTest {
         double expectedBnMag = bnNotional / (bnNotional + 6_400.0);
         processor.reset();
         fastCallbacks.clear();
-        processor.processBinanceFrame(
-                BinanceStreamType.SPOT_AGG_TRADES,
-                "{\"e\":\"aggTrade\",\"p\":\"69950.00\",\"q\":\"3.0\",\"m\":false}",
+        processor.processBinanceFrameBatch(List.of(new TimestampedFrame(
+                "{\"e\":\"aggTrade\",\"p\":\"69950.00\",\"q\":\"3.0\",\"m\":false}".getBytes(StandardCharsets.UTF_8),
                 5_000L
-        );
+        )), null);
         assertThat(fastCallbacks.getLast()[2]).isCloseTo(expectedBnMag, within(1e-9));
 
         // Once Coinbase and Kraken arrive at 5_010 ms, fastDirectUsd blends strictly 0.70 * CB + 0.30 * KR
@@ -253,7 +245,8 @@ class SpotTwapProcessorTest {
         assertThat(indicator.hasListeners()).isFalse();
         assertThat(fastIndicator.hasListeners()).isFalse();
         processor.processKrakenFrame("USDTUSD", krakenUsdt, 1_000L);
-        processor.processBinanceFrame(BinanceStreamType.SPOT_AGG_TRADES, binanceTrade, 1_010L);
+        processor.processBinanceFrameBatch(List.of(new TimestampedFrame(
+                binanceTrade.getBytes(StandardCharsets.UTF_8), 1_010L)), null);
         processor.processCoinbaseFrame("BTCUSD", coinbaseTrade, 1_020L);
         processor.processKrakenFrame("BTCUSD", krakenTrade, 1_030L);
 
@@ -271,7 +264,8 @@ class SpotTwapProcessorTest {
         assertThat(indicator.hasListeners()).isFalse();
 
         processor.processKrakenFrame("USDTUSD", krakenUsdt, 2_000L);
-        processor.processBinanceFrame(BinanceStreamType.SPOT_AGG_TRADES, binanceTrade, 2_010L);
+        processor.processBinanceFrameBatch(List.of(new TimestampedFrame(
+                binanceTrade.getBytes(StandardCharsets.UTF_8), 2_010L)), null);
         processor.processCoinbaseFrame("BTCUSD", coinbaseTrade, 2_020L);
         processor.processKrakenFrame("BTCUSD", krakenTrade, 2_030L);
 
@@ -292,7 +286,8 @@ class SpotTwapProcessorTest {
         assertThat(fastIndicator.hasListeners()).isFalse();
 
         processor.processKrakenFrame("USDTUSD", krakenUsdt, 3_000L);
-        processor.processBinanceFrame(BinanceStreamType.SPOT_AGG_TRADES, binanceTrade, 3_010L);
+        processor.processBinanceFrameBatch(List.of(new TimestampedFrame(
+                binanceTrade.getBytes(StandardCharsets.UTF_8), 3_010L)), null);
         processor.processCoinbaseFrame("BTCUSD", coinbaseTrade, 3_020L);
         processor.processKrakenFrame("BTCUSD", krakenTrade, 3_030L);
 

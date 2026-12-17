@@ -5,7 +5,6 @@ import jakarta.inject.Inject;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Zero-allocation multi-exchange spot & 60-second Time-Weighted Average Price (TWAP) indicator
@@ -91,12 +90,6 @@ public class SpotTwapIndicator implements SpotFeedIndicator<SpotTwapListener> {
 
     /** Rolling window length (60,000 ms) for the calculated USD 60-second TWAP. */
     public static final long TWAP_WINDOW_MS = 60_000L;
-
-    /** Default pre-day / pre-session spot trade warm-up window (65,000 ms). */
-    public static final long DEFAULT_SPOT_WARMUP_MS = 65_000L;
-
-    /** Default pre-day / pre-session Kraken {@code USDT/USD} peg warm-up window (1,800,000 ms = 30 minutes). */
-    public static final long DEFAULT_KRAKEN_USDT_WARMUP_MS = 1_800_000L;
 
     private static final int VENUE_COUNT = 3;
 
@@ -186,11 +179,6 @@ public class SpotTwapIndicator implements SpotFeedIndicator<SpotTwapListener> {
     @Override
     public Class<SpotTwapListener> getListenerType() {
         return SpotTwapListener.class;
-    }
-
-    @Override
-    public Map<String, Object> getConfigurationParameters() {
-        return config.toParameterMap();
     }
 
     /**
@@ -299,17 +287,6 @@ public class SpotTwapIndicator implements SpotFeedIndicator<SpotTwapListener> {
             usdtUsdEma += alpha * (usdtUsdPrice - usdtUsdEma);
         }
         return usdtUsdEma;
-    }
-
-    /**
-     * Processes a Binance Spot {@code <ASSET>USDT} trade with unit default quantity ({@code 1.0}).
-     *
-     * @param timestampMs receipt timestamp in milliseconds UTC
-     * @param assetUsdtPrice Binance Spot {@code <ASSET>USDT} trade price
-     * @return calculated 60-second TWAP in USD
-     */
-    public double onBinanceUsdtTrade(long timestampMs, double assetUsdtPrice) {
-        return onVenueTrade(SpotVenue.BINANCE, timestampMs, assetUsdtPrice, 1.0);
     }
 
     /**

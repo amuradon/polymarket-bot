@@ -81,8 +81,8 @@ class DailyBinanceStorageManagerTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("SPOT_AGG_TRADES");
         assertThatThrownBy(() -> manager.recordBytes(
-                BinanceStreamType.FUTURES_AGG_TRADES, "{\"p\":\"78000\"}".getBytes(StandardCharsets.UTF_8), ts))
+                BinanceStreamType.SPOT_AGG_TRADES, "{\"p\":\"78000\"}".getBytes(StandardCharsets.UTF_8), ts))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("FUTURES_AGG_TRADES");
+                .hasMessageContaining("SPOT_AGG_TRADES");
     }
 }

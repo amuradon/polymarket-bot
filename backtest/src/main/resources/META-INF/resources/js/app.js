@@ -539,7 +539,7 @@ function renderRunsList() {
                 fullRange: true,
                 initialCapital: cfg.initialCapital,
                 takerClobLatencyMs: cfg.takerClobLatencyMs,
-                maxTakerClobLatencyMs: cfg.maxTakerClobLatencyMs > 0 ? cfg.maxTakerClobLatencyMs : null,
+                maxTakerClobLatencyMs: cfg.maxTakerClobLatencyMs ?? 0,
                 makerClobLatencyMs: cfg.makerClobLatencyMs,
                 userWsLatencyMs: cfg.userWsLatencyMs,
                 clobLatencyMode: cfg.clobLatencyMode || "STATIC",

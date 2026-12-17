@@ -338,6 +338,7 @@ public class CoreTradingEngine implements
 
     private OrderBookQuote latestDispatchedQuote = null;
     private long lastDispatchedMutationVersion = -1L;
+    private long lastDispatchedNearBboBandVersion = -1L;
     private double lastDispatchedPeerBidUp = Double.NaN;
     private double lastDispatchedPeerBidDown = Double.NaN;
     private double initialCapitalUsd;
@@ -658,6 +659,8 @@ public class CoreTradingEngine implements
         if (!warmupMode) {
             // Reset active candle boundary tracking if exiting warm-up into the first evaluated candle
             this.latestDispatchedQuote = null;
+            this.lastDispatchedMutationVersion = -1L;
+            this.lastDispatchedNearBboBandVersion = -1L;
             this.lastDispatchedPeerBidUp = Double.NaN;
             this.lastDispatchedPeerBidDown = Double.NaN;
         }
@@ -750,38 +753,6 @@ public class CoreTradingEngine implements
         if (resetStrategy) {
             this.activeStrategy.reset();
         }
-    }
-
-    /**
-     * Synchronizes free USDC collateral balance from Polymarket CLOB {@code GET /balance-allowance} in {@code LIVE} mode,
-     * preserving accounting consistency with any currently open positions.
-     *
-     * @param liveFreeCollateralUsd free USDC collateral reported by Polymarket CLOB
-     */
-    public void syncLiveCollateralBalanceUsd(double liveFreeCollateralUsd) {
-        if (!Double.isFinite(liveFreeCollateralUsd) || liveFreeCollateralUsd < 0.0) {
-            return;
-        }
-        this.cashBalanceUsd = liveFreeCollateralUsd;
-        double openCostWithFees = 0.0;
-        for (int i = 0, n = openPositions.size(); i < n; i++) {
-            Position p = openPositions.get(i);
-            openCostWithFees += p.sizeUsd() + p.entryFee();
-        }
-        this.realizedEquityUsd = liveFreeCollateralUsd + openCostWithFees + getPendingSettlementUsd();
-    }
-
-    /**
-     * Applies a signed USDC balance delta in {@code LIVE} mode (e.g., external or reverted {@code /ws/user} trade).
-     *
-     * @param signedDeltaUsd signed USD balance adjustment
-     */
-    public void applyLiveBalanceDeltaUsd(double signedDeltaUsd) {
-        if (!Double.isFinite(signedDeltaUsd) || signedDeltaUsd == 0.0) {
-            return;
-        }
-        this.cashBalanceUsd = Math.max(0.0, this.cashBalanceUsd + signedDeltaUsd);
-        this.realizedEquityUsd = Math.max(0.0, this.realizedEquityUsd + signedDeltaUsd);
     }
 
     /**
@@ -1010,6 +981,7 @@ public class CoreTradingEngine implements
     public void invalidateLatestDispatchedQuote() {
         this.latestDispatchedQuote = null;
         this.lastDispatchedMutationVersion = -1L;
+        this.lastDispatchedNearBboBandVersion = -1L;
         this.lastDispatchedPeerBidUp = Double.NaN;
         this.lastDispatchedPeerBidDown = Double.NaN;
     }
@@ -1600,21 +1572,6 @@ public class CoreTradingEngine implements
         dispatchOrderBookQuoteIfChanged(nextQuote);
     }
 
-    /**
-     * Publishes a pre-seeded L2 order book snapshot at the start of a bounded backtest CLOB lookback window
-     * without rejecting it against an already-advanced oracle/spot clock.
-     *
-     * @param seededTimestampMs capture timestamp of the last pre-window CLOB frame in epoch milliseconds UTC
-     */
-    public void publishSeededOrderBook(long seededTimestampMs) {
-        OrderBookQuote nextQuote = orderBook.toOrderBookQuoteOrNull(
-                seededTimestampMs > 0L ? seededTimestampMs : orderBook.getLastUpdateTimeMs());
-        if (nextQuote == null) {
-            return;
-        }
-        dispatchOrderBookQuoteIfChanged(nextQuote);
-    }
-
     private void dispatchOrderBookQuoteIfChanged(OrderBookQuote nextQuote) {
         long currentMutationVersion = orderBook.getMutationVersion();
         if (activeStrategy.requiresAllBookMutations()) {
@@ -1623,25 +1580,27 @@ public class CoreTradingEngine implements
             }
             this.latestDispatchedQuote = nextQuote;
             this.lastDispatchedMutationVersion = currentMutationVersion;
+            this.lastDispatchedNearBboBandVersion = orderBook.getNearBboBandVersion();
             this.lastDispatchedPeerBidUp = Double.NaN;
             this.lastDispatchedPeerBidDown = Double.NaN;
-            updatePositionPriceObservations(nextQuote);
             activeStrategy.onOrderBookQuote(nextQuote);
             return;
         }
+        long currentBandVersion = orderBook.getNearBboBandVersion();
         PolymarketOrderBook.OwnDepthLookup peerOwnLookup = resolvePeerOwnDepthLookup();
         double peerBidUp = peerOwnLookup != null ? orderBook.getPeerBestBid(true, peerOwnLookup) : nextQuote.bestBidUp();
         double peerBidDown = peerOwnLookup != null ? orderBook.getPeerBestBid(false, peerOwnLookup) : nextQuote.bestBidDown();
         if (nextQuote.hasSameExecutableState(latestDispatchedQuote)
+                && currentBandVersion == lastDispatchedNearBboBandVersion
                 && Math.abs(peerBidUp - lastDispatchedPeerBidUp) <= 1e-6
                 && Math.abs(peerBidDown - lastDispatchedPeerBidDown) <= 1e-6) {
             return;
         }
         this.latestDispatchedQuote = nextQuote;
         this.lastDispatchedMutationVersion = currentMutationVersion;
+        this.lastDispatchedNearBboBandVersion = currentBandVersion;
         this.lastDispatchedPeerBidUp = peerBidUp;
         this.lastDispatchedPeerBidDown = peerBidDown;
-        updatePositionPriceObservations(nextQuote);
         activeStrategy.onOrderBookQuote(nextQuote);
     }
 
@@ -1674,9 +1633,9 @@ public class CoreTradingEngine implements
         }
         this.latestDispatchedQuote = quote;
         this.lastDispatchedMutationVersion = orderBook.getMutationVersion();
+        this.lastDispatchedNearBboBandVersion = orderBook.getNearBboBandVersion();
         this.lastDispatchedPeerBidUp = quote.bestBidUp();
         this.lastDispatchedPeerBidDown = quote.bestBidDown();
-        updatePositionPriceObservations(quote);
         activeStrategy.onOrderBookQuote(quote);
     }
 
@@ -1685,26 +1644,22 @@ public class CoreTradingEngine implements
         orderBook.clearSideForSnapshot(true);
         int bidUpTick = PolymarketOrderBook.priceToTick(quote.bestBidUp());
         int askUpTick = PolymarketOrderBook.priceToTick(quote.bestAskUp());
-        double upAskDepth = quote.depth1cUp() > 0.0 ? quote.depth1cUp() : 100.0;
-        double upBidDepth = Math.max(upAskDepth, 100.0);
         if (bidUpTick > 0) {
-            orderBook.setSnapshotLevel(true, true, bidUpTick, upBidDepth);
+            orderBook.setSnapshotLevel(true, true, bidUpTick, 100.0);
         }
         if (askUpTick > 0) {
-            orderBook.setSnapshotLevel(true, false, askUpTick, upAskDepth);
+            orderBook.setSnapshotLevel(true, false, askUpTick, 100.0);
         }
         orderBook.finishBookSnapshot(true, quote.timestampMs());
 
         orderBook.clearSideForSnapshot(false);
         int bidDownTick = PolymarketOrderBook.priceToTick(quote.bestBidDown());
         int askDownTick = PolymarketOrderBook.priceToTick(quote.bestAskDown());
-        double downAskDepth = quote.depth1cDown() > 0.0 ? quote.depth1cDown() : 100.0;
-        double downBidDepth = Math.max(downAskDepth, 100.0);
         if (bidDownTick > 0) {
-            orderBook.setSnapshotLevel(false, true, bidDownTick, downBidDepth);
+            orderBook.setSnapshotLevel(false, true, bidDownTick, 100.0);
         }
         if (askDownTick > 0) {
-            orderBook.setSnapshotLevel(false, false, askDownTick, downAskDepth);
+            orderBook.setSnapshotLevel(false, false, askDownTick, 100.0);
         }
         orderBook.finishBookSnapshot(false, quote.timestampMs());
     }
@@ -2327,9 +2282,7 @@ public class CoreTradingEngine implements
                             clobTokenId,
                             fillModelProb,
                             fillMarketPrice,
-                            edge,
-                            executedPrice,
-                            false
+                            edge
                     );
                     addOpenPosition(pos);
                     if (tradeLifecycleListener != null && !warmupMode) {
@@ -2412,9 +2365,7 @@ public class CoreTradingEngine implements
                                 clobTokenId,
                                 fillModelProb,
                                 fillMarketPrice,
-                                edge,
-                                executedPrice,
-                                false
+                                edge
                         );
                         TradeDirection settledOutcome = recentSettledOutcomes.get(closed.candleStartSec);
                         if (settledOutcome != null) {
@@ -3607,19 +3558,6 @@ public class CoreTradingEngine implements
             }
         }
         return fallbackLimitPrice;
-    }
-
-    private void updatePositionPriceObservations(OrderBookQuote quote) {
-        if (openPositions.isEmpty()) {
-            return;
-        }
-        for (int i = 0, n = openPositions.size(); i < n; i++) {
-            Position pos = openPositions.get(i);
-            double bid = pos.side() == TradeDirection.UP ? quote.bestBidUp() : quote.bestBidDown();
-            if (bid > pos.maxObservedPrice()) {
-                openPositions.set(i, pos.withPriceObservation(bid, pos.trailingStopArmed()));
-            }
-        }
     }
 
     private void closeOpenPositionsFifo(

@@ -461,7 +461,7 @@ class ParameciumMakerStrategyTest {
         // 1. Pre-candle seeded oracle/book timestamps (< c1StartMs) must NOT roll activeCandleStartMs backwards
         //    or wipe the locked authoritative target price.
         strategy.onPolymarketCryptoPrice(c1StartMs - 1_500L, "btcusd", "chainlink", 49_950.0, c1StartMs - 1_500L);
-        strategy.onOrderBookQuote(new OrderBookQuote(0.49, 0.51, 0.50, 0.49, 0.51, 0.50, c1StartMs - 500L));
+        strategy.onOrderBookQuote(new OrderBookQuote(0.51, 0.49, 0.50, 0.49, c1StartMs - 500L));
 
         long t10s = c1StartMs + 10_000L;
         engine.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 50_000.0, t10s);

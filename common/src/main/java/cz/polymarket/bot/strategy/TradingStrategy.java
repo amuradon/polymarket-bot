@@ -17,25 +17,9 @@ public interface TradingStrategy {
     }
 
     /**
-     * Declares the duration in milliseconds before candle expiration ({@code tEndMs}) during which
-     * this strategy requires Polymarket CLOB order book quotes ({@link #onOrderBookQuote(OrderBookQuote)}).
-     * <p>
-     * Returns {@link Long#MAX_VALUE} by default so full-candle strategies receive CLOB quotes across
-     * the entire market interval. Final-window strategies may return a bounded duration (while still
-     * receiving {@code polymarket/price_crypto} and {@code polymarket/price_crypto_twap_60s} from
-     * the very start of the market interval) so the backtesting engine can prune early CLOB row groups
-     * after seeding from the latest full {@code book} snapshot.
-     *
-     * @return required CLOB lookback window before {@code tEndMs} in milliseconds
-     */
-    default long getRequiredClobLookbackMs() {
-        return Long.MAX_VALUE;
-    }
-
-    /**
      * Indicates whether this strategy requires {@link #onOrderBookQuote(OrderBookQuote)} callbacks on every
      * L2 order book level mutation (including off-BBO queue depth updates at {@code bestBid - 1c}), rather
-     * than deduplicating strictly on top-of-book BBO and 1-cent ask depth.
+     * than deduplicating on top-of-book BBO and the 1-cent band mutation counter.
      *
      * @return {@code true} for passive maker strategies tracking L2 queue depth; {@code false} by default
      */
@@ -61,10 +45,10 @@ public interface TradingStrategy {
     default void reset() {}
 
     /**
-     * Creates a new isolated instance of this strategy for parallel backtest execution across
-     * multiple markets simultaneously.
+     * Creates a new isolated instance of this strategy so concurrent strategy instances (e.g., multiple
+     * {@code LIVE}/{@code PAPER} instances or sequential backtest runs) do not share mutable state.
      * <p>
-     * Strategies maintaining mutable per-market state should override this method to return
+     * Strategies maintaining mutable runtime state should override this method to return
      * a fresh instance configured with the same immutable parameters and models.
      *
      * @return isolated strategy instance

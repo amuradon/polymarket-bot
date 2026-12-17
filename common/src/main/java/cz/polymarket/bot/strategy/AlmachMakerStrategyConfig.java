@@ -168,9 +168,9 @@ public class AlmachMakerStrategyConfig {
      * @param clobCongestionTripWsLagMs      single-sample {@code /ws/user} extra lag threshold in ms ({@code 0} disables, or {@code [100, 30000]}) tripping the congestion circuit breaker (default {@code 600})
      * @param clobCongestionRecoverRttMs     maximum healthy RTT in ms in {@code [50, 10000]} required to clear the congestion breaker after cooldown (default {@code 300})
      * @param clobCongestionCooldownMs       minimum congestion circuit-breaker cooldown duration in ms in {@code [1000, 300000]} (default {@code 15000})
-     * @param defaultMarketId                logical market identifier (default {@code "pm-btc-15m"})
-     * @param upToken                        logical UP token identifier (default {@code "BTC-UP"})
-     * @param downToken                      logical DOWN token identifier (default {@code "BTC-DOWN"})
+     * @param defaultMarketId                logical market identifier (default {@code "pm-updown"})
+     * @param upToken                        logical UP token identifier (default {@code "UP"})
+     * @param downToken                      logical DOWN token identifier (default {@code "DOWN"})
      */
     @Inject
     public AlmachMakerStrategyConfig(
@@ -308,11 +308,11 @@ public class AlmachMakerStrategyConfig {
             long clobCongestionRecoverRttMs,
             @ConfigProperty(name = "polymarket.strategy.almach-maker.clob-congestion-cooldown-ms", defaultValue = "15000")
             long clobCongestionCooldownMs,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.default-market-id", defaultValue = "pm-btc-15m")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.default-market-id", defaultValue = "pm-updown")
             String defaultMarketId,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.up-token", defaultValue = "BTC-UP")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.up-token", defaultValue = "UP")
             String upToken,
-            @ConfigProperty(name = "polymarket.strategy.almach-maker.down-token", defaultValue = "BTC-DOWN")
+            @ConfigProperty(name = "polymarket.strategy.almach-maker.down-token", defaultValue = "DOWN")
             String downToken) {
         Timeframe tf = Timeframe.fromCode(timeframeCode);
         long candleMs = tf.getDurationSeconds() * 1_000L;
@@ -605,9 +605,9 @@ public class AlmachMakerStrategyConfig {
         this.clobCongestionTripWsLagMs = clobCongestionTripWsLagMs;
         this.clobCongestionRecoverRttMs = clobCongestionRecoverRttMs;
         this.clobCongestionCooldownMs = clobCongestionCooldownMs;
-        this.defaultMarketId = (defaultMarketId != null && !defaultMarketId.isBlank()) ? defaultMarketId.trim() : "pm-btc-15m";
-        this.upToken = (upToken != null && !upToken.isBlank()) ? upToken.trim() : "BTC-UP";
-        this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "BTC-DOWN";
+        this.defaultMarketId = (defaultMarketId != null && !defaultMarketId.isBlank()) ? defaultMarketId.trim() : "pm-updown";
+        this.upToken = (upToken != null && !upToken.isBlank()) ? upToken.trim() : "UP";
+        this.downToken = (downToken != null && !downToken.isBlank()) ? downToken.trim() : "DOWN";
     }
 
     /** Returns the default calibrated {@code almach++} Iteration 21 ({@code S14.B2}) configuration. */
@@ -680,9 +680,9 @@ public class AlmachMakerStrategyConfig {
                 600L,
                 300L,
                 15_000L,
-                "pm-btc-15m",
-                "BTC-UP",
-                "BTC-DOWN"
+                "pm-updown",
+                "UP",
+                "DOWN"
         );
     }
 

@@ -116,7 +116,7 @@ class ChronologicalEventStreamerTest {
             try (ChronologicalEventStreamer streamer = new ChronologicalEventStreamer(duckDb)) {
                 streamer.openDailySpotStream(
                         datasetService, "BTCUSDT", dateStr, new ExchangeDelays(100L, 50L, 50L), baseMs, tEnd * 1000L, true);
-                streamer.loadCandleEvents(metadata, sharedDaily, Long.MAX_VALUE);
+                streamer.loadCandleEvents(metadata, sharedDaily);
 
                 int clobBatchCount = 0;
                 List<BacktestEvent.ExchangeSpotTradeEvent> spotEvents = new ArrayList<>();
@@ -184,7 +184,7 @@ class ChronologicalEventStreamerTest {
 
         try (DuckDbSessionManager duckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp");
              ChronologicalEventStreamer streamer = new ChronologicalEventStreamer(duckDb)) {
-            streamer.loadCandleEvents(metadata, daily, Long.MAX_VALUE);
+            streamer.loadCandleEvents(metadata, daily);
 
             List<BacktestEvent> observed = new ArrayList<>();
             boolean scheduledDynamicOrder = false;
@@ -214,7 +214,7 @@ class ChronologicalEventStreamerTest {
                     baseMs + 900L
             );
 
-            streamer.loadCandleEvents(metadata, daily, Long.MAX_VALUE);
+            streamer.loadCandleEvents(metadata, daily);
             assertThat(streamer.hasNext()).isTrue();
             streamer.clear();
             assertThat(streamer.hasNext()).isFalse();
@@ -222,8 +222,8 @@ class ChronologicalEventStreamerTest {
     }
 
     @Test
-    @DisplayName("Should prune early CLOB frames when clobLookbackMs is bounded and enforce half-open [tStartMs, tEndMs) PolyBolt ownership")
-    void shouldPruneEarlyClobFramesWhileSeedingBookAndRespectingHalfOpenBoundary(@TempDir Path tempDir) throws Exception {
+    @DisplayName("Should stream full CLOB frames and enforce half-open [tStartMs, tEndMs) PolyBolt ownership")
+    void shouldStreamFullClobFramesAndRespectHalfOpenBoundary(@TempDir Path tempDir) throws Exception {
         long tStart = 1785542400L;
         long tEnd = tStart + 900L;
         long baseMs = tStart * 1000L;
@@ -263,7 +263,7 @@ class ChronologicalEventStreamerTest {
         try (DuckDbSessionManager duckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp");
              ChronologicalEventStreamer streamer = new ChronologicalEventStreamer(duckDb)) {
 
-            streamer.loadCandleEvents(metadata1, daily, 76_000L);
+            streamer.loadCandleEvents(metadata1, daily);
 
             List<Long> clobTimestamps = new ArrayList<>();
             List<Double> candle1TwapPrices = new ArrayList<>();
@@ -282,6 +282,8 @@ class ChronologicalEventStreamerTest {
             }
 
             assertThat(clobTimestamps).containsExactly(
+                    baseMs + 5_000L,
+                    baseMs + 10_000L,
                     baseMs + 818_000L,
                     baseMs + 820_000L,
                     baseMs + 822_000L,
@@ -295,7 +297,7 @@ class ChronologicalEventStreamerTest {
             assertThat(candle1TwapPrices).isEmpty();
             assertThat(cryptoPriceCount).isEqualTo(1);
 
-            streamer.loadCandleEvents(metadata2, daily, 76_000L);
+            streamer.loadCandleEvents(metadata2, daily);
             List<Double> candle2TwapPrices = new ArrayList<>();
             while (streamer.hasNext()) {
                 BacktestEvent ev = streamer.next();
@@ -392,7 +394,7 @@ class ChronologicalEventStreamerTest {
                         true
                 );
 
-                streamer.loadCandleEvents(metadata1, new BacktestEvent[0], Long.MAX_VALUE);
+                streamer.loadCandleEvents(metadata1, new BacktestEvent[0]);
                 List<BacktestEvent.ExchangeSpotTradeEvent> candle1Spots = new ArrayList<>();
                 while (streamer.hasNext()) {
                     if (streamer.next() instanceof BacktestEvent.ExchangeSpotTradeEvent spotEv) {
@@ -413,7 +415,7 @@ class ChronologicalEventStreamerTest {
                 assertThat(candle1Spots.get(3).isTakerBuy()).isFalse();
 
                 // Candle 2 seamlessly picks up the delayed Binance trade at endMs + 50ms without reopening the daily cursor!
-                streamer.loadCandleEvents(metadata2, new BacktestEvent[0], Long.MAX_VALUE);
+                streamer.loadCandleEvents(metadata2, new BacktestEvent[0]);
                 List<BacktestEvent.ExchangeSpotTradeEvent> candle2Spots = new ArrayList<>();
                 while (streamer.hasNext()) {
                     if (streamer.next() instanceof BacktestEvent.ExchangeSpotTradeEvent spotEv) {

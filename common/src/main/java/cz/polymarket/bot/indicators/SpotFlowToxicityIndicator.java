@@ -6,7 +6,6 @@ import jakarta.inject.Inject;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Zero-allocation Layer-0 multi-venue CEX microstructure indicator computing cross-exchange
@@ -129,11 +128,6 @@ public class SpotFlowToxicityIndicator implements SpotFeedIndicator<SpotFlowToxi
     @Override
     public Class<SpotFlowToxicityListener> getListenerType() {
         return SpotFlowToxicityListener.class;
-    }
-
-    @Override
-    public Map<String, Object> getConfigurationParameters() {
-        return config.toParameterMap();
     }
 
     /** Returns the immutable configuration governing this indicator. */

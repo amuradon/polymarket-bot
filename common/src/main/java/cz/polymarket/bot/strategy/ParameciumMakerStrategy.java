@@ -943,11 +943,10 @@ public class ParameciumMakerStrategy
         double pCancelEffUp = pCancelModelUp;
         double pCancelEffDown = pCancelModelDown;
         if (bookFresh) {
-            if (impulseStepSigmaMult > 0.0) {
-                double refSpotUsd = (!Double.isNaN(lastEffectiveFastSpotUsd) && lastEffectiveFastSpotUsd > 0.0)
-                        ? lastEffectiveFastSpotUsd
-                        : (targetTwapOpenUsd > 0.0 ? targetTwapOpenUsd : 50_000.0);
-                double impulseThreshUsd = impulseStepSigmaMult * effectiveSig1sUsd(refSpotUsd);
+            if (impulseStepSigmaMult > 0.0
+                    && !Double.isNaN(lastEffectiveFastSpotUsd)
+                    && lastEffectiveFastSpotUsd > 0.0) {
+                double impulseThreshUsd = impulseStepSigmaMult * effectiveSig1sUsd(lastEffectiveFastSpotUsd);
                 double impulse2sUsd = computeFastSpotImpulse2sUsd(nowMs);
                 upFavorableImpulse = impulse2sUsd >= impulseThreshUsd;
                 downFavorableImpulse = (-impulse2sUsd) >= impulseThreshUsd;
