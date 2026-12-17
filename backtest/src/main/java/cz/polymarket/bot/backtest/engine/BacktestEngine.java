@@ -481,42 +481,20 @@ public class BacktestEngine {
         String explicitLabel = (request.label() != null && !request.label().isBlank())
                 ? request.label().trim()
                 : null;
-        long effectiveMaxTakerClobLatencyMs = Math.max(resolvedTakerClobLatencyMs, resolvedMaxTakerClobLatencyMs);
-        Map<String, Object> indicatorOverrides = collectActiveIndicatorOverrides(activeStrategy);
+        long effectiveMaxTakerClobLatencyMs = (latencyModelConfig.mode() == ClobLatencyMode.STATIC
+                && resolvedMaxTakerClobLatencyMs > resolvedTakerClobLatencyMs)
+                ? resolvedMaxTakerClobLatencyMs
+                : 0L;
+        Map<String, Object> indicatorOverrides = Collections.unmodifiableMap(collectActiveIndicatorOverrides(activeStrategy));
         Map<String, Object> effectiveRunParams = configuredStrategy.effectiveParams();
         Map<String, Object> effectiveAppliedOverrides = configuredStrategy.appliedOverrides();
-        boolean needsSyntheticTimeframeKey = timeframe != Timeframe.FIFTEEN_MINUTES
-                && !effectiveRunParams.containsKey("timeframe")
-                && !effectiveRunParams.containsKey("timeframeCode")
-                && !effectiveRunParams.containsKey("timeframeLabel");
-        if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO
-                || effectiveMaxTakerClobLatencyMs > resolvedTakerClobLatencyMs
-                || needsSyntheticTimeframeKey
-                || defaultPriceToBeatFallbackDelaySeconds > 0L
-                || !indicatorOverrides.isEmpty()) {
-            Map<String, Object> mergedParams = new LinkedHashMap<>(
-                    effectiveRunParams.size() + indicatorOverrides.size() + 4);
-            mergedParams.putAll(effectiveRunParams);
-            if (defaultHistoricalMakerFillMode != HistoricalMakerFillMode.TRADE_CORRELATED_FIFO) {
-                mergedParams.put("_historicalMakerFillMode", defaultHistoricalMakerFillMode.name());
-            }
-            if (effectiveMaxTakerClobLatencyMs > resolvedTakerClobLatencyMs) {
-                mergedParams.put("_maxTakerClobLatencyMs", effectiveMaxTakerClobLatencyMs);
-            }
-            if (needsSyntheticTimeframeKey) {
-                mergedParams.put("_timeframe", timeframe.getCode());
-            }
-            if (defaultPriceToBeatFallbackDelaySeconds > 0L) {
-                mergedParams.put("_priceToBeatFallbackDelaySec", defaultPriceToBeatFallbackDelaySeconds);
-            }
-            mergedParams.putAll(indicatorOverrides);
-            effectiveRunParams = Collections.unmodifiableMap(mergedParams);
-        }
         String configHash = BacktestRunConfig.computeConfigHash(
                 activeStrategy.getName(),
                 sym,
+                timeframe.getCode(),
                 capital,
                 resolvedTakerClobLatencyMs,
+                effectiveMaxTakerClobLatencyMs,
                 resolvedMakerClobLatencyMs,
                 resolvedUserWsLatencyMs,
                 latencyModelConfig.mode().name(),
@@ -526,6 +504,9 @@ public class BacktestEngine {
                 effectiveDelays.binanceDelayMs(),
                 effectiveDelays.krakenDelayMs(),
                 effectiveDelays.coinbaseDelayMs(),
+                defaultHistoricalMakerFillMode.name(),
+                defaultPriceToBeatFallbackDelaySeconds,
+                indicatorOverrides,
                 effectiveRunParams
         );
 
@@ -677,7 +658,9 @@ public class BacktestEngine {
                 resolvedUserWsLatencyMs
         );
         executionEngine.setHistoricalMakerFillMode(defaultHistoricalMakerFillMode);
-        executionEngine.setMaxTakerClobLatencyMs(effectiveMaxTakerClobLatencyMs);
+        if (effectiveMaxTakerClobLatencyMs > 0L) {
+            executionEngine.setMaxTakerClobLatencyMs(effectiveMaxTakerClobLatencyMs);
+        }
 
         ReplayClobLatencyModel replayLatencyModel = null;
         ClobLatencyModel activeClobLatencyModel = null;
@@ -1094,6 +1077,7 @@ public class BacktestEngine {
                 resolvedEndDate,
                 capital,
                 resolvedTakerClobLatencyMs,
+                effectiveMaxTakerClobLatencyMs,
                 resolvedMakerClobLatencyMs,
                 resolvedUserWsLatencyMs,
                 latencyModelConfig.mode().name(),
@@ -1103,6 +1087,9 @@ public class BacktestEngine {
                 effectiveDelays.binanceDelayMs(),
                 effectiveDelays.krakenDelayMs(),
                 effectiveDelays.coinbaseDelayMs(),
+                defaultHistoricalMakerFillMode.name(),
+                defaultPriceToBeatFallbackDelaySeconds,
+                indicatorOverrides,
                 effectiveRunParams,
                 effectiveAppliedOverrides
         );
@@ -1133,7 +1120,7 @@ public class BacktestEngine {
                 sym,
                 Instant.now(),
                 durationMs,
-                markets.size(),
+                evaluatedCount,
                 runConfig,
                 metrics,
                 executionMetrics,
@@ -1354,13 +1341,14 @@ public class BacktestEngine {
         allTrades.add(finalizedTrade);
         Integer pointIdx = candleStartToPointIdx.get(finalizedTrade.intervalStartSec());
         if (pointIdx != null && pointIdx >= 0 && pointIdx < marketPoints.size()) {
+            double pnlDelta = finalizedTrade.netPnl();
             MarketEquityPoint prev = marketPoints.get(pointIdx);
             marketPoints.set(pointIdx, new MarketEquityPoint(
                     prev.tStart(),
                     prev.dateUtc(),
                     prev.tradesCount() + 1,
                     prev.winningTrades() + (finalizedTrade.isWin() ? 1 : 0),
-                    prev.netPnl() + finalizedTrade.netPnl(),
+                    prev.netPnl() + pnlDelta,
                     prev.feesUsd() + finalizedTrade.feeUsd(),
                     prev.ordersSubmitted(),
                     prev.ordersFilled(),
@@ -1370,8 +1358,28 @@ public class BacktestEngine {
                     prev.ordersRejectedLocal(),
                     prev.latePostCancelFills(),
                     prev.evaluated(),
-                    prev.balanceAfter() + finalizedTrade.netPnl()
+                    prev.balanceAfter() + pnlDelta
             ));
+            for (int j = pointIdx + 1, n = marketPoints.size(); j < n; j++) {
+                MarketEquityPoint later = marketPoints.get(j);
+                marketPoints.set(j, new MarketEquityPoint(
+                        later.tStart(),
+                        later.dateUtc(),
+                        later.tradesCount(),
+                        later.winningTrades(),
+                        later.netPnl(),
+                        later.feesUsd(),
+                        later.ordersSubmitted(),
+                        later.ordersFilled(),
+                        later.fillEvents(),
+                        later.ordersCancelled(),
+                        later.ordersRejected(),
+                        later.ordersRejectedLocal(),
+                        later.latePostCancelFills(),
+                        later.evaluated(),
+                        later.balanceAfter() + pnlDelta
+                ));
+            }
         }
         if (traceEnabled) {
             logFinalizedTrade(finalizedTrade);
@@ -1651,7 +1659,7 @@ public class BacktestEngine {
         for (Map.Entry<String, Object> entry : actual.entrySet()) {
             Object defVal = defaults.get(entry.getKey());
             if (!Objects.equals(entry.getValue(), defVal)) {
-                target.put("_indicator." + indicatorName + "." + entry.getKey(), entry.getValue());
+                target.put(indicatorName + "." + entry.getKey(), entry.getValue());
             }
         }
     }

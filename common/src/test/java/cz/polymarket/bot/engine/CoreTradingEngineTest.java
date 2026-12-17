@@ -239,30 +239,37 @@ class CoreTradingEngineTest {
                 "BTC",
                 1_000.0
         );
-        engine.setMaxQuoteAgeMs(250L);
-
+        // Default engine maxQuoteAgeMs is 0 (disabled) so delayed quotes are still delivered for defensive maker cancels
         book.applyTickDelta(true, true, 4900, 100.0, 1_000L);
         book.applyTickDelta(true, false, 5100, 100.0, 1_000L);
         book.applyTickDelta(false, true, 4900, 100.0, 1_000L);
         book.applyTickDelta(false, false, 5100, 100.0, 1_000L);
-        engine.onOrderBookUpdated(1_010L);
+        engine.setCurrentClockMs(1_500L);
+        engine.onOrderBookUpdated(1_500L);
         assertThat(delivered).hasSize(1);
+        assertThat(engine.getStaleQuotesSkipped()).isZero();
+        assertThat(engine.getMaxQuoteAgeMsObserved()).isEqualTo(500L);
+
+        // Enabling explicit maxQuoteAgeMs=250ms enforces staleness gating on subsequent quotes
+        engine.setMaxQuoteAgeMs(250L);
 
         // Deep level mutation at 0.80 does not change BBO or 1c depth -> must be deduplicated
-        book.applyTickDelta(true, false, 8000, 500.0, 1_020L);
-        engine.onOrderBookUpdated(1_020L);
+        book.applyTickDelta(true, false, 8000, 500.0, 1_520L);
+        engine.setCurrentClockMs(1_520L);
+        engine.onOrderBookUpdated(1_520L);
         assertThat(delivered).hasSize(1);
 
         // 1c depth mutation at 0.515 changes depth1cUp -> must dispatch!
-        book.applyTickDelta(true, false, 5150, 75.0, 1_030L);
-        engine.onOrderBookUpdated(1_030L);
+        book.applyTickDelta(true, false, 5150, 75.0, 1_530L);
+        engine.setCurrentClockMs(1_530L);
+        engine.onOrderBookUpdated(1_530L);
         assertThat(delivered).hasSize(2);
         assertThat(delivered.getLast().depth1cUp()).isCloseTo(175.0, within(1e-6));
 
         // Advance clock 400ms ahead of book timestamp (age 400ms > 250ms) -> must skip stale quote!
-        book.applyTickDelta(true, false, 5150, 90.0, 1_100L);
-        engine.setCurrentClockMs(1_500L);
-        engine.onOrderBookUpdated(1_500L);
+        book.applyTickDelta(true, false, 5150, 90.0, 1_600L);
+        engine.setCurrentClockMs(2_000L);
+        engine.onOrderBookUpdated(2_000L);
         assertThat(delivered).hasSize(2);
         assertThat(engine.getStaleQuotesSkipped()).isEqualTo(1L);
     }

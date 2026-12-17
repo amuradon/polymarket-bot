@@ -1075,8 +1075,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
         orderBook.recordTradeTimestamp(serverTimestampMs, eventTsMs);
         if (latencyModel != null) {
             latencyModel.onClobMarketFrame(eventTsMs);
-        }
-        if (maxTakerClobLatencyMs > takerClobLatencyMs) {
+        } else if (maxTakerClobLatencyMs > takerClobLatencyMs) {
             recordClobActivity(eventTsMs);
         }
         if (restingOrders.isEmpty() || reportSink == null
@@ -1103,8 +1102,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
         orderBook.recordTradeTimestamp(serverTsMs, receiptTsMs);
         if (latencyModel != null) {
             latencyModel.onClobMarketFrame(receiptTsMs);
-        }
-        if (maxTakerClobLatencyMs > takerClobLatencyMs) {
+        } else if (maxTakerClobLatencyMs > takerClobLatencyMs) {
             recordClobActivity(receiptTsMs);
         }
         if (historicalMakerFillMode == HistoricalMakerFillMode.CONSERVATIVE_LOWER_BOUND) {
@@ -1132,8 +1130,7 @@ public class SimulatedClobExecutionEngine implements OrderExecutionGateway, Clob
         if (latencyModel != null) {
             latencyModel.onClobMarketFrame(eventTsMs);
             maybeEmitSyntheticProbe(eventTsMs);
-        }
-        if (maxTakerClobLatencyMs > takerClobLatencyMs) {
+        } else if (maxTakerClobLatencyMs > takerClobLatencyMs) {
             recordClobActivity(eventTsMs);
         }
 

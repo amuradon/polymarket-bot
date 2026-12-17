@@ -17,26 +17,30 @@ import java.util.TreeMap;
 
 /**
  * Fully resolved immutable configuration snapshot of an executed backtest run,
- * capturing both engine parameters and effective strategy parameters/overrides.
+ * capturing both engine parameters, active indicator overrides, and pure effective strategy parameters/overrides.
  *
- * @param strategyName        evaluated trading strategy name
- * @param symbol              evaluated cryptocurrency symbol
- * @param timeframe           evaluated candle timeframe code ({@code "5m"} or {@code "15m"})
- * @param startDate           inclusive UTC start date ({@code yyyy-MM-dd})
- * @param endDate             inclusive UTC end date ({@code yyyy-MM-dd})
- * @param initialCapital      initial account capital in USD
- * @param takerClobLatencyMs  outbound Polymarket CLOB taker matching latency in milliseconds
- * @param makerClobLatencyMs  outbound Polymarket CLOB maker placement &amp; cancellation latency in milliseconds
- * @param userWsLatencyMs     additional inbound {@code /ws/user} push latency for passive fills in milliseconds
- * @param clobLatencyMode     active CLOB latency model mode ({@code "STATIC"}, {@code "HEURISTIC_ONLY"}, or {@code "REPLAY_WITH_HEURISTIC_FALLBACK"})
- * @param clobLatencyPreset   active heuristic latency preset ({@code "EMPIRICAL"}, {@code "PESSIMISTIC"}, {@code "SEVERE"}, or {@code "CUSTOM"})
- * @param clobLatencyParams   resolved heuristic latency parameter map (empty in {@code STATIC} mode)
- * @param makerFeeRate        simulated maker fee rate (negative values model maker rebates)
- * @param binanceDelayMs      simulated Binance one-way feed delay in milliseconds
- * @param krakenDelayMs       simulated Kraken one-way feed delay in milliseconds
- * @param coinbaseDelayMs     simulated Coinbase one-way feed delay in milliseconds
- * @param strategyParams      complete effective strategy parameters map
- * @param strategyOverrides   subset of strategy parameters overridden relative to defaults
+ * @param strategyName                 evaluated trading strategy name
+ * @param symbol                       evaluated cryptocurrency symbol
+ * @param timeframe                    evaluated candle timeframe code ({@code "5m"} or {@code "15m"})
+ * @param startDate                    inclusive UTC start date ({@code yyyy-MM-dd})
+ * @param endDate                      inclusive UTC end date ({@code yyyy-MM-dd})
+ * @param initialCapital               initial account capital in USD
+ * @param takerClobLatencyMs           outbound Polymarket CLOB taker matching latency in milliseconds
+ * @param maxTakerClobLatencyMs        upper ceiling in ms for dynamic taker scaling in {@code STATIC} mode ({@code 0} when inactive)
+ * @param makerClobLatencyMs           outbound Polymarket CLOB maker placement &amp; cancellation latency in milliseconds
+ * @param userWsLatencyMs              additional inbound {@code /ws/user} push latency for passive fills in milliseconds
+ * @param clobLatencyMode              active CLOB latency model mode ({@code "STATIC"}, {@code "HEURISTIC_ONLY"}, or {@code "REPLAY_WITH_HEURISTIC_FALLBACK"})
+ * @param clobLatencyPreset            active heuristic latency preset ({@code "EMPIRICAL"}, {@code "PESSIMISTIC"}, {@code "SEVERE"}, or {@code "CUSTOM"})
+ * @param clobLatencyParams            resolved heuristic latency parameter map (empty in {@code STATIC} mode)
+ * @param makerFeeRate                 simulated maker fee rate (negative values model maker rebates)
+ * @param binanceDelayMs               simulated Binance one-way feed delay in milliseconds
+ * @param krakenDelayMs                simulated Kraken one-way feed delay in milliseconds
+ * @param coinbaseDelayMs              simulated Coinbase one-way feed delay in milliseconds
+ * @param historicalMakerFillMode      historical untyped {@code event_code = 3} maker fill reconstruction mode
+ * @param priceToBeatFallbackDelaySec  outage fallback delay in seconds for Gamma metadata {@code priceToBeat}
+ * @param indicatorOverrides           active non-default indicator parameter overrides keyed by {@code "<Indicator>.<param>"}
+ * @param strategyParams               complete effective strategy parameters map (free of synthetic {@code _} keys)
+ * @param strategyOverrides            subset of strategy parameters overridden relative to defaults
  */
 public record BacktestRunConfig(
         String strategyName,
@@ -46,6 +50,7 @@ public record BacktestRunConfig(
         String endDate,
         double initialCapital,
         long takerClobLatencyMs,
+        long maxTakerClobLatencyMs,
         long makerClobLatencyMs,
         long userWsLatencyMs,
         String clobLatencyMode,
@@ -55,6 +60,9 @@ public record BacktestRunConfig(
         long binanceDelayMs,
         long krakenDelayMs,
         long coinbaseDelayMs,
+        String historicalMakerFillMode,
+        long priceToBeatFallbackDelaySec,
+        Map<String, Object> indicatorOverrides,
         Map<String, Object> strategyParams,
         Map<String, Object> strategyOverrides
 ) {
@@ -66,7 +74,8 @@ public record BacktestRunConfig(
 
     /**
      * Computes the deterministic 64-character lowercase SHA-256 hash over this run's
-     * strategy, symbol, engine settings, and effective strategy parameters (excluding date bounds).
+     * strategy, symbol, timeframe, engine settings, indicator overrides, and effective strategy parameters
+     * (excluding date bounds and human-readable labels).
      *
      * @return SHA-256 hex digest
      */
@@ -74,8 +83,10 @@ public record BacktestRunConfig(
         return computeConfigHash(
                 strategyName,
                 symbol,
+                timeframe,
                 initialCapital,
                 takerClobLatencyMs,
+                maxTakerClobLatencyMs,
                 makerClobLatencyMs,
                 userWsLatencyMs,
                 clobLatencyMode,
@@ -85,37 +96,48 @@ public record BacktestRunConfig(
                 binanceDelayMs,
                 krakenDelayMs,
                 coinbaseDelayMs,
+                historicalMakerFillMode,
+                priceToBeatFallbackDelaySec,
+                indicatorOverrides,
                 strategyParams
         );
     }
 
     /**
-     * Computes a deterministic 64-character lowercase SHA-256 hash over strategy name, symbol,
-     * initial capital, CLOB taker/maker delays, maker fee rate, exchange feed delays, and normalized
-     * strategy parameters. Date bounds and human-readable labels are intentionally excluded so incremental
-     * runs over new dates automatically resolve to the same configuration hash.
+     * Computes a deterministic 64-character lowercase SHA-256 hash over strategy name, symbol, timeframe,
+     * initial capital, CLOB taker/maker delays, maker fee rate, exchange feed delays, historical fill mode,
+     * price-to-beat outage fallback delay, active indicator overrides, and normalized strategy parameters.
+     * Date bounds and human-readable labels are intentionally excluded so incremental runs over new dates
+     * automatically resolve to the same configuration hash.
      *
-     * @param strategyName       evaluated trading strategy name
-     * @param symbol             evaluated cryptocurrency symbol
-     * @param initialCapital     initial account capital in USD
-     * @param takerClobLatencyMs outbound CLOB taker matching latency in milliseconds
-     * @param makerClobLatencyMs outbound CLOB maker placement &amp; cancellation latency in milliseconds
-     * @param userWsLatencyMs    additional inbound {@code /ws/user} push latency for passive fills in milliseconds
-     * @param clobLatencyMode    active CLOB latency model mode
-     * @param clobLatencyPreset  active heuristic latency preset
-     * @param clobLatencyParams  resolved heuristic latency parameters map
-     * @param makerFeeRate       simulated maker fee rate
-     * @param binanceDelayMs     simulated Binance one-way feed delay in milliseconds
-     * @param krakenDelayMs      simulated Kraken one-way feed delay in milliseconds
-     * @param coinbaseDelayMs    simulated Coinbase one-way feed delay in milliseconds
-     * @param strategyParams     complete effective strategy parameters map
+     * @param strategyName                 evaluated trading strategy name
+     * @param symbol                       evaluated cryptocurrency symbol
+     * @param timeframe                    evaluated candle timeframe code ({@code "5m"} or {@code "15m"})
+     * @param initialCapital               initial account capital in USD
+     * @param takerClobLatencyMs           outbound CLOB taker matching latency in milliseconds
+     * @param maxTakerClobLatencyMs        upper ceiling in ms for dynamic taker scaling in {@code STATIC} mode
+     * @param makerClobLatencyMs           outbound CLOB maker placement &amp; cancellation latency in milliseconds
+     * @param userWsLatencyMs              additional inbound {@code /ws/user} push latency for passive fills in milliseconds
+     * @param clobLatencyMode              active CLOB latency model mode
+     * @param clobLatencyPreset            active heuristic latency preset
+     * @param clobLatencyParams            resolved heuristic latency parameters map
+     * @param makerFeeRate                 simulated maker fee rate
+     * @param binanceDelayMs               simulated Binance one-way feed delay in milliseconds
+     * @param krakenDelayMs                simulated Kraken one-way feed delay in milliseconds
+     * @param coinbaseDelayMs              simulated Coinbase one-way feed delay in milliseconds
+     * @param historicalMakerFillMode      historical untyped {@code event_code = 3} maker fill reconstruction mode
+     * @param priceToBeatFallbackDelaySec  outage fallback delay in seconds for Gamma metadata {@code priceToBeat}
+     * @param indicatorOverrides           active non-default indicator parameter overrides
+     * @param strategyParams               complete effective strategy parameters map
      * @return 64-character lowercase hex SHA-256 digest
      */
     public static String computeConfigHash(
             String strategyName,
             String symbol,
+            String timeframe,
             double initialCapital,
             long takerClobLatencyMs,
+            long maxTakerClobLatencyMs,
             long makerClobLatencyMs,
             long userWsLatencyMs,
             String clobLatencyMode,
@@ -125,6 +147,9 @@ public record BacktestRunConfig(
             long binanceDelayMs,
             long krakenDelayMs,
             long coinbaseDelayMs,
+            String historicalMakerFillMode,
+            long priceToBeatFallbackDelaySec,
+            Map<String, Object> indicatorOverrides,
             Map<String, Object> strategyParams) {
         Map<String, Object> normalizedStrategyParams = new TreeMap<>();
         if (strategyParams != null) {
@@ -134,10 +159,24 @@ public record BacktestRunConfig(
                 }
             }
         }
+        Map<String, Object> normalizedIndicatorOverrides = new TreeMap<>();
+        if (indicatorOverrides != null) {
+            for (Map.Entry<String, Object> entry : indicatorOverrides.entrySet()) {
+                if (entry.getKey() != null) {
+                    normalizedIndicatorOverrides.put(entry.getKey(), normalizeValue(entry.getValue()));
+                }
+            }
+        }
+        String normTimeframe = (timeframe != null && !timeframe.isBlank())
+                ? timeframe.trim().toLowerCase(Locale.ROOT)
+                : "15m";
         String normMode = (clobLatencyMode != null && !clobLatencyMode.isBlank())
                 ? clobLatencyMode.trim().toUpperCase(Locale.ROOT)
                 : "STATIC";
         boolean isStaticMode = "STATIC".equals(normMode);
+        long effectiveMaxTaker = (isStaticMode && maxTakerClobLatencyMs > takerClobLatencyMs)
+                ? maxTakerClobLatencyMs
+                : 0L;
         String normPreset = isStaticMode
                 ? "NONE"
                 : ((clobLatencyPreset != null && !clobLatencyPreset.isBlank())
@@ -151,12 +190,17 @@ public record BacktestRunConfig(
                 }
             }
         }
+        String normFillMode = (historicalMakerFillMode != null && !historicalMakerFillMode.isBlank())
+                ? historicalMakerFillMode.trim().toUpperCase(Locale.ROOT)
+                : "TRADE_CORRELATED_FIFO";
 
         Map<String, Object> canonicalPayload = new LinkedHashMap<>();
         canonicalPayload.put("strategyName", strategyName != null ? strategyName.trim() : "");
         canonicalPayload.put("symbol", symbol != null ? symbol.trim().toUpperCase(Locale.ROOT) : "");
+        canonicalPayload.put("timeframe", normTimeframe);
         canonicalPayload.put("initialCapital", canonicalDouble(initialCapital));
         canonicalPayload.put("takerClobLatencyMs", takerClobLatencyMs);
+        canonicalPayload.put("maxTakerClobLatencyMs", effectiveMaxTaker);
         canonicalPayload.put("makerClobLatencyMs", makerClobLatencyMs);
         canonicalPayload.put("userWsLatencyMs", userWsLatencyMs);
         canonicalPayload.put("clobLatencyMode", normMode);
@@ -166,6 +210,9 @@ public record BacktestRunConfig(
         canonicalPayload.put("binanceDelayMs", binanceDelayMs);
         canonicalPayload.put("krakenDelayMs", krakenDelayMs);
         canonicalPayload.put("coinbaseDelayMs", coinbaseDelayMs);
+        canonicalPayload.put("historicalMakerFillMode", normFillMode);
+        canonicalPayload.put("priceToBeatFallbackDelaySec", Math.max(0L, priceToBeatFallbackDelaySec));
+        canonicalPayload.put("indicatorOverrides", normalizedIndicatorOverrides);
         canonicalPayload.put("strategyParams", normalizedStrategyParams);
 
         try {

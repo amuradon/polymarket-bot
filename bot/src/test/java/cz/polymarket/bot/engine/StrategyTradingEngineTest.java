@@ -1587,6 +1587,47 @@ class StrategyTradingEngineTest {
         return engine;
     }
 
+    @Test
+    void shouldAllowZeroMaxQuoteAgeMsRejectLiveResetAndPreserveOmittedFieldsOnUpdate() {
+        StrategyTradingEngine engine = createEngine(false, 0L, 100L);
+        // 1. maxQuoteAgeMs = 0 is valid (disables engine staleness gate); < 0 fails fast
+        StrategyInstanceStatusDto paper = engine.createInstance(new StrategyInstanceRequestDto(
+                null, "Paper-Zero-Age", "AlmachMakerStrategy", "5m", "PAPER",
+                1_000.0, -0.005, 0L, 130L, 40L, 20L, Map.of()));
+        assertThat(paper.config().maxQuoteAgeMs()).isZero();
+        assertThat(paper.config().makerFeeRate()).isEqualTo(-0.005);
+
+        assertThatThrownBy(() -> engine.createInstance(new StrategyInstanceRequestDto(
+                null, "Invalid-Neg-Age", "AlmachMakerStrategy", "5m", "PAPER",
+                1_000.0, 0.0, -1L, null, null, null, Map.of())))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("maxQuoteAgeMs");
+
+        // 2. Updating OFF instance with omitted optional fields preserves existing config instead of clobbering with defaults
+        engine.switchInstanceMode(paper.config().instanceId(), StrategyMode.OFF, 1_795_000_010L);
+        StrategyInstanceStatusDto updated = engine.updateInstance(
+                paper.config().instanceId(),
+                new StrategyInstanceRequestDto(
+                        null, "Paper-Renamed", "AlmachMakerStrategy", null, null,
+                        null, null, null, null, null, null, Map.of()));
+        assertThat(updated.config().timeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
+        assertThat(updated.config().mode()).isEqualTo(StrategyMode.OFF);
+        assertThat(updated.config().allocatedCapitalUsd()).isEqualTo(1_000.0);
+        assertThat(updated.config().makerFeeRate()).isEqualTo(-0.005);
+        assertThat(updated.config().maxQuoteAgeMs()).isZero();
+        assertThat(updated.config().paperTakerClobLatencyMs()).isEqualTo(130L);
+        assertThat(updated.config().paperMakerClobLatencyMs()).isEqualTo(40L);
+        assertThat(updated.config().paperUserWsLatencyMs()).isEqualTo(20L);
+
+        // 3. Resetting a LIVE instance is strictly forbidden (409 Conflict at REST layer)
+        StrategyInstanceStatusDto live = engine.createInstance(new StrategyInstanceRequestDto(
+                null, "Live-No-Reset", "AlmachMakerStrategy", "5m", "LIVE",
+                500.0, 0.0, 0L, null, null, null, Map.of()));
+        assertThatThrownBy(() -> engine.resetInstance(live.config().instanceId(), true))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Reset is only supported for PAPER instances");
+    }
+
     private StrategyParameterService createParameterService() {
         AlmachMakerStrategy almach = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
         return new StrategyParameterService(new StrategyRegistry(Map.of(

@@ -1363,14 +1363,28 @@ class BacktestEngineTest {
         assertThat(forced.skippedDays()).isZero();
         assertThat(forced.totalMarkets()).isEqualTo(1);
 
-        // Dynamic maxTakerClobLatencyMs > takerClobLatencyMs must produce a distinct configHash via _maxTakerClobLatencyMs
+        // Dynamic maxTakerClobLatencyMs > takerClobLatencyMs must produce a distinct configHash via first-class field (zero _ keys)
         BacktestResult dynamicCongestion = backtestEngine.runBacktest(null, new BacktestRunRequest(
                 "Dynamic Congestion Run", "PolymarketOnlyStrategy", "BTCUSDT", null,
                 "2026-08-02", "2026-08-02", false, 10000.0, 100L, 3000L, null, null, null, null, null, null, null, null, null, null, false, false),
                 BacktestProgressListener.NOOP);
         assertThat(dynamicCongestion.runId()).isNotEqualTo(run1.runId());
         assertThat(dynamicCongestion.config().configHash()).isNotEqualTo(run1.config().configHash());
-        assertThat(dynamicCongestion.config().strategyParams()).containsEntry("_maxTakerClobLatencyMs", 3000L);
+        assertThat(dynamicCongestion.config().maxTakerClobLatencyMs()).isEqualTo(3000L);
+        assertThat(dynamicCongestion.config().strategyParams().keySet()).noneMatch(k -> k.startsWith("_"));
+
+        // Outside STATIC mode, maxTakerClobLatencyMs is inactive and MUST normalize to 0 so identical heuristic runs share configHash
+        BacktestResult heuristicNoMax = backtestEngine.runBacktest(null, new BacktestRunRequest(
+                "Heuristic Base", "PolymarketOnlyStrategy", "BTCUSDT", null,
+                "2026-08-02", "2026-08-02", false, 10000.0, 100L, null, null, null, "HEURISTIC_ONLY", "EMPIRICAL", null, null, null, null, null, null, false, false),
+                BacktestProgressListener.NOOP);
+        BacktestResult heuristicWithUnusedMax = backtestEngine.runBacktest(null, new BacktestRunRequest(
+                "Heuristic Unused Max", "PolymarketOnlyStrategy", "BTCUSDT", null,
+                "2026-08-02", "2026-08-02", false, 10000.0, 100L, 3000L, null, null, "HEURISTIC_ONLY", "EMPIRICAL", null, null, null, null, null, null, true, false),
+                BacktestProgressListener.NOOP);
+        assertThat(heuristicNoMax.config().maxTakerClobLatencyMs()).isZero();
+        assertThat(heuristicWithUnusedMax.config().maxTakerClobLatencyMs()).isZero();
+        assertThat(heuristicWithUnusedMax.config().configHash()).isEqualTo(heuristicNoMax.config().configHash());
 
         assertThatThrownBy(() -> backtestEngine.runBacktest(null, new BacktestRunRequest(
                 null, "PolymarketOnlyStrategy", "BTCUSDT", null,
@@ -1731,30 +1745,31 @@ class BacktestEngineTest {
                 assertThat(defaultProbe.lastOfi5s).isFinite();
                 assertThat(customProbe.lastOfi5s).isGreaterThan(defaultProbe.lastOfi5s);
 
-                // Verify configHash isolation while keeping strategyOverrides UI-clean:
+                // Verify configHash isolation via first-class indicatorOverrides while keeping strategyParams/strategyOverrides 100% pure:
                 assertThat(defRes.config().configHash()).isNotEqualTo(custRes.config().configHash());
                 assertThat(custRes.mergedIntoExisting()).isFalse();
                 assertThat(custRes.config().strategyOverrides()).isEmpty();
-                assertThat(custRes.config().strategyParams())
-                        .containsEntry("_indicator.SpotTwapIndicator.binanceBaseWeight", 0.20)
-                        .containsEntry("_indicator.SpotTwapIndicator.coinbaseBaseWeight", 0.55)
-                        .containsEntry("_indicator.SpotTwapIndicator.krakenBaseWeight", 0.25)
-                        .containsEntry("_indicator.SpotTwapIndicator.baseWeightShare", 1.00)
-                        .containsEntry("_indicator.SpotTwapIndicator.volumeWeightShare", 0.00)
-                        .containsEntry("_indicator.SpotTwapIndicator.microVwapTauMs", 50.0)
-                        .containsEntry("_indicator.FastSpotMicroIndicator.coinbaseDirectWeight", 0.25)
-                        .containsEntry("_indicator.FastSpotMicroIndicator.krakenDirectWeight", 0.75)
-                        .containsEntry("_indicator.SpotVolatilityIndicator.minSigma1sBps", 2.50)
-                        .containsEntry("_indicator.SpotFlowToxicityIndicator.coinbaseDirectWeight", 0.50)
-                        .containsEntry("_indicator.SpotFlowToxicityIndicator.ofi5sTauMs", 4_000.0);
+                assertThat(custRes.config().strategyParams().keySet()).noneMatch(k -> k.startsWith("_"));
+                assertThat(custRes.config().indicatorOverrides())
+                        .containsEntry("SpotTwapIndicator.binanceBaseWeight", 0.20)
+                        .containsEntry("SpotTwapIndicator.coinbaseBaseWeight", 0.55)
+                        .containsEntry("SpotTwapIndicator.krakenBaseWeight", 0.25)
+                        .containsEntry("SpotTwapIndicator.baseWeightShare", 1.00)
+                        .containsEntry("SpotTwapIndicator.volumeWeightShare", 0.00)
+                        .containsEntry("SpotTwapIndicator.microVwapTauMs", 50.0)
+                        .containsEntry("FastSpotMicroIndicator.coinbaseDirectWeight", 0.25)
+                        .containsEntry("FastSpotMicroIndicator.krakenDirectWeight", 0.75)
+                        .containsEntry("SpotVolatilityIndicator.minSigma1sBps", 2.50)
+                        .containsEntry("SpotFlowToxicityIndicator.coinbaseDirectWeight", 0.50)
+                        .containsEntry("SpotFlowToxicityIndicator.ofi5sTauMs", 4_000.0);
 
-                // Verify non-spot strategies do not include unused indicator keys in strategyParams:
+                // Verify non-spot strategies do not include unused indicator overrides:
                 BacktestRunRequest nonSpotReq = new BacktestRunRequest(
                         null, nonSpotStrategy.getName(), "BTCUSDT", null, curDate, curDate,
                         false, 10_000.0, 100L, null, 25L, 0L, null, null, null, 0.0, 0L, 0L, 0L, null, false, false);
                 BacktestResult nonSpotRes = customEngine.runBacktest(null, nonSpotReq, BacktestProgressListener.NOOP);
-                assertThat(nonSpotRes.config().strategyParams().keySet())
-                        .noneMatch(k -> k.startsWith("_indicator."));
+                assertThat(nonSpotRes.config().indicatorOverrides()).isEmpty();
+                assertThat(nonSpotRes.config().strategyParams().keySet()).noneMatch(k -> k.startsWith("_"));
             }
         }
     }
@@ -2059,7 +2074,7 @@ class BacktestEngineTest {
                 assertThat(res.trades().get(0).isWin()).isTrue();
                 assertThat(res.trades().get(1).isWin()).isFalse();
                 assertThat(res.config().timeframe()).isEqualTo("5m");
-                assertThat(res.config().strategyParams()).containsEntry("_timeframe", "5m");
+                assertThat(res.config().strategyParams().keySet()).noneMatch(k -> k.startsWith("_"));
 
                 // Also verify configurable 15m-default strategy auto-adapts maxTauMs to 285000 when requested with timeframe="5m"
                 StrategyParameterService realParamService = new StrategyParameterService(new StrategyRegistry(Map.of(
@@ -2662,6 +2677,151 @@ class BacktestEngineTest {
                 assertThat(targetCallbacks.get(0)[1]).isCloseTo(60_012.34, within(1e-6));
                 assertThat((long) targetCallbacks.get(1)[0]).isEqualTo(c2StartMs + 25_000L);
                 assertThat(targetCallbacks.get(1)[1]).isCloseTo(60_250.00, within(1e-6));
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Should propagate late cross-candle trade PnL to all subsequent MarketEquityPoints and report totalMarkets == evaluatedCount")
+    void shouldPropagateLateTradeNetPnlToSubsequentMarketEquityPoints(@TempDir Path tempDir) throws Exception {
+        try (DuckDbSessionManager localDuckDb = new DuckDbSessionManager("256MB", 1, "target/test-data/duckdb-tmp")) {
+            Path collectorDir = tempDir.resolve("collector_late_pnl_prop");
+            CollectorParquetDatasetService localDataset =
+                    new CollectorParquetDatasetService(collectorDir.toString(), localDuckDb);
+
+            String curDate = "2026-08-01";
+            long c1Start = BASE_START;
+            long c2Start = c1Start + 300L;
+            long c3Start = c2Start + 300L;
+            long c1Ms = c1Start * 1_000L;
+            long c2Ms = c2Start * 1_000L;
+            long c3Ms = c3Start * 1_000L;
+
+            Path pmFile1 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, c1Start);
+            Path pmFile2 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, c2Start);
+            Path pmFile3 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, c3Start);
+            Files.createDirectories(pmFile1.getParent());
+
+            try (Connection conn = localDuckDb.openSession();
+                 Statement stmt = conn.createStatement()) {
+                // Candle 1: maker UP bid @ 0.40 fills via last_trade at c1End - 1s; with userWsLatencyMs=310s, push arrives inside Candle 3!
+                TypedClobParquetTestHelper.writeParquet(stmt, pmFile1, List.of(
+                        ClobRow.discovered(c1Ms - 2_000L, "up-c1", "dn-c1"),
+                        ClobRow.bookLevel(c1Ms + 10_000L, c1Ms + 9_990L, 1, true, true, 4000, 10.0),
+                        ClobRow.bookLevel(c1Ms + 10_000L, c1Ms + 9_990L, 1, true, false, 6000, 100.0),
+                        ClobRow.lastTrade(c1Ms + 299_000L, c1Ms + 298_990L, 2, true, false, 4000, 30.0)
+                ));
+                // Candle 2: no trades at all (must receive +6.0 propagation when Candle 1's late trade settles inside Candle 3)
+                TypedClobParquetTestHelper.writeParquet(stmt, pmFile2, List.of(
+                        ClobRow.discovered(c2Ms - 2_000L, "up-c2", "dn-c2"),
+                        ClobRow.bookLevel(c2Ms + 10_000L, c2Ms + 9_990L, 1, true, true, 4900, 100.0),
+                        ClobRow.bookLevel(c2Ms + 10_000L, c2Ms + 9_990L, 1, true, false, 5100, 100.0)
+                ));
+                // Candle 3: book update at +20s after Candle 1's delayed /ws/user fill arrives at c1Ms + 609s (= c3Ms + 9s)
+                TypedClobParquetTestHelper.writeParquet(stmt, pmFile3, List.of(
+                        ClobRow.discovered(c3Ms - 2_000L, "up-c3", "dn-c3"),
+                        ClobRow.bookLevel(c3Ms + 5_000L, c3Ms + 4_990L, 1, true, true, 4900, 100.0),
+                        ClobRow.bookLevel(c3Ms + 5_000L, c3Ms + 4_990L, 1, true, false, 5100, 100.0),
+                        ClobRow.priceChange(c3Ms + 20_000L, c3Ms + 19_990L, 2, true, true, 4900, 120.0)
+                ));
+
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        localDataset,
+                        "BTCUSDT",
+                        Timeframe.FIVE_MINUTES,
+                        curDate,
+                        (c1Start - 7_200L) * 1_000L,
+                        60_000.0,
+                        List.of(
+                                GammaMetadataRow.of("BTCUSDT", c1Start, 300L, "up-c1", "dn-c1", 60_000.0, 60_100.0),
+                                GammaMetadataRow.of("BTCUSDT", c2Start, 300L, "up-c2", "dn-c2", 60_100.0, 60_050.0),
+                                GammaMetadataRow.of("BTCUSDT", c3Start, 300L, "up-c3", "dn-c3", 60_050.0, 60_120.0)
+                        )
+                );
+            }
+
+            TradingStrategy lateMakerStrategy = new TradingStrategy() {
+                private StrategyContext ctx;
+                private boolean placed;
+
+                @Override
+                public String getName() {
+                    return "LateMakerPropagateStrategy";
+                }
+
+                @Override
+                public Timeframe getTimeframe() {
+                    return Timeframe.FIVE_MINUTES;
+                }
+
+                @Override
+                public void init(StrategyContext context) {
+                    this.ctx = context;
+                }
+
+                @Override
+                public void onOrderBookQuote(OrderBookQuote quote) {
+                    if (!placed && quote.timestampMs() < c2Ms && !Double.isNaN(quote.bestBidUp())) {
+                        placed = true;
+                        ctx.getExecutionRouter().submitOrder(new OrderCommand(
+                                "late-mk-1",
+                                "mkt-1",
+                                "up-c1",
+                                Timeframe.FIVE_MINUTES,
+                                "BUY",
+                                BigDecimal.valueOf(0.40),
+                                BigDecimal.valueOf(10.0),
+                                OrderType.GTC_POST_ONLY
+                        ));
+                    }
+                }
+
+                @Override
+                public void onExecutionReport(ExecutionReport report) {
+                }
+            };
+
+            PerformanceMetricsCalculator calc = new PerformanceMetricsCalculator();
+            try (BacktestHistoryRepository localHistory = new BacktestHistoryRepository(
+                    tempDir.resolve("history_late_prop.duckdb"), new ObjectMapper(), calc)) {
+                BacktestEngine lateEngine = new BacktestEngine(
+                        localDataset,
+                        new StrategyParameterService(new StrategyRegistry(Map.of(lateMakerStrategy.getName(), lateMakerStrategy))),
+                        calc,
+                        localHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
+                        lateMakerStrategy.getName(),
+                        curDate,
+                        1_000.0,
+                        0L,
+                        0L,
+                        0L,
+                        310_000L,
+                        0.0,
+                        0L,
+                        0L,
+                        0L,
+                        25L);
+
+                BacktestResult res = lateEngine.runBacktest(null, new BacktestRunRequest(
+                        "Late PnL Prop", lateMakerStrategy.getName(), "BTCUSDT", "5m", null, null,
+                        true, 1_000.0, 0L, null, 0L, 310_000L, "STATIC", null, null, 0.0, 0L, 0L, 0L, null, false, false),
+                        BacktestProgressListener.NOOP);
+
+                assertThat(res.totalMarkets()).isEqualTo(res.marketPoints().size()).isEqualTo(3);
+                assertThat(res.trades()).hasSize(1);
+                // 10 shares bought @ 0.40, UP won -> payout 10.0, cost 4.0, netPnl = +6.0
+                assertThat(res.trades().get(0).intervalStartSec()).isEqualTo(c1Start);
+                assertThat(res.trades().get(0).netPnl()).isCloseTo(6.0, within(1e-6));
+                assertThat(res.marketPoints().get(0).balanceAfter()).isCloseTo(1_006.0, within(1e-6));
+                // Candle 2 point (emitted BEFORE Candle 1's delayed fill arrived in Candle 3) MUST have +6.0 propagated!
+                assertThat(res.marketPoints().get(1).balanceAfter()).isCloseTo(1_006.0, within(1e-6));
+                assertThat(res.marketPoints().get(2).balanceAfter()).isCloseTo(1_006.0, within(1e-6));
+                assertThat(res.metrics().finalBalance()).isCloseTo(1_006.0, within(1e-6));
             }
         }
     }

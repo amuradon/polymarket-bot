@@ -19,7 +19,8 @@ class StrategyParameterServiceTest {
     @BeforeEach
     void setUp() {
         List<TradingStrategy> allStrategies = List.of(
-                new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults())
+                new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults()),
+                new ParameciumMakerStrategy(ParameciumMakerStrategyConfig.defaults())
         );
         Map<String, TradingStrategy> map = new java.util.LinkedHashMap<>();
         for (TradingStrategy s : allStrategies) {
@@ -32,7 +33,7 @@ class StrategyParameterServiceTest {
     @DisplayName("Should introspect registered strategy with parameters and curated key parameters")
     void shouldIntrospectRegisteredStrategy() {
         List<StrategyMetadata> list = service.listStrategies();
-        assertThat(list).hasSize(1);
+        assertThat(list).hasSize(2);
 
         for (StrategyMetadata meta : list) {
             assertThat(meta.parameters()).isNotEmpty();
@@ -70,19 +71,28 @@ class StrategyParameterServiceTest {
         // Verify strategy instantiates cleanly for 5m with maxTauMs auto-adaptation (< 300s)
         ConfiguredStrategy almach5m = service.instantiateStrategy("AlmachMakerStrategy", Timeframe.FIVE_MINUTES, Map.of());
         assertThat(almach5m.strategy().getTimeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
-        assertThat(((AlmachMakerStrategy) almach5m.strategy()).getConfig().maxTauMs()).isLessThan(300_000L);
+        assertThat(((AlmachMakerStrategy) almach5m.strategy()).getConfig().maxTauMs()).isEqualTo(285_000L);
+
+        // Verify 5m-default strategy scales UP cleanly for 15m without staying silent for the first 10 minutes
+        ConfiguredStrategy paramecium15m = service.instantiateStrategy("ParameciumMakerStrategy", Timeframe.FIFTEEN_MINUTES, Map.of());
+        assertThat(paramecium15m.strategy().getTimeframe()).isEqualTo(Timeframe.FIFTEEN_MINUTES);
+        assertThat(((ParameciumMakerStrategy) paramecium15m.strategy()).getConfig().maxTauMs()).isEqualTo(898_000L);
     }
 
     @Test
-    @DisplayName("Should adapt maxTauMs consistently for 5m and 15m timeframes")
+    @DisplayName("Should adapt maxTauMs bidirectionally for 5m <-> 15m timeframes")
     void shouldAdaptMaxTauMsForTargetTimeframe() {
-        assertThat(StrategyParameterService.adaptMaxTauMs(865_000L, Timeframe.FIVE_MINUTES)).isEqualTo(285_000L);
-        assertThat(StrategyParameterService.adaptMaxTauMs(420_000L, Timeframe.FIVE_MINUTES)).isEqualTo(285_000L);
-        assertThat(StrategyParameterService.adaptMaxTauMs(300_000L, Timeframe.FIVE_MINUTES)).isEqualTo(285_000L);
-        assertThat(StrategyParameterService.adaptMaxTauMs(175_000L, Timeframe.FIVE_MINUTES)).isEqualTo(175_000L);
-        assertThat(StrategyParameterService.adaptMaxTauMs(64_000L, Timeframe.FIVE_MINUTES)).isEqualTo(64_000L);
-        assertThat(StrategyParameterService.adaptMaxTauMs(865_000L, Timeframe.FIFTEEN_MINUTES)).isEqualTo(865_000L);
-        assertThat(StrategyParameterService.adaptMaxTauMs(865_000L, null)).isEqualTo(865_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(865_000L, Timeframe.FIFTEEN_MINUTES, Timeframe.FIVE_MINUTES)).isEqualTo(285_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(420_000L, Timeframe.FIFTEEN_MINUTES, Timeframe.FIVE_MINUTES)).isEqualTo(285_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(300_000L, Timeframe.FIFTEEN_MINUTES, Timeframe.FIVE_MINUTES)).isEqualTo(285_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(898_000L, Timeframe.FIFTEEN_MINUTES, Timeframe.FIVE_MINUTES)).isEqualTo(298_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(175_000L, Timeframe.FIFTEEN_MINUTES, Timeframe.FIVE_MINUTES)).isEqualTo(175_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(64_000L, Timeframe.FIFTEEN_MINUTES, Timeframe.FIVE_MINUTES)).isEqualTo(64_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(865_000L, Timeframe.FIFTEEN_MINUTES, Timeframe.FIFTEEN_MINUTES)).isEqualTo(865_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(865_000L, Timeframe.FIFTEEN_MINUTES, null)).isEqualTo(865_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(298_000L, Timeframe.FIVE_MINUTES, Timeframe.FIFTEEN_MINUTES)).isEqualTo(898_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(285_000L, Timeframe.FIVE_MINUTES, Timeframe.FIFTEEN_MINUTES)).isEqualTo(885_000L);
+        assertThat(StrategyParameterService.adaptMaxTauMs(60_000L, Timeframe.FIVE_MINUTES, Timeframe.FIFTEEN_MINUTES)).isEqualTo(60_000L);
     }
 
     @Test

@@ -101,9 +101,22 @@ export class BacktestChartsController {
 
         const isPct = unit === "PCT";
         const isDay = comparison && comparison.granularity === "DAY";
-        const timeframeBySeriesName = new Map(
-            seriesList.map((s) => [s.run.label, s.run.timeframe || "15m"])
-        );
+        const labelCounts = new Map();
+        for (const s of seriesList) {
+            const rawLabel = s.run.label || s.run.runId;
+            labelCounts.set(rawLabel, (labelCounts.get(rawLabel) || 0) + 1);
+        }
+        const seriesMetaByIndex = seriesList.map((s) => {
+            const rawLabel = s.run.label || s.run.runId;
+            const shortId = s.run.runId ? String(s.run.runId).slice(0, 6) : "";
+            const displayName = (labelCounts.get(rawLabel) || 0) > 1 && shortId
+                ? `${rawLabel} (#${shortId})`
+                : rawLabel;
+            return {
+                displayName,
+                timeframe: s.run.timeframe || "15m"
+            };
+        });
 
         const equitySeries = seriesList.map((s, idx) => {
             const color = colorByRunId.get(s.run.runId) || SERIES_PALETTE[idx % SERIES_PALETTE.length];
@@ -114,7 +127,7 @@ export class BacktestChartsController {
                 pt
             ]);
             return {
-                name: s.run.label,
+                name: seriesMetaByIndex[idx].displayName,
                 type: "line",
                 smooth: false,
                 showSymbol: points.length <= 3,
@@ -147,7 +160,7 @@ export class BacktestChartsController {
                 borderWidth: 1,
                 textStyle: { color: "#0f172a", fontSize: 12 },
                 axisPointer: { type: "cross", lineStyle: { color: "#94a3b8" } },
-                formatter: (params) => formatMainTooltip(params, isPct, isDay, timeframeBySeriesName)
+                formatter: (params) => formatMainTooltip(params, isPct, isDay, seriesMetaByIndex)
             },
             legend: {
                 type: "scroll",
@@ -198,9 +211,10 @@ export class BacktestChartsController {
         const subSeries = seriesList.map((s, idx) => {
             const color = colorByRunId.get(s.run.runId) || SERIES_PALETTE[idx % SERIES_PALETTE.length];
             const points = s.points || [];
+            const displayName = seriesMetaByIndex[idx].displayName;
             if (isDrawdown) {
                 return {
-                    name: s.run.label,
+                    name: displayName,
                     type: "line",
                     smooth: false,
                     showSymbol: points.length <= 3,
@@ -212,7 +226,7 @@ export class BacktestChartsController {
                 };
             }
             return {
-                name: s.run.label,
+                name: displayName,
                 type: "bar",
                 barMaxWidth: 18,
                 itemStyle: seriesList.length === 1
@@ -280,7 +294,7 @@ export class BacktestChartsController {
     }
 }
 
-function formatMainTooltip(params, isPct, isDay, timeframeBySeriesName) {
+function formatMainTooltip(params, isPct, isDay, seriesMetaByIndex) {
     if (!Array.isArray(params) || params.length === 0) return "";
     const firstPt = params[0].data && params[0].data[2] ? params[0].data[2] : null;
     const header = firstPt
@@ -290,7 +304,10 @@ function formatMainTooltip(params, isPct, isDay, timeframeBySeriesName) {
     for (const item of params) {
         const pt = item.data && item.data[2];
         if (!pt) continue;
-        const tf = timeframeBySeriesName ? timeframeBySeriesName.get(item.seriesName) : null;
+        const meta = seriesMetaByIndex && Number.isInteger(item.seriesIndex)
+            ? seriesMetaByIndex[item.seriesIndex]
+            : null;
+        const tf = meta ? meta.timeframe : null;
         const tfLabel = tf && !String(item.seriesName).includes(`[${tf}]`) ? ` [${tf}]` : "";
         const primary = isPct
             ? `${pt.returnPct >= 0 ? "+" : ""}${pt.returnPct.toFixed(2)}% (${formatSignedUsd(pt.cumulativePnlUsd)})`
@@ -300,7 +317,7 @@ function formatMainTooltip(params, isPct, isDay, timeframeBySeriesName) {
             <strong>${primary}</strong>
         </div>
         <div style="font-size:11px;color:#64748b;margin-bottom:4px;padding-left:14px;">
-            Období: ${formatSignedUsd(pt.periodPnlUsd)} · Filly: ${pt.tradesCount} (výhry: ${pt.winningTrades}) · DD: -${pt.drawdownPct.toFixed(2)}%
+            Období: ${formatSignedUsd(pt.periodPnlUsd)} · Filly: ${pt.tradesCount} (výhry: ${pt.winningTrades}) · DD: -${Math.abs(pt.drawdownPct).toFixed(2)}%
         </div>`;
     }
     return html;
@@ -315,7 +332,7 @@ function formatSubTooltip(params, isDrawdown) {
         const pt = item.data && item.data[2];
         if (!pt) continue;
         const text = isDrawdown
-            ? `-${pt.drawdownPct.toFixed(2)}% (-$${pt.drawdownUsd.toFixed(2)})`
+            ? `-${Math.abs(pt.drawdownPct).toFixed(2)}% (-$${Math.abs(pt.drawdownUsd).toFixed(2)})`
             : `${formatSignedUsd(pt.periodPnlUsd)} (${pt.tradesCount} fillů)`;
         html += `<div style="display:flex;justify-content:space-between;gap:12px;">
             <span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${item.color};margin-right:6px;"></span>${escapeHtml(item.seriesName)}</span>

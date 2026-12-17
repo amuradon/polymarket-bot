@@ -191,11 +191,20 @@ $raw_source_sql
 ),
 tokens AS (
     SELECT
-        CAST(payload->>'clobTokenIds' AS JSON)->>0 AS up_tok,
-        CAST(payload->>'clobTokenIds' AS JSON)->>1 AS down_tok
+        COALESCE(
+            NULLIF(CAST(NULLIF(payload->>'clobTokenIds', '') AS JSON)->>0, ''),
+            NULLIF(CAST(NULLIF(payload->>'positionIds', '') AS JSON)->>0, '')
+        ) AS up_tok,
+        COALESCE(
+            NULLIF(CAST(NULLIF(payload->>'clobTokenIds', '') AS JSON)->>1, ''),
+            NULLIF(CAST(NULLIF(payload->>'positionIds', '') AS JSON)->>1, '')
+        ) AS down_tok
     FROM raw_numbered
     WHERE event_type = 'market_discovered'
-      AND payload->>'clobTokenIds' IS NOT NULL
+      AND (
+          NULLIF(CAST(NULLIF(payload->>'clobTokenIds', '') AS JSON)->>0, '') IS NOT NULL
+          OR NULLIF(CAST(NULLIF(payload->>'positionIds', '') AS JSON)->>0, '') IS NOT NULL
+      )
     LIMIT 1
 ),
 discovered_rows AS (

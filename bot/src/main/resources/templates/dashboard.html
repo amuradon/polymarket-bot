@@ -703,7 +703,7 @@
         <div class="stat-box">
             <div class="stat-label">Active Strategy Instances</div>
             <div class="stat-val text-blue" id="instanceCountVal">{status.instances.size}</div>
-            <div class="stat-sub">{#if status.instances.isEmpty}Collector-Only Mode{#else}Isolated per-instance pipelines{/if}</div>
+            <div class="stat-sub" id="instanceCountSub">{#if status.instances.isEmpty}Collector-Only Mode{#else}Isolated per-instance pipelines{/if}</div>
         </div>
     </div>
 
@@ -816,7 +816,9 @@
                                 <button type="button" class="btn btn-sm" onclick="selectInstance('{inst.config.instanceId}')">Inspect</button>
                                 <button type="button" class="btn btn-sm" onclick="openEditStrategyDialog('{inst.config.instanceId}')">Edit</button>
                                 <button type="button" class="btn btn-sm btn-warning" onclick="cancelInstanceOrders('{inst.config.instanceId}')">Cancel All</button>
-                                <button type="button" class="btn btn-sm" onclick="resetInstancePaper('{inst.config.instanceId}')">Reset</button>
+                                {#if inst.config.executionMode.name == 'PAPER'}
+                                    <button type="button" class="btn btn-sm" onclick="resetInstancePaper('{inst.config.instanceId}')">Reset</button>
+                                {/if}
                                 <button type="button" class="btn btn-sm btn-danger" onclick="deleteInstance('{inst.config.instanceId}')">Delete</button>
                             </div>
                         </td>
@@ -831,17 +833,17 @@
     <div class="section-card" id="inspectorSection" style="{#if status.instances.isEmpty}display: none;{/if}">
         <div class="section-header">
             <span class="section-title" id="inspectorTitle">Instance Inspector</span>
-            <span id="inspectorMeta" style="font-size: 12px; color: var(--text-secondary);">Select an instance to inspect positions, open orders, overrides &amp; paper ledger</span>
+            <span id="inspectorMeta" style="font-size: 12px; color: var(--text-secondary);">Select an instance to inspect positions, open orders, overrides &amp; trade history</span>
         </div>
         <div id="inspectorBody">
-            <div class="no-data">Click <strong>Inspect</strong> on any strategy row to load live positions, open maker/taker orders, and paper trade history.</div>
+            <div class="no-data">Click <strong>Inspect</strong> on any strategy row to load live positions, open maker/taker orders, and trade history.</div>
         </div>
     </div>
 
     <!-- Data Collector Status Card -->
     <div class="section-card">
         <div class="section-header">
-            <span class="section-title">Data Collector (.jsonl.zst Continuous Archive — Lookahead: 0..{status.collector.lookaheadCount})</span>
+            <span class="section-title" id="collectorTitle">Data Collector (.jsonl.zst Continuous Archive — Lookahead: 0..{status.collector.lookaheadCount})</span>
             <div style="display: flex; align-items: center; gap: 12px;">
                 <span id="collectorHealthBadge" class="badge {#if status.collector.healthy}badge-up{#else}badge-down{/if}">
                     {#if status.collector.healthy}RECORDING{#else}UNHEALTHY{/if}
@@ -852,31 +854,31 @@
         <div class="market-kv" style="grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));">
             <div class="pos-item">
                 <span class="pos-label">PolyBolt TWAP</span>
-                <span class="pos-val {#if status.collector.polymarketPolyBoltTwapState == 'CONNECTED'}text-green{#else}text-orange{/if}">
+                <span id="collectorTwapState" class="pos-val {#if status.collector.polymarketPolyBoltTwapState == 'CONNECTED'}text-green{#else}text-orange{/if}">
                     {status.collector.polymarketPolyBoltTwapState}
                 </span>
             </div>
             <div class="pos-item">
                 <span class="pos-label">PolyBolt Crypto Price</span>
-                <span class="pos-val {#if status.collector.polymarketPolyBoltCryptoPriceState == 'CONNECTED'}text-green{#else}text-orange{/if}">
+                <span id="collectorCryptoPriceState" class="pos-val {#if status.collector.polymarketPolyBoltCryptoPriceState == 'CONNECTED'}text-green{#else}text-orange{/if}">
                     {status.collector.polymarketPolyBoltCryptoPriceState}
                 </span>
             </div>
             <div class="pos-item">
                 <span class="pos-label">Tracked CLOB Markets</span>
-                <span class="pos-val text-blue">{status.collector.trackedPolymarketSlugs.size}</span>
+                <span id="collectorTrackedCount" class="pos-val text-blue">{status.collector.trackedPolymarketSlugs.size}</span>
             </div>
             <div class="pos-item">
                 <span class="pos-label">PolyBolt Records</span>
-                <span class="pos-val">{status.collector.polyBoltRecordsWritten}</span>
+                <span id="collectorPolyBoltCount" class="pos-val">{status.collector.polyBoltRecordsWritten}</span>
             </div>
             <div class="pos-item">
                 <span class="pos-label">Polymarket CLOB Records</span>
-                <span class="pos-val">{status.collector.polymarketRecordsWritten}</span>
+                <span id="collectorClobCount" class="pos-val">{status.collector.polymarketRecordsWritten}</span>
             </div>
             <div class="pos-item">
                 <span class="pos-label">Binance bookTicker</span>
-                <span class="pos-val">
+                <span class="pos-val" id="collectorBinanceBadge">
                     {#if status.collector.binanceSpotBookTickerEnabled || status.collector.binanceFuturesBookTickerEnabled}
                         <span class="badge badge-up">ACTIVE ({status.collector.binanceRecordsWritten})</span>
                     {#else}
@@ -949,23 +951,23 @@
     <div class="grid-cards">
         <div class="stat-box">
             <div class="stat-label">JVM / GC / Native TLS</div>
-            <div class="stat-val" style="font-size: 16px;">{status.telemetry.gcName}</div>
-            <div class="stat-sub">Epoll: {status.telemetry.nativeTransportEnabled} | OpenSSL: {status.telemetry.openSslAvailable}</div>
+            <div class="stat-val" id="telGcName" style="font-size: 16px;">{status.telemetry.gcName}</div>
+            <div class="stat-sub" id="telTransportSub">Epoll: {status.telemetry.nativeTransportEnabled} | OpenSSL: {status.telemetry.openSslAvailable}</div>
         </div>
         <div class="stat-box">
             <div class="stat-label">Heap / GC Pauses</div>
-            <div class="stat-val">{status.telemetry.usedHeapMb} / {status.telemetry.maxHeapMb} MB</div>
-            <div class="stat-sub">GC Count: {status.telemetry.gcCount} ({status.telemetry.totalGcPauseMs} ms)</div>
+            <div class="stat-val" id="telHeapVal">{status.telemetry.usedHeapMb} / {status.telemetry.maxHeapMb} MB</div>
+            <div class="stat-sub" id="telGcSub">GC Count: {status.telemetry.gcCount} ({status.telemetry.totalGcPauseMs} ms)</div>
         </div>
         <div class="stat-box">
             <div class="stat-label">OS Kernel TCP Rx / Tx</div>
-            <div class="stat-val">{status.telemetry.currentTcpRxQueueBytes} B</div>
-            <div class="stat-sub">Max Rx: {status.telemetry.maxTcpRxQueueBytes} B | Collapsed: {status.telemetry.tcpRcvCollapsed}</div>
+            <div class="stat-val" id="telTcpRxVal">{status.telemetry.currentTcpRxQueueBytes} B</div>
+            <div class="stat-sub" id="telTcpRxSub">Max Rx: {status.telemetry.maxTcpRxQueueBytes} B | Collapsed: {status.telemetry.tcpRcvCollapsed}</div>
         </div>
         <div class="stat-box">
             <div class="stat-label">Process / System CPU</div>
-            <div class="stat-val">{status.telemetry.processCpuLoadPct}% / {status.telemetry.systemCpuLoadPct}%</div>
-            <div class="stat-sub">Peak Proc: {status.telemetry.maxProcessCpuLoadPct}% | RTT max: {status.telemetry.maxOrderRttMs} ms</div>
+            <div class="stat-val" id="telCpuVal">{status.telemetry.processCpuLoadPct}% / {status.telemetry.systemCpuLoadPct}%</div>
+            <div class="stat-sub" id="telCpuSub">Peak Proc: {status.telemetry.maxProcessCpuLoadPct}% | RTT max: {status.telemetry.maxOrderRttMs} ms</div>
         </div>
     </div>
 
@@ -973,7 +975,7 @@
     <div class="section-card">
         <div class="section-header">
             <span class="section-title" id="threadsHeading">4-Core Dedicated Pipeline Threads</span>
-            <span style="font-size: 12px; color: var(--text-secondary);">Quote Age: {status.telemetry.lastQuoteAgeMs} ms (max {status.telemetry.maxQuoteAgeMsObserved} ms)</span>
+            <span id="telQuoteAgeMeta" style="font-size: 12px; color: var(--text-secondary);">Quote Age: {status.telemetry.lastQuoteAgeMs} ms (max {status.telemetry.maxQuoteAgeMsObserved} ms)</span>
         </div>
         <div tabindex="0" role="region" aria-labelledby="threadsHeading" class="table-wrapper">
             <table>
@@ -987,7 +989,7 @@
                     <th>Total CPU Time</th>
                 </tr>
                 </thead>
-                <tbody>
+                <tbody id="telThreadsTbody">
                 {#for t in status.telemetry.threads}
                     <tr>
                         <td data-label="Role"><strong>{t.role}</strong></td>
@@ -1009,6 +1011,7 @@
             <span class="section-title" id="forensicsHeading">Disconnect &amp; Slow-Consumer Forensics</span>
             <span style="font-size: 12px; color: var(--text-secondary);">Retained ring buffer (max 50 events)</span>
         </div>
+        <div id="disconnectForensicsBody">
         {#if status.telemetry.disconnectEvents.isEmpty}
             <div class="no-data">
                 No unexpected WebSocket disconnects recorded since startup.
@@ -1047,6 +1050,7 @@
                 </table>
             </div>
         {/if}
+        </div>
     </div>
 </div>
 
@@ -1063,30 +1067,56 @@
         <div class="form-grid">
             <div class="form-field">
                 <label for="instanceLabel">Instance Label</label>
-                <input id="instanceLabel" type="text" required autofocus placeholder="e.g. MM-5m-Paper">
+                <input id="instanceLabel" name="label" type="text" required autofocus placeholder="e.g. MM-5m-Paper">
             </div>
             <div class="form-field">
                 <label for="strategySelect">Strategy</label>
-                <select id="strategySelect" onchange="renderStrategyParamInputs()"></select>
+                <select id="strategySelect" name="strategyName" onchange="onStrategySelectChanged()"></select>
                 <span class="form-help" id="strategyDescription"></span>
             </div>
             <div class="form-field">
                 <label for="timeframeSelect">Timeframe</label>
-                <select id="timeframeSelect">
+                <select id="timeframeSelect" name="timeframe" onchange="onTimeframeSelectChanged()">
                     <option value="5m">5m</option>
                     <option value="15m" selected>15m</option>
                 </select>
             </div>
             <div class="form-field">
                 <label for="modeSelect">Mode</label>
-                <select id="modeSelect">
+                <select id="modeSelect" name="mode" onchange="syncDialogModeFields()">
                     <option value="PAPER" selected>PAPER</option>
                     <option value="LIVE">LIVE</option>
                 </select>
             </div>
             <div class="form-field">
-                <label for="initialCashInput">Initial Paper Cash (USD)</label>
-                <input id="initialCashInput" type="number" step="0.01" min="1" value="1000">
+                <label for="initialCashInput">Allocated Capital (USD)</label>
+                <input id="initialCashInput" name="allocatedCapitalUsd" type="number" step="0.01" min="0" value="1000" aria-describedby="allocatedCapitalHelp">
+                <span class="form-help" id="allocatedCapitalHelp">Initial cash balance for PAPER (or capital cap for LIVE; 0 = uncapped wallet)</span>
+            </div>
+            <div class="form-field">
+                <label for="makerFeeRateInput">Maker Fee Rate</label>
+                <input id="makerFeeRateInput" name="makerFeeRate" type="number" step="0.001" min="-0.10" max="0.25" value="0.0">
+                <span class="form-help">Negative models maker rebates; 0.0 = zero maker fee</span>
+            </div>
+            <div class="form-field">
+                <label for="maxQuoteAgeInput">Engine Max Quote Age (ms)</label>
+                <input id="maxQuoteAgeInput" name="maxQuoteAgeMs" type="number" step="1" min="0" value="0" aria-describedby="maxQuoteAgeHelp">
+                <span class="form-help" id="maxQuoteAgeHelp">0 = disabled at engine level (strategy maxQuoteAgeMs governs)</span>
+            </div>
+        </div>
+
+        <div id="paperLatencyGroup" class="form-grid" style="margin-top: 4px;">
+            <div class="form-field">
+                <label for="paperTakerLatencyInput">Paper Taker CLOB Latency (ms)</label>
+                <input id="paperTakerLatencyInput" name="paperTakerClobLatencyMs" type="number" step="1" min="0" value="100">
+            </div>
+            <div class="form-field">
+                <label for="paperMakerLatencyInput">Paper Maker CLOB Latency (ms)</label>
+                <input id="paperMakerLatencyInput" name="paperMakerClobLatencyMs" type="number" step="1" min="0" value="25">
+            </div>
+            <div class="form-field">
+                <label for="paperUserWsLatencyInput">Paper User WS Lag (ms)</label>
+                <input id="paperUserWsLatencyInput" name="paperUserWsLatencyMs" type="number" step="1" min="0" value="0">
             </div>
         </div>
 
@@ -1113,6 +1143,8 @@
     var cachedCatalog = null;
     var lastStatusSnapshot = null;
     var selectedInstanceId = null;
+    var editingExecutionLane = null;
+    var maxTauManuallyEdited = false;
 
     var strategyDialog = document.getElementById('strategyDialog');
 
@@ -1181,6 +1213,71 @@
         return null;
     }
 
+    function adaptMaxTauMs(defaultMaxTauMs, defaultTimeframe, targetTimeframe) {
+        if (!defaultTimeframe || !targetTimeframe || defaultTimeframe === targetTimeframe) {
+            return defaultMaxTauMs;
+        }
+        var defaultDurationMs = defaultTimeframe === '5m' ? 300000 : 900000;
+        var targetDurationMs = targetTimeframe === '5m' ? 300000 : 900000;
+        var openBufferMs = Math.max(2000, defaultDurationMs - defaultMaxTauMs);
+        if (targetDurationMs < defaultDurationMs) {
+            if (defaultMaxTauMs < targetDurationMs) {
+                return defaultMaxTauMs;
+            }
+            var down = targetDurationMs - Math.min(15000, openBufferMs);
+            return Math.max(15000, Math.min(targetDurationMs - 2000, down));
+        }
+        if (defaultMaxTauMs < (defaultDurationMs / 2)) {
+            return defaultMaxTauMs;
+        }
+        var up = targetDurationMs - openBufferMs;
+        return Math.max(15000, Math.min(targetDurationMs - 2000, up));
+    }
+
+    function onStrategySelectChanged() {
+        var entry = findCatalogEntry(document.getElementById('strategySelect').value);
+        maxTauManuallyEdited = false;
+        if (entry && entry.timeframe) {
+            document.getElementById('timeframeSelect').value = entry.timeframe;
+        }
+        renderStrategyParamInputs({}, {});
+    }
+
+    function onTimeframeSelectChanged() {
+        var entry = findCatalogEntry(document.getElementById('strategySelect').value);
+        var tf = document.getElementById('timeframeSelect').value || '15m';
+        if (!entry) return;
+        var defaultTf = entry.timeframe || '15m';
+        var params = entry.parameters || [];
+        for (var i = 0; i < params.length; i++) {
+            var p = params[i];
+            if (p.name === 'timeframe' || p.name === 'timeframeCode' || p.name === 'timeframeLabel') {
+                var tfInput = document.getElementById('param_' + p.name);
+                if (tfInput) tfInput.value = tf;
+            } else if (p.name === 'maxTauMs' && !maxTauManuallyEdited) {
+                var tauInput = document.getElementById('param_maxTauMs');
+                if (tauInput) {
+                    tauInput.value = String(adaptMaxTauMs(Number(p.defaultValue), defaultTf, tf));
+                }
+            }
+        }
+    }
+
+    function syncDialogModeFields() {
+        var modeVal = document.getElementById('modeSelect').value;
+        var lane = editingExecutionLane || (modeVal === 'LIVE' ? 'LIVE' : 'PAPER');
+        var paperGroup = document.getElementById('paperLatencyGroup');
+        if (paperGroup) {
+            paperGroup.style.display = (lane === 'PAPER') ? '' : 'none';
+        }
+        var capHelp = document.getElementById('allocatedCapitalHelp');
+        if (capHelp) {
+            capHelp.textContent = lane === 'LIVE'
+                ? 'Maximum allocated LIVE wallet cap in USD (0 = use full shared wallet)'
+                : 'Initial simulated PAPER balance in USD';
+        }
+    }
+
     function renderStrategyParamInputs(existingOverrides, effectiveParams) {
         var strategyName = document.getElementById('strategySelect').value;
         var entry = findCatalogEntry(strategyName);
@@ -1190,13 +1287,20 @@
         keyContainer.innerHTML = '';
         advContainer.innerHTML = '';
         if (!entry) return;
-        descEl.textContent = 'Default timeframe: ' + (entry.timeframe || '15m');
+        var defaultTf = entry.timeframe || '15m';
+        var selectedTf = document.getElementById('timeframeSelect').value || defaultTf;
+        descEl.textContent = 'Default timeframe: ' + defaultTf;
 
         var params = entry.parameters || [];
         for (var i = 0; i < params.length; i++) {
             var p = params[i];
             var ptype = String(p.type || 'string').toLowerCase();
             var val = p.defaultValue;
+            if (p.name === 'timeframe' || p.name === 'timeframeCode' || p.name === 'timeframeLabel') {
+                val = selectedTf;
+            } else if (p.name === 'maxTauMs') {
+                val = adaptMaxTauMs(Number(p.defaultValue), defaultTf, selectedTf);
+            }
             if (effectiveParams && Object.prototype.hasOwnProperty.call(effectiveParams, p.name)) {
                 val = effectiveParams[p.name];
             } else if (existingOverrides && Object.prototype.hasOwnProperty.call(existingOverrides, p.name)) {
@@ -1211,7 +1315,8 @@
             if (ptype === 'boolean') {
                 var checked = String(val) === 'true' ? ' selected' : '';
                 var unchecked = String(val) !== 'true' ? ' selected' : '';
-                inputHtml = '<select id="' + escapeHtml(id) + '" data-param-name="' + escapeHtml(p.name) + '" data-param-type="boolean">'
+                inputHtml = '<select id="' + escapeHtml(id) + '" data-param-name="' + escapeHtml(p.name) + '" data-param-type="boolean"'
+                    + ' data-default-val="' + escapeHtml(p.defaultValue) + '">'
                     + '<option value="true"' + checked + '>true</option>'
                     + '<option value="false"' + unchecked + '>false</option></select>';
             } else {
@@ -1231,6 +1336,17 @@
             } else {
                 advContainer.appendChild(wrap);
             }
+
+            if (p.name === 'maxTauMs') {
+                var tauEl = document.getElementById(id);
+                if (tauEl) {
+                    tauEl.addEventListener('input', function () {
+                        var curTf = document.getElementById('timeframeSelect').value || defaultTf;
+                        var expected = adaptMaxTauMs(Number(this.getAttribute('data-default-val')), defaultTf, curTf);
+                        maxTauManuallyEdited = Number(this.value) !== expected;
+                    });
+                }
+            }
         }
     }
 
@@ -1249,14 +1365,23 @@
     async function openAddStrategyDialog() {
         try {
             await ensureCatalogLoaded();
+            editingExecutionLane = null;
+            maxTauManuallyEdited = false;
             document.getElementById('strategyDialogTitle').textContent = 'Add Strategy Instance';
             document.getElementById('saveStrategyBtn').textContent = 'Create Instance';
             document.getElementById('editingInstanceId').value = '';
             document.getElementById('instanceLabel').value = '';
             document.getElementById('strategySelect').disabled = false;
-            document.getElementById('timeframeSelect').value = '15m';
+            var firstEntry = findCatalogEntry(document.getElementById('strategySelect').value);
+            document.getElementById('timeframeSelect').value = (firstEntry && firstEntry.timeframe) ? firstEntry.timeframe : '15m';
             setModeSelectOptions(['PAPER', 'LIVE'], 'PAPER');
             document.getElementById('initialCashInput').value = '1000';
+            document.getElementById('makerFeeRateInput').value = '0.0';
+            document.getElementById('maxQuoteAgeInput').value = '0';
+            document.getElementById('paperTakerLatencyInput').value = '100';
+            document.getElementById('paperMakerLatencyInput').value = '25';
+            document.getElementById('paperUserWsLatencyInput').value = '0';
+            syncDialogModeFields();
             document.getElementById('dialogErrorMsg').textContent = '';
             renderStrategyParamInputs({}, {});
             strategyDialog.showModal();
@@ -1271,6 +1396,7 @@
             var inst = findInstanceById(instanceId);
             if (!inst) return;
             var lane = inst.config.executionMode || (inst.config.mode === 'LIVE' ? 'LIVE' : 'PAPER');
+            editingExecutionLane = lane;
             document.getElementById('strategyDialogTitle').textContent = 'Edit Strategy Instance: ' + inst.config.label + ' (' + lane + ')';
             document.getElementById('saveStrategyBtn').textContent = 'Save Changes';
             document.getElementById('editingInstanceId').value = inst.config.instanceId;
@@ -1279,7 +1405,22 @@
             document.getElementById('strategySelect').disabled = false;
             document.getElementById('timeframeSelect').value = inst.config.timeframe || '15m';
             setModeSelectOptions([lane, 'OFF'], inst.config.mode || 'OFF');
-            document.getElementById('initialCashInput').value = String(inst.config.allocatedCapitalUsd || 1000);
+            document.getElementById('initialCashInput').value = String(inst.config.allocatedCapitalUsd !== undefined ? inst.config.allocatedCapitalUsd : 1000);
+            document.getElementById('makerFeeRateInput').value = String(inst.config.makerFeeRate !== undefined ? inst.config.makerFeeRate : 0.0);
+            document.getElementById('maxQuoteAgeInput').value = String(inst.config.maxQuoteAgeMs !== undefined ? inst.config.maxQuoteAgeMs : 0);
+            document.getElementById('paperTakerLatencyInput').value = String(inst.config.paperTakerClobLatencyMs !== undefined ? inst.config.paperTakerClobLatencyMs : 100);
+            document.getElementById('paperMakerLatencyInput').value = String(inst.config.paperMakerClobLatencyMs !== undefined ? inst.config.paperMakerClobLatencyMs : 25);
+            document.getElementById('paperUserWsLatencyInput').value = String(inst.config.paperUserWsLatencyMs !== undefined ? inst.config.paperUserWsLatencyMs : 0);
+            syncDialogModeFields();
+            var entry = findCatalogEntry(inst.config.strategyName);
+            var defaultTf = (entry && entry.timeframe) ? entry.timeframe : '15m';
+            var maxTauDesc = entry && entry.parameters ? entry.parameters.find(function (p) { return p.name === 'maxTauMs'; }) : null;
+            if (maxTauDesc && inst.effectiveParams && Object.prototype.hasOwnProperty.call(inst.effectiveParams, 'maxTauMs')) {
+                var expectedAuto = adaptMaxTauMs(Number(maxTauDesc.defaultValue), defaultTf, inst.config.timeframe || defaultTf);
+                maxTauManuallyEdited = Number(inst.effectiveParams.maxTauMs) !== expectedAuto;
+            } else {
+                maxTauManuallyEdited = false;
+            }
             document.getElementById('dialogErrorMsg').textContent = inst.config.mode !== 'OFF'
                 ? 'Note: instance must be switched to OFF before saving config updates.'
                 : '';
@@ -1298,20 +1439,40 @@
 
     function collectParamsFromDialog() {
         var inputs = document.querySelectorAll('#keyParamsContainer [data-param-name], #advancedParamsContainer [data-param-name]');
+        var entry = findCatalogEntry(document.getElementById('strategySelect').value);
+        var defaultTf = (entry && entry.timeframe) ? entry.timeframe : '15m';
+        var selectedTf = document.getElementById('timeframeSelect').value || defaultTf;
         var params = {};
         for (var i = 0; i < inputs.length; i++) {
             var el = inputs[i];
             var name = el.getAttribute('data-param-name');
+            if (name === 'timeframe' || name === 'timeframeCode' || name === 'timeframeLabel') {
+                continue;
+            }
             var ptype = el.getAttribute('data-param-type');
             var raw = el.value;
+            var defRaw = el.getAttribute('data-default-val');
+            var parsed;
             if (ptype === 'boolean') {
-                params[name] = (raw === 'true');
+                parsed = (raw === 'true');
             } else if (ptype === 'int' || ptype === 'long') {
-                params[name] = parseInt(raw, 10);
+                parsed = parseInt(raw, 10);
             } else if (ptype === 'double') {
-                params[name] = parseFloat(raw);
+                parsed = parseFloat(raw);
             } else {
-                params[name] = raw;
+                parsed = raw;
+            }
+            if (name === 'maxTauMs' && !maxTauManuallyEdited) {
+                var expected = adaptMaxTauMs(Number(defRaw), defaultTf, selectedTf);
+                if (Number(parsed) === expected) {
+                    continue;
+                }
+            }
+            var sameAsDefault = (ptype === 'int' || ptype === 'long' || ptype === 'double')
+                ? Number(parsed) === Number(defRaw)
+                : String(parsed) === String(defRaw);
+            if (!sameAsDefault) {
+                params[name] = parsed;
             }
         }
         return params;
@@ -1322,14 +1483,23 @@
         var errEl = document.getElementById('dialogErrorMsg');
         errEl.textContent = '';
         var editingId = document.getElementById('editingInstanceId').value.trim();
+        var modeVal = document.getElementById('modeSelect').value;
+        var lane = editingExecutionLane || (modeVal === 'LIVE' ? 'LIVE' : 'PAPER');
         var payload = {
             label: document.getElementById('instanceLabel').value.trim(),
             strategyName: document.getElementById('strategySelect').value,
             timeframe: document.getElementById('timeframeSelect').value,
-            mode: document.getElementById('modeSelect').value,
-            allocatedCapitalUsd: parseFloat(document.getElementById('initialCashInput').value || '1000'),
+            mode: modeVal,
+            allocatedCapitalUsd: parseFloat(document.getElementById('initialCashInput').value || '0'),
+            makerFeeRate: parseFloat(document.getElementById('makerFeeRateInput').value || '0'),
+            maxQuoteAgeMs: parseInt(document.getElementById('maxQuoteAgeInput').value || '0', 10),
             strategyParams: collectParamsFromDialog()
         };
+        if (lane === 'PAPER') {
+            payload.paperTakerClobLatencyMs = parseInt(document.getElementById('paperTakerLatencyInput').value || '100', 10);
+            payload.paperMakerClobLatencyMs = parseInt(document.getElementById('paperMakerLatencyInput').value || '25', 10);
+            payload.paperUserWsLatencyMs = parseInt(document.getElementById('paperUserWsLatencyInput').value || '0', 10);
+        }
 
         var url = editingId ? '/api/strategies/' + encodeURIComponent(editingId) : '/api/strategies';
         var method = editingId ? 'PUT' : 'POST';
@@ -1410,7 +1580,7 @@
     }
 
     async function deleteInstance(instanceId) {
-        if (!confirm('Delete strategy instance ' + instanceId + '? Active orders on this instance will be cancelled.')) return;
+        if (!confirm('Delete stopped (OFF) strategy instance ' + instanceId + ' and its persisted trade history?')) return;
         var res = await fetch('/api/strategies/' + encodeURIComponent(instanceId), { method: 'DELETE' });
         if (!res.ok) {
             var data = await res.json().catch(function () { return {}; });
@@ -1466,6 +1636,111 @@
         return 'badge-muted';
     }
 
+    function renderCollectorAndTelemetry(status) {
+        var col = status.collector;
+        if (col) {
+            var colTitle = document.getElementById('collectorTitle');
+            if (colTitle) {
+                colTitle.textContent = 'Data Collector (.jsonl.zst Continuous Archive — Lookahead: 0..' + (col.lookaheadCount || 0) + ')';
+            }
+            var colBadge = document.getElementById('collectorHealthBadge');
+            if (colBadge) {
+                colBadge.className = 'badge ' + (col.healthy ? 'badge-up' : 'badge-down');
+                colBadge.textContent = col.healthy ? 'RECORDING' : 'UNHEALTHY';
+            }
+            var twapEl = document.getElementById('collectorTwapState');
+            if (twapEl) {
+                twapEl.className = 'pos-val ' + (col.polymarketPolyBoltTwapState === 'CONNECTED' ? 'text-green' : 'text-orange');
+                twapEl.textContent = col.polymarketPolyBoltTwapState || 'DISCONNECTED';
+            }
+            var priceEl = document.getElementById('collectorCryptoPriceState');
+            if (priceEl) {
+                priceEl.className = 'pos-val ' + (col.polymarketPolyBoltCryptoPriceState === 'CONNECTED' ? 'text-green' : 'text-orange');
+                priceEl.textContent = col.polymarketPolyBoltCryptoPriceState || 'DISCONNECTED';
+            }
+            var trackedEl = document.getElementById('collectorTrackedCount');
+            if (trackedEl) trackedEl.textContent = String((col.trackedPolymarketSlugs || []).length);
+            var pbEl = document.getElementById('collectorPolyBoltCount');
+            if (pbEl) pbEl.textContent = String(col.polyBoltRecordsWritten || 0);
+            var clobEl = document.getElementById('collectorClobCount');
+            if (clobEl) clobEl.textContent = String(col.polymarketRecordsWritten || 0);
+            var bnEl = document.getElementById('collectorBinanceBadge');
+            if (bnEl) {
+                bnEl.innerHTML = (col.binanceSpotBookTickerEnabled || col.binanceFuturesBookTickerEnabled)
+                    ? '<span class="badge badge-up">ACTIVE (' + escapeHtml(col.binanceRecordsWritten || 0) + ')</span>'
+                    : '<span class="badge badge-muted">INACTIVE</span>';
+            }
+        }
+
+        var tel = status.telemetry;
+        if (tel) {
+            var gcEl = document.getElementById('telGcName');
+            if (gcEl) gcEl.textContent = tel.gcName || '—';
+            var trEl = document.getElementById('telTransportSub');
+            if (trEl) trEl.textContent = 'Epoll: ' + Boolean(tel.nativeTransportEnabled) + ' | OpenSSL: ' + Boolean(tel.openSslAvailable);
+            var heapEl = document.getElementById('telHeapVal');
+            if (heapEl) heapEl.textContent = (tel.usedHeapMb || 0) + ' / ' + (tel.maxHeapMb || 0) + ' MB';
+            var gcSubEl = document.getElementById('telGcSub');
+            if (gcSubEl) gcSubEl.textContent = 'GC Count: ' + (tel.gcCount || 0) + ' (' + (tel.totalGcPauseMs || 0) + ' ms)';
+            var rxEl = document.getElementById('telTcpRxVal');
+            if (rxEl) rxEl.textContent = (tel.currentTcpRxQueueBytes || 0) + ' B';
+            var rxSubEl = document.getElementById('telTcpRxSub');
+            if (rxSubEl) rxSubEl.textContent = 'Max Rx: ' + (tel.maxTcpRxQueueBytes || 0) + ' B | Collapsed: ' + (tel.tcpRcvCollapsed || 0);
+            var cpuEl = document.getElementById('telCpuVal');
+            if (cpuEl) cpuEl.textContent = fmtNum(tel.processCpuLoadPct, 1) + '% / ' + fmtNum(tel.systemCpuLoadPct, 1) + '%';
+            var cpuSubEl = document.getElementById('telCpuSub');
+            if (cpuSubEl) cpuSubEl.textContent = 'Peak Proc: ' + fmtNum(tel.maxProcessCpuLoadPct, 1) + '% | RTT max: ' + (tel.maxOrderRttMs || 0) + ' ms';
+            var qaEl = document.getElementById('telQuoteAgeMeta');
+            if (qaEl) qaEl.textContent = 'Quote Age: ' + (tel.lastQuoteAgeMs || 0) + ' ms (max ' + (tel.maxQuoteAgeMsObserved || 0) + ' ms)';
+
+            var threadsBody = document.getElementById('telThreadsTbody');
+            if (threadsBody) {
+                var ths = tel.threads || [];
+                var thHtml = '';
+                for (var ti = 0; ti < ths.length; ti++) {
+                    var t = ths[ti];
+                    thHtml += '<tr>'
+                        + '<td data-label="Role"><strong>' + escapeHtml(t.role) + '</strong></td>'
+                        + '<td data-label="Thread Name">' + escapeHtml(t.threadName) + '</td>'
+                        + '<td data-label="State">' + escapeHtml(t.threadState) + '</td>'
+                        + '<td data-label="CPU %">' + fmtNum(t.cpuUtilizationPct, 1) + '% (' + fmtNum(t.maxCpuUtilizationPct, 1) + '%)</td>'
+                        + '<td data-label="Duty Cycle %">' + fmtNum(t.busyDutyCyclePct, 1) + '% (' + fmtNum(t.maxBusyDutyCyclePct, 1) + '%)</td>'
+                        + '<td data-label="Total CPU Time">' + escapeHtml(t.totalCpuTimeMs) + ' ms</td></tr>';
+                }
+                threadsBody.innerHTML = thHtml;
+            }
+
+            var forensicsBody = document.getElementById('disconnectForensicsBody');
+            if (forensicsBody) {
+                var evs = tel.disconnectEvents || [];
+                if (evs.length === 0) {
+                    forensicsBody.innerHTML = '<div class="no-data">No unexpected WebSocket disconnects recorded since startup.</div>';
+                } else {
+                    var fHtml = '<div tabindex="0" role="region" aria-labelledby="forensicsHeading" class="table-wrapper"><table><thead><tr>'
+                        + '<th>Timestamp (ms)</th><th>Stream Name</th><th>Remote Edge</th><th>Close Code &amp; Reason</th>'
+                        + '<th>Failover Status</th><th>Reconnects</th><th>Queue Depth</th><th>Queue Lag</th><th>OS TCP Rx</th>'
+                        + '</tr></thead><tbody>';
+                    for (var di = 0; di < evs.length; di++) {
+                        var d = evs[di];
+                        var failoverText = d.failoverActive ? ('ACTIVE (' + (d.peerState || '') + ')') : (d.peerState || '');
+                        fHtml += '<tr>'
+                            + '<td data-label="Timestamp">' + escapeHtml(d.timestampMs) + '</td>'
+                            + '<td data-label="Stream"><strong>' + escapeHtml(d.streamName) + '</strong></td>'
+                            + '<td data-label="Remote Edge">' + escapeHtml(d.remoteAddress) + '</td>'
+                            + '<td data-label="Close">' + escapeHtml(d.closeCode) + ' (' + escapeHtml(d.closeReason) + ')</td>'
+                            + '<td data-label="Failover">' + escapeHtml(failoverText) + '</td>'
+                            + '<td data-label="Reconnects">' + escapeHtml(d.reconnectCount) + '</td>'
+                            + '<td data-label="Queue Depth">' + escapeHtml(d.queueDepthAtDisconnect) + ' / ' + escapeHtml(d.maxQueueDepth) + '</td>'
+                            + '<td data-label="Queue Lag">' + escapeHtml(d.lastQueueLagMs) + ' / ' + escapeHtml(d.maxQueueLagMs) + ' ms</td>'
+                            + '<td data-label="OS TCP Rx">' + escapeHtml(d.tcpRxQueueBytes) + ' B (collapsed: ' + escapeHtml(d.tcpRcvCollapsed) + ')</td></tr>';
+                    }
+                    fHtml += '</tbody></table></div>';
+                    forensicsBody.innerHTML = fHtml;
+                }
+            }
+        }
+    }
+
     function renderStatus(status) {
         if (!status) return;
         lastStatusSnapshot = status;
@@ -1474,10 +1749,18 @@
         healthBadge.className = 'badge ' + (status.healthy ? 'badge-healthy' : 'badge-unhealthy');
         healthBadge.textContent = status.healthy ? 'HEALTHY' : 'DEGRADED';
 
-        document.getElementById('liveBalanceVal').textContent = '$' + fmtNum(status.liveWalletBalanceUsd, 2);
-        document.getElementById('liveReservedVal').textContent = '$' + fmtNum(status.liveGlobalReservedBuyUsd, 2);
-        document.getElementById('liveAvailableVal').textContent = '$' + fmtNum(status.liveWalletAvailableUsd, 2);
-        document.getElementById('instanceCountVal').textContent = String((status.instances || []).length);
+        document.getElementById('liveBalanceVal').textContent = fmtUsd(status.liveWalletBalanceUsd, 2, false);
+        document.getElementById('liveReservedVal').textContent = fmtUsd(status.liveGlobalReservedBuyUsd, 2, false);
+        document.getElementById('liveAvailableVal').textContent = fmtUsd(status.liveWalletAvailableUsd, 2, false);
+        var instCount = (status.instances || []).length;
+        document.getElementById('instanceCountVal').textContent = String(instCount);
+        var instSubEl = document.getElementById('instanceCountSub');
+        if (instSubEl) {
+            instSubEl.textContent = instCount === 0 ? 'Collector-Only Mode' : 'Isolated per-instance pipelines';
+        }
+
+        // Refresh Collector, System Telemetry, 4-Core Threads, and Disconnect Forensics even in Collector-Only Mode
+        renderCollectorAndTelemetry(status);
 
         var restartToggleBtn = document.getElementById('restartToggleBtn');
         var rs = status.restartStatus || {};
@@ -1520,7 +1803,7 @@
                 + '<span style="font-size: 11px; color: var(--text-secondary);">' + m.activeCandleStartSec + ' .. ' + m.activeCandleEndSec + '</span>'
                 + '</div>'
                 + '<div class="market-kv">'
-                + '<div class="pos-item"><span class="pos-label">Spot / TWAP Open</span><span class="pos-val">$' + fmtNum(m.currentSpotPrice, 2) + ' / $' + fmtNum(m.twapOpenPrice, 2) + '</span></div>'
+                + '<div class="pos-item"><span class="pos-label">Spot / TWAP Open</span><span class="pos-val">' + fmtUsd(m.currentSpotPrice, 2, false) + ' / ' + fmtUsd(m.twapOpenPrice, 2, false) + '</span></div>'
                 + '<div class="pos-item"><span class="pos-label">UP Book (Bid / Ask)</span><span class="pos-val text-green">' + fmtNum(m.bestBidUp, 3) + ' / ' + fmtNum(m.bestAskUp, 3) + '</span><span class="pos-label">Depth 1c: ' + fmtNum(m.depth1cUp, 1) + '</span></div>'
                 + '<div class="pos-item"><span class="pos-label">DOWN Book (Bid / Ask)</span><span class="pos-val text-red">' + fmtNum(m.bestBidDown, 3) + ' / ' + fmtNum(m.bestAskDown, 3) + '</span><span class="pos-label">Depth 1c: ' + fmtNum(m.depth1cDown, 1) + '</span></div>'
                 + '</div></div>';
@@ -1572,6 +1855,9 @@
             var localRejHtml = (inst.ordersRejectedLocal || 0) > 0
                 ? ' · LocalRej: ' + inst.ordersRejectedLocal
                 : '';
+            var resetBtnHtml = execLane === 'PAPER'
+                ? '<button type="button" class="btn btn-sm" onclick="resetInstancePaper(\'' + escapeHtml(id) + '\')">Reset</button>'
+                : '';
             tbodyHtml += '<tr class="' + (isSel ? 'selected-row' : '') + '" data-instance-id="' + escapeHtml(id) + '">'
                 + '<td data-label="Instance"><strong>' + escapeHtml(cfg.label) + '</strong><div style="font-size:11px;color:var(--text-secondary);">' + escapeHtml(id) + '</div>' + warnHtml + errHtml + '</td>'
                 + '<td data-label="Strategy & TF"><div>' + escapeHtml(cfg.strategyName) + '</div><span class="badge badge-blue">' + escapeHtml(cfg.timeframe) + '</span></td>'
@@ -1587,7 +1873,7 @@
                 + '<button type="button" class="btn btn-sm" onclick="selectInstance(\'' + escapeHtml(id) + '\')">Inspect</button>'
                 + '<button type="button" class="btn btn-sm" onclick="openEditStrategyDialog(\'' + escapeHtml(id) + '\')">Edit</button>'
                 + '<button type="button" class="btn btn-sm btn-warning" onclick="cancelInstanceOrders(\'' + escapeHtml(id) + '\')">Cancel All</button>'
-                + '<button type="button" class="btn btn-sm" onclick="resetInstancePaper(\'' + escapeHtml(id) + '\')">Reset</button>'
+                + resetBtnHtml
                 + '<button type="button" class="btn btn-sm btn-danger" onclick="deleteInstance(\'' + escapeHtml(id) + '\')">Delete</button>'
                 + '</div></td></tr>';
         }

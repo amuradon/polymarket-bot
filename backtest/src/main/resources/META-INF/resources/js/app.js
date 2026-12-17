@@ -10,9 +10,9 @@ import {
     fetchStatus,
     renameRun,
     submitBacktest
-} from "./api.js?v=20261218";
-import { BacktestChartsController, SERIES_PALETTE } from "./charts.js?v=20261218";
-import { RunnerModalController } from "./runner-modal.js?v=20261218";
+} from "./api.js?v=20261219";
+import { BacktestChartsController, SERIES_PALETTE } from "./charts.js?v=20261219";
+import { RunnerModalController } from "./runner-modal.js?v=20261219";
 
 const state = {
     runs: [],
@@ -539,6 +539,7 @@ function renderRunsList() {
                 fullRange: true,
                 initialCapital: cfg.initialCapital,
                 takerClobLatencyMs: cfg.takerClobLatencyMs,
+                maxTakerClobLatencyMs: cfg.maxTakerClobLatencyMs > 0 ? cfg.maxTakerClobLatencyMs : null,
                 makerClobLatencyMs: cfg.makerClobLatencyMs,
                 userWsLatencyMs: cfg.userWsLatencyMs,
                 clobLatencyMode: cfg.clobLatencyMode || "STATIC",
@@ -550,9 +551,9 @@ function renderRunsList() {
                 binanceDelayMs: cfg.binanceDelayMs,
                 krakenDelayMs: cfg.krakenDelayMs,
                 coinbaseDelayMs: cfg.coinbaseDelayMs,
-                strategyParams: cfg.strategyOverrides && Object.keys(cfg.strategyOverrides).length > 0
-                    ? cfg.strategyOverrides
-                    : null,
+                strategyParams: cfg.strategyParams && Object.keys(cfg.strategyParams).length > 0
+                    ? cfg.strategyParams
+                    : (cfg.strategyOverrides && Object.keys(cfg.strategyOverrides).length > 0 ? cfg.strategyOverrides : null),
                 forceNewRun: false,
                 overwriteExistingDays: false
             });
@@ -740,8 +741,8 @@ function renderMetricsTable(seriesList) {
         );
         appendNumCell(tr, `${retPct >= 0 ? "+" : ""}${retPct.toFixed(2)}%`, retPct >= 0 ? "pos" : "neg");
         appendNumCell(tr, m.profitFactor.toFixed(2));
-        appendNumCell(tr, `-$${m.maxDrawdownUsd.toFixed(2)}`);
-        appendNumCell(tr, `-${m.maxDrawdownPct.toFixed(2)}%`);
+        appendNumCell(tr, `-$${Math.abs(m.maxDrawdownUsd).toFixed(2)}`);
+        appendNumCell(tr, `-${Math.abs(m.maxDrawdownPct).toFixed(2)}%`);
         appendNumCell(tr, m.sharpeRatio.toFixed(2), seriesList.length > 1 && m.sharpeRatio === bestSharpe ? "best-val" : "");
         appendNumCell(tr, m.sortinoRatio.toFixed(2));
         const avgEdgeCents = (Number.isFinite(m.avgEdgeAtFill) ? m.avgEdgeAtFill : 0) * 100;
@@ -919,7 +920,7 @@ function renderTradesTable(page) {
         const edgeText = edgeVal >= 0 ? `+${edgeVal.toFixed(4)}` : edgeVal.toFixed(4);
         appendNumCell(tr, edgeText, edgeVal >= 0 ? "pos" : "neg");
         appendCell(tr, t.exitReason || "—");
-        appendNumCell(tr, `$${t.balanceAfterTrade.toFixed(2)}`);
+        appendNumCell(tr, formatUsd(t.balanceAfterTrade, 2));
         tbody.appendChild(tr);
     }
 }

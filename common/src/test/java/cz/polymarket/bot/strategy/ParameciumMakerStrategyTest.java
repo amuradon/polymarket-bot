@@ -1874,6 +1874,22 @@ class ParameciumMakerStrategyTest {
         }
     }
 
+    @Test
+    void isSafeToRestartReturnsFalseWhilePendingSettlementExists() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        book.setMarketTokenIds(UP_TOKEN, DOWN_TOKEN);
+        ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(ParameciumMakerStrategyConfig.defaults());
+        EngineFixture fx = createImmediateFixture(book, strategy, 1_000.0);
+        CoreTradingEngine eng = fx.engine();
+
+        assertThat(strategy.isSafeToRestart()).isTrue();
+        eng.restorePendingSettlements(25.0, Map.of(), 0.0, 0.0, 1_000_000L);
+        assertThat(strategy.isSafeToRestart()).isFalse();
+
+        eng.restorePendingSettlements(0.0, Map.of(), 0.0, 0.0, 1_000_000L);
+        assertThat(strategy.isSafeToRestart()).isTrue();
+    }
+
     private static EngineFixture createImmediateFixture(
             PolymarketOrderBook book,
             TradingStrategy strategy,

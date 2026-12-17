@@ -39,20 +39,18 @@ public interface CollateralReservationGuard {
      * balance immediately upon fill confirmation so sibling instances do not overspend before the
      * next REST balance refresh.
      *
-     * @param instanceId unique strategy instance identifier
-     * @param spentUsd   total USD debited by the fill
+     * @param spentUsd total USD debited by the fill
      */
-    default void onBuyFillSettled(String instanceId, double spentUsd) {
+    default void onBuyFillSettled(double spentUsd) {
     }
 
     /**
      * Credits net {@code SELL} proceeds ({@code fillShares * price - exitFee}) to the cached shared
      * wallet balance immediately upon fill confirmation.
      *
-     * @param instanceId  unique strategy instance identifier
      * @param proceedsUsd net USD credited by the fill
      */
-    default void onSellFillProceeds(String instanceId, double proceedsUsd) {
+    default void onSellFillProceeds(double proceedsUsd) {
     }
 
     /**

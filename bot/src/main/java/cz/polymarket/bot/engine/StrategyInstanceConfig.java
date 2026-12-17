@@ -80,8 +80,8 @@ public record StrategyInstanceConfig(
             throw new IllegalArgumentException("allocatedCapitalUsd must be finite and >= 0");
         }
         makerFeeRate = PolymarketFeeSchedule.validateMakerFeeRate(makerFeeRate);
-        if (maxQuoteAgeMs < 1L) {
-            throw new IllegalArgumentException("maxQuoteAgeMs must be >= 1");
+        if (maxQuoteAgeMs < 0L) {
+            throw new IllegalArgumentException("maxQuoteAgeMs must be >= 0");
         }
         if (paperTakerClobLatencyMs < 0L || paperMakerClobLatencyMs < 0L || paperUserWsLatencyMs < 0L) {
             throw new IllegalArgumentException("paper latency values must be >= 0");

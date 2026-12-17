@@ -66,8 +66,8 @@ public class CoreTradingEngine implements
     /** Polymarket CLOB minimum marketable {@code BUY} order notional in millicent-shares ({@code $1.00 = 1,000}). */
     public static final long MIN_CLOB_BUY_MC_SHARES = 1_000L;
 
-    /** Default maximum allowed quote age in milliseconds before skipping stale order book quotes. */
-    public static final long DEFAULT_MAX_QUOTE_AGE_MS = 250L;
+    /** Default maximum allowed quote age in milliseconds ({@code 0} disables engine-level staleness rejection so strategy-level guards govern). */
+    public static final long DEFAULT_MAX_QUOTE_AGE_MS = 0L;
 
     /** Default simulated mid-candle {@code MERGE} settlement delay in milliseconds ({@code 5,000 ms}). */
     public static final long DEFAULT_MERGE_SETTLEMENT_DELAY_MS = 5_000L;
@@ -1961,7 +1961,7 @@ public class CoreTradingEngine implements
         if (confirmed && cleanProceeds > 0.0) {
             this.cashBalanceUsd += cleanProceeds;
             if (collateralReservationGuard != null && collateralInstanceId != null) {
-                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, cleanProceeds);
+                collateralReservationGuard.onSellFillProceeds(cleanProceeds);
             }
         } else if (!confirmed && cleanProceeds > 0.0) {
             // Unmerged UP + DOWN conditional tokens remain in DepositWallet and pay $1.00/pair upon post-candle REDEEM
@@ -2009,7 +2009,7 @@ public class CoreTradingEngine implements
         if (effectiveProceeds > EPS) {
             this.cashBalanceUsd += effectiveProceeds;
             if (collateralReservationGuard != null && collateralInstanceId != null) {
-                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, effectiveProceeds);
+                collateralReservationGuard.onSellFillProceeds(effectiveProceeds);
             }
         }
         refreshAccountBalance();
@@ -2298,7 +2298,7 @@ public class CoreTradingEngine implements
                     double totalCostUsd = sizeUsd + entryFee;
                     cashBalanceUsd = Math.max(0.0, cashBalanceUsd - totalCostUsd);
                     if (collateralReservationGuard != null && collateralInstanceId != null) {
-                        collateralReservationGuard.onBuyFillSettled(collateralInstanceId, totalCostUsd);
+                        collateralReservationGuard.onBuyFillSettled(totalCostUsd);
                     }
                     boolean onActiveCandle = tracked.candleStartSec <= 0L
                             || activeCandleStartSec <= 0L
@@ -2382,7 +2382,7 @@ public class CoreTradingEngine implements
                         double totalCostUsd = sizeUsd + entryFee;
                         cashBalanceUsd = Math.max(0.0, cashBalanceUsd - totalCostUsd);
                         if (collateralReservationGuard != null && collateralInstanceId != null) {
-                            collateralReservationGuard.onBuyFillSettled(collateralInstanceId, totalCostUsd);
+                            collateralReservationGuard.onBuyFillSettled(totalCostUsd);
                         }
                         boolean onActiveCandle = closed.candleStartSec <= 0L
                                 || activeCandleStartSec <= 0L
@@ -2511,7 +2511,7 @@ public class CoreTradingEngine implements
 
                             cashBalanceUsd += netProceeds;
                             if (collateralReservationGuard != null && collateralInstanceId != null && netProceeds > EPS) {
-                                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, netProceeds);
+                                collateralReservationGuard.onSellFillProceeds(netProceeds);
                             }
                             if (settledPayout > EPS) {
                                 applySettlementPayoutDelta(closed.candleStartSec, -settledPayout, entryTsMs);
@@ -2932,7 +2932,7 @@ public class CoreTradingEngine implements
 
             cashBalanceUsd += refundTotalUsd;
             if (collateralReservationGuard != null && collateralInstanceId != null && refundTotalUsd > 0.0) {
-                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, refundTotalUsd);
+                collateralReservationGuard.onSellFillProceeds(refundTotalUsd);
             }
             if (updateActiveOpenTotals) {
                 deductOpenPositionTotals(pos.side(), reverted, refundedSizeUsd);
@@ -3658,7 +3658,7 @@ public class CoreTradingEngine implements
             double netProceeds = Math.max(0.0, payout - allocatedExitFee);
             cashBalanceUsd += netProceeds;
             if (collateralReservationGuard != null && collateralInstanceId != null && netProceeds > 0.0) {
-                collateralReservationGuard.onSellFillProceeds(collateralInstanceId, netProceeds);
+                collateralReservationGuard.onSellFillProceeds(netProceeds);
             }
             realizedEquityUsd += netPnl;
             boolean isWin = netPnl > 0.0;

@@ -130,12 +130,12 @@ class WaveAAccountingAndCountersTest {
         }
 
         @Override
-        public void onBuyFillSettled(String instanceId, double spentUsd) {
+        public void onBuyFillSettled(double spentUsd) {
             walletBalanceUsd = Math.max(0.0, walletBalanceUsd - spentUsd);
         }
 
         @Override
-        public void onSellFillProceeds(String instanceId, double proceedsUsd) {
+        public void onSellFillProceeds(double proceedsUsd) {
             walletBalanceUsd += proceedsUsd;
         }
 

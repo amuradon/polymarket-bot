@@ -32,7 +32,7 @@ class PolymarketBotInfraVerificationTest {
         String deployInfraSh = Files.readString(repoRoot.resolve("infra/deploy-infra.sh"));
         String deployInfraPs1 = Files.readString(repoRoot.resolve("infra/deploy-infra.ps1"));
         String downloadSh = Files.readString(repoRoot.resolve("scripts/download-collector-data.sh"));
-        String downloadPs1 = Files.readString(repoRoot.resolve("scripts/download-collector-data.ps1"));
+        String convertSh = Files.readString(repoRoot.resolve("scripts/convert-to-parquet.sh"));
         String latencySh = Files.readString(repoRoot.resolve("scripts/measure-exchange-ws-latency.sh"));
         String latencyPs1 = Files.readString(repoRoot.resolve("scripts/measure-exchange-ws-latency.ps1"));
         String appProps = Files.readString(repoRoot.resolve("bot/src/main/resources/application.properties"));
@@ -93,7 +93,9 @@ class PolymarketBotInfraVerificationTest {
                 .doesNotContain("get-secret-value");
 
         assertThat(downloadSh).contains("AWS_REGION=\"eu-west-2\"");
-        assertThat(downloadPs1).contains("$Region = \"eu-west-2\"");
+        assertThat(convertSh).contains("positionIds");
+        assertThat(repoRoot.resolve("scripts/download-collector-data.ps1")).doesNotExist();
+        assertThat(repoRoot.resolve("scripts/convert-to-parquet.ps1")).doesNotExist();
         assertThat(latencySh)
                 .contains("AWS_REGION=\"eu-west-2\"")
                 .doesNotContain("i-0e826b5eb507d87be");

@@ -311,7 +311,7 @@ public class StrategyTradingEngine {
             @ConfigProperty(name = "polymarket.trading.spot-warmup-minutes", defaultValue = "15") int spotWarmupMinutes,
             @ConfigProperty(name = "polymarket.latency-probe.enabled", defaultValue = "true") boolean latencyProbeEnabled,
             @ConfigProperty(name = "polymarket.trading.maker-fee-rate", defaultValue = "0.0") double defaultMakerFeeRate,
-            @ConfigProperty(name = "polymarket.trading.max-quote-age-ms", defaultValue = "250") long defaultMaxQuoteAgeMs,
+            @ConfigProperty(name = "polymarket.trading.max-quote-age-ms", defaultValue = "0") long defaultMaxQuoteAgeMs,
             @ConfigProperty(name = "polymarket.paper.initial-capital", defaultValue = "10000.0") double defaultPaperCapital,
             @ConfigProperty(name = "polymarket.paper.taker-clob-latency-ms", defaultValue = "100") long defaultPaperTakerClobLatencyMs,
             @ConfigProperty(name = "polymarket.paper.max-taker-clob-latency-ms", defaultValue = "0") long defaultPaperMaxTakerClobLatencyMs,
@@ -353,7 +353,7 @@ public class StrategyTradingEngine {
         this.spotWarmupMinutes = Math.max(0, spotWarmupMinutes);
         this.latencyProbeEnabled = new AtomicBoolean(latencyProbeEnabled);
         this.defaultMakerFeeRate = Double.isFinite(defaultMakerFeeRate) ? defaultMakerFeeRate : 0.0;
-        this.defaultMaxQuoteAgeMs = Math.max(10L, defaultMaxQuoteAgeMs);
+        this.defaultMaxQuoteAgeMs = Math.max(0L, defaultMaxQuoteAgeMs);
         this.defaultPaperCapital = (Double.isFinite(defaultPaperCapital) && defaultPaperCapital > 0.0)
                 ? defaultPaperCapital : 10_000.0;
         if (defaultPaperTakerClobLatencyMs < 0L) {
@@ -838,7 +838,7 @@ public class StrategyTradingEngine {
     }
 
     /**
-     * Deletes a stopped ({@code OFF}) strategy instance and cleans up its isolated paper data directory.
+     * Deletes a stopped ({@code OFF}) strategy instance and cleans up its isolated trade history directory.
      *
      * @param instanceId instance ID to delete
      */
@@ -998,14 +998,20 @@ public class StrategyTradingEngine {
     }
 
     /**
-     * Resets state and optionally persisted trade history for a single strategy instance.
+     * Resets simulated account state and optionally persisted trade history for a {@code PAPER} strategy instance.
+     * Rejects {@code LIVE} instances because local reset cannot close real on-chain ERC-1155 positions.
      *
      * @param instanceId   strategy instance identifier
-     * @param resetHistory {@code true} to wipe persisted {@code trades.jsonl.zst} under {@code paper/} or {@code live/}
+     * @param resetHistory {@code true} to wipe persisted {@code trades.jsonl.zst} under {@code paper/}
      * @return updated {@link StrategyInstanceStatusDto}
+     * @throws IllegalStateException if the target instance has {@code executionMode == LIVE}
      */
     public synchronized StrategyInstanceStatusDto resetInstance(String instanceId, boolean resetHistory) {
         ManagedStrategyInstance inst = requireInstance(instanceId);
+        if (inst.config.executionMode() != StrategyMode.PAPER) {
+            throw new IllegalStateException("Reset is only supported for PAPER instances; LIVE instance '"
+                    + inst.config.instanceId() + "' manages real on-chain positions");
+        }
         cancelInstanceOrdersInternal(inst, "instance reset");
         if (resetHistory) {
             tradeHistoryRepository.reset(
@@ -1015,7 +1021,7 @@ public class StrategyTradingEngine {
             double resetBal = inst.config.mode() == StrategyMode.PAPER
                     ? tradeHistoryRepository.getCurrentBalance(
                             inst.config.instanceId(), inst.config.executionMode(), inst.config.allocatedCapitalUsd())
-                    : (inst.config.mode() == StrategyMode.LIVE ? inst.config.allocatedCapitalUsd() : 0.0);
+                    : 0.0;
             if (inst.paperExecutionEngine != null) {
                 inst.paperExecutionEngine.clearAllRestingOrders();
             }
@@ -3264,7 +3270,7 @@ public class StrategyTradingEngine {
             throw new IllegalArgumentException(
                     "New strategy instance must be created in PAPER or LIVE mode, got: " + mode);
         }
-        return buildValidatedConfig(instanceId, mode, mode, req);
+        return buildValidatedConfig(instanceId, mode, mode, req, null);
     }
 
     private StrategyInstanceConfig buildValidatedConfigForUpdate(
@@ -3273,31 +3279,49 @@ public class StrategyTradingEngine {
         StrategyMode lane = existing.executionMode();
         StrategyMode requestedMode = (req.mode() != null && !req.mode().isBlank())
                 ? StrategyMode.parse(req.mode())
-                : StrategyMode.OFF;
+                : existing.mode();
         if (requestedMode != StrategyMode.OFF && requestedMode != lane) {
             throw new IllegalStateException("Cannot switch " + lane + " instance '" + existing.instanceId()
                     + "' to " + requestedMode + "; executionMode is immutable");
         }
-        return buildValidatedConfig(existing.instanceId(), lane, requestedMode, req);
+        return buildValidatedConfig(existing.instanceId(), lane, requestedMode, req, existing);
     }
 
     private StrategyInstanceConfig buildValidatedConfig(
             String instanceId,
             StrategyMode executionMode,
             StrategyMode mode,
-            StrategyInstanceRequestDto req) {
+            StrategyInstanceRequestDto req,
+            StrategyInstanceConfig existing) {
         if (req.strategyName() == null || req.strategyName().isBlank()) {
             throw new IllegalArgumentException("strategyName cannot be blank");
         }
-        Timeframe tf = (req.timeframe() != null && !req.timeframe().isBlank())
-                ? Timeframe.fromCode(req.timeframe())
-                : Timeframe.FIFTEEN_MINUTES;
-        double capital = req.allocatedCapitalUsd() != null ? req.allocatedCapitalUsd() : defaultPaperCapital;
-        double makerFee = req.makerFeeRate() != null ? req.makerFeeRate() : defaultMakerFeeRate;
-        long quoteAgeMs = req.maxQuoteAgeMs() != null ? req.maxQuoteAgeMs() : defaultMaxQuoteAgeMs;
-        long takerClobLatencyMs = req.paperTakerClobLatencyMs() != null ? req.paperTakerClobLatencyMs() : defaultPaperTakerClobLatencyMs;
-        long makerClobLatencyMs = req.paperMakerClobLatencyMs() != null ? req.paperMakerClobLatencyMs() : defaultPaperMakerClobLatencyMs;
-        long userWsLatencyMs = req.paperUserWsLatencyMs() != null ? req.paperUserWsLatencyMs() : defaultPaperUserWsLatencyMs;
+        Timeframe tf;
+        if (req.timeframe() != null && !req.timeframe().isBlank()) {
+            tf = Timeframe.fromCode(req.timeframe());
+        } else if (existing != null) {
+            tf = existing.timeframe();
+        } else {
+            tf = resolveDefaultStrategyTimeframe(req.strategyName());
+        }
+        double capital = req.allocatedCapitalUsd() != null
+                ? req.allocatedCapitalUsd()
+                : (existing != null ? existing.allocatedCapitalUsd() : defaultPaperCapital);
+        double makerFee = req.makerFeeRate() != null
+                ? req.makerFeeRate()
+                : (existing != null ? existing.makerFeeRate() : defaultMakerFeeRate);
+        long quoteAgeMs = req.maxQuoteAgeMs() != null
+                ? req.maxQuoteAgeMs()
+                : (existing != null ? existing.maxQuoteAgeMs() : defaultMaxQuoteAgeMs);
+        long takerClobLatencyMs = req.paperTakerClobLatencyMs() != null
+                ? req.paperTakerClobLatencyMs()
+                : (existing != null ? existing.paperTakerClobLatencyMs() : defaultPaperTakerClobLatencyMs);
+        long makerClobLatencyMs = req.paperMakerClobLatencyMs() != null
+                ? req.paperMakerClobLatencyMs()
+                : (existing != null ? existing.paperMakerClobLatencyMs() : defaultPaperMakerClobLatencyMs);
+        long userWsLatencyMs = req.paperUserWsLatencyMs() != null
+                ? req.paperUserWsLatencyMs()
+                : (existing != null ? existing.paperUserWsLatencyMs() : defaultPaperUserWsLatencyMs);
 
         return new StrategyInstanceConfig(
                 instanceId,
@@ -3314,6 +3338,18 @@ public class StrategyTradingEngine {
                 userWsLatencyMs,
                 req.strategyParams()
         );
+    }
+
+    private Timeframe resolveDefaultStrategyTimeframe(String strategyName) {
+        try {
+            String code = strategyParameterService.getStrategyMetadata(strategyName).timeframe();
+            if (code != null && !code.isBlank()) {
+                return Timeframe.fromCode(code);
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Unknown strategy is validated immediately downstream by instantiateStrategy(...)
+        }
+        return Timeframe.FIFTEEN_MINUTES;
     }
 
     private ManagedStrategyInstance buildManagedInstance(StrategyInstanceConfig config) {

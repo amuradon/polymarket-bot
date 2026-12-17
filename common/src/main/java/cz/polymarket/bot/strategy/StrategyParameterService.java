@@ -29,7 +29,8 @@ import java.util.concurrent.ConcurrentHashMap;
 @ApplicationScoped
 public class StrategyParameterService {
 
-    private static final long FIVE_MIN_ADAPTED_MAX_TAU_MS = 285_000L;
+    private static final long MIN_OPEN_BUFFER_MS = 2_000L;
+    private static final long MAX_DOWNSCALED_OPEN_BUFFER_MS = 15_000L;
 
     private static final Map<String, Set<String>> KEY_PARAMS_BY_STRATEGY = Map.of(
             "AlmachMakerStrategy", Set.of(
@@ -93,23 +94,43 @@ public class StrategyParameterService {
     }
 
     /**
-     * Adapts a strategy's default {@code maxTauMs} when targeting a shorter candle {@link Timeframe}
-     * (e.g. {@code 5m}), capping values that meet or exceed the candle duration to
-     * {@code min(285_000, max(15_000, candleDurationMs - 15_000))}.
+     * Bidirectionally adapts a strategy's default {@code maxTauMs} when running on a different candle
+     * {@link Timeframe} than its default ({@code 15m -> 5m} or {@code 5m -> 15m}):
+     * <ul>
+     *   <li>When scaling down (e.g. {@code 15m -> 5m}), values that already fit strictly inside the target
+     *       candle are preserved; values meeting or exceeding the target duration preserve the opening buffer
+     *       capped at {@code 15_000 ms} (so {@code 865_000 ms} adapts to {@code 285_000 ms}).</li>
+     *   <li>When scaling up (e.g. {@code 5m -> 15m}), full-candle quoting strategies
+     *       ({@code defaultMaxTauMs >= defaultDurationMs / 2}) preserve their opening buffer on the longer
+     *       candle (so {@code 298_000 ms} on {@code 5m} adapts to {@code 898_000 ms} on {@code 15m}), while
+     *       short final-window strategies ({@code < defaultDurationMs / 2}) keep their exact window.</li>
+     * </ul>
      *
-     * @param defaultMaxTauMs default {@code maxTauMs} defined by the strategy configuration
-     * @param targetTimeframe target candle timeframe (returns {@code defaultMaxTauMs} unchanged when {@code null})
+     * @param defaultMaxTauMs  default {@code maxTauMs} defined by the strategy configuration
+     * @param defaultTimeframe strategy's native default timeframe (returns {@code defaultMaxTauMs} unchanged when {@code null})
+     * @param targetTimeframe  target candle timeframe (returns {@code defaultMaxTauMs} unchanged when {@code null})
      * @return adapted {@code maxTauMs} in milliseconds
      */
-    public static long adaptMaxTauMs(long defaultMaxTauMs, Timeframe targetTimeframe) {
-        if (targetTimeframe == null) {
+    public static long adaptMaxTauMs(long defaultMaxTauMs, Timeframe defaultTimeframe, Timeframe targetTimeframe) {
+        if (defaultTimeframe == null || targetTimeframe == null || defaultTimeframe == targetTimeframe) {
             return defaultMaxTauMs;
         }
-        long candleDurationMs = targetTimeframe.getDurationSeconds() * 1_000L;
-        if (defaultMaxTauMs >= candleDurationMs) {
-            return Math.min(FIVE_MIN_ADAPTED_MAX_TAU_MS, Math.max(15_000L, candleDurationMs - 15_000L));
+        long defaultDurationMs = defaultTimeframe.getDurationSeconds() * 1_000L;
+        long targetDurationMs = targetTimeframe.getDurationSeconds() * 1_000L;
+        long openBufferMs = Math.max(MIN_OPEN_BUFFER_MS, defaultDurationMs - defaultMaxTauMs);
+        if (targetDurationMs < defaultDurationMs) {
+            if (defaultMaxTauMs < targetDurationMs) {
+                return defaultMaxTauMs;
+            }
+            long adapted = targetDurationMs - Math.min(MAX_DOWNSCALED_OPEN_BUFFER_MS, openBufferMs);
+            return Math.max(MAX_DOWNSCALED_OPEN_BUFFER_MS, Math.min(targetDurationMs - MIN_OPEN_BUFFER_MS, adapted));
         }
-        return defaultMaxTauMs;
+        // Scaling up (e.g., 5m -> 15m): preserve opening buffer for full-candle strategies; keep short final-window strategies fixed.
+        if (defaultMaxTauMs < (defaultDurationMs / 2L)) {
+            return defaultMaxTauMs;
+        }
+        long adapted = targetDurationMs - openBufferMs;
+        return Math.max(MAX_DOWNSCALED_OPEN_BUFFER_MS, Math.min(targetDurationMs - MIN_OPEN_BUFFER_MS, adapted));
     }
 
     /**
@@ -169,12 +190,13 @@ public class StrategyParameterService {
             } else if (slotByName.containsKey("timeframeLabel")) {
                 mergedOverrides.put("timeframeLabel", targetTimeframe.getCode());
             }
-            // Automatically adapt 15m default maxTauMs (< 900s) when running a 5m instance without explicit maxTauMs override
+            // Automatically adapt default maxTauMs bidirectionally (15m <-> 5m) when caller did not override maxTauMs
             if (!callerOverrides.containsKey("maxTauMs") && slotByName.containsKey("maxTauMs")) {
                 StrategyParameterSlot maxTauSlot = slotByName.get("maxTauMs");
                 Object defaultMaxTau = maxTauSlot.descriptor().defaultValue();
                 if (defaultMaxTau instanceof Number num) {
-                    long adaptedMaxTauMs = adaptMaxTauMs(num.longValue(), targetTimeframe);
+                    Timeframe defaultTimeframe = introspection.registeredStrategy().getTimeframe();
+                    long adaptedMaxTauMs = adaptMaxTauMs(num.longValue(), defaultTimeframe, targetTimeframe);
                     if (adaptedMaxTauMs != num.longValue()) {
                         mergedOverrides.put("maxTauMs",
                                 (maxTauSlot.javaType() == int.class || maxTauSlot.javaType() == Integer.class)

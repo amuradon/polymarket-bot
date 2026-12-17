@@ -87,7 +87,7 @@ class ClobLatencyProbeServiceTest {
         });
 
         ClobLatencyProbeService probeService = new ClobLatencyProbeService(
-                restClient, engine, tracker, true, "10s", 0.15);
+                restClient, engine, tracker, true, true, "10s", 0.15);
 
         probeService.runTimeBaselineProbe();
         probeService.runHeartbeatBaselineProbe();
@@ -135,7 +135,7 @@ class ClobLatencyProbeServiceTest {
         ));
 
         ClobLatencyProbeService probeService = new ClobLatencyProbeService(
-                restClient, engine, tracker, true, "10s", 0.15);
+                restClient, engine, tracker, true, true, "10s", 0.15);
 
         probeService.runMakerCanaryProbe("5m");
         probeService.runTakerFokProbe("5m");
@@ -171,11 +171,57 @@ class ClobLatencyProbeServiceTest {
         ));
 
         ClobLatencyProbeService probeService = new ClobLatencyProbeService(
-                restClient, engine, tracker, true, "10s", 0.15);
+                restClient, engine, tracker, true, true, "10s", 0.15);
 
         probeService.runTakerFokProbe("5m");
         verify(restClient, never()).submitProbeOrderAsync(any());
         probeService.shutdownCleanup();
+        storage.close();
+    }
+
+    @Test
+    void shouldRetainLingeringProbeOrderIdOnFailedCancelAndSkipTakerFokWhenDisabled() {
+        PolymarketClobRestClient restClient = mock(PolymarketClobRestClient.class);
+        StrategyTradingEngine engine = mock(StrategyTradingEngine.class);
+        DailyOrderLatencyStorageManager storage =
+                new DailyOrderLatencyStorageManager(tempDir.toString(), new ObjectMapper());
+        OrderLatencyTracker tracker = new OrderLatencyTracker(storage);
+
+        PolymarketCredentials creds = new PolymarketCredentials(
+                TEST_SIGNER_KEY, "api-key-1", "pass-1", "c2VjcmV0", TEST_MAKER_ADDR, TEST_MAKER_ADDR, TEST_SIGNER_ADDR, "");
+        PolymarketEip712Signer signer = new PolymarketEip712Signer(TEST_SIGNER_KEY);
+
+        when(engine.isLatencyProbeReady()).thenReturn(true);
+        when(engine.hasProbeCredentials()).thenReturn(true);
+        when(engine.getCredentials()).thenReturn(creds);
+        when(engine.getEip712Signer()).thenReturn(signer);
+        when(engine.getActiveProbeTargets()).thenReturn(List.of(
+                new ProbeTargetSnapshot("5m", "10001", "10002", 0.52, 0.54, 0.46, 0.48, 45_000L, 12L)
+        ));
+
+        String serverOrderId = "0x-server-assigned-canary-id";
+        when(restClient.submitProbeOrderAsync(any(ClobOrderEnvelope.class))).thenReturn(
+                CompletableFuture.completedFuture(new ClobOrderResponse("", serverOrderId, "0", "0", "live", List.of(), true)));
+        // Initial cancel fails with CANCEL_REJECTED -> serverOrderId MUST stay tracked for lingering cleanup!
+        when(restClient.cancelOrderAsync(serverOrderId)).thenReturn(
+                CompletableFuture.completedFuture(new ClobCancelResponse(List.of(), Map.of(serverOrderId, "matching engine busy"))));
+        when(restClient.cancelOrdersAsync(List.of(serverOrderId))).thenReturn(
+                CompletableFuture.completedFuture(new ClobCancelResponse(List.of(serverOrderId), Map.of())));
+
+        ClobLatencyProbeService probeService = new ClobLatencyProbeService(
+                restClient, engine, tracker, true, false, "10s", 0.15);
+
+        // takerFokEnabled = false -> FOK probe is skipped completely
+        probeService.runTakerFokProbe("5m");
+        verify(restClient, never()).submitProbeOrderAsync(any());
+
+        // Maker canary places order; failed cancel retains serverOrderId until shutdownCleanup confirms cancelOrdersAsync
+        probeService.runMakerCanaryProbe("5m");
+        verify(restClient, times(1)).submitProbeOrderAsync(any());
+        verify(restClient, times(1)).cancelOrderAsync(serverOrderId);
+
+        probeService.shutdownCleanup();
+        verify(restClient, times(1)).cancelOrdersAsync(List.of(serverOrderId));
         storage.close();
     }
 }

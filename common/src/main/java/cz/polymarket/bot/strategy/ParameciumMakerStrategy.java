@@ -660,7 +660,8 @@ public class ParameciumMakerStrategy
         }
         return context.getOpenOrderCount() == 0
                 && context.getOpenShares(TradeDirection.UP) <= 1e-6
-                && context.getOpenShares(TradeDirection.DOWN) <= 1e-6;
+                && context.getOpenShares(TradeDirection.DOWN) <= 1e-6
+                && context.getPendingSettlementUsd() <= 1e-6;
     }
 
     private static boolean updateSlotOnReport(

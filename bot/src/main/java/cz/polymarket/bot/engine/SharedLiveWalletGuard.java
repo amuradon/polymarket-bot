@@ -83,14 +83,14 @@ public class SharedLiveWalletGuard implements CollateralReservationGuard {
     }
 
     @Override
-    public synchronized void onBuyFillSettled(String instanceId, double spentUsd) {
+    public synchronized void onBuyFillSettled(double spentUsd) {
         if (Double.isFinite(spentUsd) && spentUsd > 0.0) {
             syncedWalletBalanceUsd = Math.max(0.0, syncedWalletBalanceUsd - spentUsd);
         }
     }
 
     @Override
-    public synchronized void onSellFillProceeds(String instanceId, double proceedsUsd) {
+    public synchronized void onSellFillProceeds(double proceedsUsd) {
         if (Double.isFinite(proceedsUsd) && proceedsUsd > 0.0) {
             syncedWalletBalanceUsd += proceedsUsd;
         }

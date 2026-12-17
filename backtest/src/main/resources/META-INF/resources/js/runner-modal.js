@@ -1,4 +1,4 @@
-import { submitBacktest } from "./api.js?v=20261218";
+import { submitBacktest } from "./api.js?v=20261219";
 
 export class RunnerModalController {
     constructor(onSubmitted) {
@@ -61,6 +61,14 @@ export class RunnerModalController {
         });
 
         this.strategySelect.addEventListener("change", () => {
+            const meta = this.strategyByName.get(this.strategySelect.value);
+            const defaultTf = meta?.timeframe || "15m";
+            if ([...this.timeframeSelect.options].some((o) => o.value === defaultTf)) {
+                this.timeframeSelect.value = defaultTf;
+                this.selectedTimeframe = defaultTf;
+                this.updateDatasetHintAndDates(this.fullRangeCheckbox.checked);
+                this.syncDateInputsEnabled();
+            }
             this.resetParamsToStrategyDefaults(this.strategySelect.value);
         });
 
@@ -230,7 +238,11 @@ export class RunnerModalController {
         const meta = this.strategyByName.get(this.strategySelect.value);
         const maxTauDesc = meta?.parameters?.find((p) => p.name === "maxTauMs");
         if (maxTauDesc && cfg.strategyParams && Object.prototype.hasOwnProperty.call(cfg.strategyParams, "maxTauMs")) {
-            const expectedAuto = adaptMaxTauMs(Number(maxTauDesc.defaultValue), this.selectedTimeframe);
+            const expectedAuto = adaptMaxTauMs(
+                Number(maxTauDesc.defaultValue),
+                meta?.timeframe || "15m",
+                this.selectedTimeframe
+            );
             this.maxTauManuallyEdited = Number(cfg.strategyParams.maxTauMs) !== expectedAuto;
         } else {
             this.maxTauManuallyEdited = false;
@@ -386,6 +398,7 @@ export class RunnerModalController {
         if (maxTauDesc && !this.maxTauManuallyEdited) {
             this.currentStrategyParams.maxTauMs = adaptMaxTauMs(
                 Number(maxTauDesc.defaultValue),
+                meta.timeframe || "15m",
                 this.selectedTimeframe
             );
         }
@@ -410,7 +423,11 @@ export class RunnerModalController {
             }
             const maxTauDesc = meta.parameters.find((p) => p.name === "maxTauMs");
             if (maxTauDesc) {
-                defaults.maxTauMs = adaptMaxTauMs(Number(maxTauDesc.defaultValue), this.selectedTimeframe);
+                defaults.maxTauMs = adaptMaxTauMs(
+                    Number(maxTauDesc.defaultValue),
+                    meta.timeframe || "15m",
+                    this.selectedTimeframe
+                );
             }
         }
         this.loadParamsForStrategy(strategyName, defaults);
@@ -453,7 +470,7 @@ export class RunnerModalController {
             const nameSpan = document.createElement("span");
             nameSpan.textContent = p.name;
             const effectiveDefault = p.name === "maxTauMs"
-                ? adaptMaxTauMs(Number(p.defaultValue), this.selectedTimeframe)
+                ? adaptMaxTauMs(Number(p.defaultValue), meta?.timeframe || "15m", this.selectedTimeframe)
                 : p.defaultValue;
             const defSpan = document.createElement("span");
             defSpan.className = "muted";
@@ -534,7 +551,7 @@ export class RunnerModalController {
                     if (input && Object.prototype.hasOwnProperty.call(parsed, p.name)) {
                         input.value = String(parsed[p.name]);
                         const effectiveDefault = p.name === "maxTauMs"
-                            ? adaptMaxTauMs(Number(p.defaultValue), this.selectedTimeframe)
+                            ? adaptMaxTauMs(Number(p.defaultValue), meta.timeframe || "15m", this.selectedTimeframe)
                             : p.defaultValue;
                         if (p.name === "maxTauMs") {
                             this.maxTauManuallyEdited = Number(parsed[p.name]) !== Number(effectiveDefault);
@@ -657,12 +674,25 @@ function parseInputValue(raw, type) {
     return raw;
 }
 
-function adaptMaxTauMs(defaultMaxTauMs, timeframeCode) {
-    const candleDurationMs = timeframeCode === "5m" ? 300000 : 900000;
-    if (Number.isFinite(defaultMaxTauMs) && defaultMaxTauMs >= candleDurationMs) {
-        return Math.min(285000, Math.max(15000, candleDurationMs - 15000));
+function adaptMaxTauMs(defaultMaxTauMs, defaultTimeframe, targetTimeframe) {
+    if (!Number.isFinite(defaultMaxTauMs) || !defaultTimeframe || !targetTimeframe || defaultTimeframe === targetTimeframe) {
+        return defaultMaxTauMs;
     }
-    return defaultMaxTauMs;
+    const defaultDurationMs = defaultTimeframe === "5m" ? 300000 : 900000;
+    const targetDurationMs = targetTimeframe === "5m" ? 300000 : 900000;
+    const openBufferMs = Math.max(2000, defaultDurationMs - defaultMaxTauMs);
+    if (targetDurationMs < defaultDurationMs) {
+        if (defaultMaxTauMs < targetDurationMs) {
+            return defaultMaxTauMs;
+        }
+        const adapted = targetDurationMs - Math.min(15000, openBufferMs);
+        return Math.max(15000, Math.min(targetDurationMs - 2000, adapted));
+    }
+    if (defaultMaxTauMs < (defaultDurationMs / 2)) {
+        return defaultMaxTauMs;
+    }
+    const adapted = targetDurationMs - openBufferMs;
+    return Math.max(15000, Math.min(targetDurationMs - 2000, adapted));
 }
 
 function findTimeframeParamName(meta) {

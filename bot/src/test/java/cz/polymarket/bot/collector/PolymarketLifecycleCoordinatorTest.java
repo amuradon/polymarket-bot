@@ -142,8 +142,12 @@ class PolymarketLifecycleCoordinatorTest {
                 "all subscribed assets resolved"
         ));
 
-        // Immediately upon closeCode=1000, slug0 is finalized AND slug2 (next lookahead) is opened without waiting 30s!
-        verify(clobClient).closeCollectorMarketStream(slug0);
+        // Upon closeCode=1000, background refresh worker finalizes slug0 and opens slug2 without blocking collector worker
+        verify(clobClient, org.mockito.Mockito.timeout(5_000)).closeCollectorMarketStream(slug0);
+        long deadlineMs = System.currentTimeMillis() + 5_000L;
+        while (!coordinator2.getTrackedMarketSlugs().contains(slug2) && System.currentTimeMillis() < deadlineMs) {
+            Thread.sleep(10L);
+        }
         assertThat(coordinator2.getTrackedMarketSlugs()).containsExactlyInAnyOrder(slug1, slug2);
 
         // Verify slug0 archive has strictly ONE market_discovered record despite restart in daily yyyy-MM-dd directory
@@ -155,6 +159,8 @@ class PolymarketLifecycleCoordinatorTest {
         assertThat(lines).anyMatch(l -> l.contains("\"event_type\":\"market_resolved\""));
 
         coordinator2.stop();
+        coordinator2.shutdown();
+        coordinator1.shutdown();
         storage2.closeAll();
     }
 
@@ -269,14 +275,19 @@ class PolymarketLifecycleCoordinatorTest {
         coordinator.discoverAndRefreshMarkets(baseStartSec + 305L);
         assertThat(coordinator.getTrackedMarketSlugs()).containsExactlyInAnyOrder(m15_0, m15_1, m5_0, m5_1);
 
-        // Server closes m5_0 with closeCode=1000 -> immediately opens m5_2 without affecting 15m
+        // Server closes m5_0 with closeCode=1000 -> returns immediately off collector worker and opens m5_2 asynchronously
         closeListenersBySlug.get(m5_0).accept(new WebSocketStreamTelemetry(
                 "POLYMARKET-CLOB-" + m5_0, ConnectionState.DISCONNECTED, "ws-subscriptions-clob.polymarket.com:443",
                 0, 10, 0L, 1L, 1L, 1L, 1L, 0L, 0L, (baseStartSec + 306L) * 1000L, 1000, "resolved"
         ));
+        long deadlineMs = System.currentTimeMillis() + 5_000L;
+        while (!coordinator.getTrackedMarketSlugs().contains(m5_2) && System.currentTimeMillis() < deadlineMs) {
+            Thread.sleep(10L);
+        }
         assertThat(coordinator.getTrackedMarketSlugs()).containsExactlyInAnyOrder(m15_0, m15_1, m5_1, m5_2);
 
         coordinator.stop();
+        coordinator.shutdown();
         storage.closeAll();
 
         Path file15m = tempDir.resolve("polymarket/btc-updown-15m/2026-09-10/" + m15_0 + ".jsonl.zst");
@@ -331,5 +342,61 @@ class PolymarketLifecycleCoordinatorTest {
         assertThat(confirmedLines).hasSize(1);
         assertThat(confirmedLines.getFirst()).contains("\"priceToBeat\":84321.50000000");
         assertThat(confirmedLines.getFirst()).contains("\"candleStartSec\":" + baseStartSec);
+        coordinator.shutdown();
+    }
+
+    @Test
+    void onMarketClosedByServerShouldNotBlockCollectorWorkerDuringSlowGammaHttp() throws Exception {
+        PolymarketGammaClient gammaClient = mock(PolymarketGammaClient.class);
+        PolymarketClobClient clobClient = mock(PolymarketClobClient.class);
+        Map<String, Consumer<WebSocketStreamTelemetry>> closeListenersBySlug = new HashMap<>();
+        doAnswer(invocation -> {
+            closeListenersBySlug.put(invocation.getArgument(0), invocation.getArgument(3));
+            return null;
+        }).when(clobClient).openCollectorMarketStream(any(), any(), any(), any(), any());
+
+        long baseStartSec = 1789041600L;
+        String slug0 = "btc-updown-5m-" + baseStartSec;
+        String slug1 = "btc-updown-5m-" + (baseStartSec + 300L);
+        String slug2 = "btc-updown-5m-" + (baseStartSec + 600L);
+        java.util.concurrent.CountDownLatch gammaEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseGamma = new java.util.concurrent.CountDownLatch(1);
+
+        when(gammaClient.fetchMarketBySlug(eq(slug0), eq(300L))).thenReturn(Optional.of(new PolymarketMarketInfo(
+                slug0, "c0", baseStartSec, baseStartSec + 300L, List.of("up0", "dn0"), false, 0.0, "{\"slug\":\"" + slug0 + "\"}")));
+        when(gammaClient.fetchMarketBySlug(eq(slug1), eq(300L))).thenReturn(Optional.of(new PolymarketMarketInfo(
+                slug1, "c1", baseStartSec + 300L, baseStartSec + 600L, List.of("up1", "dn1"), false, 0.0, "{\"slug\":\"" + slug1 + "\"}")));
+        when(gammaClient.fetchMarketBySlug(eq(slug2), eq(300L))).thenAnswer(inv -> {
+            gammaEntered.countDown();
+            releaseGamma.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return Optional.of(new PolymarketMarketInfo(
+                    slug2, "c2", baseStartSec + 600L, baseStartSec + 900L, List.of("up2", "dn2"), false, 0.0, "{\"slug\":\"" + slug2 + "\"}"));
+        });
+
+        PolymarketMarketStorageManager storage = new PolymarketMarketStorageManager(tempDir.toString());
+        PolymarketLifecycleCoordinator coordinator = new PolymarketLifecycleCoordinator(
+                gammaClient, clobClient, storage, "BTCUSDT", List.of("5m"), 1);
+        coordinator.start(baseStartSec + 5L);
+        coordinator.discoverAndRefreshMarkets(baseStartSec + 305L);
+
+        long t0Ns = System.nanoTime();
+        closeListenersBySlug.get(slug0).accept(new WebSocketStreamTelemetry(
+                "POLYMARKET-CLOB-" + slug0, ConnectionState.DISCONNECTED, "ws",
+                0, 1, 0L, 1L, 1L, 1L, 1L, 0L, 0L, (baseStartSec + 306L) * 1000L, 1000, "resolved"
+        ));
+        long returnElapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0Ns);
+        // Must return immediately without waiting for slow Gamma HTTP I/O
+        assertThat(returnElapsedMs).isLessThan(200L);
+        assertThat(gammaEntered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        releaseGamma.countDown();
+
+        long deadlineMs = System.currentTimeMillis() + 5_000L;
+        while (!coordinator.getTrackedMarketSlugs().contains(slug2) && System.currentTimeMillis() < deadlineMs) {
+            Thread.sleep(10L);
+        }
+        assertThat(coordinator.getTrackedMarketSlugs()).containsExactlyInAnyOrder(slug1, slug2);
+        coordinator.stop();
+        coordinator.shutdown();
+        storage.closeAll();
     }
 }

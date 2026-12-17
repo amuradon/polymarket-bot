@@ -9,6 +9,7 @@ import cz.polymarket.bot.connector.ws.RawWebSocketListener;
 import cz.polymarket.bot.connector.ws.TimestampedFrame;
 import cz.polymarket.bot.connector.ws.WebSocketStreamTelemetry;
 import io.quarkus.logging.Log;
+import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
@@ -22,7 +23,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Coordinates the lifecycle of Polymarket prediction markets for the Data Collector across all configured
@@ -63,6 +67,9 @@ public class PolymarketLifecycleCoordinator {
     private final Map<String, PolymarketMarketInfo> trackedMarketsBySlug = new ConcurrentHashMap<>();
     private final Map<String, Long> closedMarketsEndSecBySlug = new ConcurrentHashMap<>();
     private final Set<String> priceToBeatRecordedSlugs = ConcurrentHashMap.newKeySet();
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
+    private final ExecutorService lifecycleRefreshExecutor = Executors.newSingleThreadExecutor(runnable ->
+            Thread.ofPlatform().daemon(true).name("collector-lifecycle-refresh").unstarted(runnable));
     private volatile long lastRefreshEpochSec = 0L;
     private volatile long lastRefreshNanoTime = 0L;
 
@@ -132,6 +139,7 @@ public class PolymarketLifecycleCoordinator {
      * @param nowEpochSec current epoch timestamp in seconds
      */
     public void start(long nowEpochSec) {
+        stopped.set(false);
         discoverAndRefreshMarkets(nowEpochSec);
     }
 
@@ -139,10 +147,20 @@ public class PolymarketLifecycleCoordinator {
      * Stops all active collector CLOB WebSocket streams and clears tracked market state.
      */
     public void stop() {
+        stopped.set(true);
         clobClient.stopAllCollectorStreams();
         trackedMarketsBySlug.clear();
         closedMarketsEndSecBySlug.clear();
         priceToBeatRecordedSlugs.clear();
+    }
+
+    /**
+     * Releases the background lifecycle refresh worker on application shutdown.
+     */
+    @PreDestroy
+    public void shutdown() {
+        stopped.set(true);
+        lifecycleRefreshExecutor.shutdownNow();
     }
 
     /**
@@ -373,7 +391,17 @@ public class PolymarketLifecycleCoordinator {
         return baseEpochSec + elapsedSec;
     }
 
-    private synchronized void onMarketClosedByServer(String slug, WebSocketStreamTelemetry telemetry) {
+    private void onMarketClosedByServer(String slug, WebSocketStreamTelemetry telemetry) {
+        if (stopped.get() || lifecycleRefreshExecutor.isShutdown()) {
+            return;
+        }
+        lifecycleRefreshExecutor.execute(() -> handleMarketClosedByServerAsync(slug, telemetry));
+    }
+
+    private synchronized void handleMarketClosedByServerAsync(String slug, WebSocketStreamTelemetry telemetry) {
+        if (stopped.get()) {
+            return;
+        }
         PolymarketMarketInfo removed = trackedMarketsBySlug.remove(slug);
         if (removed != null) {
             closedMarketsEndSecBySlug.put(slug, removed.endSec());

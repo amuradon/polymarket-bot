@@ -288,12 +288,12 @@ class CoreTradingEngineMultiInstanceTest {
         }
 
         @Override
-        public synchronized void onBuyFillSettled(String instanceId, double spentUsd) {
+        public synchronized void onBuyFillSettled(double spentUsd) {
             walletBalanceUsd = Math.max(0.0, walletBalanceUsd - spentUsd);
         }
 
         @Override
-        public synchronized void onSellFillProceeds(String instanceId, double proceedsUsd) {
+        public synchronized void onSellFillProceeds(double proceedsUsd) {
             walletBalanceUsd += proceedsUsd;
         }
 

@@ -294,7 +294,7 @@ public class DashboardResource {
     }
 
     /**
-     * Deletes a stopped ({@code OFF}) strategy instance and removes its persisted paper history.
+     * Deletes a stopped ({@code OFF}) strategy instance and removes its persisted trade history.
      *
      * @param id strategy instance ID
      * @return HTTP 200 confirmation JSON, HTTP 409 if not {@code OFF}, or HTTP 404 if unknown
@@ -384,21 +384,20 @@ public class DashboardResource {
     }
 
     /**
-     * Resets engine balance/positions and optionally clears persisted paper trade history for {@code id}.
+     * Resets simulated account balance/positions and clears persisted trade history for a {@code PAPER}
+     * strategy instance. Rejects {@code LIVE} instances with HTTP 409 Conflict.
      *
-     * @param id         strategy instance ID
-     * @param resetPaper optional flag forcing paper history clear
-     * @return HTTP 200 with updated {@link StrategyInstanceStatusDto}
+     * @param id strategy instance ID
+     * @return HTTP 200 with updated {@link StrategyInstanceStatusDto}, HTTP 409 for {@code LIVE}, or HTTP 404 if unknown
      */
     @POST
     @Path("/api/strategies/{id}/reset")
     @Produces(MediaType.APPLICATION_JSON)
-    public Response resetInstance(@PathParam("id") String id, @QueryParam("paper") Boolean resetPaper) {
+    public Response resetInstance(@PathParam("id") String id) {
         try {
-            StrategyInstanceStatusDto cur = tradingEngine.getInstanceStatus(id);
-            boolean clearPaper = Boolean.TRUE.equals(resetPaper)
-                    || cur.config().executionMode() == StrategyMode.PAPER;
-            return Response.ok(tradingEngine.resetInstance(id, clearPaper)).build();
+            return Response.ok(tradingEngine.resetInstance(id, true)).build();
+        } catch (IllegalStateException e) {
+            return errorResponse(Response.Status.CONFLICT, e.getMessage());
         } catch (IllegalArgumentException e) {
             return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
         }
@@ -445,9 +444,9 @@ public class DashboardResource {
      * @return HTTP 200 with {@code PerformanceMetrics}
      */
     @GET
-    @Path("/api/strategies/{id}/paper/metrics")
+    @Path("/api/strategies/{id}/metrics")
     @Produces(MediaType.APPLICATION_JSON)
-    public Response getInstancePaperMetrics(@PathParam("id") String id) {
+    public Response getInstanceMetrics(@PathParam("id") String id) {
         try {
             StrategyInstanceStatusDto status = tradingEngine.getInstanceStatus(id);
             return Response.ok(tradeHistoryRepository.getMetricsReadOnly(
@@ -464,9 +463,9 @@ public class DashboardResource {
      * @return HTTP 200 with {@code List<TradeRecord>}
      */
     @GET
-    @Path("/api/strategies/{id}/paper/trades")
+    @Path("/api/strategies/{id}/trades")
     @Produces(MediaType.APPLICATION_JSON)
-    public Response getInstancePaperTrades(@PathParam("id") String id) {
+    public Response getInstanceTrades(@PathParam("id") String id) {
         try {
             StrategyInstanceStatusDto status = tradingEngine.getInstanceStatus(id);
             return Response.ok(tradeHistoryRepository.getTradesReadOnly(

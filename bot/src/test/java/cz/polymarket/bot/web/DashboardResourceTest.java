@@ -186,6 +186,35 @@ class DashboardResourceTest {
                     .contentType(ContentType.JSON)
                     .body("""
                             {
+                              "label": "Almach-5m-Custom",
+                              "strategyName": "AlmachMakerStrategy",
+                              "timeframe": "5m",
+                              "mode": "OFF",
+                              "allocatedCapitalUsd": 600.0,
+                              "makerFeeRate": -0.005,
+                              "maxQuoteAgeMs": 0,
+                              "paperTakerClobLatencyMs": 140,
+                              "paperMakerClobLatencyMs": 35,
+                              "paperUserWsLatencyMs": 45,
+                              "strategyParams": {
+                                "entryEdgeMargin": 0.03
+                              }
+                            }
+                            """)
+                    .when().put("/api/strategies/" + inst5mId)
+                    .then()
+                    .statusCode(200)
+                    .body("config.makerFeeRate", equalTo(-0.005f))
+                    .body("config.maxQuoteAgeMs", equalTo(0))
+                    .body("config.paperTakerClobLatencyMs", equalTo(140))
+                    .body("config.paperMakerClobLatencyMs", equalTo(35))
+                    .body("config.paperUserWsLatencyMs", equalTo(45));
+
+            // Subsequent update omitting optional instance fields MUST preserve existing values instead of resetting to defaults
+            given()
+                    .contentType(ContentType.JSON)
+                    .body("""
+                            {
                               "label": "Almach-5m-Updated",
                               "strategyName": "AlmachMakerStrategy",
                               "timeframe": "5m",
@@ -201,6 +230,11 @@ class DashboardResourceTest {
                     .statusCode(200)
                     .body("config.label", equalTo("Almach-5m-Updated"))
                     .body("config.executionMode", equalTo("PAPER"))
+                    .body("config.makerFeeRate", equalTo(-0.005f))
+                    .body("config.maxQuoteAgeMs", equalTo(0))
+                    .body("config.paperTakerClobLatencyMs", equalTo(140))
+                    .body("config.paperMakerClobLatencyMs", equalTo(35))
+                    .body("config.paperUserWsLatencyMs", equalTo(45))
                     .body("appliedOverrides.entryEdgeMargin", equalTo(0.03f));
 
             given()
@@ -240,7 +274,7 @@ class DashboardResourceTest {
                     .body("$", empty());
 
             given()
-                    .when().get("/api/strategies/" + inst15mId + "/paper/metrics")
+                    .when().get("/api/strategies/" + inst15mId + "/metrics")
                     .then()
                     .statusCode(200)
                     .body("tradedCandles", equalTo(0))
@@ -257,7 +291,7 @@ class DashboardResourceTest {
                     .body("latePostCancelFills", equalTo(0));
 
             given()
-                    .when().get("/api/strategies/" + inst15mId + "/paper/trades")
+                    .when().get("/api/strategies/" + inst15mId + "/trades")
                     .then()
                     .statusCode(200)
                     .body("$", empty());
@@ -290,7 +324,7 @@ class DashboardResourceTest {
                     .then()
                     .statusCode(200);
             given()
-                    .when().get("/api/strategies/" + inst15mId + "/paper/trades")
+                    .when().get("/api/strategies/" + inst15mId + "/trades")
                     .then()
                     .statusCode(200)
                     .body("$", empty());

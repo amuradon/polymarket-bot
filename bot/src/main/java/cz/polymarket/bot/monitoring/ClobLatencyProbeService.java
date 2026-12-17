@@ -55,6 +55,7 @@ public class ClobLatencyProbeService {
     private final OrderLatencyTracker latencyTracker;
     private final double minSafeBbo;
     private final int probeIntervalSec;
+    private final boolean takerFokEnabled;
     private final AtomicBoolean enabled;
     private final ConcurrentHashMap<String, Boolean> activeProbeOrderIds = new ConcurrentHashMap<>(16);
     private final ScheduledExecutorService probeExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
@@ -68,9 +69,10 @@ public class ClobLatencyProbeService {
      * @param clobRestClient async Polymarket CLOB REST client
      * @param tradingEngine  strategy trading engine supplying credentials, coordinated heartbeats, and active market BBOs
      * @param latencyTracker central latency correlation and persistence tracker
-     * @param enabled        whether periodic probing starts enabled
-     * @param intervalStr    configured probe interval duration (e.g. {@code "10s"})
-     * @param minSafeBbo     minimum BBO price required before submitting {@code $0.01} canary orders (default {@code 0.15})
+     * @param enabled         whether periodic probing starts enabled
+     * @param takerFokEnabled whether periodic {@code FOK} taker canary probes are enabled (default {@code true})
+     * @param intervalStr     configured probe interval duration (e.g. {@code "10s"})
+     * @param minSafeBbo      minimum BBO price required before submitting {@code $0.01} canary orders (default {@code 0.15})
      */
     @Inject
     public ClobLatencyProbeService(
@@ -78,6 +80,7 @@ public class ClobLatencyProbeService {
             StrategyTradingEngine tradingEngine,
             OrderLatencyTracker latencyTracker,
             @ConfigProperty(name = "polymarket.latency-probe.enabled", defaultValue = "true") boolean enabled,
+            @ConfigProperty(name = "polymarket.latency-probe.taker-fok-enabled", defaultValue = "true") boolean takerFokEnabled,
             @ConfigProperty(name = "polymarket.latency-probe.interval", defaultValue = "10s") String intervalStr,
             @ConfigProperty(name = "polymarket.latency-probe.min-safe-bbo", defaultValue = "0.15") double minSafeBbo) {
         if (clobRestClient == null || tradingEngine == null || latencyTracker == null) {
@@ -87,6 +90,7 @@ public class ClobLatencyProbeService {
         this.tradingEngine = tradingEngine;
         this.latencyTracker = latencyTracker;
         this.enabled = new AtomicBoolean(enabled);
+        this.takerFokEnabled = takerFokEnabled;
         this.minSafeBbo = Math.max(0.05, Math.min(0.95, minSafeBbo));
         this.probeIntervalSec = parseIntervalSeconds(intervalStr);
     }
@@ -134,6 +138,9 @@ public class ClobLatencyProbeService {
         if (!enabled.get() || !tradingEngine.isLatencyProbeReady()) {
             return;
         }
+        if (!activeProbeOrderIds.isEmpty()) {
+            probeExecutor.execute(() -> cancelAnyLingeringProbeOrders(false));
+        }
         probeExecutor.execute(this::runTimeBaselineProbe);
         probeExecutor.schedule(this::runHeartbeatBaselineProbe, HEARTBEAT_DELAY_MS, TimeUnit.MILLISECONDS);
         List<ProbeTargetSnapshot> targets = tradingEngine.getActiveProbeTargets();
@@ -145,11 +152,13 @@ public class ClobLatencyProbeService {
                     MAKER_DELAY_MS + slotOffsetMs,
                     TimeUnit.MILLISECONDS
             );
-            probeExecutor.schedule(
-                    () -> runTakerFokProbe(timeframe),
-                    TAKER_DELAY_MS + slotOffsetMs,
-                    TimeUnit.MILLISECONDS
-            );
+            if (takerFokEnabled) {
+                probeExecutor.schedule(
+                        () -> runTakerFokProbe(timeframe),
+                        TAKER_DELAY_MS + slotOffsetMs,
+                        TimeUnit.MILLISECONDS
+                );
+            }
         }
     }
 
@@ -322,6 +331,10 @@ public class ClobLatencyProbeService {
                 activeProbeOrderIds.remove(preId);
                 return;
             }
+            if (!respId.equals(preId)) {
+                activeProbeOrderIds.remove(preId);
+                activeProbeOrderIds.put(respId, Boolean.TRUE);
+            }
 
             long ct0Ns = System.nanoTime();
             latencyTracker.registerInFlight(
@@ -338,8 +351,6 @@ public class ClobLatencyProbeService {
             );
             clobRestClient.cancelOrderAsync(respId).whenComplete((cancelResp, cancelEx) -> {
                 long ct2Ns = System.nanoTime();
-                activeProbeOrderIds.remove(preId);
-                activeProbeOrderIds.remove(respId);
                 boolean cancelExplicit = cancelEx == null
                         && cancelResp != null
                         && cancelResp.isExplicitlyCanceled(respId);
@@ -348,6 +359,13 @@ public class ClobLatencyProbeService {
                         && !cancelExplicit
                         && (cancelResp.isAlreadyGoneFromBook(respId) || cancelResp.notCanceledReason(respId) == null);
                 boolean cancelOk = cancelExplicit || cancelAmbiguous;
+                if (cancelOk) {
+                    activeProbeOrderIds.remove(preId);
+                    activeProbeOrderIds.remove(respId);
+                } else {
+                    Log.warnf("Canary probe cancel did not confirm orderId=%s (error=%s); retaining for lingering cleanup",
+                            respId, cancelEx != null ? cancelEx.getMessage() : "CANCEL_REJECTED");
+                }
                 String cancelOutcome = cancelExplicit
                         ? "OK"
                         : (cancelAmbiguous ? "AMBIGUOUS_GONE" : (cancelEx != null ? "ERROR" : "CANCEL_REJECTED"));
@@ -357,7 +375,7 @@ public class ClobLatencyProbeService {
     }
 
     void runTakerFokProbe(String timeframe) {
-        if (!enabled.get()) {
+        if (!enabled.get() || !takerFokEnabled) {
             return;
         }
         ProbeTargetSnapshot target = findActiveTarget(timeframe);
@@ -472,11 +490,24 @@ public class ClobLatencyProbeService {
             return;
         }
         List<String> ids = List.copyOf(activeProbeOrderIds.keySet());
-        activeProbeOrderIds.clear();
         try {
             var future = clobRestClient.cancelOrdersAsync(ids);
-            if (awaitCompletion && future != null) {
-                future.get(2L, TimeUnit.SECONDS);
+            if (future != null) {
+                var trackedFuture = future.whenComplete((cancelResp, cancelEx) -> {
+                    if (cancelEx == null && cancelResp != null) {
+                        for (String id : ids) {
+                            boolean confirmedGone = cancelResp.isExplicitlyCanceled(id)
+                                    || cancelResp.isAlreadyGoneFromBook(id)
+                                    || cancelResp.notCanceledReason(id) == null;
+                            if (confirmedGone) {
+                                activeProbeOrderIds.remove(id);
+                            }
+                        }
+                    }
+                });
+                if (awaitCompletion) {
+                    trackedFuture.get(2L, TimeUnit.SECONDS);
+                }
             }
         } catch (Exception e) {
             Log.debugf("Cleanup cancel of probe orders completed with note: %s", e.getMessage());
