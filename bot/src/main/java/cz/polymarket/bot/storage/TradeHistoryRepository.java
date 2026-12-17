@@ -1,17 +1,26 @@
 package cz.polymarket.bot.storage;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.luben.zstd.Zstd;
+import com.github.luben.zstd.ZstdInputStream;
+import com.github.luben.zstd.ZstdOutputStream;
 import cz.polymarket.bot.calculator.PerformanceMetrics;
 import cz.polymarket.bot.calculator.PerformanceMetricsCalculator;
 import cz.polymarket.bot.domain.TradeRecord;
+import cz.polymarket.bot.engine.StrategyMode;
 import cz.polymarket.bot.strategy.TradeDirection;
 import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
+import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -21,22 +30,32 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Stream;
 
 /**
- * Crash-resilient, instance-isolated repository for paper trading histories and continuous performance metrics.
- * Persists per-instance trade executions to line-delimited JSON ({@code <dataDir>/<instanceId>/trades.jsonl})
- * and atomic metrics snapshots ({@code <dataDir>/<instanceId>/metrics.json}).
+ * Crash-resilient, mode-isolated repository for {@code PAPER} and {@code LIVE} trade histories and
+ * continuous performance metrics.
+ * <p>
+ * Persists per-instance trade executions into separate mode lanes:
+ * <ul>
+ *   <li>{@code <dataDir>/paper/<instanceId>/trades.jsonl.zst} (+ {@code metrics.json}, {@code brier.json})</li>
+ *   <li>{@code <dataDir>/live/<instanceId>/trades.jsonl.zst} (+ {@code metrics.json}, {@code brier.json})</li>
+ * </ul>
+ * Each appended trade is compressed as an independent standard Zstandard frame ({@link Zstd#compress(byte[], int)})
+ * and appended atomically so abrupt process termination can never corrupt previously committed frames;
+ * Gamma reconciliation rewrites the file atomically into a single compacted Zstandard frame.
  */
 @ApplicationScoped
-public class PaperTradeRepository {
+public class TradeHistoryRepository {
 
-    private static final String TRADES_FILENAME = "trades.jsonl";
-    private static final String METRICS_FILENAME = "metrics.json";
-    private static final String BRIER_FILENAME = "brier.json";
+    static final String TRADES_FILENAME = "trades.jsonl.zst";
+    static final String METRICS_FILENAME = "metrics.json";
+    static final String BRIER_FILENAME = "brier.json";
+    private static final int ZSTD_COMPRESSION_LEVEL = 3;
     private static final double DEFAULT_UNINFORMATIVE_BRIER = 0.25;
 
     /**
@@ -53,19 +72,19 @@ public class PaperTradeRepository {
     private final double defaultInitialCapital;
     private final ObjectMapper objectMapper;
     private final PerformanceMetricsCalculator metricsCalculator;
-    private final Map<String, InstancePaperStore> stores = new ConcurrentHashMap<>();
+    private final Map<String, InstanceTradeStore> stores = new ConcurrentHashMap<>();
 
     /**
-     * Constructs the multi-instance paper trade repository.
+     * Constructs the multi-instance trade history repository.
      *
-     * @param dataDir               root directory holding per-instance subdirectories
+     * @param dataDir               root directory containing {@code paper/} and {@code live/} subdirectories
      * @param defaultInitialCapital fallback starting capital when not specified per instance
      * @param objectMapper          shared Jackson {@link ObjectMapper}
      * @param metricsCalculator     performance metrics calculator
      */
     @Inject
-    public PaperTradeRepository(
-            @ConfigProperty(name = "polymarket.paper.data-dir", defaultValue = "data/paper") String dataDir,
+    public TradeHistoryRepository(
+            @ConfigProperty(name = "polymarket.trading.data-dir", defaultValue = "data") String dataDir,
             @ConfigProperty(name = "polymarket.paper.initial-capital", defaultValue = "10000.0") double defaultInitialCapital,
             ObjectMapper objectMapper,
             PerformanceMetricsCalculator metricsCalculator) {
@@ -88,63 +107,67 @@ public class PaperTradeRepository {
         this.metricsCalculator = metricsCalculator;
 
         try {
-            Files.createDirectories(baseDataDirectory);
+            Files.createDirectories(baseDataDirectory.resolve("paper"));
+            Files.createDirectories(baseDataDirectory.resolve("live"));
         } catch (IOException e) {
-            throw new RuntimeException("Could not create paper trade root directory: " + baseDataDirectory, e);
+            throw new RuntimeException("Could not create trade history root directories under: " + baseDataDirectory, e);
         }
     }
 
     /**
-     * Returns or lazily initializes the isolated store for {@code instanceId}.
+     * Returns or lazily initializes the isolated store for {@code (instanceId, executionMode)}.
      *
      * @param instanceId     unique strategy instance identifier
-     * @param initialCapital starting virtual capital for metrics calculation and empty initialization
-     * @return isolated {@link InstancePaperStore}
+     * @param executionMode  immutable execution lane ({@link StrategyMode#PAPER} or {@link StrategyMode#LIVE})
+     * @param initialCapital starting capital for metrics calculation and empty initialization
+     * @return isolated {@link InstanceTradeStore}
      */
-    public InstancePaperStore getOrCreateStore(String instanceId, double initialCapital) {
-        String key = normalizeInstanceId(instanceId);
-        double resolvedCapital = (Double.isFinite(initialCapital) && initialCapital > 0.0)
-                ? initialCapital
-                : defaultInitialCapital;
-        return stores.computeIfAbsent(key, ignored -> new InstancePaperStore(
-                key, baseDataDirectory.resolve(key), resolvedCapital, objectMapper, metricsCalculator));
+    public InstanceTradeStore getOrCreateStore(String instanceId, StrategyMode executionMode, double initialCapital) {
+        String id = normalizeInstanceId(instanceId);
+        StrategyMode lane = requireExecutionMode(executionMode);
+        String key = storeKey(id, lane);
+        double resolvedCapital = resolveCapital(initialCapital);
+        return stores.computeIfAbsent(key, ignored -> new InstanceTradeStore(
+                id, lane, resolveInstanceDirectory(id, lane), resolvedCapital, objectMapper, metricsCalculator));
     }
 
     /**
-     * Appends an executed paper trade for {@code instanceId} and updates atomic metrics on disk.
+     * Appends an executed trade for {@code (instanceId, executionMode)} and updates atomic metrics on disk.
      *
-     * @param instanceId unique strategy instance identifier
-     * @param trade      executed trade record
+     * @param instanceId    unique strategy instance identifier
+     * @param executionMode immutable execution lane ({@link StrategyMode#PAPER} or {@link StrategyMode#LIVE})
+     * @param trade         executed trade record
      */
-    public void recordTrade(String instanceId, TradeRecord trade) {
-        getOrCreateStore(instanceId, defaultInitialCapital).recordTrade(trade);
+    public void recordTrade(String instanceId, StrategyMode executionMode, TradeRecord trade) {
+        getOrCreateStore(instanceId, executionMode, defaultInitialCapital).recordTrade(trade);
     }
 
     /**
-     * Records a settled candle outcome for {@code instanceId}, updating the persisted Brier score
-     * accumulator and recomputing performance metrics identically to {@code BacktestEngine}.
+     * Records a settled candle outcome for {@code (instanceId, executionMode)}, updating the persisted
+     * Brier score accumulator and recomputing performance metrics identically to {@code BacktestEngine}.
      *
      * @param instanceId     unique strategy instance identifier
+     * @param executionMode  immutable execution lane ({@link StrategyMode#PAPER} or {@link StrategyMode#LIVE})
      * @param candleStartSec settled candle start timestamp in epoch seconds UTC
      * @param modelProbUp    model probability of UP outcome captured before candle reset
      * @param outcome        actual candle resolution direction
      */
     public void recordCandleOutcome(
             String instanceId,
+            StrategyMode executionMode,
             long candleStartSec,
             double modelProbUp,
             TradeDirection outcome) {
-        getOrCreateStore(instanceId, defaultInitialCapital)
+        getOrCreateStore(instanceId, executionMode, defaultInitialCapital)
                 .recordCandleOutcome(candleStartSec, modelProbUp, outcome);
     }
 
     /**
      * Atomically reconciles a previously settled candle's ledger entries and Brier score when
-     * Polymarket's authoritative Gamma resolution disagrees with local PolyBolt TWAP settlement,
-     * recomputing the entire {@code balanceAfterTrade} chain so {@code LIVE} and {@code PAPER}
-     * ledgers match the Polymarket account to the exact cent.
+     * Polymarket's authoritative Gamma resolution disagrees with local PolyBolt TWAP settlement.
      *
      * @param instanceId           unique strategy instance identifier
+     * @param executionMode        immutable execution lane ({@link StrategyMode#PAPER} or {@link StrategyMode#LIVE})
      * @param candleStartSec       reconciled candle start epoch second UTC
      * @param previousOutcome      locally settled outcome that was flipped
      * @param authoritativeOutcome authoritative Gamma resolution outcome
@@ -153,109 +176,163 @@ public class PaperTradeRepository {
      */
     public void reconcileCandleOutcome(
             String instanceId,
+            StrategyMode executionMode,
             long candleStartSec,
             TradeDirection previousOutcome,
             TradeDirection authoritativeOutcome,
             double modelProbUp,
             List<TradeRecord> correctedTrades) {
-        getOrCreateStore(instanceId, defaultInitialCapital).reconcileCandleOutcome(
+        getOrCreateStore(instanceId, executionMode, defaultInitialCapital).reconcileCandleOutcome(
                 candleStartSec, previousOutcome, authoritativeOutcome, modelProbUp, correctedTrades);
     }
 
     /**
-     * Returns an unmodifiable snapshot of all recorded paper trades for {@code instanceId}.
+     * Returns an unmodifiable snapshot of recorded trades for {@code (instanceId, executionMode)} without
+     * lazily creating directories or caching a default {@code $10,000} store when no history exists on disk.
      *
-     * @param instanceId unique strategy instance identifier
-     * @return recorded paper trades
+     * @param instanceId     unique strategy instance identifier
+     * @param executionMode  immutable execution lane ({@link StrategyMode#PAPER} or {@link StrategyMode#LIVE})
+     * @param initialCapital allocated instance capital used if restoring existing persisted files from disk
+     * @return recorded trades (empty list if none exist)
      */
-    public List<TradeRecord> getTrades(String instanceId) {
-        return getOrCreateStore(instanceId, defaultInitialCapital).getTrades();
+    public List<TradeRecord> getTradesReadOnly(String instanceId, StrategyMode executionMode, double initialCapital) {
+        String id = normalizeInstanceId(instanceId);
+        StrategyMode lane = requireExecutionMode(executionMode);
+        InstanceTradeStore existing = stores.get(storeKey(id, lane));
+        if (existing != null) {
+            return existing.getTrades();
+        }
+        if (!hasPersistedHistoryOnDisk(id, lane)) {
+            return List.of();
+        }
+        return getOrCreateStore(id, lane, initialCapital).getTrades();
     }
 
     /**
-     * Returns current aggregated performance metrics for {@code instanceId}.
+     * Returns current aggregated performance metrics for {@code (instanceId, executionMode)} without
+     * lazily creating directories or caching a store when no history exists on disk.
      *
      * @param instanceId     unique strategy instance identifier
-     * @param initialCapital fallback starting capital when initializing lazily
+     * @param executionMode  immutable execution lane ({@link StrategyMode#PAPER} or {@link StrategyMode#LIVE})
+     * @param initialCapital allocated instance capital used for empty metrics or disk restoration
      * @return current {@link PerformanceMetrics}
      */
-    public PerformanceMetrics getMetrics(String instanceId, double initialCapital) {
-        return getOrCreateStore(instanceId, initialCapital).getMetrics();
+    public PerformanceMetrics getMetricsReadOnly(String instanceId, StrategyMode executionMode, double initialCapital) {
+        String id = normalizeInstanceId(instanceId);
+        StrategyMode lane = requireExecutionMode(executionMode);
+        InstanceTradeStore existing = stores.get(storeKey(id, lane));
+        if (existing != null) {
+            return existing.getMetrics();
+        }
+        if (!hasPersistedHistoryOnDisk(id, lane)) {
+            return PerformanceMetrics.empty(resolveCapital(initialCapital));
+        }
+        return getOrCreateStore(id, lane, initialCapital).getMetrics();
     }
 
     /**
-     * Returns current virtual balance in USD for {@code instanceId}.
+     * Returns current persisted balance in USD for {@code (instanceId, executionMode)}.
      *
      * @param instanceId     unique strategy instance identifier
-     * @param initialCapital fallback starting capital when initializing lazily
-     * @return virtual balance in USD
+     * @param executionMode  immutable execution lane ({@link StrategyMode#PAPER} or {@link StrategyMode#LIVE})
+     * @param initialCapital starting capital when initializing lazily
+     * @return current balance in USD
      */
-    public double getCurrentBalance(String instanceId, double initialCapital) {
-        return getOrCreateStore(instanceId, initialCapital).getCurrentBalance();
+    public double getCurrentBalance(String instanceId, StrategyMode executionMode, double initialCapital) {
+        return getOrCreateStore(instanceId, executionMode, initialCapital).getCurrentBalance();
     }
 
     /**
-     * Clears paper trading history on disk and in memory for {@code instanceId}.
+     * Clears persisted trade history on disk and in memory for {@code (instanceId, executionMode)}.
      *
-     * @param instanceId unique strategy instance identifier
-     * @param newCapital new starting capital in USD
+     * @param instanceId    unique strategy instance identifier
+     * @param executionMode immutable execution lane ({@link StrategyMode#PAPER} or {@link StrategyMode#LIVE})
+     * @param newCapital    new starting capital in USD
      */
-    public void reset(String instanceId, double newCapital) {
-        double resolvedCapital = (Double.isFinite(newCapital) && newCapital > 0.0)
-                ? newCapital
-                : defaultInitialCapital;
-        String key = normalizeInstanceId(instanceId);
-        InstancePaperStore store = stores.get(key);
+    public void reset(String instanceId, StrategyMode executionMode, double newCapital) {
+        String id = normalizeInstanceId(instanceId);
+        StrategyMode lane = requireExecutionMode(executionMode);
+        double resolvedCapital = resolveCapital(newCapital);
+        String key = storeKey(id, lane);
+        InstanceTradeStore store = stores.get(key);
         if (store != null) {
             store.reset(resolvedCapital);
-        } else {
-            getOrCreateStore(key, resolvedCapital).reset(resolvedCapital);
+        } else if (hasPersistedHistoryOnDisk(id, lane) || Files.exists(resolveInstanceDirectory(id, lane))) {
+            getOrCreateStore(id, lane, resolvedCapital).reset(resolvedCapital);
         }
     }
 
     /**
-     * Deletes all persisted paper files and removes the store for a deleted strategy instance.
+     * Deletes all persisted trade history files and removes cached stores for a deleted strategy instance.
      *
-     * @param instanceId unique strategy instance identifier
+     * @param instanceId    unique strategy instance identifier
+     * @param executionMode immutable execution lane ({@link StrategyMode#PAPER} or {@link StrategyMode#LIVE})
      */
-    public void deleteStore(String instanceId) {
-        String key = normalizeInstanceId(instanceId);
-        InstancePaperStore removed = stores.remove(key);
-        Path instanceDir = baseDataDirectory.resolve(key);
+    public void deleteStore(String instanceId, StrategyMode executionMode) {
+        String id = normalizeInstanceId(instanceId);
+        StrategyMode lane = requireExecutionMode(executionMode);
+        String key = storeKey(id, lane);
+        InstanceTradeStore removed = stores.remove(key);
+        Path instanceDir = resolveInstanceDirectory(id, lane);
         if (removed != null) {
             removed.reset(defaultInitialCapital);
         }
-        if (Files.exists(instanceDir)) {
-            try (Stream<Path> walk = Files.walk(instanceDir)) {
-                walk.sorted(Comparator.reverseOrder()).forEach(path -> {
-                    try {
-                        Files.deleteIfExists(path);
-                    } catch (IOException e) {
-                        Log.warnf("Failed deleting paper store file %s: %s", path, e.getMessage());
-                    }
-                });
-            } catch (IOException e) {
-                Log.warnf("Failed walking paper store directory %s: %s", instanceDir, e.getMessage());
-            }
-        }
+        deleteDirectoryTree(instanceDir);
     }
 
     /**
-     * Returns the configured default virtual capital in USD.
+     * Resolves the filesystem directory backing {@code (instanceId, executionMode)}:
+     * {@code <baseDataDirectory>/{paper|live}/<instanceId>}.
      *
-     * @return default virtual capital
+     * @param instanceId    unique strategy instance identifier
+     * @param executionMode immutable execution lane ({@link StrategyMode#PAPER} or {@link StrategyMode#LIVE})
+     * @return resolved instance directory path
+     */
+    public Path resolveInstanceDirectory(String instanceId, StrategyMode executionMode) {
+        String id = normalizeInstanceId(instanceId);
+        StrategyMode lane = requireExecutionMode(executionMode);
+        return baseDataDirectory.resolve(lane.name().toLowerCase(Locale.ROOT)).resolve(id);
+    }
+
+    /**
+     * Returns the configured fallback capital in USD.
+     *
+     * @return default starting capital
      */
     public double getDefaultInitialCapital() {
         return defaultInitialCapital;
     }
 
     /**
-     * Returns the root paper data directory path.
+     * Returns the root trading history data directory path containing {@code paper/} and {@code live/}.
      *
      * @return root directory path
      */
     public Path getBaseDataDirectory() {
         return baseDataDirectory;
+    }
+
+    private boolean hasPersistedHistoryOnDisk(String id, StrategyMode lane) {
+        Path dir = resolveInstanceDirectory(id, lane);
+        return Files.exists(dir.resolve(TRADES_FILENAME)) || Files.exists(dir.resolve(BRIER_FILENAME));
+    }
+
+    private double resolveCapital(double requestedCapital) {
+        return (Double.isFinite(requestedCapital) && requestedCapital > 0.0)
+                ? requestedCapital
+                : defaultInitialCapital;
+    }
+
+    private static StrategyMode requireExecutionMode(StrategyMode executionMode) {
+        if (executionMode != StrategyMode.PAPER && executionMode != StrategyMode.LIVE) {
+            throw new IllegalArgumentException(
+                    "TradeHistoryRepository requires executionMode LIVE or PAPER, got: " + executionMode);
+        }
+        return executionMode;
+    }
+
+    private static String storeKey(String id, StrategyMode lane) {
+        return lane.name() + ":" + id;
     }
 
     private static String normalizeInstanceId(String instanceId) {
@@ -269,12 +346,31 @@ public class PaperTradeRepository {
         return trimmed;
     }
 
+    private static void deleteDirectoryTree(Path directory) {
+        if (!Files.exists(directory)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(directory)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(path -> {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (IOException e) {
+                    Log.warnf("Failed deleting trade history file %s: %s", path, e.getMessage());
+                }
+            });
+        } catch (IOException e) {
+            Log.warnf("Failed walking trade history directory %s: %s", directory, e.getMessage());
+        }
+    }
+
     /**
-     * Isolated per-instance paper storage backed by {@code trades.jsonl} and {@code metrics.json}.
+     * Isolated per-instance trade ledger backed by multi-frame {@code trades.jsonl.zst},
+     * {@code metrics.json}, and {@code brier.json}.
      */
-    public static final class InstancePaperStore {
+    public static final class InstanceTradeStore {
 
         private final String instanceId;
+        private final StrategyMode executionMode;
         private final Path instanceDir;
         private final ObjectMapper objectMapper;
         private final PerformanceMetricsCalculator metricsCalculator;
@@ -293,13 +389,15 @@ public class PaperTradeRepository {
             }
         };
 
-        private InstancePaperStore(
+        private InstanceTradeStore(
                 String instanceId,
+                StrategyMode executionMode,
                 Path instanceDir,
                 double initialCapital,
                 ObjectMapper objectMapper,
                 PerformanceMetricsCalculator metricsCalculator) {
             this.instanceId = instanceId;
+            this.executionMode = executionMode;
             this.instanceDir = instanceDir;
             this.initialCapital = initialCapital;
             this.objectMapper = objectMapper;
@@ -311,9 +409,12 @@ public class PaperTradeRepository {
             try {
                 Files.createDirectories(instanceDir);
                 Path tradesFile = instanceDir.resolve(TRADES_FILENAME);
-                if (Files.exists(tradesFile)) {
+                if (Files.exists(tradesFile) && Files.size(tradesFile) > 0L) {
                     List<TradeRecord> loaded = new ArrayList<>();
-                    try (BufferedReader reader = Files.newBufferedReader(tradesFile)) {
+                    try (InputStream rawIn = Files.newInputStream(tradesFile);
+                         ZstdInputStream zstdIn = new ZstdInputStream(rawIn);
+                         BufferedReader reader = new BufferedReader(new InputStreamReader(zstdIn, StandardCharsets.UTF_8))) {
+                        zstdIn.setContinuous(true);
                         String line;
                         while ((line = reader.readLine()) != null) {
                             String trimmed = line.trim();
@@ -323,14 +424,14 @@ public class PaperTradeRepository {
                             try {
                                 loaded.add(objectMapper.readValue(trimmed, TradeRecord.class));
                             } catch (Exception e) {
-                                Log.warnf("Skipping malformed paper trade line in %s: %s (%s)",
+                                Log.warnf("Skipping malformed trade line in %s: %s (%s)",
                                         tradesFile, trimmed, e.getMessage());
                             }
                         }
                     }
                     trades.addAll(loaded);
-                    Log.infof("Restored %d paper trades for instance %s from %s",
-                            trades.size(), instanceId, tradesFile);
+                    Log.infof("Restored %d %s trade(s) for instance %s from %s",
+                            trades.size(), executionMode, instanceId, tradesFile);
                 }
 
                 Path brierFile = instanceDir.resolve(BRIER_FILENAME);
@@ -359,12 +460,16 @@ public class PaperTradeRepository {
                     recomputeMetricsLocked();
                 }
             } catch (IOException e) {
-                throw new RuntimeException("Could not initialize paper store for " + instanceId, e);
+                throw new RuntimeException(
+                        "Could not initialize " + executionMode + " trade store for " + instanceId, e);
             }
         }
 
         /**
-         * Appends an executed trade to {@code trades.jsonl} and atomically updates {@code metrics.json}.
+         * Appends an executed trade as an independent Zstandard frame to {@code trades.jsonl.zst}
+         * and atomically updates {@code metrics.json}.
+         *
+         * @param trade executed trade record
          */
         public synchronized void recordTrade(TradeRecord trade) {
             if (trade == null) {
@@ -376,13 +481,17 @@ public class PaperTradeRepository {
 
             Path tradesFile = instanceDir.resolve(TRADES_FILENAME);
             try {
-                String jsonLine = objectMapper.writeValueAsString(trade) + System.lineSeparator();
-                Files.writeString(tradesFile, jsonLine,
+                byte[] lineBytes = (objectMapper.writeValueAsString(trade) + "\n").getBytes(StandardCharsets.UTF_8);
+                byte[] compressedFrame = Zstd.compress(lineBytes, ZSTD_COMPRESSION_LEVEL);
+                Files.write(
+                        tradesFile,
+                        compressedFrame,
                         StandardOpenOption.CREATE,
                         StandardOpenOption.APPEND,
-                        StandardOpenOption.WRITE);
+                        StandardOpenOption.WRITE
+                );
             } catch (IOException e) {
-                throw new RuntimeException("Failed to persist paper trade to " + tradesFile, e);
+                throw new RuntimeException("Failed to persist trade to " + tradesFile, e);
             }
             writeMetricsSnapshot();
         }
@@ -423,8 +532,14 @@ public class PaperTradeRepository {
         /**
          * Atomically replaces flipped resolution trades for {@code candleStartSec}, recalculates
          * {@code balanceAfterTrade} across the full ledger from {@code initialCapital}, corrects
-         * the candle's Brier score contribution, and rewrites {@code trades.jsonl}, {@code brier.json},
-         * and {@code metrics.json}.
+         * the candle's Brier score contribution, and atomically rewrites {@code trades.jsonl.zst},
+         * {@code brier.json}, and {@code metrics.json}.
+         *
+         * @param candleStartSec       reconciled candle start epoch second UTC
+         * @param previousOutcome      locally settled outcome that was flipped
+         * @param authoritativeOutcome authoritative Gamma resolution outcome
+         * @param modelProbUp          model UP probability prior to candle reset
+         * @param correctedTrades      recomputed resolution trades replacing prior candle records
          */
         public synchronized void reconcileCandleOutcome(
                 long candleStartSec,
@@ -459,7 +574,8 @@ public class PaperTradeRepository {
             for (TradeRecord existing : trades) {
                 boolean isTargetResolution = existing.intervalStartSec() == candleStartSec
                         && existing.exitReason() != null
-                        && existing.exitReason().startsWith("Resolution");
+                        && (existing.exitReason().startsWith("Resolution")
+                        || existing.exitReason().contains("Late /ws/user SELL"));
                 if (isTargetResolution) {
                     if (!insertedCorrected && correctedTrades != null) {
                         rebuilt.addAll(correctedTrades);
@@ -512,27 +628,34 @@ public class PaperTradeRepository {
             Path tradesFile = instanceDir.resolve(TRADES_FILENAME);
             Path tempFile = instanceDir.resolve(TRADES_FILENAME + ".tmp");
             try {
-                StringBuilder sb = new StringBuilder(Math.max(128, trades.size() * 256));
-                for (TradeRecord tr : trades) {
-                    sb.append(objectMapper.writeValueAsString(tr)).append(System.lineSeparator());
+                if (trades.isEmpty()) {
+                    Files.deleteIfExists(tradesFile);
+                    Files.deleteIfExists(tempFile);
+                    return;
                 }
-                Files.writeString(tempFile, sb.toString(),
+                try (OutputStream fileOut = Files.newOutputStream(
+                        tempFile,
                         StandardOpenOption.CREATE,
                         StandardOpenOption.TRUNCATE_EXISTING,
                         StandardOpenOption.WRITE);
-                try {
-                    Files.move(tempFile, tradesFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                } catch (IOException atomicUnsupported) {
-                    Files.move(tempFile, tradesFile, StandardCopyOption.REPLACE_EXISTING);
+                     BufferedOutputStream buffered = new BufferedOutputStream(fileOut);
+                     ZstdOutputStream zstdOut = new ZstdOutputStream(buffered, ZSTD_COMPRESSION_LEVEL)) {
+                    for (TradeRecord tr : trades) {
+                        byte[] lineBytes = (objectMapper.writeValueAsString(tr) + "\n").getBytes(StandardCharsets.UTF_8);
+                        zstdOut.write(lineBytes);
+                    }
                 }
+                moveAtomically(tempFile, tradesFile);
             } catch (IOException e) {
-                Log.warnf("Failed rewriting paper trades during Gamma reconciliation for %s: %s",
-                        instanceId, e.getMessage());
+                Log.warnf("Failed rewriting %s trades during Gamma reconciliation for %s: %s",
+                        executionMode, instanceId, e.getMessage());
             }
         }
 
         /**
-         * Clears paper history and sets initial balance to {@code newCapital}.
+         * Clears persisted history and resets initial balance to {@code newCapital}.
+         *
+         * @param newCapital new starting capital in USD
          */
         public synchronized void reset(double newCapital) {
             this.initialCapital = newCapital;
@@ -547,7 +670,8 @@ public class PaperTradeRepository {
                 Files.deleteIfExists(instanceDir.resolve(TRADES_FILENAME));
                 Files.deleteIfExists(instanceDir.resolve(BRIER_FILENAME));
             } catch (IOException e) {
-                Log.warnf("Failed deleting %s during reset: %s", instanceId, e.getMessage());
+                Log.warnf("Failed deleting %s history for %s during reset: %s",
+                        executionMode, instanceId, e.getMessage());
             }
             writeMetricsSnapshot();
         }
@@ -558,7 +682,7 @@ public class PaperTradeRepository {
             this.currentMetrics = metricsCalculator.calculate(trades, initialCapital, avgBrier, durationDays);
         }
 
-        /** Returns recorded paper trades for this instance. */
+        /** Returns recorded trades for this instance. */
         public List<TradeRecord> getTrades() {
             return Collections.unmodifiableList(trades);
         }
@@ -568,12 +692,12 @@ public class PaperTradeRepository {
             return currentMetrics;
         }
 
-        /** Returns current virtual balance in USD for this instance. */
+        /** Returns current persisted balance in USD for this instance. */
         public double getCurrentBalance() {
             return currentBalance;
         }
 
-        /** Returns initial virtual capital in USD for this instance. */
+        /** Returns initial capital in USD for this instance. */
         public double getInitialCapital() {
             return initialCapital;
         }
@@ -582,18 +706,14 @@ public class PaperTradeRepository {
             Path metricsFile = instanceDir.resolve(METRICS_FILENAME);
             Path tempFile = instanceDir.resolve(METRICS_FILENAME + ".tmp");
             try {
-                String metricsJson = objectMapper.writeValueAsString(currentMetrics);
-                Files.writeString(tempFile, metricsJson,
+                Files.writeString(tempFile, objectMapper.writeValueAsString(currentMetrics),
                         StandardOpenOption.CREATE,
                         StandardOpenOption.TRUNCATE_EXISTING,
                         StandardOpenOption.WRITE);
-                try {
-                    Files.move(tempFile, metricsFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                } catch (IOException atomicUnsupported) {
-                    Files.move(tempFile, metricsFile, StandardCopyOption.REPLACE_EXISTING);
-                }
+                moveAtomically(tempFile, metricsFile);
             } catch (IOException e) {
-                Log.warnf("Failed to write paper metrics snapshot for %s: %s", instanceId, e.getMessage());
+                Log.warnf("Failed to write %s metrics snapshot for %s: %s",
+                        executionMode, instanceId, e.getMessage());
             }
         }
 
@@ -607,13 +727,17 @@ public class PaperTradeRepository {
                         StandardOpenOption.CREATE,
                         StandardOpenOption.TRUNCATE_EXISTING,
                         StandardOpenOption.WRITE);
-                try {
-                    Files.move(tempFile, brierFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                } catch (IOException atomicUnsupported) {
-                    Files.move(tempFile, brierFile, StandardCopyOption.REPLACE_EXISTING);
-                }
+                moveAtomically(tempFile, brierFile);
             } catch (IOException e) {
                 Log.warnf("Failed to write Brier accumulator snapshot for %s: %s", instanceId, e.getMessage());
+            }
+        }
+
+        private static void moveAtomically(Path source, Path target) throws IOException {
+            try {
+                Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicUnsupported) {
+                Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
             }
         }
     }

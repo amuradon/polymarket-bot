@@ -144,6 +144,47 @@ class DashboardResourceTest {
             given()
                     .contentType(ContentType.JSON)
                     .body("""
+                            {"mode": "LIVE"}
+                            """)
+                    .when().post("/api/strategies/" + inst5mId + "/mode")
+                    .then()
+                    .statusCode(409)
+                    .body("error", containsString("immutable"));
+
+            given()
+                    .contentType(ContentType.JSON)
+                    .body("""
+                            {
+                              "label": "Invalid-Off-Create",
+                              "strategyName": "AlmachMakerStrategy",
+                              "timeframe": "5m",
+                              "mode": "OFF",
+                              "allocatedCapitalUsd": 500.0
+                            }
+                            """)
+                    .when().post("/api/strategies")
+                    .then()
+                    .statusCode(400);
+
+            given()
+                    .contentType(ContentType.JSON)
+                    .body("""
+                            {
+                              "label": "Almach-5m-Updated",
+                              "strategyName": "AlmachMakerStrategy",
+                              "timeframe": "5m",
+                              "mode": "LIVE",
+                              "allocatedCapitalUsd": 600.0
+                            }
+                            """)
+                    .when().put("/api/strategies/" + inst5mId)
+                    .then()
+                    .statusCode(409)
+                    .body("error", containsString("immutable"));
+
+            given()
+                    .contentType(ContentType.JSON)
+                    .body("""
                             {
                               "label": "Almach-5m-Updated",
                               "strategyName": "AlmachMakerStrategy",
@@ -159,6 +200,7 @@ class DashboardResourceTest {
                     .then()
                     .statusCode(200)
                     .body("config.label", equalTo("Almach-5m-Updated"))
+                    .body("config.executionMode", equalTo("PAPER"))
                     .body("appliedOverrides.entryEdgeMargin", equalTo(0.03f));
 
             given()
@@ -211,6 +253,42 @@ class DashboardResourceTest {
 
             given()
                     .when().post("/api/strategies/" + inst15mId + "/reset")
+                    .then()
+                    .statusCode(200)
+                    .body("cashBalanceUsd", equalTo(1000.0f));
+
+            // 4b. Resetting an OFF PAPER instance without ?paper=true MUST clear persisted TradeHistoryRepository
+            cz.polymarket.bot.storage.TradeHistoryRepository historyRepo = io.quarkus.arc.Arc.container()
+                    .instance(cz.polymarket.bot.storage.TradeHistoryRepository.class).get();
+            historyRepo.recordTrade(inst15mId, cz.polymarket.bot.engine.StrategyMode.PAPER,
+                    new cz.polymarket.bot.domain.TradeRecord(
+                            "2026-12-17T12:00:00Z", 1_795_867_200L, cz.polymarket.bot.strategy.TradeDirection.UP,
+                            0.40, 1.00, 4.0, 10.0, 0.0, 6.0, "Resolution (TWAP Oracle)",
+                            0.70, 0.40, 0.30, true, 1_006.0));
+            given()
+                    .contentType(ContentType.JSON)
+                    .body("""
+                            {"mode": "OFF"}
+                            """)
+                    .when().post("/api/strategies/" + inst15mId + "/mode")
+                    .then()
+                    .statusCode(200)
+                    .body("config.mode", equalTo("OFF"));
+            given()
+                    .when().post("/api/strategies/" + inst15mId + "/reset")
+                    .then()
+                    .statusCode(200);
+            given()
+                    .when().get("/api/strategies/" + inst15mId + "/paper/trades")
+                    .then()
+                    .statusCode(200)
+                    .body("$", empty());
+            given()
+                    .contentType(ContentType.JSON)
+                    .body("""
+                            {"mode": "PAPER"}
+                            """)
+                    .when().post("/api/strategies/" + inst15mId + "/mode")
                     .then()
                     .statusCode(200)
                     .body("cashBalanceUsd", equalTo(1000.0f));

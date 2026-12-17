@@ -663,4 +663,42 @@ class LiveOrderExecutionManagerTest {
         assertThat(reports).extracting(c -> c.report().clientOrderId() + ":" + c.report().status())
                 .containsExactly("pm5-unreq-1:REJECTED");
     }
+
+    @Test
+    void batchSigningFailureMustReportMillisecondElapsedRttNotNanoTimeDifference(@TempDir Path tempDir) {
+        RecordingClobRestClient restClient = new RecordingClobRestClient();
+        PolymarketEip712Signer signer = new PolymarketEip712Signer(TEST_PRIV_KEY);
+        PolymarketCredentials creds = testCredentials(signer);
+        ConcurrentLinkedQueue<LiveOrderExecutionManager.CompletedExecution> reports = new ConcurrentLinkedQueue<>();
+        OrderLatencyTracker tracker = new OrderLatencyTracker(
+                new DailyOrderLatencyStorageManager(tempDir.toString(), new ObjectMapper()));
+
+        LiveOrderExecutionManager mgr = new LiveOrderExecutionManager(
+                restClient, () -> creds, () -> signer, reports, () -> {
+                }, fill -> {
+                }, tracker);
+
+        long t0 = System.currentTimeMillis();
+        LiveOrderExecutionManager.LiveMarketTelemetryContext mktCtx =
+                new LiveOrderExecutionManager.LiveMarketTelemetryContext("5m", 100_000L, 10L);
+        // Non-numeric clobTokenId triggers a real signing exception inside signOrderEnvelope(...)
+        List<LiveOrderExecutionManager.LiveExecutionTask.SubmitOrderTask> batch = List.of(
+                new LiveOrderExecutionManager.LiveExecutionTask.SubmitOrderTask(
+                        "inst-5m",
+                        new OrderCommand("sign-err-1", "mkt", "UP", Timeframe.FIVE_MINUTES, "BUY",
+                                BigDecimal.valueOf(0.45), BigDecimal.valueOf(6), OrderType.GTC_POST_ONLY),
+                        TradeDirection.UP, true, 450, 6.0, t0, "invalid-non-numeric-token-1", mktCtx),
+                new LiveOrderExecutionManager.LiveExecutionTask.SubmitOrderTask(
+                        "inst-5m",
+                        new OrderCommand("sign-err-2", "mkt", "DOWN", Timeframe.FIVE_MINUTES, "BUY",
+                                BigDecimal.valueOf(0.45), BigDecimal.valueOf(6), OrderType.GTC_POST_ONLY),
+                        TradeDirection.DOWN, true, 450, 6.0, t0, "invalid-non-numeric-token-2", mktCtx)
+        );
+        mgr.enqueueSubmitBatch(new LiveOrderExecutionManager.LiveExecutionTask.SubmitOrdersBatchTask("inst-5m", batch, t0));
+        assertThat(reports).hasSize(2);
+        for (LiveOrderExecutionManager.CompletedExecution exec : reports) {
+            assertThat(exec.report().status()).isEqualTo("REJECTED");
+            assertThat(exec.rttMs()).isBetween(0L, 5_000L);
+        }
+    }
 }

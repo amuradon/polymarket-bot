@@ -15,7 +15,8 @@ import java.util.Map;
  * @param label                   optional display label shown in Web UI (defaults to {@code instanceId})
  * @param strategyName            registered {@link cz.polymarket.bot.strategy.TradingStrategy} name
  * @param timeframe               candle interval ({@code 5m} or {@code 15m})
- * @param mode                    operating mode ({@code LIVE}, {@code PAPER}, or {@code OFF})
+ * @param executionMode           immutable execution lane assigned at creation ({@code LIVE} or {@code PAPER}; never {@code OFF})
+ * @param mode                    current operating state ({@code executionMode} when running, or {@code OFF} when stopped)
  * @param allocatedCapitalUsd     capital allocation ceiling in USD (enforced locally for {@code LIVE} and as starting capital for {@code PAPER})
  * @param makerFeeRate            maker fee rate fraction (e.g. {@code 0.0}; negative values model maker rebates in {@code [-0.10, 0.10]})
  * @param maxQuoteAgeMs           maximum CLOB quote age in milliseconds before skipping stale ticks
@@ -31,6 +32,7 @@ public record StrategyInstanceConfig(
         String label,
         String strategyName,
         Timeframe timeframe,
+        StrategyMode executionMode,
         StrategyMode mode,
         double allocatedCapitalUsd,
         double makerFeeRate,
@@ -66,6 +68,16 @@ public record StrategyInstanceConfig(
         if (mode == null) {
             throw new IllegalArgumentException("mode cannot be null");
         }
+        if (executionMode == null) {
+            executionMode = (mode == StrategyMode.LIVE) ? StrategyMode.LIVE : StrategyMode.PAPER;
+        }
+        if (executionMode != StrategyMode.LIVE && executionMode != StrategyMode.PAPER) {
+            throw new IllegalArgumentException("executionMode must be LIVE or PAPER, got: " + executionMode);
+        }
+        if (mode != StrategyMode.OFF && mode != executionMode) {
+            throw new IllegalArgumentException(
+                    "Active mode " + mode + " must match immutable executionMode " + executionMode);
+        }
         if (!Double.isFinite(allocatedCapitalUsd) || allocatedCapitalUsd < 0.0) {
             throw new IllegalArgumentException("allocatedCapitalUsd must be finite and >= 0");
         }
@@ -83,9 +95,10 @@ public record StrategyInstanceConfig(
     }
 
     /**
-     * Returns a copy of this configuration with an updated {@link StrategyMode}.
+     * Returns a copy of this configuration with an updated {@link StrategyMode} ({@code OFF} or
+     * this instance's immutable {@link #executionMode()}).
      *
-     * @param updatedMode new {@link StrategyMode}
+     * @param updatedMode new {@link StrategyMode} ({@code OFF} or matching {@link #executionMode()})
      * @return updated immutable {@link StrategyInstanceConfig}
      */
     public StrategyInstanceConfig withMode(StrategyMode updatedMode) {
@@ -94,6 +107,7 @@ public record StrategyInstanceConfig(
                 label,
                 strategyName,
                 timeframe,
+                executionMode,
                 updatedMode,
                 allocatedCapitalUsd,
                 makerFeeRate,

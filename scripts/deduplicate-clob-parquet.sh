@@ -6,7 +6,7 @@
 # JSON whitespace formatting across PRIMARY/BACKUP legs) from converted CLOB Parquet files.
 #
 # Frame-level semantics:
-#   - event_code = 0 (market_discovered): always preserved untouched.
+#   - event_code IN (0, 5) (market_discovered/tick_size_change, price_to_beat_confirmed): always preserved untouched.
 #   - event_code IN (1, 2, 3) and standalone event_code = 4 (frame_id % 2 = 0, best_bid_ask):
 #     deduplicated by exact frame content signature within a 2000 ms arrival window, keeping
 #     the earliest (ts, frame_id).
@@ -134,7 +134,7 @@ kept_primary AS (
 kept_rows AS (
     SELECT s.*
     FROM src s
-    WHERE s.event_code = 0
+    WHERE s.event_code IN (0, 5)
        OR EXISTS (
             SELECT 1 FROM kept_primary kp
             WHERE kp.frame_id = s.frame_id AND kp.event_code = s.event_code

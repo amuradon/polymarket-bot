@@ -28,7 +28,7 @@ import cz.polymarket.bot.state.RuntimeStateSnapshot;
 import cz.polymarket.bot.state.RuntimeStateStore;
 import cz.polymarket.bot.state.StrategyInstanceStateSnapshot;
 import cz.polymarket.bot.state.TimeframeStateSnapshot;
-import cz.polymarket.bot.storage.PaperTradeRepository;
+import cz.polymarket.bot.storage.TradeHistoryRepository;
 import cz.polymarket.bot.strategy.AlmachMakerStrategy;
 import cz.polymarket.bot.strategy.AlmachMakerStrategyConfig;
 import cz.polymarket.bot.strategy.OrderCommand;
@@ -112,7 +112,7 @@ class StrategyTradingEngineTest {
     private KrakenStreamConnector krakenConnector;
     private CoinbaseStreamConnector coinbaseConnector;
     private SpotTwapProcessor spotStreamProcessor;
-    private PaperTradeRepository paperRepository;
+    private TradeHistoryRepository tradeHistoryRepository;
     private RuntimeStateStore stateStore;
     private final List<StrategyTradingEngine> createdEngines = new CopyOnWriteArrayList<>();
 
@@ -144,8 +144,8 @@ class StrategyTradingEngineTest {
 
         vertx = Vertx.vertx();
         marketWsRuntime = new MarketWebSocketRuntime(30L);
-        paperRepository = new PaperTradeRepository(
-                tempDir.resolve("paper").toString(),
+        tradeHistoryRepository = new TradeHistoryRepository(
+                tempDir.resolve("trading").toString(),
                 1_000.0,
                 objectMapper,
                 new PerformanceMetricsCalculator()
@@ -602,7 +602,7 @@ class StrategyTradingEngineTest {
         );
         StrategyInstanceConfig cfgB = new StrategyInstanceConfig(
                 "live-mismatch", "Live-Mismatch", "AlmachMakerStrategy", Timeframe.FIFTEEN_MINUTES,
-                StrategyMode.LIVE, 1000.0, 0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+                StrategyMode.LIVE, StrategyMode.LIVE, 1000.0, 0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
         );
         RuntimeStateSnapshot snap = new RuntimeStateSnapshot(
                 RuntimeStateSnapshot.CURRENT_SCHEMA_VERSION,
@@ -610,8 +610,9 @@ class StrategyTradingEngineTest {
                 cycleSec * 1_000L + 6_000L,
                 Map.of("15m", new TimeframeStateSnapshot(
                         "15m", cycleSec, cycleSec + 900L, 90_000.0, 90_050.0,
-                        TEST_TOKEN_UP_15M, TEST_TOKEN_DOWN_15M)),
-                List.of(new StrategyInstanceStateSnapshot(cfgB, 945.0, 1000.0, cycleSec, List.of(restoredPos), ""))
+                        TEST_TOKEN_UP_15M, TEST_TOKEN_DOWN_15M, "0xcond-15m")),
+                List.of(new StrategyInstanceStateSnapshot(
+                        cfgB, 945.0, 1000.0, cycleSec, List.of(restoredPos), "", 0.0, Map.of(), 0.0, 0.0))
         );
         engineB.restoreStateSnapshot(snap, cycleSec + 10L);
         engineB.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, cycleSec + 10L);
@@ -699,7 +700,7 @@ class StrategyTradingEngineTest {
                         new PolymarketMarketStorageManager(tempDir.resolve("collector-unconf").toString()),
                         "BTCUSDT", List.of("15m", "5m"), 1),
                 new PolymarketStreamParser(objectMapper, "BTCUSDT"),
-                spotStreamProcessor, paperRepository, stateStore,
+                spotStreamProcessor, tradeHistoryRepository, stateStore,
                 new SystemNetworkTelemetryMonitor(),
                 new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-1").toString(), objectMapper)),
                 vertx,
@@ -715,8 +716,8 @@ class StrategyTradingEngineTest {
 
     @Test
     void shouldPreserveAllocatedInitialCapitalAcrossPersistedPaperAndLiveRestarts() {
-        paperRepository.getOrCreateStore("paper-restart-cap", 1_000.0);
-        paperRepository.recordTrade("paper-restart-cap", new cz.polymarket.bot.domain.TradeRecord(
+        tradeHistoryRepository.getOrCreateStore("paper-restart-cap", StrategyMode.PAPER, 1_000.0);
+        tradeHistoryRepository.recordTrade("paper-restart-cap", StrategyMode.PAPER, new cz.polymarket.bot.domain.TradeRecord(
                 "2026-11-28T12:00:00Z", 1_795_867_200L, TradeDirection.UP,
                 0.50, 1.00, 500.0, 1_000.0, 0.0, 500.0, "REDEEM",
                 0.85, 0.50, 0.35, true, 1_500.0
@@ -734,7 +735,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine liveRestartEngine = createEngine(false, 5_000L, 0L);
         StrategyInstanceConfig liveCfg = new StrategyInstanceConfig(
                 "live-restart-cap", "Live-Restart-Cap", "AlmachMakerStrategy",
-                Timeframe.FIFTEEN_MINUTES, StrategyMode.LIVE, 1_000.0,
+                Timeframe.FIFTEEN_MINUTES, StrategyMode.LIVE, StrategyMode.LIVE, 1_000.0,
                 0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
         );
         long cycleSec = (System.currentTimeMillis() / 1_000L / 900L) * 900L;
@@ -744,8 +745,9 @@ class StrategyTradingEngineTest {
                 cycleSec * 1_000L + 5_000L,
                 Map.of("15m", new TimeframeStateSnapshot(
                         "15m", cycleSec, cycleSec + 900L, 90_000.0, 90_010.0,
-                        TEST_TOKEN_UP_15M, TEST_TOKEN_DOWN_15M)),
-                List.of(new StrategyInstanceStateSnapshot(liveCfg, 1_450.0, 1_450.0, 0L, List.of(), ""))
+                        TEST_TOKEN_UP_15M, TEST_TOKEN_DOWN_15M, "0xcond-live")),
+                List.of(new StrategyInstanceStateSnapshot(
+                        liveCfg, 1_450.0, 1_450.0, 0L, List.of(), "", 0.0, Map.of(), 0.0, 0.0))
         );
         liveRestartEngine.restoreStateSnapshot(snap, cycleSec + 10L);
         CoreTradingEngine liveCore = liveRestartEngine.getCoreEngine("live-restart-cap");
@@ -1219,7 +1221,7 @@ class StrategyTradingEngineTest {
         long rolloverTs = candle2Start * 1_000L + 1_000L;
         engine.onPolymarketCryptoTwap60s(rolloverTs, "btcusd", "polybolt", 84_999.99, 60, rolloverTs);
         assertThat(paperCore.getRealizedEquityUsd()).isCloseTo(996.0, org.assertj.core.data.Offset.offset(1e-6));
-        assertThat(paperRepository.getCurrentBalance("paper-recon-15m", 1_000.0))
+        assertThat(tradeHistoryRepository.getCurrentBalance("paper-recon-15m", StrategyMode.PAPER, 1_000.0))
                 .isCloseTo(996.0, org.assertj.core.data.Offset.offset(1e-6));
 
         // Gamma resolves candle1 as UP -> full cent-exact reconciliation
@@ -1228,10 +1230,10 @@ class StrategyTradingEngineTest {
         assertThat(reconciled).isEqualTo(1);
         assertThat(paperCore.getRealizedEquityUsd()).isCloseTo(1_006.0, org.assertj.core.data.Offset.offset(1e-6));
         assertThat(paperCore.getCashBalanceUsd()).isCloseTo(1_006.0, org.assertj.core.data.Offset.offset(1e-6));
-        assertThat(paperRepository.getCurrentBalance("paper-recon-15m", 1_000.0))
+        assertThat(tradeHistoryRepository.getCurrentBalance("paper-recon-15m", StrategyMode.PAPER, 1_000.0))
                 .isCloseTo(1_006.0, org.assertj.core.data.Offset.offset(1e-6));
-        assertThat(paperRepository.getTrades("paper-recon-15m")).hasSize(1);
-        assertThat(paperRepository.getTrades("paper-recon-15m").getFirst().netPnl())
+        assertThat(tradeHistoryRepository.getTradesReadOnly("paper-recon-15m", StrategyMode.PAPER, 1_000.0)).hasSize(1);
+        assertThat(tradeHistoryRepository.getTradesReadOnly("paper-recon-15m", StrategyMode.PAPER, 1_000.0).getFirst().netPnl())
                 .isCloseTo(6.0, org.assertj.core.data.Offset.offset(1e-6));
 
         // Now open a position in candle 2 and simulate a missed PolyBolt rollover (>10s late)
@@ -1264,8 +1266,225 @@ class StrategyTradingEngineTest {
                 Timeframe.FIFTEEN_MINUTES, candle2Start, TradeDirection.UP, null)).isZero();
         // Paid $5.00, won $10.00 -> +$5.00 net => $1,006.00 + $5.00 = $1,011.00
         assertThat(paperCore.getRealizedEquityUsd()).isCloseTo(1_011.0, org.assertj.core.data.Offset.offset(1e-6));
-        assertThat(paperRepository.getCurrentBalance("paper-recon-15m", 1_000.0))
+        assertThat(tradeHistoryRepository.getCurrentBalance("paper-recon-15m", StrategyMode.PAPER, 1_000.0))
                 .isCloseTo(1_011.0, org.assertj.core.data.Offset.offset(1e-6));
+    }
+
+    @Test
+    void delayedMissedRolloverSettlementMustNotDestroyActivePaperMakerOrdersOnNewCandle() {
+        StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-missed-15m", "Paper-Missed-15m", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+        ));
+        CoreTradingEngine paperCore = engine.getCoreEngine("paper-missed-15m");
+        long c1Start = 1_795_867_200L;
+        long c2Start = c1Start + 900L;
+        PolymarketMarketInfo m1 = new PolymarketMarketInfo(
+                "btc-updown-15m-" + c1Start, "cond-missed-1", c1Start, c2Start,
+                List.of(TEST_TOKEN_UP_15M, TEST_TOKEN_DOWN_15M), false, 85_000.0, null);
+        engine.setActiveMarketInfo(Timeframe.FIFTEEN_MINUTES, m1);
+
+        engine.onPolymarketCryptoTwap60s(c1Start * 1_000L + 500L, "btcusd", "polybolt", 85_000.0, 60, c1Start * 1_000L + 500L);
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"book","asset_id":"%s","timestamp":"%d",
+                 "bids":[{"price":"0.45","size":"50"}],"asks":[{"price":"0.52","size":"50"}]}
+                """.formatted(TEST_TOKEN_UP_15M, c1Start * 1_000L + 600L), c1Start * 1_000L + 600L);
+        paperCore.setCurrentClockMs(c1Start * 1_000L + 700L);
+        paperCore.submitOrder(new OrderCommand(
+                "c1-buy", "BTCUSDT", TEST_TOKEN_UP_15M, Timeframe.FIFTEEN_MINUTES, "BUY",
+                BigDecimal.valueOf(0.48), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY));
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"last_trade_price","asset_id":"%s","side":"SELL","price":"0.48","size":"10","timestamp":"%d"}
+                """.formatted(TEST_TOKEN_UP_15M, c1Start * 1_000L + 800L), c1Start * 1_000L + 800L);
+        assertThat(paperCore.getOpenPositions()).hasSize(1);
+
+        // Miss rollover into C2 (> 10s late) -> C1 deferred
+        long c2Ts = c2Start * 1_000L + 25_000L;
+        engine.onPolymarketCryptoTwap60s(c2Ts, "btcusd", "polybolt", 85_100.0, 60, c2Ts);
+        assertThat(paperCore.getActiveCandleStartSec()).isEqualTo(c2Start);
+
+        // Place an active resting maker order on the NEW candle C2
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"book","asset_id":"%s","timestamp":"%d",
+                 "bids":[{"price":"0.40","size":"50"}],"asks":[{"price":"0.55","size":"50"}]}
+                """.formatted(TEST_TOKEN_UP_15M, c2Ts + 100L), c2Ts + 100L);
+        paperCore.setCurrentClockMs(c2Ts + 200L);
+        paperCore.submitOrder(new OrderCommand(
+                "c2-resting", "BTCUSDT", TEST_TOKEN_UP_15M, Timeframe.FIFTEEN_MINUTES, "BUY",
+                BigDecimal.valueOf(0.45), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY));
+        assertThat(paperCore.getOpenOrders()).hasSize(1);
+
+        // Now Gamma authoritatively settles OLD candle C1 while C2 is active!
+        int settled = engine.reconcileCandleWithAuthoritativeOutcome(
+                Timeframe.FIFTEEN_MINUTES, c1Start, TradeDirection.UP, null);
+        assertThat(settled).isEqualTo(1);
+
+        // Active PAPER resting order on C2 MUST still be live in the simulator and fill when traded!
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"last_trade_price","asset_id":"%s","side":"SELL","price":"0.45","size":"10","timestamp":"%d"}
+                """.formatted(TEST_TOKEN_UP_15M, c2Ts + 500L), c2Ts + 500L);
+        assertThat(paperCore.getOpenOrders()).isEmpty();
+        assertThat(paperCore.getOpenPositions()).hasSize(1);
+        assertThat(paperCore.getOpenPositions().getFirst().clientOrderId()).isEqualTo("c2-resting");
+    }
+
+    @Test
+    void globalTelemetryMustAggregateOnlyLiveInstancesAndResetMustWorkInOffMode() {
+        StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-only-15m", "Paper-Only", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+        ));
+        CoreTradingEngine paperCore = engine.getCoreEngine("paper-only-15m");
+        long c1Start = 1_796_500_200L;
+        engine.setActiveMarketInfo(Timeframe.FIFTEEN_MINUTES, new PolymarketMarketInfo(
+                "btc-updown-15m-" + c1Start, "cond-tel-1", c1Start, c1Start + 900L,
+                List.of(TEST_TOKEN_UP_15M, TEST_TOKEN_DOWN_15M), false, 85_000.0, null));
+        engine.onPolymarketCryptoTwap60s(c1Start * 1_000L + 500L, "btcusd", "polybolt", 85_000.0, 60, c1Start * 1_000L + 500L);
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"book","asset_id":"%s","timestamp":"%d",
+                 "bids":[{"price":"0.45","size":"50"}],"asks":[{"price":"0.52","size":"50"}]}
+                """.formatted(TEST_TOKEN_UP_15M, c1Start * 1_000L + 600L), c1Start * 1_000L + 600L);
+        paperCore.setCurrentClockMs(c1Start * 1_000L + 700L);
+        paperCore.submitOrder(new OrderCommand(
+                "paper-ord-1", "BTCUSDT", TEST_TOKEN_UP_15M, Timeframe.FIFTEEN_MINUTES, "BUY",
+                BigDecimal.valueOf(0.52), BigDecimal.valueOf(10.0), OrderType.FAK));
+        assertThat(paperCore.getOrdersSubmitted()).isEqualTo(1L);
+
+        // Global TelemetryDto must NOT be polluted by PAPER orders/RTTs
+        cz.polymarket.bot.web.TelemetryDto telemetry = engine.getTelemetry();
+        assertThat(telemetry.ordersSubmitted()).isZero();
+        assertThat(telemetry.ordersFilled()).isZero();
+
+        // Record a trade, turn instance OFF, then resetInstance(..., true) MUST wipe persisted Zstd history in OFF mode
+        tradeHistoryRepository.recordTrade("paper-only-15m", StrategyMode.PAPER, new cz.polymarket.bot.domain.TradeRecord(
+                "2026-12-17T12:00:00Z", c1Start, TradeDirection.UP,
+                0.50, 1.00, 5.0, 10.0, 0.0, 5.0, "Resolution (TWAP Oracle)",
+                0.70, 0.50, 0.20, true, 1_005.0
+        ));
+        assertThat(tradeHistoryRepository.getTradesReadOnly("paper-only-15m", StrategyMode.PAPER, 1_000.0)).hasSize(1);
+        engine.switchInstanceMode("paper-only-15m", StrategyMode.OFF, c1Start + 10L);
+        // Switching PAPER instance to LIVE must fail with IllegalStateException
+        assertThatThrownBy(() -> engine.switchInstanceMode("paper-only-15m", StrategyMode.LIVE, c1Start + 11L))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("immutable");
+
+        engine.resetInstance("paper-only-15m", true);
+        assertThat(tradeHistoryRepository.getTradesReadOnly("paper-only-15m", StrategyMode.PAPER, 1_000.0)).isEmpty();
+        assertThat(engine.getCoreEngine("paper-only-15m").getOrdersSubmitted()).isZero();
+    }
+
+    @Test
+    void sharedLiveWalletGuardAdjustWalletBalanceUsdMustBeAtomicUnderConcurrency() throws Exception {
+        SharedLiveWalletGuard guard = new SharedLiveWalletGuard();
+        guard.syncWalletBalanceUsd(1_000.0);
+        int threads = 8;
+        int iterations = 1_000;
+        List<Thread> workers = new ArrayList<>();
+        for (int t = 0; t < threads; t++) {
+            final double delta = (t % 2 == 0) ? 1.0 : -0.5;
+            Thread th = Thread.ofPlatform().start(() -> {
+                for (int i = 0; i < iterations; i++) {
+                    guard.adjustWalletBalanceUsd(delta);
+                }
+            });
+            workers.add(th);
+        }
+        for (Thread w : workers) {
+            w.join();
+        }
+        // 4 threads * (+1000) + 4 threads * (-500) = +2000 -> 1000 + 2000 = 3000
+        assertThat(guard.getWalletBalanceUsd()).isCloseTo(3_000.0, org.assertj.core.data.Offset.offset(1e-9));
+    }
+
+    @Test
+    void paperMidCandleRestartMustNotDoubleCountQueuedSettlementUsd() {
+        long cycleSec = (System.currentTimeMillis() / 1_000L / 900L) * 900L;
+        tradeHistoryRepository.getOrCreateStore("paper-queued-15m", StrategyMode.PAPER, 1_000.0);
+        // Simulate a settled $25 trade (equity = $1,025) whose simulated 31s settlement payout was still queued at crash
+        tradeHistoryRepository.recordTrade("paper-queued-15m", StrategyMode.PAPER, new cz.polymarket.bot.domain.TradeRecord(
+                "2026-12-17T12:00:00Z", cycleSec - 900L, TradeDirection.UP,
+                0.50, 1.00, 25.0, 50.0, 0.0, 25.0, "Resolution (TWAP Oracle)",
+                0.70, 0.50, 0.20, true, 1_025.0
+        ));
+
+        StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
+        StrategyInstanceConfig paperCfg = new StrategyInstanceConfig(
+                "paper-queued-15m", "Paper-Queued", "AlmachMakerStrategy", Timeframe.FIFTEEN_MINUTES,
+                StrategyMode.PAPER, StrategyMode.PAPER, 1_000.0,
+                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+        );
+        long savedAtMs = System.currentTimeMillis();
+        RuntimeStateSnapshot snap = new RuntimeStateSnapshot(
+                RuntimeStateSnapshot.CURRENT_SCHEMA_VERSION,
+                "BTCUSDT",
+                savedAtMs,
+                Map.of("15m", new TimeframeStateSnapshot(
+                        "15m", cycleSec, cycleSec + 900L, 90_000.0, 90_010.0,
+                        TEST_TOKEN_UP_15M, TEST_TOKEN_DOWN_15M, "0xcond-q")),
+                List.of(new StrategyInstanceStateSnapshot(
+                        paperCfg, 975.0, 1_025.0, cycleSec, List.of(), "", 0.0, Map.of(), 0.0, 50.0))
+        );
+        engine.restoreStateSnapshot(snap, cycleSec + 10L);
+        CoreTradingEngine core = engine.getCoreEngine("paper-queued-15m");
+        // Immediately after restore: cash ($975) + queued ($50) == equity ($1,025)
+        assertThat(core.getRealizedEquityUsd()).isCloseTo(1_025.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(core.getCashBalanceUsd()).isCloseTo(975.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(core.getQueuedSettlementUsd()).isCloseTo(50.0, org.assertj.core.data.Offset.offset(1e-6));
+
+        // After simulated 31s settlement matures, cash MUST equal $1,025 (NOT $1,075!)
+        core.advanceAndFlushSettlements(System.currentTimeMillis() + 60_000L);
+        assertThat(core.getQueuedSettlementUsd()).isCloseTo(0.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(core.getCashBalanceUsd()).isCloseTo(1_025.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(core.getRealizedEquityUsd()).isCloseTo(1_025.0, org.assertj.core.data.Offset.offset(1e-6));
+    }
+
+    @Test
+    void cachedGammaOutcomeMustSettleLateMissedRolloverFillOnSiblingInstance() {
+        StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-sib-a", "Sib-A", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+        ));
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-sib-b", "Sib-B", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                0.0, 5_000L, 0L, 0L, 0L, 0L, Map.of()
+        ));
+        CoreTradingEngine coreB = engine.getCoreEngine("paper-sib-b");
+        long c1Start = 1_795_867_200L;
+        long c2Start = c1Start + 900L;
+        PolymarketMarketInfo m1 = new PolymarketMarketInfo(
+                "btc-updown-15m-" + c1Start, "cond-sib-1", c1Start, c2Start,
+                List.of(TEST_TOKEN_UP_15M, TEST_TOKEN_DOWN_15M), false, 85_000.0, null);
+        engine.setActiveMarketInfo(Timeframe.FIFTEEN_MINUTES, m1);
+
+        // Start C1, submit resting order on B (still unfilled at rollover)
+        engine.onPolymarketCryptoTwap60s(c1Start * 1_000L + 500L, "btcusd", "polybolt", 85_000.0, 60, c1Start * 1_000L + 500L);
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"book","asset_id":"%s","timestamp":"%d",
+                 "bids":[{"price":"0.40","size":"50"}],"asks":[{"price":"0.55","size":"50"}]}
+                """.formatted(TEST_TOKEN_UP_15M, c1Start * 1_000L + 600L), c1Start * 1_000L + 600L);
+        coreB.setCurrentClockMs(c1Start * 1_000L + 700L);
+        coreB.submitOrder(new OrderCommand(
+                "sib-b-late", "BTCUSDT", TEST_TOKEN_UP_15M, Timeframe.FIFTEEN_MINUTES, "BUY",
+                BigDecimal.valueOf(0.40), BigDecimal.valueOf(10.0), OrderType.GTC_POST_ONLY));
+
+        // Missed rollover into C2 (> 10s late); Gamma resolves C1 as UP (caches authoritative outcome)
+        long c2Ts = c2Start * 1_000L + 25_000L;
+        engine.onPolymarketCryptoTwap60s(c2Ts, "btcusd", "polybolt", 85_100.0, 60, c2Ts);
+        engine.reconcileCandleWithAuthoritativeOutcome(Timeframe.FIFTEEN_MINUTES, c1Start, TradeDirection.UP, m1);
+
+        // Now a late /ws/user BUY fill from C1 arrives on sibling B AFTER Gamma already cached C1
+        coreB.onExecutionReport(new cz.polymarket.bot.strategy.ExecutionReport(
+                "sib-b-late", "0xsib-b", "FILLED", BigDecimal.valueOf(0.40), BigDecimal.valueOf(10.0),
+                c2Ts + 1_000L, "late fill", true), c2Ts + 1_000L, 5L);
+
+        // Cached Gamma outcome must settle B's deferred position asynchronously instead of stranding!
+        Awaitility.await().atMost(Duration.ofSeconds(3)).untilAsserted(() -> {
+            assertThat(coreB.getOpenPositions()).isEmpty();
+            assertThat(coreB.getRealizedEquityUsd()).isCloseTo(1_006.0, org.assertj.core.data.Offset.offset(1e-6));
+        });
     }
 
     private StrategyTradingEngine createEngineWithLatencyConfig(
@@ -1312,7 +1531,7 @@ class StrategyTradingEngineTest {
                         "BTCUSDT", List.of("15m", "5m"), 1),
                 new PolymarketStreamParser(objectMapper, "BTCUSDT"),
                 spotStreamProcessor,
-                paperRepository,
+                tradeHistoryRepository,
                 stateStore,
                 new SystemNetworkTelemetryMonitor(),
                 tracker,

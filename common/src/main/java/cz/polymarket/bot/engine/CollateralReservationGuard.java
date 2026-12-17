@@ -56,6 +56,15 @@ public interface CollateralReservationGuard {
     }
 
     /**
+     * Atomically adjusts the cached shared wallet USDC balance by signed {@code deltaUsd},
+     * floored at {@code 0.0}.
+     *
+     * @param deltaUsd signed USD adjustment (positive to credit, negative to debit)
+     */
+    default void adjustWalletBalanceUsd(double deltaUsd) {
+    }
+
+    /**
      * Returns the globally available unreserved USDC balance in the shared wallet.
      *
      * @return unreserved shared wallet USDC balance

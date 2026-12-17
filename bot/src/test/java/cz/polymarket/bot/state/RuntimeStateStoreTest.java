@@ -53,15 +53,16 @@ class RuntimeStateStoreTest {
 
         StrategyInstanceConfig cfg5m = new StrategyInstanceConfig(
                 "inst-5m", "MM-5m-Paper", "AlmachMakerStrategy", Timeframe.FIVE_MINUTES,
-                StrategyMode.PAPER, 1000.0, 0.0, 250L, 15L, 190L, 10L, 0L, Map.of("baseClipShares", 25)
+                StrategyMode.PAPER, StrategyMode.PAPER, 1000.0, 0.0, 250L, 15L, 190L, 10L, 0L, Map.of("baseClipShares", 25)
         );
         StrategyInstanceStateSnapshot instState = new StrategyInstanceStateSnapshot(
-                cfg5m, 944.0, 944.0, 1_795_000_000L, List.of(openPos), ""
+                cfg5m, 944.0, 944.0, 1_795_000_000L, List.of(openPos), "",
+                12.0, Map.of(1_794_999_700L, 35.5), 4.0, 2.5
         );
 
         TimeframeStateSnapshot tf15m = new TimeframeStateSnapshot(
                 "15m", 1_795_000_000L, 1_795_000_900L, 91_234.56, 91_240.0,
-                "tok-up-15m", "tok-down-15m"
+                "tok-up-15m", "tok-down-15m", "0xcond-15m"
         );
 
         RuntimeStateSnapshot snapshot = new RuntimeStateSnapshot(
@@ -83,10 +84,16 @@ class RuntimeStateStoreTest {
         assertThat(loaded.schemaVersion()).isEqualTo(2);
         assertThat(loaded.timeframes()).containsKey("15m");
         assertThat(loaded.timeframes().get("15m").twapOpenPrice()).isEqualTo(91_234.56);
+        assertThat(loaded.timeframes().get("15m").conditionId()).isEqualTo("0xcond-15m");
         assertThat(loaded.instances()).hasSize(1);
         assertThat(loaded.instances().getFirst().config().instanceId()).isEqualTo("inst-5m");
         assertThat(loaded.instances().getFirst().config().timeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
+        assertThat(loaded.instances().getFirst().config().executionMode()).isEqualTo(StrategyMode.PAPER);
         assertThat(loaded.instances().getFirst().config().mode()).isEqualTo(StrategyMode.PAPER);
+        assertThat(loaded.instances().getFirst().livePendingMergeUsd()).isEqualTo(12.0);
+        assertThat(loaded.instances().getFirst().livePendingRedeemByCandle()).containsEntry(1_794_999_700L, 35.5);
+        assertThat(loaded.instances().getFirst().unmergedPairedPayoutUsd()).isEqualTo(4.0);
+        assertThat(loaded.instances().getFirst().queuedSettlementUsd()).isEqualTo(2.5);
         assertThat(loaded.instances().getFirst().openPositions()).hasSize(1);
         assertThat(loaded.instances().getFirst().openPositions().getFirst().trailingStopArmed()).isTrue();
     }

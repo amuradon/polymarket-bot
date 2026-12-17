@@ -266,7 +266,7 @@ public final class ClobClientProtocolCoordinator {
                     nowMs,
                     "Cancelled before CLOB POST dispatch",
                     false
-            ), nowMs, 0L);
+            ), nowMs, -1L);
         }
         return true;
     }
@@ -356,7 +356,7 @@ public final class ClobClientProtocolCoordinator {
                         nowMs,
                         "Cancelled before CLOB POST dispatch",
                         false
-                ), nowMs, 0L);
+                ), nowMs, -1L);
             }
             return true;
         }

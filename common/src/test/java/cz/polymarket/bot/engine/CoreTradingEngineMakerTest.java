@@ -194,7 +194,9 @@ class CoreTradingEngineMakerTest {
         drainQueue(pq, engine, 1_250L);
 
         assertThat(strategy.ctx.getOpenOrders()).isEmpty();
-        assertThat(engine.getOrdersFilled()).isEqualTo(2L);
+        assertThat(engine.getOrdersSubmitted()).isEqualTo(1L);
+        assertThat(engine.getOrdersFilled()).isEqualTo(1L);
+        assertThat(engine.getFillEvents()).isEqualTo(2L);
         assertThat(engine.getOpenPositions()).hasSize(2);
     }
 

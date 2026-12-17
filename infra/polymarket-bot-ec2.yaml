@@ -143,7 +143,7 @@ Resources:
               MOUNT_DIR="/mnt/ebs/polymarket-bot"
 
               if mountpoint -q "$MOUNT_DIR"; then
-                mkdir -p "$MOUNT_DIR/collector" "$MOUNT_DIR/paper" "$MOUNT_DIR/state"
+                mkdir -p "$MOUNT_DIR/collector" "$MOUNT_DIR/paper" "$MOUNT_DIR/live" "$MOUNT_DIR/state"
                 chown -R polymarket:polymarket "$MOUNT_DIR"
                 chmod -R 2775 "$MOUNT_DIR"
                 exit 0
@@ -203,7 +203,7 @@ Resources:
                 mount "$MOUNT_DIR" || mount -a
               fi
 
-              mkdir -p "$MOUNT_DIR/collector" "$MOUNT_DIR/paper" "$MOUNT_DIR/state"
+              mkdir -p "$MOUNT_DIR/collector" "$MOUNT_DIR/paper" "$MOUNT_DIR/live" "$MOUNT_DIR/state"
               chown -R polymarket:polymarket "$MOUNT_DIR"
               chmod -R 2775 "$MOUNT_DIR"
               EOF
@@ -350,7 +350,7 @@ Resources:
               Environment="AWS_REGION=${AWS::Region}"
               Environment="POLYMARKET_CREDENTIALS_SECRET_ID=${PolymarketSecretId}"
               Environment="POLYMARKET_COLLECTOR_DATA_DIR=/mnt/ebs/polymarket-bot/collector"
-              Environment="POLYMARKET_PAPER_DATA_DIR=/mnt/ebs/polymarket-bot/paper"
+              Environment="POLYMARKET_TRADING_DATA_DIR=/mnt/ebs/polymarket-bot"
               Environment="POLYMARKET_STATE_FILE=/mnt/ebs/polymarket-bot/state/runtime-state.json"
               AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SYS_NICE CAP_IPC_LOCK
               CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYS_NICE CAP_IPC_LOCK

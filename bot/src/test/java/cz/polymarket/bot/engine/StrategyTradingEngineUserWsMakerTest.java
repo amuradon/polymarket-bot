@@ -29,7 +29,7 @@ import cz.polymarket.bot.monitoring.OrderLatencyTracker;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor;
 import cz.polymarket.bot.state.RuntimeStateSnapshot;
 import cz.polymarket.bot.state.RuntimeStateStore;
-import cz.polymarket.bot.storage.PaperTradeRepository;
+import cz.polymarket.bot.storage.TradeHistoryRepository;
 import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.OrderCommand;
 import cz.polymarket.bot.strategy.OrderType;
@@ -111,7 +111,7 @@ class StrategyTradingEngineUserWsMakerTest {
     private KrakenStreamConnector krakenConnector;
     private CoinbaseStreamConnector coinbaseConnector;
     private SpotTwapProcessor spotStreamProcessor;
-    private PaperTradeRepository paperRepository;
+    private TradeHistoryRepository tradeHistoryRepository;
     private RuntimeStateStore stateStore;
     private final List<StrategyTradingEngine> createdEngines = new CopyOnWriteArrayList<>();
 
@@ -153,8 +153,8 @@ class StrategyTradingEngineUserWsMakerTest {
 
         vertx = Vertx.vertx();
         marketWsRuntime = new MarketWebSocketRuntime(30L);
-        paperRepository = new PaperTradeRepository(
-                tempDir.resolve("paper").toString(),
+        tradeHistoryRepository = new TradeHistoryRepository(
+                tempDir.resolve("trading").toString(),
                 1_000.0,
                 objectMapper,
                 new PerformanceMetricsCalculator()
@@ -1124,6 +1124,49 @@ class StrategyTradingEngineUserWsMakerTest {
         });
     }
 
+    @Test
+    void concurrentLiveInstancesOnSameCandleShouldShareSingleDeduplicatedRelayerRedeemTransaction() {
+        StrategyTradingEngine engine = createEngine();
+        engine.initializeCredentialsAndSigner();
+        engine.syncAccountBalance(2_000.0);
+        String instA = createLiveProbeInstance(engine, 1_000.0);
+        String instB = createLiveProbeInstance(engine, 1_000.0);
+        long cycle1 = 1_795_199_400L;
+        rotateAndSeedBook(engine, cycle1, TOKEN_UP_C1, TOKEN_DOWN_C1);
+        long t0 = cycle1 * 1_000L + 5_000L;
+        CoreTradingEngine coreA = engine.getCoreEngine(instA);
+        CoreTradingEngine coreB = engine.getCoreEngine(instB);
+        coreA.beginCandleCycle(cycle1, cycle1 + 900L, 90_000.0, TOKEN_UP_C1, TOKEN_DOWN_C1, false);
+        coreB.beginCandleCycle(cycle1, cycle1 + 900L, 90_000.0, TOKEN_UP_C1, TOKEN_DOWN_C1, false);
+
+        // Both LIVE instances hold winning UP positions on the SAME market candle
+        coreA.submitOrder(new OrderCommand(
+                "redeem-a", "mkt", TOKEN_UP_C1, Timeframe.FIFTEEN_MINUTES, "BUY",
+                BigDecimal.valueOf(0.40), BigDecimal.valueOf(10), OrderType.GTC_POST_ONLY));
+        coreA.onExecutionReport(new ExecutionReport(
+                "redeem-a", "0xa", "FILLED", BigDecimal.valueOf(0.40), BigDecimal.valueOf(10),
+                t0 + 100L, "", true), t0 + 100L, 5L);
+
+        coreB.submitOrder(new OrderCommand(
+                "redeem-b", "mkt", TOKEN_UP_C1, Timeframe.FIFTEEN_MINUTES, "BUY",
+                BigDecimal.valueOf(0.45), BigDecimal.valueOf(20), OrderType.GTC_POST_ONLY));
+        coreB.onExecutionReport(new ExecutionReport(
+                "redeem-b", "0xb", "FILLED", BigDecimal.valueOf(0.45), BigDecimal.valueOf(20),
+                t0 + 120L, "", true), t0 + 120L, 5L);
+
+        // Both resolve UP simultaneously -> scheduleRedeemPositions called twice, but ONLY 1 Relayer tx must fire!
+        coreA.resolveCandle(TradeDirection.UP, 90_500.0, (cycle1 + 900L) * 1_000L);
+        coreB.resolveCandle(TradeDirection.UP, 90_500.0, (cycle1 + 900L) * 1_000L);
+
+        Awaitility.await().atMost(Duration.ofSeconds(3)).untilAsserted(() -> {
+            assertThat(coreA.getCashBalanceUsd()).isCloseTo(1_006.0, within(1e-6));
+            assertThat(coreB.getCashBalanceUsd()).isCloseTo(1_011.0, within(1e-6));
+            assertThat(coreA.getPendingSettlementUsd()).isCloseTo(0.0, within(1e-6));
+            assertThat(coreB.getPendingSettlementUsd()).isCloseTo(0.0, within(1e-6));
+        });
+        assertThat(relayerSubmitBodies).hasSize(1);
+    }
+
     private String createLiveProbeInstance(StrategyTradingEngine engine, double capitalUsd) {
         StrategyInstanceStatusDto dto = engine.createInstance(new StrategyInstanceRequestDto(
                 null, "Probe-Live", "ProbeStrategy", "15m", "LIVE", capitalUsd,
@@ -1189,7 +1232,7 @@ class StrategyTradingEngineUserWsMakerTest {
                         "BTCUSDT", List.of("15m", "5m"), 1),
                 new PolymarketStreamParser(objectMapper, "BTCUSDT"),
                 spotStreamProcessor,
-                paperRepository,
+                tradeHistoryRepository,
                 stateStore,
                 new SystemNetworkTelemetryMonitor(),
                 new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-ws").toString(), objectMapper)),

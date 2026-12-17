@@ -6,7 +6,7 @@ import cz.polymarket.bot.engine.StrategyTradingEngine;
 import cz.polymarket.bot.monitoring.ClobLatencyProbeService;
 import cz.polymarket.bot.monitoring.OrderLatencyTracker;
 import cz.polymarket.bot.service.RuntimeCoordinator;
-import cz.polymarket.bot.storage.PaperTradeRepository;
+import cz.polymarket.bot.storage.TradeHistoryRepository;
 import cz.polymarket.bot.strategy.StrategyMetadata;
 import cz.polymarket.bot.strategy.StrategyParameterService;
 import io.quarkus.qute.Location;
@@ -47,7 +47,7 @@ public class DashboardResource {
     private final StrategyTradingEngine tradingEngine;
     private final StrategyParameterService strategyParameterService;
     private final DataCollectorService collectorService;
-    private final PaperTradeRepository paperRepository;
+    private final TradeHistoryRepository tradeHistoryRepository;
     private final OrderLatencyTracker orderLatencyTracker;
     private final ClobLatencyProbeService latencyProbeService;
     private final Template dashboardTemplate;
@@ -60,7 +60,7 @@ public class DashboardResource {
      * @param tradingEngine            multi-strategy trading engine
      * @param strategyParameterService shared strategy metadata &amp; instantiation service
      * @param collectorService         Data Collector orchestrator service
-     * @param paperRepository          per-instance paper trade repository
+     * @param tradeHistoryRepository   per-instance mode-isolated trade history repository
      * @param orderLatencyTracker      central CLOB order &amp; probe latency tracker
      * @param latencyProbeService      10-second CLOB latency probe scheduler
      * @param dashboardTemplate        Qute HTML dashboard template ({@code dashboard.html})
@@ -71,12 +71,12 @@ public class DashboardResource {
             StrategyTradingEngine tradingEngine,
             StrategyParameterService strategyParameterService,
             DataCollectorService collectorService,
-            PaperTradeRepository paperRepository,
+            TradeHistoryRepository tradeHistoryRepository,
             OrderLatencyTracker orderLatencyTracker,
             ClobLatencyProbeService latencyProbeService,
             @Location("dashboard.html") Template dashboardTemplate) {
         if (coordinator == null || tradingEngine == null || strategyParameterService == null
-                || collectorService == null || paperRepository == null
+                || collectorService == null || tradeHistoryRepository == null
                 || orderLatencyTracker == null || latencyProbeService == null
                 || dashboardTemplate == null) {
             throw new IllegalArgumentException("DashboardResource dependencies cannot be null");
@@ -85,7 +85,7 @@ public class DashboardResource {
         this.tradingEngine = tradingEngine;
         this.strategyParameterService = strategyParameterService;
         this.collectorService = collectorService;
-        this.paperRepository = paperRepository;
+        this.tradeHistoryRepository = tradeHistoryRepository;
         this.orderLatencyTracker = orderLatencyTracker;
         this.latencyProbeService = latencyProbeService;
         this.dashboardTemplate = dashboardTemplate;
@@ -396,7 +396,8 @@ public class DashboardResource {
     public Response resetInstance(@PathParam("id") String id, @QueryParam("paper") Boolean resetPaper) {
         try {
             StrategyInstanceStatusDto cur = tradingEngine.getInstanceStatus(id);
-            boolean clearPaper = Boolean.TRUE.equals(resetPaper) || cur.config().mode() == StrategyMode.PAPER;
+            boolean clearPaper = Boolean.TRUE.equals(resetPaper)
+                    || cur.config().executionMode() == StrategyMode.PAPER;
             return Response.ok(tradingEngine.resetInstance(id, clearPaper)).build();
         } catch (IllegalArgumentException e) {
             return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
@@ -438,7 +439,7 @@ public class DashboardResource {
     }
 
     /**
-     * Returns isolated paper trading performance metrics for a strategy instance.
+     * Returns isolated trading performance metrics for a strategy instance without lazily initializing storage.
      *
      * @param id strategy instance ID
      * @return HTTP 200 with {@code PerformanceMetrics}
@@ -449,14 +450,15 @@ public class DashboardResource {
     public Response getInstancePaperMetrics(@PathParam("id") String id) {
         try {
             StrategyInstanceStatusDto status = tradingEngine.getInstanceStatus(id);
-            return Response.ok(paperRepository.getMetrics(id, status.config().allocatedCapitalUsd())).build();
+            return Response.ok(tradeHistoryRepository.getMetricsReadOnly(
+                    id, status.config().executionMode(), status.config().allocatedCapitalUsd())).build();
         } catch (IllegalArgumentException e) {
             return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
         }
     }
 
     /**
-     * Returns isolated paper trading trade history for a strategy instance.
+     * Returns isolated trade history for a strategy instance without lazily initializing storage.
      *
      * @param id strategy instance ID
      * @return HTTP 200 with {@code List<TradeRecord>}
@@ -466,8 +468,9 @@ public class DashboardResource {
     @Produces(MediaType.APPLICATION_JSON)
     public Response getInstancePaperTrades(@PathParam("id") String id) {
         try {
-            tradingEngine.getInstanceStatus(id);
-            return Response.ok(paperRepository.getTrades(id)).build();
+            StrategyInstanceStatusDto status = tradingEngine.getInstanceStatus(id);
+            return Response.ok(tradeHistoryRepository.getTradesReadOnly(
+                    id, status.config().executionMode(), status.config().allocatedCapitalUsd())).build();
         } catch (IllegalArgumentException e) {
             return errorResponse(Response.Status.NOT_FOUND, e.getMessage());
         }

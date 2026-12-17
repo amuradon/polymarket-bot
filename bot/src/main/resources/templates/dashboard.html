@@ -784,8 +784,11 @@
                         </td>
                         <td data-label="Mode">
                             <div class="mode-group">
-                                <button type="button" class="mode-btn {#if inst.config.mode.name == 'LIVE'}active-live{/if}" onclick="switchInstanceMode('{inst.config.instanceId}', 'LIVE')">LIVE</button>
-                                <button type="button" class="mode-btn {#if inst.config.mode.name == 'PAPER'}active-paper{/if}" onclick="switchInstanceMode('{inst.config.instanceId}', 'PAPER')">PAPER</button>
+                                {#if inst.config.executionMode.name == 'LIVE'}
+                                    <button type="button" class="mode-btn {#if inst.config.mode.name == 'LIVE'}active-live{/if}" onclick="switchInstanceMode('{inst.config.instanceId}', 'LIVE')">LIVE</button>
+                                {#else}
+                                    <button type="button" class="mode-btn {#if inst.config.mode.name == 'PAPER'}active-paper{/if}" onclick="switchInstanceMode('{inst.config.instanceId}', 'PAPER')">PAPER</button>
+                                {/if}
                                 <button type="button" class="mode-btn {#if inst.config.mode.name == 'OFF'}active-off{/if}" onclick="switchInstanceMode('{inst.config.instanceId}', 'OFF')">OFF</button>
                             </div>
                         </td>
@@ -1079,7 +1082,6 @@
                 <select id="modeSelect">
                     <option value="PAPER" selected>PAPER</option>
                     <option value="LIVE">LIVE</option>
-                    <option value="OFF">OFF</option>
                 </select>
             </div>
             <div class="form-field">
@@ -1224,6 +1226,18 @@
         }
     }
 
+    function setModeSelectOptions(allowedModes, selectedMode) {
+        var modeSel = document.getElementById('modeSelect');
+        modeSel.innerHTML = '';
+        for (var i = 0; i < allowedModes.length; i++) {
+            var opt = document.createElement('option');
+            opt.value = allowedModes[i];
+            opt.textContent = allowedModes[i];
+            modeSel.appendChild(opt);
+        }
+        modeSel.value = selectedMode;
+    }
+
     async function openAddStrategyDialog() {
         try {
             await ensureCatalogLoaded();
@@ -1233,7 +1247,7 @@
             document.getElementById('instanceLabel').value = '';
             document.getElementById('strategySelect').disabled = false;
             document.getElementById('timeframeSelect').value = '15m';
-            document.getElementById('modeSelect').value = 'PAPER';
+            setModeSelectOptions(['PAPER', 'LIVE'], 'PAPER');
             document.getElementById('initialCashInput').value = '1000';
             document.getElementById('dialogErrorMsg').textContent = '';
             renderStrategyParamInputs({}, {});
@@ -1248,14 +1262,15 @@
             await ensureCatalogLoaded();
             var inst = findInstanceById(instanceId);
             if (!inst) return;
-            document.getElementById('strategyDialogTitle').textContent = 'Edit Strategy Instance: ' + inst.config.label;
+            var lane = inst.config.executionMode || (inst.config.mode === 'LIVE' ? 'LIVE' : 'PAPER');
+            document.getElementById('strategyDialogTitle').textContent = 'Edit Strategy Instance: ' + inst.config.label + ' (' + lane + ')';
             document.getElementById('saveStrategyBtn').textContent = 'Save Changes';
             document.getElementById('editingInstanceId').value = inst.config.instanceId;
             document.getElementById('instanceLabel').value = inst.config.label || '';
             document.getElementById('strategySelect').value = inst.config.strategyName;
             document.getElementById('strategySelect').disabled = false;
             document.getElementById('timeframeSelect').value = inst.config.timeframe || '15m';
-            document.getElementById('modeSelect').value = inst.config.mode || 'PAPER';
+            setModeSelectOptions([lane, 'OFF'], inst.config.mode || 'OFF');
             document.getElementById('initialCashInput').value = String(inst.config.allocatedCapitalUsd || 1000);
             document.getElementById('dialogErrorMsg').textContent = inst.config.mode !== 'OFF'
                 ? 'Note: instance must be switched to OFF before saving config updates.'
@@ -1536,12 +1551,15 @@
                 : ((inst.clobCongestionTripCount || 0) > 0
                     ? '<div style="font-size:10px;color:var(--text-secondary);">CB trips: ' + inst.clobCongestionTripCount + ' (EMA ' + fmtNum(inst.clobEmaRttMs || 0, 0) + 'ms)</div>'
                     : '');
+            var execLane = cfg.executionMode || (cfg.mode === 'LIVE' ? 'LIVE' : 'PAPER');
+            var primaryModeBtn = execLane === 'LIVE'
+                ? '<button type="button" class="mode-btn ' + (cfg.mode === 'LIVE' ? 'active-live' : '') + '" onclick="switchInstanceMode(\'' + escapeHtml(id) + '\', \'LIVE\')">LIVE</button>'
+                : '<button type="button" class="mode-btn ' + (cfg.mode === 'PAPER' ? 'active-paper' : '') + '" onclick="switchInstanceMode(\'' + escapeHtml(id) + '\', \'PAPER\')">PAPER</button>';
             tbodyHtml += '<tr class="' + (isSel ? 'selected-row' : '') + '" data-instance-id="' + escapeHtml(id) + '">'
                 + '<td data-label="Instance"><strong>' + escapeHtml(cfg.label) + '</strong><div style="font-size:11px;color:var(--text-secondary);">' + escapeHtml(id) + '</div>' + warnHtml + errHtml + '</td>'
                 + '<td data-label="Strategy & TF"><div>' + escapeHtml(cfg.strategyName) + '</div><span class="badge badge-blue">' + escapeHtml(cfg.timeframe) + '</span></td>'
                 + '<td data-label="Mode"><div class="mode-group">'
-                + '<button type="button" class="mode-btn ' + (cfg.mode === 'LIVE' ? 'active-live' : '') + '" onclick="switchInstanceMode(\'' + escapeHtml(id) + '\', \'LIVE\')">LIVE</button>'
-                + '<button type="button" class="mode-btn ' + (cfg.mode === 'PAPER' ? 'active-paper' : '') + '" onclick="switchInstanceMode(\'' + escapeHtml(id) + '\', \'PAPER\')">PAPER</button>'
+                + primaryModeBtn
                 + '<button type="button" class="mode-btn ' + (cfg.mode === 'OFF' ? 'active-off' : '') + '" onclick="switchInstanceMode(\'' + escapeHtml(id) + '\', \'OFF\')">OFF</button>'
                 + '</div></td>'
                 + '<td data-label="State"><span class="badge ' + stateBadgeClass(inst.runtimeState) + '">' + escapeHtml(inst.runtimeState) + '</span></td>'

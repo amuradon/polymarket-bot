@@ -413,6 +413,70 @@ class ClobClientProtocolCoordinatorTest {
         assertThat(liveSeq).isEqualTo(simSeq);
     }
 
+    @Test
+    @DisplayName("Pre-send short-circuit CANCELLED must report rttMs = -1L instead of fake 0ms HTTP RTT")
+    void preSendShortCircuitCancelReportsNegativeRttMs() {
+        List<Long> observedRtts = new ArrayList<>();
+        List<String> statuses = new ArrayList<>();
+        ClobWireTransport noopTransport = new ClobWireTransport() {
+            @Override
+            public void submitOrder(ClobWireSubmitItem item, ClobWireProtocol.WireCallback<ClobWireOrderResult> cb) {
+            }
+
+            @Override
+            public void submitOrders(List<ClobWireSubmitItem> items, ClobWireProtocol.WireCallback<List<ClobWireOrderResult>> cb) {
+            }
+
+            @Override
+            public void cancelOrder(String inst, String clobId, boolean early, long reqTs, Object att,
+                                    ClobWireProtocol.WireCallback<ClobWireCancelResult> cb) {
+            }
+
+            @Override
+            public void cancelOrders(String inst, List<String> ids, Predicate<String> early, long reqTs, Object att,
+                                     ClobWireProtocol.WireCallback<ClobWireCancelResult> cb) {
+            }
+
+            @Override
+            public void cancelAllOrders(long reqTs, ClobWireProtocol.WireCallback<ClobWireCancelResult> cb) {
+            }
+
+            @Override
+            public void queryOrderState(String inst, String clobId, long ts,
+                                        BiConsumer<Optional<ClobWireOrderState>, Throwable> cb) {
+            }
+        };
+        ClobClientProtocolCoordinator coord = new ClobClientProtocolCoordinator(
+                noopTransport,
+                (inst, rep, ts, rtt) -> {
+                    statuses.add(rep.status());
+                    observedRtts.add(rtt);
+                },
+                null,
+                2_000L);
+
+        // 1. tryShortCircuitBeforeSend
+        OrderCommand cmd1 = new OrderCommand(
+                "sc-1", "mkt", "UP-TOK", Timeframe.FIVE_MINUTES,
+                "BUY", BigDecimal.valueOf(0.45), BigDecimal.valueOf(10), OrderType.GTC_POST_ONLY);
+        coord.registerQueuedSubmit("inst-1", cmd1, TradeDirection.UP, true, 450, 10.0, null);
+        coord.flagCancelRequested("sc-1");
+        assertThat(coord.tryShortCircuitBeforeSend("sc-1", 1_000L)).isTrue();
+
+        // 2. tryShortCircuitOrPublishPrecomputedId
+        OrderCommand cmd2 = new OrderCommand(
+                "sc-2", "mkt", "UP-TOK", Timeframe.FIVE_MINUTES,
+                "BUY", BigDecimal.valueOf(0.45), BigDecimal.valueOf(10), OrderType.GTC_POST_ONLY);
+        coord.registerQueuedSubmit("inst-1", cmd2, TradeDirection.UP, true, 450, 10.0, null);
+        coord.flagCancelRequested("sc-2");
+        ClobWireSubmitItem item2 = new ClobWireSubmitItem(
+                "inst-1", cmd2, TradeDirection.UP, true, 450, 10.0, 2_000L, "UP-TOK", "0xpre-2", null);
+        assertThat(coord.tryShortCircuitOrPublishPrecomputedId(item2, 2_000L)).isTrue();
+
+        assertThat(statuses).containsExactly("CANCELLED", "CANCELLED");
+        assertThat(observedRtts).containsExactly(-1L, -1L);
+    }
+
     private static List<String> runAmbiguousCancelSequenceOnSimulator() {
         PolymarketOrderBook book = new PolymarketOrderBook();
         book.setMarketTokenIds("UP-TOK", "DOWN-TOK");

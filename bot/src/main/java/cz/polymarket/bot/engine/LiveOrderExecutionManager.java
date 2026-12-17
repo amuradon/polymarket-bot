@@ -591,7 +591,6 @@ public final class LiveOrderExecutionManager {
                 continue;
             }
             long startMs = System.currentTimeMillis();
-            long batchT0Ns = System.nanoTime();
 
             PolymarketCredentials creds;
             PolymarketEip712Signer signer;
@@ -651,7 +650,7 @@ public final class LiveOrderExecutionManager {
                             cid,
                             signEx.getMessage() != null ? signEx.getMessage() : "Signing error",
                             finishMs,
-                            Math.max(0L, finishMs - batchT0Ns));
+                            Math.max(0L, finishMs - startMs));
                 }
             }
 

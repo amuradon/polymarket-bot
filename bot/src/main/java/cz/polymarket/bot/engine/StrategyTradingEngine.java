@@ -56,7 +56,7 @@ import cz.polymarket.bot.state.RuntimeStateSnapshot;
 import cz.polymarket.bot.state.RuntimeStateStore;
 import cz.polymarket.bot.state.StrategyInstanceStateSnapshot;
 import cz.polymarket.bot.state.TimeframeStateSnapshot;
-import cz.polymarket.bot.storage.PaperTradeRepository;
+import cz.polymarket.bot.storage.TradeHistoryRepository;
 import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.OrderCommand;
 import cz.polymarket.bot.strategy.StrategyParameterService;
@@ -142,7 +142,7 @@ public class StrategyTradingEngine {
     private final PolymarketLifecycleCoordinator polymarketLifecycleCoordinator;
     private final PolymarketStreamParser streamParser;
     private final SpotTwapProcessor spotStreamProcessor;
-    private final PaperTradeRepository paperRepository;
+    private final TradeHistoryRepository tradeHistoryRepository;
     private final RuntimeStateStore stateStore;
     private final SystemNetworkTelemetryMonitor telemetryMonitor;
     private final OrderLatencyTracker latencyTracker;
@@ -217,6 +217,30 @@ public class StrategyTradingEngine {
     private static final int STRANDED_GAMMA_SLUG_BATCH_SIZE = 50;
     private static final int MAX_REDEEMED_CONDITION_KEYS = 4_096;
 
+    private static final int MAX_RECONCILED_GAMMA_KEYS = 512;
+
+    private record PendingRedeemMember(
+            ManagedStrategyInstance instance,
+            long candleStartSec,
+            double expectedPayoutUsd) {
+    }
+
+    private static final class PendingRedeemGroup {
+        final String conditionId;
+        final String yesAssetId;
+        final String noAssetId;
+        final List<PendingRedeemMember> members = new ArrayList<>();
+        boolean completed = false;
+
+        PendingRedeemGroup(String conditionId, String yesAssetId, String noAssetId, PendingRedeemMember firstMember) {
+            this.conditionId = conditionId;
+            this.yesAssetId = yesAssetId;
+            this.noAssetId = noAssetId;
+            this.members.add(firstMember);
+        }
+    }
+
+    private final ConcurrentHashMap<String, PendingRedeemGroup> activeRedeemGroups = new ConcurrentHashMap<>();
     private final Set<String> redeemedConditionKeys = Collections.synchronizedSet(
             Collections.newSetFromMap(new LinkedHashMap<>(256, 0.75f, false) {
                 @Override
@@ -231,6 +255,18 @@ public class StrategyTradingEngine {
                     return size() > MAX_TRACKED_GAMMA_OUTCOME_CHECKS;
                 }
             }));
+    private record CachedGammaOutcome(
+            TradeDirection outcome,
+            PolymarketMarketInfo info) {
+    }
+
+    private final Map<String, CachedGammaOutcome> recentReconciledGammaOutcomes = Collections.synchronizedMap(
+            new LinkedHashMap<>(64, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CachedGammaOutcome> eldest) {
+                    return size() > MAX_RECONCILED_GAMMA_KEYS;
+                }
+            });
     private final Map<String, Double> appliedUserTradeDeltas = new LinkedHashMap<>(128, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Double> eldest) {
@@ -264,7 +300,7 @@ public class StrategyTradingEngine {
             PolymarketLifecycleCoordinator polymarketLifecycleCoordinator,
             PolymarketStreamParser streamParser,
             SpotTwapProcessor spotStreamProcessor,
-            PaperTradeRepository paperRepository,
+            TradeHistoryRepository tradeHistoryRepository,
             RuntimeStateStore stateStore,
             SystemNetworkTelemetryMonitor telemetryMonitor,
             OrderLatencyTracker latencyTracker,
@@ -289,7 +325,7 @@ public class StrategyTradingEngine {
                 || relayerClient == null || gammaClient == null || clobWsClient == null || polyBoltClient == null
                 || binanceConnector == null || krakenConnector == null || coinbaseConnector == null
                 || spotHistoryBackfillClient == null || polymarketLifecycleCoordinator == null
-                || streamParser == null || spotStreamProcessor == null || paperRepository == null
+                || streamParser == null || spotStreamProcessor == null || tradeHistoryRepository == null
                 || stateStore == null || telemetryMonitor == null || latencyTracker == null) {
             throw new IllegalArgumentException("StrategyTradingEngine dependencies cannot be null");
         }
@@ -307,7 +343,7 @@ public class StrategyTradingEngine {
         this.polymarketLifecycleCoordinator = polymarketLifecycleCoordinator;
         this.streamParser = streamParser;
         this.spotStreamProcessor = spotStreamProcessor;
-        this.paperRepository = paperRepository;
+        this.tradeHistoryRepository = tradeHistoryRepository;
         this.stateStore = stateStore;
         this.telemetryMonitor = telemetryMonitor;
         this.latencyTracker = latencyTracker;
@@ -438,7 +474,7 @@ public class StrategyTradingEngine {
                 if (savedTf.twapOpenPrice() > 0.0 || !savedTf.upTokenId().isBlank()) {
                     String slug = PolymarketMarketInfo.buildMarketSlug(symbol, tf.getCode(), savedTf.candleStartSec());
                     PolymarketMarketInfo restoredMarket = new PolymarketMarketInfo(
-                            slug, "", savedTf.candleStartSec(), savedEndSec,
+                            slug, savedTf.conditionId(), savedTf.candleStartSec(), savedEndSec,
                             savedTf.upTokenId().isBlank() ? List.of() : List.of(savedTf.upTokenId(), savedTf.downTokenId()),
                             false, savedTf.twapOpenPrice(), null);
                     tfCtx.activeMarketInfo.set(restoredMarket);
@@ -462,13 +498,19 @@ public class StrategyTradingEngine {
                             && tfCtx.lastBoundaryTwapStartSec > 0L
                             && savedInst.activeCandleStartSec() == tfCtx.lastBoundaryTwapStartSec;
 
+                    double savedPendingTotal = savedInst.livePendingMergeUsd()
+                            + savedInst.unmergedPairedPayoutUsd()
+                            + savedInst.queuedSettlementUsd()
+                            + savedInst.livePendingRedeemByCandle().values().stream().mapToDouble(Double::doubleValue).sum();
                     boolean hasInitializedLiveBalances = savedInst.cashBalanceUsd() > 0.0
                             || savedInst.realizedEquityUsd() > 0.0
+                            || savedPendingTotal > 1e-6
                             || (savedInst.openPositions() != null && !savedInst.openPositions().isEmpty());
                     if (inst.config.mode() != StrategyMode.OFF && sameActiveCandle) {
                         double restoredBalance = inst.config.mode() == StrategyMode.LIVE
                                 ? (hasInitializedLiveBalances ? Math.max(0.0, savedInst.cashBalanceUsd()) : inst.config.allocatedCapitalUsd())
-                                : paperRepository.getCurrentBalance(inst.config.instanceId(), inst.config.allocatedCapitalUsd());
+                                : tradeHistoryRepository.getCurrentBalance(
+                                        inst.config.instanceId(), inst.config.executionMode(), inst.config.allocatedCapitalUsd());
                         long candleEndSec = savedTf.candleEndSec() > savedTf.candleStartSec()
                                 ? savedTf.candleEndSec()
                                 : (savedTf.candleStartSec() + tfCtx.durationSeconds);
@@ -486,14 +528,44 @@ public class StrategyTradingEngine {
                                 savedInst.openPositions()
                         );
                         updatePaperActiveCandleEndMs(inst, candleEndSec);
-                        if (inst.config.mode() == StrategyMode.LIVE && savedInst.realizedEquityUsd() > 0.0) {
-                            inst.coreEngine.restoreAccountBalances(restoredBalance, savedInst.realizedEquityUsd());
+                        if (inst.config.mode() == StrategyMode.LIVE) {
+                            if (savedInst.realizedEquityUsd() > 0.0) {
+                                inst.coreEngine.restoreAccountBalances(restoredBalance, savedInst.realizedEquityUsd());
+                            }
+                            inst.coreEngine.restorePendingSettlements(
+                                    savedInst.livePendingMergeUsd(),
+                                    savedInst.livePendingRedeemByCandle(),
+                                    savedInst.unmergedPairedPayoutUsd(),
+                                    0.0,
+                                    snapshot.savedAtEpochMs()
+                            );
+                        } else if (inst.config.mode() == StrategyMode.PAPER && savedInst.queuedSettlementUsd() > 1e-6) {
+                            // TradeHistoryRepository.getCurrentBalance already reflects realizedEquityUsd (including queued proceeds),
+                            // so deduct the queued portion from free cash before re-queuing to prevent double-credit on flush.
+                            double effectiveQueued = Math.min(
+                                    inst.coreEngine.getCashBalanceUsd(), savedInst.queuedSettlementUsd());
+                            inst.coreEngine.restoreAccountBalances(
+                                    Math.max(0.0, inst.coreEngine.getCashBalanceUsd() - effectiveQueued),
+                                    inst.coreEngine.getRealizedEquityUsd()
+                            );
+                            inst.coreEngine.restorePendingSettlements(
+                                    0.0, Map.of(), 0.0, effectiveQueued, snapshot.savedAtEpochMs());
                         }
                     } else if (inst.config.mode() == StrategyMode.LIVE) {
                         double betweenCandleEquity = savedInst.realizedEquityUsd() > 0.0
                                 ? savedInst.realizedEquityUsd()
                                 : (hasInitializedLiveBalances ? Math.max(0.0, savedInst.cashBalanceUsd()) : inst.config.allocatedCapitalUsd());
-                        inst.coreEngine.restoreAccountBalances(betweenCandleEquity, betweenCandleEquity);
+                        double restoredCash = (savedPendingTotal > 1e-6 && savedInst.cashBalanceUsd() >= 0.0)
+                                ? savedInst.cashBalanceUsd()
+                                : betweenCandleEquity;
+                        inst.coreEngine.restoreAccountBalances(restoredCash, betweenCandleEquity);
+                        inst.coreEngine.restorePendingSettlements(
+                                savedInst.livePendingMergeUsd(),
+                                savedInst.livePendingRedeemByCandle(),
+                                savedInst.unmergedPairedPayoutUsd(),
+                                0.0,
+                                snapshot.savedAtEpochMs()
+                        );
                     }
                     instances.put(inst.config.instanceId(), inst);
                     registerInstanceIntoContext(inst);
@@ -530,6 +602,7 @@ public class StrategyTradingEngine {
                         ? market.yesTokenId() : tfCtx.liveOrderBook.getUpTokenId();
                 String downToken = market != null && market.noTokenId() != null
                         ? market.noTokenId() : tfCtx.liveOrderBook.getDownTokenId();
+                String conditionId = market != null && market.conditionId() != null ? market.conditionId() : "";
                 tfMap.put(tf.getCode(), new TimeframeStateSnapshot(
                         tf.getCode(),
                         startSec,
@@ -537,7 +610,8 @@ public class StrategyTradingEngine {
                         twapOpen,
                         tfCtx.lastSpotPrice,
                         upToken,
-                        downToken
+                        downToken,
+                        conditionId
                 ));
             }
 
@@ -549,7 +623,11 @@ public class StrategyTradingEngine {
                         inst.coreEngine.getRealizedEquityUsd(),
                         inst.coreEngine.getActiveCandleStartSec(),
                         List.copyOf(inst.coreEngine.getOpenPositions()),
-                        inst.reconciliationWarning
+                        inst.reconciliationWarning,
+                        inst.coreEngine.getLivePendingMergeUsd(),
+                        inst.coreEngine.getLivePendingRedeemByCandleSnapshot(),
+                        inst.coreEngine.getUnmergedPairedPayoutUsd(),
+                        inst.coreEngine.getQueuedSettlementUsd()
                 ));
             }
             return new RuntimeStateSnapshot(
@@ -705,7 +783,7 @@ public class StrategyTradingEngine {
         if (instances.containsKey(instanceId)) {
             throw new IllegalArgumentException("Strategy instance '" + instanceId + "' already exists");
         }
-        StrategyInstanceConfig config = buildValidatedConfig(instanceId, req);
+        StrategyInstanceConfig config = buildValidatedConfigForCreate(instanceId, req);
         ManagedStrategyInstance inst = buildManagedInstance(config);
 
         if (config.mode() == StrategyMode.LIVE) {
@@ -743,7 +821,7 @@ public class StrategyTradingEngine {
             throw new IllegalStateException(
                     "Instance '" + instanceId + "' must be switched to OFF before editing configuration or parameters");
         }
-        StrategyInstanceConfig newConfig = buildValidatedConfig(existing.config.instanceId(), req);
+        StrategyInstanceConfig newConfig = buildValidatedConfigForUpdate(existing.config, req);
         ManagedStrategyInstance rebuilt = buildManagedInstance(newConfig);
         if (newConfig.mode() == StrategyMode.LIVE) {
             initializeCredentialsAndSigner();
@@ -779,7 +857,7 @@ public class StrategyTradingEngine {
             instances.remove(existing.config.instanceId());
             sharedLiveWalletGuard.releaseAllForInstance(existing.config.instanceId());
         }
-        paperRepository.deleteStore(existing.config.instanceId());
+        tradeHistoryRepository.deleteStore(existing.config.instanceId(), existing.config.executionMode());
         reconcileWorkersAndStreams(Instant.now().getEpochSecond());
         stateStore.save(captureStateSnapshot());
     }
@@ -800,6 +878,11 @@ public class StrategyTradingEngine {
             throw new IllegalArgumentException("targetMode cannot be null");
         }
         ManagedStrategyInstance existing = requireInstance(instanceId);
+        if (targetMode != StrategyMode.OFF && targetMode != existing.config.executionMode()) {
+            throw new IllegalStateException("Cannot switch " + existing.config.executionMode()
+                    + " instance '" + existing.config.instanceId()
+                    + "' to " + targetMode + "; executionMode is immutable");
+        }
         StrategyMode previousMode = existing.config.mode();
         if (previousMode == targetMode) {
             if (targetMode != StrategyMode.OFF && existing.runtimeState == StrategyRuntimeState.STOPPED) {
@@ -920,21 +1003,23 @@ public class StrategyTradingEngine {
     }
 
     /**
-     * Resets state and optionally persisted paper trade history for a single strategy instance.
+     * Resets state and optionally persisted trade history for a single strategy instance.
      *
-     * @param instanceId        strategy instance identifier
-     * @param resetPaperHistory {@code true} to wipe {@code data/paper/<instanceId>/trades.jsonl}
+     * @param instanceId   strategy instance identifier
+     * @param resetHistory {@code true} to wipe persisted {@code trades.jsonl.zst} under {@code paper/} or {@code live/}
      * @return updated {@link StrategyInstanceStatusDto}
      */
-    public synchronized StrategyInstanceStatusDto resetInstance(String instanceId, boolean resetPaperHistory) {
+    public synchronized StrategyInstanceStatusDto resetInstance(String instanceId, boolean resetHistory) {
         ManagedStrategyInstance inst = requireInstance(instanceId);
         cancelInstanceOrdersInternal(inst, "instance reset");
-        if (resetPaperHistory && (inst.config.mode() == StrategyMode.PAPER || inst.config.mode() == StrategyMode.LIVE)) {
-            paperRepository.reset(inst.config.instanceId(), inst.config.allocatedCapitalUsd());
+        if (resetHistory) {
+            tradeHistoryRepository.reset(
+                    inst.config.instanceId(), inst.config.executionMode(), inst.config.allocatedCapitalUsd());
         }
         synchronized (strategyLock) {
             double resetBal = inst.config.mode() == StrategyMode.PAPER
-                    ? paperRepository.getCurrentBalance(inst.config.instanceId(), inst.config.allocatedCapitalUsd())
+                    ? tradeHistoryRepository.getCurrentBalance(
+                            inst.config.instanceId(), inst.config.executionMode(), inst.config.allocatedCapitalUsd())
                     : (inst.config.mode() == StrategyMode.LIVE ? inst.config.allocatedCapitalUsd() : 0.0);
             if (inst.paperExecutionEngine != null) {
                 inst.paperExecutionEngine.clearAllRestingOrders();
@@ -1724,8 +1809,7 @@ public class StrategyTradingEngine {
             if (!tradeId.isEmpty()) {
                 Double previousDelta = removeAppliedTradeDelta(tradeId);
                 if (previousDelta != null && previousDelta != 0.0) {
-                    double cur = sharedLiveWalletGuard.getWalletBalanceUsd();
-                    sharedLiveWalletGuard.syncWalletBalanceUsd(Math.max(0.0, cur - previousDelta));
+                    sharedLiveWalletGuard.adjustWalletBalanceUsd(-previousDelta);
                 }
             }
             return;
@@ -1756,16 +1840,14 @@ public class StrategyTradingEngine {
         if (matchedLocalFill != null) {
             double feeAdjustment = signedDeltaUsd - matchedLocalFill.signedDeltaUsd();
             if (Math.abs(feeAdjustment) > 1e-6) {
-                double cur = sharedLiveWalletGuard.getWalletBalanceUsd();
-                sharedLiveWalletGuard.syncWalletBalanceUsd(Math.max(0.0, cur + feeAdjustment));
+                sharedLiveWalletGuard.adjustWalletBalanceUsd(feeAdjustment);
             }
             return;
         }
         if (!event.isMaker() && event.orderId() != null && !event.orderId().isBlank()) {
             recordEarlyWsTakerDelta(event.orderId().trim().toLowerCase(Locale.ROOT), signedDeltaUsd);
         }
-        double cur = sharedLiveWalletGuard.getWalletBalanceUsd();
-        sharedLiveWalletGuard.syncWalletBalanceUsd(Math.max(0.0, cur + signedDeltaUsd));
+        sharedLiveWalletGuard.adjustWalletBalanceUsd(signedDeltaUsd);
     }
 
     private synchronized void recordEarlyWsTakerDelta(String normOrderId, double signedDeltaUsd) {
@@ -1780,8 +1862,7 @@ public class StrategyTradingEngine {
             Double earlyWsDelta = earlyWsTakerDeltas.remove(normOrderId);
             if (earlyWsDelta != null) {
                 // /ws/user Taker MATCHED arrived before HTTP POST /order completed; refund local portion before CoreTradingEngine deducts it
-                double cur = sharedLiveWalletGuard.getWalletBalanceUsd();
-                sharedLiveWalletGuard.syncWalletBalanceUsd(Math.max(0.0, cur - fill.signedDeltaUsd()));
+                sharedLiveWalletGuard.adjustWalletBalanceUsd(-fill.signedDeltaUsd());
                 return;
             }
         }
@@ -2728,6 +2809,9 @@ public class StrategyTradingEngine {
         long maxRttMs = 0L;
         synchronized (strategyLock) {
             for (ManagedStrategyInstance inst : instances.values()) {
+                if (inst.config.mode() != StrategyMode.LIVE) {
+                    continue;
+                }
                 submitted += inst.coreEngine.getOrdersSubmitted();
                 filled += inst.coreEngine.getOrdersFilled();
                 rejected += inst.coreEngine.getOrdersRejected();
@@ -3162,16 +3246,42 @@ public class StrategyTradingEngine {
     // Internal Instance Construction & Execution Wiring
     // -------------------------------------------------------------------------
 
-    private StrategyInstanceConfig buildValidatedConfig(String instanceId, StrategyInstanceRequestDto req) {
+    private StrategyInstanceConfig buildValidatedConfigForCreate(String instanceId, StrategyInstanceRequestDto req) {
+        StrategyMode mode = (req.mode() != null && !req.mode().isBlank())
+                ? StrategyMode.parse(req.mode())
+                : StrategyMode.PAPER;
+        if (mode != StrategyMode.PAPER && mode != StrategyMode.LIVE) {
+            throw new IllegalArgumentException(
+                    "New strategy instance must be created in PAPER or LIVE mode, got: " + mode);
+        }
+        return buildValidatedConfig(instanceId, mode, mode, req);
+    }
+
+    private StrategyInstanceConfig buildValidatedConfigForUpdate(
+            StrategyInstanceConfig existing,
+            StrategyInstanceRequestDto req) {
+        StrategyMode lane = existing.executionMode();
+        StrategyMode requestedMode = (req.mode() != null && !req.mode().isBlank())
+                ? StrategyMode.parse(req.mode())
+                : StrategyMode.OFF;
+        if (requestedMode != StrategyMode.OFF && requestedMode != lane) {
+            throw new IllegalStateException("Cannot switch " + lane + " instance '" + existing.instanceId()
+                    + "' to " + requestedMode + "; executionMode is immutable");
+        }
+        return buildValidatedConfig(existing.instanceId(), lane, requestedMode, req);
+    }
+
+    private StrategyInstanceConfig buildValidatedConfig(
+            String instanceId,
+            StrategyMode executionMode,
+            StrategyMode mode,
+            StrategyInstanceRequestDto req) {
         if (req.strategyName() == null || req.strategyName().isBlank()) {
             throw new IllegalArgumentException("strategyName cannot be blank");
         }
         Timeframe tf = (req.timeframe() != null && !req.timeframe().isBlank())
                 ? Timeframe.fromCode(req.timeframe())
                 : Timeframe.FIFTEEN_MINUTES;
-        StrategyMode mode = (req.mode() != null && !req.mode().isBlank())
-                ? StrategyMode.parse(req.mode())
-                : StrategyMode.PAPER;
         double capital = req.allocatedCapitalUsd() != null ? req.allocatedCapitalUsd() : defaultPaperCapital;
         double makerFee = req.makerFeeRate() != null ? req.makerFeeRate() : defaultMakerFeeRate;
         long quoteAgeMs = req.maxQuoteAgeMs() != null ? req.maxQuoteAgeMs() : defaultMaxQuoteAgeMs;
@@ -3185,6 +3295,7 @@ public class StrategyTradingEngine {
                 req.label(),
                 req.strategyName(),
                 tf,
+                executionMode,
                 mode,
                 capital,
                 makerFee,
@@ -3243,10 +3354,12 @@ public class StrategyTradingEngine {
         }
 
         if (isLive) {
-            paperRepository.getOrCreateStore(config.instanceId(), config.allocatedCapitalUsd());
+            tradeHistoryRepository.getOrCreateStore(
+                    config.instanceId(), config.executionMode(), config.allocatedCapitalUsd());
         }
         double startingBalance = isPaper
-                ? paperRepository.getOrCreateStore(config.instanceId(), config.allocatedCapitalUsd()).getCurrentBalance()
+                ? tradeHistoryRepository.getOrCreateStore(
+                        config.instanceId(), config.executionMode(), config.allocatedCapitalUsd()).getCurrentBalance()
                 : (isLive ? config.allocatedCapitalUsd() : 0.0);
 
         CoreTradingEngine core = new CoreTradingEngine(
@@ -3621,7 +3734,8 @@ public class StrategyTradingEngine {
 
     private StrategyInstanceStatusDto toInstanceStatusDtoLocked(ManagedStrategyInstance inst) {
         PerformanceMetrics metrics = (inst.config.mode() == StrategyMode.PAPER || inst.config.mode() == StrategyMode.LIVE)
-                ? paperRepository.getMetrics(inst.config.instanceId(), inst.config.allocatedCapitalUsd())
+                ? tradeHistoryRepository.getMetricsReadOnly(
+                        inst.config.instanceId(), inst.config.executionMode(), inst.config.allocatedCapitalUsd())
                 : null;
         return new StrategyInstanceStatusDto(
                 inst.config,
@@ -3924,7 +4038,7 @@ public class StrategyTradingEngine {
             }
             long initialDelayMs = streamsEnabled ? 20_000L : 50L;
             redeemedConditionKeys.add(conditionKey(condId, yesId));
-            scheduleRedeemAttempt(inst, settledCandleStartSec, condId, yesId, noId, expectedPayoutUsd, initialDelayMs, 0);
+            enqueueCoordinatedRedeem(inst, settledCandleStartSec, condId, yesId, noId, expectedPayoutUsd, initialDelayMs);
         }
 
         private String resolveClobTokenId(OrderCommand command, TradeDirection side, boolean isBuy) {
@@ -3997,8 +4111,8 @@ public class StrategyTradingEngine {
                             if (candleAlreadyClosed) {
                                 inst.coreEngine.reclassifyFailedMergeToPendingRedeem(mergeCandleStartSec, proceedsUsd);
                                 long redeemDelay = streamsEnabled ? 15_000L : 50L;
-                                scheduleRedeemAttempt(
-                                        inst, mergeCandleStartSec, conditionId, yesAssetId, noAssetId, proceedsUsd, redeemDelay, 0);
+                                enqueueCoordinatedRedeem(
+                                        inst, mergeCandleStartSec, conditionId, yesAssetId, noAssetId, proceedsUsd, redeemDelay);
                             } else {
                                 inst.coreEngine.onLiveMergeCompleted(proceedsUsd, false);
                             }
@@ -4013,36 +4127,78 @@ public class StrategyTradingEngine {
         }
     }
 
-    private void scheduleRedeemAttempt(
+    private void enqueueCoordinatedRedeem(
             ManagedStrategyInstance inst,
             long settledCandleStartSec,
             String conditionId,
             String yesAssetId,
             String noAssetId,
             double expectedPayoutUsd,
+            long initialDelayMs) {
+        String condKey = conditionKey(conditionId, yesAssetId);
+        PendingRedeemMember member = new PendingRedeemMember(inst, settledCandleStartSec, expectedPayoutUsd);
+        PendingRedeemGroup[] createdHolder = new PendingRedeemGroup[1];
+        activeRedeemGroups.compute(condKey, (k, existing) -> {
+            if (existing != null) {
+                synchronized (existing) {
+                    if (!existing.completed) {
+                        existing.members.add(member);
+                        return existing;
+                    }
+                }
+            }
+            PendingRedeemGroup fresh = new PendingRedeemGroup(conditionId, yesAssetId, noAssetId, member);
+            createdHolder[0] = fresh;
+            return fresh;
+        });
+        if (createdHolder[0] != null) {
+            scheduleRedeemGroupAttempt(condKey, createdHolder[0], initialDelayMs, 0);
+        }
+    }
+
+    private void scheduleRedeemGroupAttempt(
+            String condKey,
+            PendingRedeemGroup group,
             long delayMs,
             int attempt) {
         int maxRedeemRetries = streamsEnabled ? 20 : 8;
-        Runnable trigger = () -> relayerClient.redeemPositionsAsync(conditionId, yesAssetId, noAssetId)
+        Runnable trigger = () -> relayerClient.redeemPositionsAsync(group.conditionId, group.yesAssetId, group.noAssetId)
                 .whenComplete((res, ex) -> {
                     boolean ok = ex == null && res != null && res.confirmed();
                     if (ok) {
-                        Log.infof("[%s] Live REDEEM confirmed ($%.2f pUSD, condition=%s, tx=%s)",
-                                inst.config.instanceId(), expectedPayoutUsd, conditionId, res.transactionHash());
-                        deliverSettlementActionToInstance(inst,
-                                () -> inst.coreEngine.onLiveRedeemCompleted(settledCandleStartSec, expectedPayoutUsd));
+                        List<PendingRedeemMember> snapshot;
+                        synchronized (group) {
+                            group.completed = true;
+                            snapshot = List.copyOf(group.members);
+                        }
+                        activeRedeemGroups.remove(condKey, group);
+                        for (PendingRedeemMember m : snapshot) {
+                            Log.infof("[%s] Live REDEEM confirmed ($%.2f pUSD, condition=%s, tx=%s)",
+                                    m.instance().config.instanceId(), m.expectedPayoutUsd(),
+                                    group.conditionId, res.transactionHash());
+                            deliverSettlementActionToInstance(m.instance(),
+                                    () -> m.instance().coreEngine.onLiveRedeemCompleted(
+                                            m.candleStartSec(), m.expectedPayoutUsd()));
+                        }
                     } else if (attempt < maxRedeemRetries) {
                         long retryDelay = streamsEnabled ? (attempt < 8 ? 10_000L : 20_000L) : 50L;
-                        scheduleRedeemAttempt(
-                                inst, settledCandleStartSec, conditionId, yesAssetId, noAssetId,
-                                expectedPayoutUsd, retryDelay, attempt + 1);
+                        scheduleRedeemGroupAttempt(condKey, group, retryDelay, attempt + 1);
                     } else {
-                        redeemedConditionKeys.remove(conditionKey(conditionId, yesAssetId));
-                        Log.warnf("[%s] Live REDEEM exhausted retries for condition %s: %s",
-                                inst.config.instanceId(), conditionId,
-                                ex != null ? ex.getMessage() : (res != null ? res.errorMessage() : "unknown"));
-                        deliverSettlementActionToInstance(inst,
-                                () -> inst.coreEngine.onLiveRedeemFailed(settledCandleStartSec, expectedPayoutUsd));
+                        List<PendingRedeemMember> snapshot;
+                        synchronized (group) {
+                            group.completed = true;
+                            snapshot = List.copyOf(group.members);
+                        }
+                        activeRedeemGroups.remove(condKey, group);
+                        redeemedConditionKeys.remove(condKey);
+                        String errMsg = ex != null ? ex.getMessage() : (res != null ? res.errorMessage() : "unknown");
+                        for (PendingRedeemMember m : snapshot) {
+                            Log.warnf("[%s] Live REDEEM exhausted retries for condition %s: %s",
+                                    m.instance().config.instanceId(), group.conditionId, errMsg);
+                            deliverSettlementActionToInstance(m.instance(),
+                                    () -> m.instance().coreEngine.onLiveRedeemFailed(
+                                            m.candleStartSec(), m.expectedPayoutUsd()));
+                        }
                     }
                 });
 
@@ -4274,7 +4430,7 @@ public class StrategyTradingEngine {
         @Override
         public void onTradeClosed(TradeRecord tradeRecord) {
             if (inst.config.mode() == StrategyMode.PAPER || inst.config.mode() == StrategyMode.LIVE) {
-                paperRepository.recordTrade(inst.config.instanceId(), tradeRecord);
+                tradeHistoryRepository.recordTrade(inst.config.instanceId(), inst.config.executionMode(), tradeRecord);
             }
             Log.infof("[%s][%s] Closed %s trade: %s @ %.4f -> Net PnL $%.2f (%s)",
                     inst.config.instanceId(), inst.config.timeframe().getCode(), inst.config.mode(),
@@ -4288,11 +4444,15 @@ public class StrategyTradingEngine {
                 List<TradeRecord> settledTrades,
                 double modelProbUpBeforeReset) {
             if (inst.config.mode() == StrategyMode.PAPER || inst.config.mode() == StrategyMode.LIVE) {
-                paperRepository.recordCandleOutcome(
-                        inst.config.instanceId(), candleStartSec, modelProbUpBeforeReset, outcome);
+                tradeHistoryRepository.recordCandleOutcome(
+                        inst.config.instanceId(), inst.config.executionMode(),
+                        candleStartSec, modelProbUpBeforeReset, outcome);
             }
             if (inst.paperExecutionEngine != null) {
-                inst.paperExecutionEngine.clearAllRestingOrders();
+                long activeSec = inst.coreEngine.getActiveCandleStartSec();
+                if (activeSec <= 0L || candleStartSec == activeSec) {
+                    inst.paperExecutionEngine.clearAllRestingOrders();
+                }
             }
             TimeframeMarketContext tfCtx = timeframeContexts.get(inst.config.timeframe());
             if (inst.config.mode() == StrategyMode.LIVE) {
@@ -4300,8 +4460,17 @@ public class StrategyTradingEngine {
                 schedulePostCandleStrandedTokenCheck(info, outcome);
             }
             if (settledTrades != null && !settledTrades.isEmpty()) {
-                scheduleGammaOutcomeReconciliation(tfCtx, candleStartSec);
+                boolean alreadyGammaAuthoritative = "Resolution (Gamma Fallback)".equals(settledTrades.getFirst().exitReason());
+                if (!alreadyGammaAuthoritative) {
+                    scheduleGammaOutcomeReconciliation(tfCtx, candleStartSec);
+                }
             }
+        }
+
+        @Override
+        public void onLateSettledTradeBooked(long candleStartSec) {
+            TimeframeMarketContext tfCtx = timeframeContexts.get(inst.config.timeframe());
+            scheduleGammaOutcomeReconciliation(tfCtx, candleStartSec);
         }
 
         @Override
@@ -4332,10 +4501,21 @@ public class StrategyTradingEngine {
     }
 
     private void scheduleGammaOutcomeReconciliation(TimeframeMarketContext tfCtx, long candleStartSec) {
-        if (!streamsEnabled || tfCtx == null || candleStartSec <= 0L || vertx == null) {
+        if (tfCtx == null || candleStartSec <= 0L) {
             return;
         }
         String key = tfCtx.timeframe.getCode() + ":" + candleStartSec;
+        CachedGammaOutcome cached = recentReconciledGammaOutcomes.get(key);
+        if (cached != null) {
+            Thread.ofVirtual()
+                    .name("gamma-outcome-cached-" + tfCtx.timeframe.getCode())
+                    .start(() -> reconcileCandleWithAuthoritativeOutcome(
+                            tfCtx.timeframe, candleStartSec, cached.outcome(), cached.info()));
+            return;
+        }
+        if (!streamsEnabled || vertx == null) {
+            return;
+        }
         if (!scheduledGammaOutcomeChecks.add(key)) {
             return;
         }
@@ -4370,6 +4550,7 @@ public class StrategyTradingEngine {
                                         winIdxOpt.get() == 1 ? TradeDirection.DOWN : TradeDirection.UP;
                                 reconcileCandleWithAuthoritativeOutcome(
                                         tfCtx.timeframe, candleStartSec, authoritativeOutcome, info);
+                                scheduledGammaOutcomeChecks.remove(key);
                                 return;
                             }
                         }
@@ -4398,7 +4579,7 @@ public class StrategyTradingEngine {
      * Reconciles all active {@code LIVE} and {@code PAPER} instances on {@code timeframe} against
      * Polymarket's authoritative Gamma resolution outcome for {@code candleStartSec}, settling any
      * deferred missed-rollover positions and correcting any tight-candle outcome flips to the exact cent
-     * in {@link CoreTradingEngine}, {@link PaperTradeRepository}, and {@link RuntimeStateStore}.
+     * in {@link CoreTradingEngine}, {@link TradeHistoryRepository}, and {@link RuntimeStateStore}.
      *
      * @param timeframe            target candle timeframe
      * @param candleStartSec       resolved candle start timestamp in epoch seconds UTC
@@ -4454,8 +4635,9 @@ public class StrategyTradingEngine {
         for (InstanceReconciliationEntry entry : flippedEntries) {
             ManagedStrategyInstance inst = entry.instance();
             CoreTradingEngine.CandleReconciliationResult recon = entry.result();
-            paperRepository.reconcileCandleOutcome(
+            tradeHistoryRepository.reconcileCandleOutcome(
                     inst.config.instanceId(),
+                    inst.config.executionMode(),
                     candleStartSec,
                     recon.previousOutcome(),
                     recon.authoritativeOutcome(),
@@ -4475,6 +4657,9 @@ public class StrategyTradingEngine {
                 }
             }
         }
+
+        String cacheKey = timeframe.getCode() + ":" + candleStartSec;
+        recentReconciledGammaOutcomes.put(cacheKey, new CachedGammaOutcome(authoritativeOutcome, gammaInfo));
 
         if (reconciledCount > 0) {
             stateStore.save(captureStateSnapshot());

@@ -2,8 +2,8 @@ package cz.polymarket.bot.engine;
 
 import cz.polymarket.bot.engine.CollateralReservationGuard;
 
+import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Thread-safe shared wallet collateral guard coordinating concurrent {@code LIVE} strategy instances
@@ -16,7 +16,7 @@ public class SharedLiveWalletGuard implements CollateralReservationGuard {
 
     private double syncedWalletBalanceUsd = 0.0;
     private double globalReservedBuyUsd = 0.0;
-    private final Map<String, Double> reservedByInstance = new ConcurrentHashMap<>();
+    private final Map<String, Double> reservedByInstance = new HashMap<>();
 
     /**
      * Updates the cached free wallet USDC balance from Polymarket CLOB {@code GET /balance-allowance}.
@@ -28,6 +28,14 @@ public class SharedLiveWalletGuard implements CollateralReservationGuard {
             return;
         }
         this.syncedWalletBalanceUsd = walletUsdcBalance;
+    }
+
+    @Override
+    public synchronized void adjustWalletBalanceUsd(double deltaUsd) {
+        if (!Double.isFinite(deltaUsd) || deltaUsd == 0.0) {
+            return;
+        }
+        this.syncedWalletBalanceUsd = Math.max(0.0, this.syncedWalletBalanceUsd + deltaUsd);
     }
 
     @Override
