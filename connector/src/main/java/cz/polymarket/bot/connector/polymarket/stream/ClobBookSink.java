@@ -80,6 +80,14 @@ public interface ClobBookSink {
     void onBookSnapshotEnd(boolean isUp, long recvTimestampMs);
 
     /**
+     * Handles an incoming empty {@code book} snapshot ({@code bids: [], asks: []}) on {@code isUp} side.
+     *
+     * @param isUp            {@code true} for UP book, {@code false} for DOWN book
+     * @param recvTimestampMs local receipt timestamp in epoch milliseconds UTC
+     */
+    void onEmptyBookSnapshot(boolean isUp, long recvTimestampMs);
+
+    /**
      * Applies an incremental {@code price_change} level delta at 1-bps {@code tick} in {@code [0, 10_000]}.
      *
      * @param isUp            {@code true} for UP book, {@code false} for DOWN book

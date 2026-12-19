@@ -352,4 +352,146 @@ class PolymarketOrderBookTest {
         book.applyTickDelta(false, false, PolymarketOrderBook.MAX_TICK, 20.0, 1_025L);
         assertThat(book.getPeerBestBid(true, ownLookup)).isCloseTo(0.0001, within(1e-9));
     }
+
+    @Test
+    void shouldAbsorbTransientOneSidedEmptyBookGlitchAndFlagSustainedBrokenShard() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        long t0 = 1_797_434_705_000L;
+        book.applyTickDelta(true, true, 1_200, 100.0, t0);
+        book.applyTickDelta(true, false, 1_300, 100.0, t0);
+        book.applyTickDelta(false, true, 8_700, 100.0, t0);
+        book.applyTickDelta(false, false, 8_800, 100.0, t0);
+        long versionBefore = book.getMutationVersion();
+
+        // A1 (5m-1797434700): spurious empty UP book snapshot arrives 5 ms before real snapshot
+        book.onEmptyBookSnapshot(true, t0 + 21L);
+        assertThat(book.hasDirectDepthOnBothSides()).isTrue();
+        assertThat(book.getBestBidUp()).isCloseTo(0.12, within(1e-6));
+        assertThat(book.getBestAskUp()).isCloseTo(0.13, within(1e-6));
+        assertThat(book.getMutationVersion()).isEqualTo(versionBefore);
+        assertThat(book.getLastDepthUpdateTimeMs()).isEqualTo(t0);
+        // Transient 5ms glitch does NOT trip 1s sustained anomaly threshold
+        assertThat(book.hasSustainedEmptyBookAnomaly(t0 + 25L, 1_000L)).isFalse();
+        assertThat(book.isHealthyForTrading(t0 + 25L, 10_000L, 5_000L, 500, 1_000L)).isTrue();
+
+        // Real full UP snapshot arrives 5 ms later -> clears anomaly cleanly
+        book.clearSideForSnapshot(true);
+        book.setSnapshotLevel(true, true, 1_200, 150.0);
+        book.setSnapshotLevel(true, false, 1_300, 150.0);
+        book.finishBookSnapshot(true, t0 + 26L);
+        assertThat(book.hasSustainedEmptyBookAnomaly(t0 + 5_000L, 1_000L)).isFalse();
+        assertThat(book.getLastDepthUpdateTimeMs()).isEqualTo(t0 + 26L);
+
+        // Persistent broken shard: empty UP book never recovers -> trips after 1_000 ms
+        book.onEmptyBookSnapshot(true, t0 + 100L);
+        assertThat(book.hasSustainedEmptyBookAnomaly(t0 + 1_100L, 1_000L)).isTrue();
+        assertThat(book.isHealthyForTrading(t0 + 1_100L, 10_000L, 5_000L, 500, 1_000L)).isFalse();
+    }
+
+    @Test
+    void shouldDetectDec16SplitBrainBookVsHintDivergenceAndStaleDepthMaskedByHints() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        long t1517 = 1_797_434_221_000L;
+        book.applyTickDelta(true, true, 3_300, 100.0, t1517);
+        book.applyTickDelta(true, false, 3_400, 100.0, t1517);
+        book.applyTickDelta(false, true, 6_600, 100.0, t1517);
+        book.applyTickDelta(false, false, 6_700, 100.0, t1517);
+        book.applyTickDelta(false, false, 9_930, 100.0, t1517);
+        assertThat(book.isHealthyForTrading(t1517 + 100L, 10_000L, 5_000L, 500, 1_000L)).isTrue();
+
+        // Simulate Dec 16 15:25:14: no price_change since 15:17:01, UP book wiped/empty, BBO hints move to $0.008 / $0.992
+        long t1525 = t1517 + 493_000L;
+        book.clearSideForSnapshot(true);
+        book.finishBookSnapshot(true, t1525 - 1_000L); // empty UP snapshot does NOT refresh lastDepthUpdateTimeMs
+        book.applyBboHint(true, 70, 80, t1525);
+        book.applyBboHint(false, 9_920, 9_930, t1525);
+
+        // Phantom complementary UP ask is $0.34, while live hint UP ask is $0.0080 (divergence = 3320 ticks)
+        assertThat(book.getBestAskUp()).isCloseTo(0.34, within(1e-6));
+        assertThat(book.getHintBestAskUp(t1525, 10_000L)).isCloseTo(0.0080, within(1e-6));
+        assertThat(book.getHintBestBidDown(t1525, 10_000L)).isCloseTo(0.9920, within(1e-6));
+        assertThat(book.getLastDepthUpdateTimeMs()).isEqualTo(t1517);
+        assertThat(book.hasDirectDepthOnBothSides()).isFalse();
+        assertThat(book.getMaxBookHintDivergenceTicks(t1525, 10_000L)).isEqualTo(3_320);
+        assertThat(book.isHealthyForTrading(t1525, 10_000L, 5_000L, 500, 1_000L)).isFalse();
+        // Even with depth age disabled (0), hint divergence alone flags the book as unhealthy
+        assertThat(book.isHealthyForTrading(t1525, 0L, 5_000L, 500, 1_000L)).isFalse();
+
+        // A newer full non-empty book snapshot supersedes older pre-snapshot hints without false positives
+        long tRecover = t1525 + 100L;
+        book.clearSideForSnapshot(true);
+        book.setSnapshotLevel(true, true, 5_000, 100.0);
+        book.setSnapshotLevel(true, false, 5_100, 100.0);
+        book.finishBookSnapshot(true, tRecover);
+        book.clearSideForSnapshot(false);
+        book.setSnapshotLevel(false, true, 4_900, 100.0);
+        book.setSnapshotLevel(false, false, 5_000, 100.0);
+        book.finishBookSnapshot(false, tRecover);
+        assertThat(book.getMaxBookHintDivergenceTicks(tRecover, 10_000L)).isZero();
+        assertThat(book.isHealthyForTrading(tRecover, 10_000L, 5_000L, 500, 1_000L)).isTrue();
+    }
+
+    @Test
+    void shouldTrackZombieMultiMinuteServerLagAndCopyIntegrityFields() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        long recvTs = 1_797_229_801_034L;
+        long zombieServerTs = recvTs - 1_200_027L; // Dec 14 20-minute-old zombie snapshot!
+        book.updateObservedLatency(recvTs, zombieServerTs);
+        book.applyTickDelta(true, true, 4_900, 100.0, recvTs);
+        book.applyTickDelta(true, false, 5_100, 100.0, recvTs);
+        book.applyTickDelta(false, true, 4_900, 100.0, recvTs);
+        book.applyTickDelta(false, false, 5_100, 100.0, recvTs);
+
+        assertThat(book.getLastFrameServerLagMs()).isEqualTo(1_200_027L);
+        assertThat(book.getLastDepthServerLagMs()).isEqualTo(1_200_027L);
+        assertThat(book.isHealthyForTrading(recvTs, 10_000L, 5_000L, 500, 1_000L)).isFalse();
+
+        // copyRawExchangeBookFrom preserves all integrity watermarks
+        PolymarketOrderBook copy = new PolymarketOrderBook();
+        copy.copyRawExchangeBookFrom(book);
+        assertThat(copy.getLastDepthUpdateTimeMs()).isEqualTo(recvTs);
+        assertThat(copy.getLastDepthServerLagMs()).isEqualTo(1_200_027L);
+        assertThat(copy.isHealthyForTrading(recvTs, 10_000L, 5_000L, 500, 1_000L)).isFalse();
+
+        // Fresh frame recovers health
+        book.updateObservedLatency(recvTs + 100L, recvTs + 95L);
+        book.applyTickDelta(true, true, 4_900, 120.0, recvTs + 100L);
+        assertThat(book.getLastDepthServerLagMs()).isEqualTo(5L);
+        assertThat(book.isHealthyForTrading(recvTs + 100L, 10_000L, 5_000L, 500, 1_000L)).isTrue();
+    }
+
+    @Test
+    void shouldNotResurrectStaleOppositeFieldHintOnOneSidedBboHintAfterBookMove() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        long t1 = 1_797_434_100_000L;
+        book.updateObservedLatency(t1, t1 - 5L);
+        book.applyTickDelta(true, true, 4_000, 100.0, t1);
+        book.applyTickDelta(true, false, 4_100, 100.0, t1);
+        book.applyTickDelta(false, true, 5_900, 100.0, t1);
+        book.applyTickDelta(false, false, 6_000, 100.0, t1);
+        // Initial two-sided hint records UP bid=4000, UP ask=4100 at t1
+        book.applyBboHint(true, 4_000, 4_100, t1);
+
+        // Full L2 snapshot moves UP cleanly to 6000 / 6100 (DOWN 3900 / 4000) at t2
+        long t2 = t1 + 2_000L;
+        book.updateObservedLatency(t2, t2 - 5L);
+        book.clearSideForSnapshot(true);
+        book.setSnapshotLevel(true, true, 6_000, 100.0);
+        book.setSnapshotLevel(true, false, 6_100, 100.0);
+        book.finishBookSnapshot(true, t2);
+        book.clearSideForSnapshot(false);
+        book.setSnapshotLevel(false, true, 3_900, 100.0);
+        book.setSnapshotLevel(false, false, 4_000, 100.0);
+        book.finishBookSnapshot(false, t2);
+
+        // One-sided hint with only bestBid=6000 (bestAsk=-1 omitted!) at t3
+        long t3 = t2 + 100L;
+        book.applyBboHint(true, 6_000, -1, t3);
+
+        // Ancient UP ask hint (4100 from t1 < t2) MUST NOT be resurrected by updating UP bid at t3!
+        assertThat(book.getMaxBookHintDivergenceTicks(t3, 10_000L)).isZero();
+        assertThat(book.getHintBestBidUp(t3, 10_000L)).isCloseTo(0.60, within(1e-6));
+        assertThat(book.getHintBestAskUp(t3, 10_000L)).isNaN();
+        assertThat(book.isHealthyForTrading(t3, 10_000L, 5_000L, 500, 1_000L)).isTrue();
+    }
 }

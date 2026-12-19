@@ -122,6 +122,17 @@ public interface TradingStrategy {
     default void onOrderBookQuote(OrderBookQuote quote) {}
 
     /**
+     * Optional callback triggered when the underlying Polymarket CLOB order book enters a degraded
+     * or desynchronized state (e.g. frozen L2 depth masked by {@code best_bid_ask} hints, large
+     * book-vs-hint divergence, multi-second server lag / zombie snapshot, or sustained one-sided
+     * empty {@code book} snapshots). Strategies should immediately cancel resting orders and pause
+     * quoting until healthy order book quotes resume.
+     *
+     * @param timestampMs evaluation timestamp in epoch milliseconds UTC
+     */
+    default void onOrderBookDegraded(long timestampMs) {}
+
+    /**
      * Optional callback triggered when a market candle resolves at settlement.
      *
      * @param actualOutcome the final outcome direction

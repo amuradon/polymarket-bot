@@ -106,6 +106,11 @@ class PolymarketStreamParserTest {
         }
 
         @Override
+        public void onEmptyBookSnapshot(boolean isUp, long recvTimestampMs) {
+            callbackOrder.add("EMPTY_BOOK:" + isUp + ":" + recvTimestampMs);
+        }
+
+        @Override
         public void onPriceChangeLevel(boolean isUp, boolean isBid, int tick, double size, long recvTimestampMs) {
             callbackOrder.add("LEVEL:" + isUp + ":" + isBid + ":" + tick);
             double[] arr = isUp ? (isBid ? upBids : upAsks) : (isBid ? downBids : downAsks);
@@ -488,5 +493,47 @@ class PolymarketStreamParserTest {
         List<PolyBoltTick> ticks = parser.parsePolyBoltFrame(descendingSnapshotJson, 1794240011797L);
         assertThat(ticks).extracting(PolyBoltTick::oracleTimestampMs)
                 .containsExactly(1794240000000L, 1794240011000L);
+    }
+
+    @Test
+    void shouldRouteEmptyBookSnapshotWithoutClearingOrFastForwardingBatch() {
+        PolymarketStreamParser parser = new PolymarketStreamParser(new ObjectMapper(), "btcusd");
+        RecordingBookSink sink = new RecordingBookSink("token_up_eb", "token_down_eb");
+
+        // Seed UP and DOWN via normal book frames
+        assertThat(parser.applyClobFrame("""
+                [
+                  {"event_type":"book","asset_id":"token_up_eb","timestamp":"1797434705000","bids":[{"price":"0.12","size":"100"}],"asks":[{"price":"0.13","size":"100"}]},
+                  {"event_type":"book","asset_id":"token_down_eb","timestamp":"1797434705000","bids":[{"price":"0.87","size":"100"}],"asks":[{"price":"0.88","size":"100"}]}
+                ]
+                """, 1797434705005L, sink)).isTrue();
+        assertThat(sink.bestBid(true)).isCloseTo(0.12, within(1e-6));
+
+        // Spurious empty UP book frame routes to onEmptyBookSnapshot and does NOT wipe upBids/upAsks
+        sink.callbackOrder.clear();
+        assertThat(parser.applyClobFrame("""
+                {"event_type":"book","asset_id":"token_up_eb","timestamp":"1797434705017","bids":[],"asks":[]}
+                """, 1797434705021L, sink)).isTrue();
+        assertThat(sink.callbackOrder).containsExactly("EMPTY_BOOK:true:1797434705021");
+        assertThat(sink.bestBid(true)).isCloseTo(0.12, within(1e-6));
+
+        // Empty dual-book frame in a batch MUST NOT fast-forward an earlier real price_change frame!
+        sink.callbackOrder.clear();
+        var deltaFrame = new cz.polymarket.bot.connector.ws.TimestampedFrame(
+                """
+                {"event_type":"price_change","timestamp":"1797434705020","price_changes":[{"asset_id":"token_up_eb","price":"0.14","size":"50","side":"BUY"}]}
+                """.getBytes(StandardCharsets.UTF_8), 1797434705025L);
+        var emptyDualBook = new cz.polymarket.bot.connector.ws.TimestampedFrame(
+                """
+                [
+                  {"event_type":"book","asset_id":"token_up_eb","timestamp":"1797434705022","bids":[],"asks":[]},
+                  {"event_type":"book","asset_id":"token_down_eb","timestamp":"1797434705022","bids":[],"asks":[]}
+                ]
+                """.getBytes(StandardCharsets.UTF_8), 1797434705030L);
+        PolymarketStreamParser.ClobBatchResult batchRes =
+                parser.applyClobFrameBatch(List.of(deltaFrame, emptyDualBook), sink);
+        assertThat(batchRes.fastForwardedFramesCount()).isZero();
+        assertThat(batchRes.appliedFramesCount()).isEqualTo(2);
+        assertThat(sink.bestBid(true)).isCloseTo(0.14, within(1e-6));
     }
 }

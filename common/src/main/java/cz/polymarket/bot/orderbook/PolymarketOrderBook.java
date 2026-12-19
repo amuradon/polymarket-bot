@@ -26,6 +26,9 @@ public class PolymarketOrderBook {
     private static final double MIN_COMPLEMENT_PRICE = 0.0001;
     private static final double EPS = 1e-9;
     private static final long DEFAULT_INITIAL_ONE_WAY_LATENCY_MS = 5L;
+    private static final long MAX_TRACKED_SERVER_LAG_MS = 86_400_000L;
+    /** Default freshness horizon (ms) for comparing exchange {@code best_bid_ask} hints against the L2 book. */
+    public static final long DEFAULT_HINT_FRESHNESS_WINDOW_MS = 10_000L;
 
     private final double[] upBids = new double[MAX_TICK + 1];
     private final double[] upAsks = new double[MAX_TICK + 1];
@@ -52,26 +55,52 @@ public class PolymarketOrderBook {
     private String upTokenId = "UP";
     private String downTokenId = "DOWN";
     private long lastUpdateTimeMs = 0L;
+    private long lastDepthUpdateTimeMs = 0L;
     private long lastUpServerTimestampMs = -1L;
     private long lastDownServerTimestampMs = -1L;
     private long lastTradeServerTsMs = Long.MIN_VALUE;
     private long lastTradeReceiptTsMs = Long.MIN_VALUE;
     private long lastObservedOneWayLatencyMs = DEFAULT_INITIAL_ONE_WAY_LATENCY_MS;
+    private long lastFrameServerLagMs = 0L;
+    private long lastDepthServerLagMs = 0L;
+    private int lastHintUpBidTick = -1;
+    private int lastHintUpAskTick = MAX_TICK + 1;
+    private int lastHintDownBidTick = -1;
+    private int lastHintDownAskTick = MAX_TICK + 1;
+    private long lastHintUpBidTimeMs = 0L;
+    private long lastHintUpAskTimeMs = 0L;
+    private long lastHintDownBidTimeMs = 0L;
+    private long lastHintDownAskTimeMs = 0L;
+    private long emptyBookAnomalyUpSinceMs = 0L;
+    private long emptyBookAnomalyDownSinceMs = 0L;
     private long mutationVersion = 0L;
     private long nearBboBandVersion = 0L;
 
     /**
-     * Clears all bids, asks, consumed liquidity memory, and per-side server timestamp watermarks.
+     * Clears all bids, asks, consumed liquidity memory, integrity trackers, and per-side server timestamp watermarks.
      */
     public void clear() {
         clearSideInternal(true, true);
         clearSideInternal(false, true);
         lastUpdateTimeMs = 0L;
+        lastDepthUpdateTimeMs = 0L;
         lastUpServerTimestampMs = -1L;
         lastDownServerTimestampMs = -1L;
         lastTradeServerTsMs = Long.MIN_VALUE;
         lastTradeReceiptTsMs = Long.MIN_VALUE;
         lastObservedOneWayLatencyMs = DEFAULT_INITIAL_ONE_WAY_LATENCY_MS;
+        lastFrameServerLagMs = 0L;
+        lastDepthServerLagMs = 0L;
+        lastHintUpBidTick = -1;
+        lastHintUpAskTick = MAX_TICK + 1;
+        lastHintDownBidTick = -1;
+        lastHintDownAskTick = MAX_TICK + 1;
+        lastHintUpBidTimeMs = 0L;
+        lastHintUpAskTimeMs = 0L;
+        lastHintDownBidTimeMs = 0L;
+        lastHintDownAskTimeMs = 0L;
+        emptyBookAnomalyUpSinceMs = 0L;
+        emptyBookAnomalyDownSinceMs = 0L;
         invalidateBookVersions();
     }
 
@@ -117,11 +146,24 @@ public class PolymarketOrderBook {
         this.upTokenId = source.upTokenId;
         this.downTokenId = source.downTokenId;
         this.lastUpdateTimeMs = source.lastUpdateTimeMs;
+        this.lastDepthUpdateTimeMs = source.lastDepthUpdateTimeMs;
         this.lastUpServerTimestampMs = source.lastUpServerTimestampMs;
         this.lastDownServerTimestampMs = source.lastDownServerTimestampMs;
         this.lastTradeServerTsMs = source.lastTradeServerTsMs;
         this.lastTradeReceiptTsMs = source.lastTradeReceiptTsMs;
         this.lastObservedOneWayLatencyMs = source.lastObservedOneWayLatencyMs;
+        this.lastFrameServerLagMs = source.lastFrameServerLagMs;
+        this.lastDepthServerLagMs = source.lastDepthServerLagMs;
+        this.lastHintUpBidTick = source.lastHintUpBidTick;
+        this.lastHintUpAskTick = source.lastHintUpAskTick;
+        this.lastHintDownBidTick = source.lastHintDownBidTick;
+        this.lastHintDownAskTick = source.lastHintDownAskTick;
+        this.lastHintUpBidTimeMs = source.lastHintUpBidTimeMs;
+        this.lastHintUpAskTimeMs = source.lastHintUpAskTimeMs;
+        this.lastHintDownBidTimeMs = source.lastHintDownBidTimeMs;
+        this.lastHintDownAskTimeMs = source.lastHintDownAskTimeMs;
+        this.emptyBookAnomalyUpSinceMs = source.emptyBookAnomalyUpSinceMs;
+        this.emptyBookAnomalyDownSinceMs = source.emptyBookAnomalyDownSinceMs;
         invalidateBookVersions();
     }
 
@@ -259,12 +301,43 @@ public class PolymarketOrderBook {
     }
 
     /**
-     * Returns the timestamp of the most recent book mutation in epoch milliseconds UTC.
+     * Returns the timestamp of the most recent book mutation (including BBO hints) in epoch milliseconds UTC.
      *
      * @return last book update timestamp in ms
      */
     public long getLastUpdateTimeMs() {
         return lastUpdateTimeMs;
+    }
+
+    /**
+     * Returns the timestamp of the most recent genuine L2 depth update ({@code price_change} delta or
+     * non-empty {@code book} snapshot) in epoch milliseconds UTC, or {@code 0} if no L2 depth has been applied.
+     * Pure {@code best_bid_ask} hints and empty {@code book} snapshots never advance this watermark.
+     *
+     * @return last real L2 depth update timestamp in ms
+     */
+    public long getLastDepthUpdateTimeMs() {
+        return lastDepthUpdateTimeMs;
+    }
+
+    /**
+     * Returns the most recent exchange-to-local lag ({@code receiptTs - serverTs}) recorded on any CLOB frame
+     * (unbounded up to 24h so multi-minute zombie snapshots are never masked), in milliseconds.
+     *
+     * @return latest frame server lag in milliseconds ({@code >= 0})
+     */
+    public long getLastFrameServerLagMs() {
+        return lastFrameServerLagMs;
+    }
+
+    /**
+     * Returns the exchange-to-local lag ({@code receiptTs - serverTs}) observed on the most recent genuine L2
+     * depth update ({@code price_change} delta or non-empty {@code book} snapshot), in milliseconds.
+     *
+     * @return latest L2 depth server lag in milliseconds ({@code >= 0})
+     */
+    public long getLastDepthServerLagMs() {
+        return lastDepthServerLagMs;
     }
 
     /**
@@ -287,7 +360,8 @@ public class PolymarketOrderBook {
     }
 
     /**
-     * Updates observed one-way latency from local receipt timestamp and server payload timestamp.
+     * Updates observed one-way latency and unbounded frame server lag from local receipt timestamp
+     * and exchange server payload timestamp.
      *
      * @param receiptTimestampMs local capture timestamp in milliseconds UTC
      * @param serverTimestampMs  exchange server timestamp in milliseconds UTC
@@ -295,9 +369,226 @@ public class PolymarketOrderBook {
     public void updateObservedLatency(long receiptTimestampMs, long serverTimestampMs) {
         if (receiptTimestampMs > 0L && serverTimestampMs > 0L && receiptTimestampMs >= serverTimestampMs) {
             long diff = receiptTimestampMs - serverTimestampMs;
+            if (diff <= MAX_TRACKED_SERVER_LAG_MS) {
+                this.lastFrameServerLagMs = diff;
+            }
             if (diff <= 60_000L) {
                 this.lastObservedOneWayLatencyMs = Math.max(1L, diff);
             }
+        } else if (receiptTimestampMs > 0L && serverTimestampMs > receiptTimestampMs) {
+            this.lastFrameServerLagMs = 0L;
+        }
+    }
+
+    /**
+     * Returns whether both UP and DOWN token sides currently hold at least one direct (non-complementary)
+     * resting bid or ask level.
+     *
+     * @return {@code true} if both UP and DOWN raw books are non-empty
+     */
+    public boolean hasDirectDepthOnBothSides() {
+        return (bestUpBidTick >= 0 || bestUpAskTick <= MAX_TICK)
+                && (bestDownBidTick >= 0 || bestDownAskTick <= MAX_TICK);
+    }
+
+    /**
+     * Returns the latest exchange-reported {@code best_bid_ask} hint best bid for UP when fresh relative
+     * to {@code nowMs} and at least as recent as the latest L2 depth update, or {@link Double#NaN} if absent/stale.
+     *
+     * @param nowMs        current evaluation timestamp in ms UTC ({@code <= 0} skips age check)
+     * @param maxHintAgeMs maximum acceptable hint age in ms
+     * @return hint best UP bid price or {@link Double#NaN}
+     */
+    public double getHintBestBidUp(long nowMs, long maxHintAgeMs) {
+        int tick = getFreshHintTick(true, true, nowMs, maxHintAgeMs);
+        return tick >= 0 ? (tick == 0 ? MIN_COMPLEMENT_PRICE : tick * TICK_INV) : Double.NaN;
+    }
+
+    /**
+     * Returns the latest exchange-reported {@code best_bid_ask} hint best ask for UP when fresh relative
+     * to {@code nowMs} and at least as recent as the latest L2 depth update, or {@link Double#NaN} if absent/stale.
+     *
+     * @param nowMs        current evaluation timestamp in ms UTC ({@code <= 0} skips age check)
+     * @param maxHintAgeMs maximum acceptable hint age in ms
+     * @return hint best UP ask price or {@link Double#NaN}
+     */
+    public double getHintBestAskUp(long nowMs, long maxHintAgeMs) {
+        int tick = getFreshHintTick(true, false, nowMs, maxHintAgeMs);
+        return tick <= MAX_TICK ? (tick == 0 ? MIN_COMPLEMENT_PRICE : tick * TICK_INV) : Double.NaN;
+    }
+
+    /**
+     * Returns the latest exchange-reported {@code best_bid_ask} hint best bid for DOWN when fresh relative
+     * to {@code nowMs} and at least as recent as the latest L2 depth update, or {@link Double#NaN} if absent/stale.
+     *
+     * @param nowMs        current evaluation timestamp in ms UTC ({@code <= 0} skips age check)
+     * @param maxHintAgeMs maximum acceptable hint age in ms
+     * @return hint best DOWN bid price or {@link Double#NaN}
+     */
+    public double getHintBestBidDown(long nowMs, long maxHintAgeMs) {
+        int tick = getFreshHintTick(false, true, nowMs, maxHintAgeMs);
+        return tick >= 0 ? (tick == 0 ? MIN_COMPLEMENT_PRICE : tick * TICK_INV) : Double.NaN;
+    }
+
+    /**
+     * Returns the latest exchange-reported {@code best_bid_ask} hint best ask for DOWN when fresh relative
+     * to {@code nowMs} and at least as recent as the latest L2 depth update, or {@link Double#NaN} if absent/stale.
+     *
+     * @param nowMs        current evaluation timestamp in ms UTC ({@code <= 0} skips age check)
+     * @param maxHintAgeMs maximum acceptable hint age in ms
+     * @return hint best DOWN ask price or {@link Double#NaN}
+     */
+    public double getHintBestAskDown(long nowMs, long maxHintAgeMs) {
+        int tick = getFreshHintTick(false, false, nowMs, maxHintAgeMs);
+        return tick <= MAX_TICK ? (tick == 0 ? MIN_COMPLEMENT_PRICE : tick * TICK_INV) : Double.NaN;
+    }
+
+    /**
+     * Computes the maximum absolute tick divergence (in 1-bps ticks, where {@code 100 = $0.01}) between the
+     * effective L2 orderbook BBO and fresh exchange {@code best_bid_ask} hints that are at least as recent
+     * as {@link #getLastDepthUpdateTimeMs()}. Returns {@code 0} when no applicable hints exist.
+     *
+     * @param nowMs        current evaluation timestamp in ms UTC ({@code <= 0} skips age check)
+     * @param maxHintAgeMs maximum acceptable hint age in ms
+     * @return maximum absolute tick divergence ({@code >= 0})
+     */
+    public int getMaxBookHintDivergenceTicks(long nowMs, long maxHintAgeMs) {
+        int maxDiv = 0;
+        if (lastHintUpBidTick >= 0 && isHintFieldAuthoritative(lastHintUpBidTimeMs, nowMs, maxHintAgeMs)) {
+            int bookBid = getEffectiveBestBidTick(true);
+            maxDiv = Math.max(maxDiv, bookBid >= 0 ? Math.abs(bookBid - lastHintUpBidTick) : MAX_TICK);
+        }
+        if (lastHintUpAskTick <= MAX_TICK && isHintFieldAuthoritative(lastHintUpAskTimeMs, nowMs, maxHintAgeMs)) {
+            int bookAsk = getEffectiveBestAskTick(true);
+            maxDiv = Math.max(maxDiv, bookAsk <= MAX_TICK ? Math.abs(bookAsk - lastHintUpAskTick) : MAX_TICK);
+        }
+        if (lastHintDownBidTick >= 0 && isHintFieldAuthoritative(lastHintDownBidTimeMs, nowMs, maxHintAgeMs)) {
+            int bookBid = getEffectiveBestBidTick(false);
+            maxDiv = Math.max(maxDiv, bookBid >= 0 ? Math.abs(bookBid - lastHintDownBidTick) : MAX_TICK);
+        }
+        if (lastHintDownAskTick <= MAX_TICK && isHintFieldAuthoritative(lastHintDownAskTimeMs, nowMs, maxHintAgeMs)) {
+            int bookAsk = getEffectiveBestAskTick(false);
+            maxDiv = Math.max(maxDiv, bookAsk <= MAX_TICK ? Math.abs(bookAsk - lastHintDownAskTick) : MAX_TICK);
+        }
+        return maxDiv;
+    }
+
+    /**
+     * Returns the earliest active unrecovered one-sided empty {@code book} snapshot anomaly timestamp in ms UTC
+     * across both sides, or {@code 0} when no empty-book anomaly is currently active.
+     *
+     * @return earliest active empty-book anomaly start timestamp in ms UTC, or {@code 0}
+     */
+    public long getEarliestEmptyBookAnomalySinceMs() {
+        if (emptyBookAnomalyUpSinceMs > 0L && emptyBookAnomalyDownSinceMs > 0L) {
+            return Math.min(emptyBookAnomalyUpSinceMs, emptyBookAnomalyDownSinceMs);
+        }
+        return Math.max(emptyBookAnomalyUpSinceMs, emptyBookAnomalyDownSinceMs);
+    }
+
+    /**
+     * Returns whether either token side has experienced an unrecovered one-sided empty {@code book} snapshot
+     * anomaly persisting for at least {@code minPersistMs} without a subsequent non-empty snapshot or delta.
+     *
+     * @param nowMs        current evaluation timestamp in ms UTC
+     * @param minPersistMs minimum persistence duration in ms ({@code 0} trips immediately on any active anomaly)
+     * @return {@code true} if an unrecovered empty-book anomaly is active for at least {@code minPersistMs}
+     */
+    public boolean hasSustainedEmptyBookAnomaly(long nowMs, long minPersistMs) {
+        long threshold = Math.max(0L, minPersistMs);
+        if (emptyBookAnomalyUpSinceMs > 0L) {
+            if (threshold == 0L || (nowMs > 0L && nowMs - emptyBookAnomalyUpSinceMs >= threshold)) {
+                return true;
+            }
+        }
+        if (emptyBookAnomalyDownSinceMs > 0L) {
+            if (threshold == 0L || (nowMs > 0L && nowMs - emptyBookAnomalyDownSinceMs >= threshold)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns the latest timestamp of any fresh {@code best_bid_ask} hint received on either side.
+     *
+     * @return latest hint update timestamp in ms UTC, or {@code 0} if none
+     */
+    public long getLastHintUpdateTimeMs() {
+        return Math.max(
+                Math.max(lastHintUpBidTimeMs, lastHintUpAskTimeMs),
+                Math.max(lastHintDownBidTimeMs, lastHintDownAskTimeMs));
+    }
+
+    /**
+     * Zero-allocation canonical book-health check shared across {@code LIVE}, {@code PAPER}, {@code BACKTEST},
+     * and latency probes. Detects frozen L2 depth masked by {@code best_bid_ask} hints, multi-minute zombie
+     * {@code book} snapshots, severe WS delivery backlogs, book-vs-hint price divergence, and persistent
+     * one-sided empty {@code book} snapshots.
+     *
+     * @param nowMs                  current evaluation timestamp in ms UTC
+     * @param maxDepthAgeMs          maximum allowed age since {@link #getLastDepthUpdateTimeMs()} ({@code <= 0} disables)
+     * @param maxServerLagMs         maximum allowed {@link #getLastDepthServerLagMs()} ({@code <= 0} disables)
+     * @param maxHintDivergenceTicks maximum allowed 1-bps tick divergence vs fresh exchange hints ({@code <= 0} disables)
+     * @param emptyBookPersistMs     persistence threshold in ms before a one-sided empty {@code book} anomaly trips health
+     * @return {@code true} when the orderbook is complete, fresh, and consistent with exchange hints
+     */
+    public boolean isHealthyForTrading(
+            long nowMs,
+            long maxDepthAgeMs,
+            long maxServerLagMs,
+            int maxHintDivergenceTicks,
+            long emptyBookPersistMs) {
+        if (!hasValidTwoSidedQuote()) {
+            return false;
+        }
+        if (lastDepthUpdateTimeMs <= 0L) {
+            if (lastUpdateTimeMs > 0L) {
+                return false;
+            }
+        } else if (maxDepthAgeMs > 0L && nowMs > lastDepthUpdateTimeMs
+                && (nowMs - lastDepthUpdateTimeMs) > maxDepthAgeMs) {
+            return false;
+        }
+        if (maxServerLagMs > 0L && lastDepthServerLagMs > maxServerLagMs) {
+            return false;
+        }
+        if (maxHintDivergenceTicks > 0
+                && getMaxBookHintDivergenceTicks(nowMs, DEFAULT_HINT_FRESHNESS_WINDOW_MS) > maxHintDivergenceTicks) {
+            return false;
+        }
+        return !hasSustainedEmptyBookAnomaly(nowMs, emptyBookPersistMs);
+    }
+
+    private boolean isHintFieldAuthoritative(long fieldHintTsMs, long nowMs, long maxHintAgeMs) {
+        if (fieldHintTsMs <= 0L) {
+            return false;
+        }
+        if (lastDepthUpdateTimeMs > 0L && fieldHintTsMs < lastDepthUpdateTimeMs) {
+            return false;
+        }
+        return nowMs <= 0L || maxHintAgeMs <= 0L || (nowMs - fieldHintTsMs) <= maxHintAgeMs;
+    }
+
+    private int getFreshHintTick(boolean isUp, boolean isBid, long nowMs, long maxHintAgeMs) {
+        if (isBid) {
+            boolean explicitFresh = isHintFieldAuthoritative(
+                    isUp ? lastHintUpBidTimeMs : lastHintDownBidTimeMs, nowMs, maxHintAgeMs);
+            boolean oppAskFresh = isHintFieldAuthoritative(
+                    isUp ? lastHintDownAskTimeMs : lastHintUpAskTimeMs, nowMs, maxHintAgeMs);
+            int explicit = explicitFresh ? (isUp ? lastHintUpBidTick : lastHintDownBidTick) : -1;
+            int oppAsk = oppAskFresh ? (isUp ? lastHintDownAskTick : lastHintUpAskTick) : (MAX_TICK + 1);
+            int comp = oppAsk <= MAX_TICK ? (MAX_TICK - oppAsk) : -1;
+            return Math.max(explicit, comp);
+        } else {
+            boolean explicitFresh = isHintFieldAuthoritative(
+                    isUp ? lastHintUpAskTimeMs : lastHintDownAskTimeMs, nowMs, maxHintAgeMs);
+            boolean oppBidFresh = isHintFieldAuthoritative(
+                    isUp ? lastHintDownBidTimeMs : lastHintUpBidTimeMs, nowMs, maxHintAgeMs);
+            int explicit = explicitFresh ? (isUp ? lastHintUpAskTick : lastHintDownAskTick) : (MAX_TICK + 1);
+            int oppBid = oppBidFresh ? (isUp ? lastHintDownBidTick : lastHintUpBidTick) : -1;
+            int comp = oppBid >= 0 ? (MAX_TICK - oppBid) : (MAX_TICK + 1);
+            return Math.min(explicit, comp);
         }
     }
 
@@ -397,11 +688,49 @@ public class PolymarketOrderBook {
     }
 
     /**
-     * Reconciles strategy-consumed liquidity memory against newly populated snapshot levels,
-     * updates {@code lastUpdateTimeMs} if positive, and recomputes BBO pointers via {@code O(1)} bitset scans.
+     * Handles an incoming empty {@code book} snapshot ({@code bids: [], asks: []}) received from the wire.
+     * <p>
+     * Because Polymarket binary markets mirror orders across UP and DOWN tokens, a one-sided empty snapshot
+     * while the opposite side still holds resting depth indicates a buggy backend/edge node (observed thousands
+     * of times 5 ms before the real snapshot on active markets) or a degraded shard. In that case, existing
+     * resting depth on {@code isUp} is preserved (avoiding spurious book wipes) while latching an empty-book
+     * anomaly timestamp without advancing {@link #getLastDepthUpdateTimeMs()}. When the opposite side is already
+     * empty (e.g. post-expiry market close), {@code isUp} is cleared normally.
      *
      * @param isUp        {@code true} for UP book, {@code false} for DOWN book
-     * @param timestampMs snapshot receipt timestamp in epoch milliseconds UTC ({@code > 0} updates {@code lastUpdateTimeMs})
+     * @param timestampMs snapshot receipt timestamp in epoch milliseconds UTC
+     */
+    public void onEmptyBookSnapshot(boolean isUp, long timestampMs) {
+        boolean oppositeHasDepth = isUp
+                ? (bestDownBidTick >= 0 || bestDownAskTick <= MAX_TICK)
+                : (bestUpBidTick >= 0 || bestUpAskTick <= MAX_TICK);
+        if (!oppositeHasDepth) {
+            clearSideForSnapshot(isUp);
+            finishBookSnapshot(isUp, timestampMs);
+            return;
+        }
+        long anomalyTs = timestampMs > 0L ? timestampMs : (lastUpdateTimeMs > 0L ? lastUpdateTimeMs : 1L);
+        if (isUp) {
+            if (emptyBookAnomalyUpSinceMs == 0L) {
+                emptyBookAnomalyUpSinceMs = anomalyTs;
+            }
+        } else {
+            if (emptyBookAnomalyDownSinceMs == 0L) {
+                emptyBookAnomalyDownSinceMs = anomalyTs;
+            }
+        }
+        if (timestampMs > 0L) {
+            this.lastUpdateTimeMs = timestampMs;
+        }
+    }
+
+    /**
+     * Reconciles strategy-consumed liquidity memory against newly populated snapshot levels,
+     * updates {@code lastUpdateTimeMs} (and {@code lastDepthUpdateTimeMs} when non-empty),
+     * and recomputes BBO pointers via {@code O(1)} bitset scans.
+     *
+     * @param isUp        {@code true} for UP book, {@code false} for DOWN book
+     * @param timestampMs snapshot receipt timestamp in epoch milliseconds UTC ({@code > 0} updates timestamps)
      */
     public void finishBookSnapshot(boolean isUp, long timestampMs) {
         mutationVersion++;
@@ -409,16 +738,31 @@ public class PolymarketOrderBook {
         if (timestampMs > 0L) {
             this.lastUpdateTimeMs = timestampMs;
         }
+        boolean sideHasDepth;
         if (isUp) {
             reconcileConsumed(upBids, upBidsConsumed, upBidConsumedMask);
             reconcileConsumed(upAsks, upAsksConsumed, upAskConsumedMask);
             bestUpBidTick = findNextBidFrom(MAX_TICK, upBids, upBidMask, upBidsConsumed);
             bestUpAskTick = findNextAskFrom(0, upAsks, upAskMask, upAsksConsumed);
+            sideHasDepth = (bestUpBidTick >= 0 || bestUpAskTick <= MAX_TICK);
+            if (sideHasDepth) {
+                emptyBookAnomalyUpSinceMs = 0L;
+            }
         } else {
             reconcileConsumed(downBids, downBidsConsumed, downBidConsumedMask);
             reconcileConsumed(downAsks, downAsksConsumed, downAskConsumedMask);
             bestDownBidTick = findNextBidFrom(MAX_TICK, downBids, downBidMask, downBidsConsumed);
             bestDownAskTick = findNextAskFrom(0, downAsks, downAskMask, downAsksConsumed);
+            sideHasDepth = (bestDownBidTick >= 0 || bestDownAskTick <= MAX_TICK);
+            if (sideHasDepth) {
+                emptyBookAnomalyDownSinceMs = 0L;
+            }
+        }
+        if (sideHasDepth) {
+            if (timestampMs > 0L) {
+                this.lastDepthUpdateTimeMs = timestampMs;
+            }
+            this.lastDepthServerLagMs = this.lastFrameServerLagMs;
         }
     }
 
@@ -444,6 +788,13 @@ public class PolymarketOrderBook {
         mutationVersion++;
         if (timestampMs > 0L) {
             this.lastUpdateTimeMs = timestampMs;
+            this.lastDepthUpdateTimeMs = timestampMs;
+        }
+        this.lastDepthServerLagMs = this.lastFrameServerLagMs;
+        if (isUp) {
+            this.emptyBookAnomalyUpSinceMs = 0L;
+        } else {
+            this.emptyBookAnomalyDownSinceMs = 0L;
         }
         double cleanSize = size > 0.0 ? size : 0.0;
         double prevEffDepth = getRestingDepthAtTick(isUp, isBid, tick);
@@ -500,21 +851,30 @@ public class PolymarketOrderBook {
         if (timestampMs > 0L) {
             this.lastUpdateTimeMs = timestampMs;
         }
+        long hintTs = timestampMs > 0L ? timestampMs : (lastUpdateTimeMs > 0L ? lastUpdateTimeMs : 1L);
         if (isUp) {
             if (bestBidTick >= 0 && bestBidTick <= MAX_TICK) {
+                lastHintUpBidTick = bestBidTick;
+                lastHintUpBidTimeMs = hintTs;
                 pruneRawBidsAboveTick(upBids, upBidMask, upBidsConsumed, upBidConsumedMask, bestBidTick, true);
                 pruneRawAsksBelowTick(upAsks, upAskMask, upAsksConsumed, upAskConsumedMask, bestBidTick + 1, true);
             }
             if (bestAskTick >= 0 && bestAskTick <= MAX_TICK) {
+                lastHintUpAskTick = bestAskTick;
+                lastHintUpAskTimeMs = hintTs;
                 pruneRawAsksBelowTick(upAsks, upAskMask, upAsksConsumed, upAskConsumedMask, bestAskTick, true);
                 pruneRawBidsAboveTick(upBids, upBidMask, upBidsConsumed, upBidConsumedMask, bestAskTick - 1, true);
             }
         } else {
             if (bestBidTick >= 0 && bestBidTick <= MAX_TICK) {
+                lastHintDownBidTick = bestBidTick;
+                lastHintDownBidTimeMs = hintTs;
                 pruneRawBidsAboveTick(downBids, downBidMask, downBidsConsumed, downBidConsumedMask, bestBidTick, false);
                 pruneRawAsksBelowTick(downAsks, downAskMask, downAsksConsumed, downAskConsumedMask, bestBidTick + 1, false);
             }
             if (bestAskTick >= 0 && bestAskTick <= MAX_TICK) {
+                lastHintDownAskTick = bestAskTick;
+                lastHintDownAskTimeMs = hintTs;
                 pruneRawAsksBelowTick(downAsks, downAskMask, downAsksConsumed, downAskConsumedMask, bestAskTick, false);
                 pruneRawBidsAboveTick(downBids, downBidMask, downBidsConsumed, downBidConsumedMask, bestAskTick - 1, false);
             }

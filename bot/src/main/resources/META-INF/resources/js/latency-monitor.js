@@ -31,6 +31,8 @@
         customFromMs: null,
         customToMs: null,
         probeEnabled: true,
+        probeOrderTripped: false,
+        probeTripReason: "",
         legendSelected: {},
         mainChart: null,
         appChart: null,
@@ -111,8 +113,21 @@
         }
         var probeBtn = document.getElementById("latencyProbeBtn");
         if (probeBtn) {
-            probeBtn.classList.toggle("active-probe", state.probeEnabled);
-            probeBtn.textContent = state.probeEnabled ? "Probe 10s: ON" : "Probe 10s: OFF";
+            var tripped = !!state.probeOrderTripped;
+            probeBtn.classList.toggle("active-probe", state.probeEnabled && !tripped);
+            if (tripped) {
+                probeBtn.textContent = "Probe TRIPPED (Reset)";
+                probeBtn.style.background = "#dc2626";
+                probeBtn.style.borderColor = "#ef4444";
+                probeBtn.style.color = "#ffffff";
+                probeBtn.title = "Order probes halted by fill circuit breaker: " + (state.probeTripReason || "UNEXPECTED_FILL") + " — click to reset";
+            } else {
+                probeBtn.style.background = "";
+                probeBtn.style.borderColor = "";
+                probeBtn.style.color = "";
+                probeBtn.textContent = state.probeEnabled ? "Probe 10s: ON" : "Probe 10s: OFF";
+                probeBtn.title = "Toggle 10s canary probes";
+            }
         }
     }
 
@@ -667,6 +682,8 @@
             }
             var data = await res.json();
             state.probeEnabled = !!data.probeEnabled;
+            state.probeOrderTripped = !!data.probeOrderTripped;
+            state.probeTripReason = data.probeTripReason || "";
             updateToolbarUi();
             renderKpis(data);
             renderCharts(data);
@@ -748,11 +765,13 @@
         if (probeBtn) {
             probeBtn.addEventListener("click", async function () {
                 try {
-                    var target = !state.probeEnabled;
+                    var target = state.probeOrderTripped ? true : !state.probeEnabled;
                     var res = await fetch("/api/telemetry/order-latency/probe?enabled=" + target, { method: "POST" });
                     if (res.ok) {
                         var payload = await res.json();
                         state.probeEnabled = !!payload.enabled;
+                        state.probeOrderTripped = !!payload.orderTripped;
+                        state.probeTripReason = payload.tripReason || "";
                         updateToolbarUi();
                     }
                 } catch (ignored) {

@@ -199,7 +199,8 @@ class LiveOrderExecutionManagerTest {
         long wsNs = System.nanoTime();
         tracker.onUserWsEvent(clobIds.get(0), "CANCELLATION", wsNs);
         tracker.onUserWsEvent(clobIds.get(1), "TRADE", wsNs);
-        int recordedMakerCancels = tracker.query(0L, System.currentTimeMillis() + 5_000L, "LIVE_ORDER", "5m", "RAW", 0, false, 10)
+        int recordedMakerCancels = tracker.query(
+                        0L, System.currentTimeMillis() + 5_000L, "LIVE_ORDER", "5m", "RAW", 0, false, 10, false, null)
                 .summary().get("MAKER_CANCEL").count();
         assertThat(recordedMakerCancels).isEqualTo(3);
     }

@@ -1942,4 +1942,44 @@ class ParameciumMakerStrategyTest {
         book.setSnapshotLevel(false, false, downAskTick, 100.0);
         book.finishBookSnapshot(false, tsMs);
     }
+
+    @Test
+    void shouldImmediatelyCancelAllRestingOrdersAndPauseQuotingWhenOrderBookDegrades() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(ParameciumMakerStrategyConfig.defaults());
+        CoreTradingEngine engine = createImmediateFixture(book, strategy, 5_000.0).engine();
+
+        long cStartSec = 1_797_434_100L;
+        long cStartMs = cStartSec * 1_000L;
+        engine.beginCandleCycle(cStartSec, cStartSec + 300L, 50_000.0, UP_TOKEN, DOWN_TOKEN, true);
+        engine.applyAuthoritativeTargetPrice(cStartSec, 50_000.0, cStartMs);
+
+        long t10s = cStartMs + 10_000L;
+        engine.onPolyBoltCryptoPrice(t10s, "btcusd", "chainlink", 50_000.0, t10s);
+        engine.onCoinbaseUsdTrade(t10s, 50_000.0, 0.5, true);
+        setBook(book, t10s, 4_900, 5_100, 4_900, 5_100);
+        engine.onOrderBookUpdated(t10s);
+
+        assertThat(engine.getOpenOrders()).isNotEmpty();
+
+        // Trigger book-vs-hint divergence > 5c (Dec 16 split-brain scenario)
+        long tDegraded = t10s + 500L;
+        book.applyBboHint(true, 1_000, 1_100, tDegraded);
+        book.applyBboHint(false, 8_900, 9_000, tDegraded);
+        engine.onOrderBookUpdated(tDegraded);
+
+        assertThat(engine.isOrderBookHealthy()).isFalse();
+        assertThat(engine.getOpenOrders()).isEmpty();
+
+        // Subsequent CEX ticks while book remains degraded MUST NOT place new quotes
+        engine.onCoinbaseUsdTrade(tDegraded + 100L, 50_001.0, 0.5, true);
+        assertThat(engine.getOpenOrders()).isEmpty();
+
+        // Recovery via fresh full snapshot resumes quoting
+        long tRecover = tDegraded + 500L;
+        setBook(book, tRecover, 4_900, 5_100, 4_900, 5_100);
+        engine.onOrderBookUpdated(tRecover);
+        assertThat(engine.isOrderBookHealthy()).isTrue();
+        assertThat(engine.getOpenOrders()).isNotEmpty();
+    }
 }

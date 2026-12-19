@@ -90,7 +90,7 @@ class OrderLatencyTrackerTest {
         tracker.onHttpCompleted(orderId, OrderLatencyCategory.MAKER_CANCEL, ct2, true, "OK");
         tracker.onUserWsEvent(orderId, "CANCELLATION", wsCancel);
 
-        OrderLatencyQueryDto dto = tracker.query(baseMs - 1_000L, baseMs + 10_000L, "ALL", "ALL", "RAW", 0, true, 10);
+        OrderLatencyQueryDto dto = tracker.query(baseMs - 1_000L, baseMs + 10_000L, "ALL", "ALL", "RAW", 0, true, 10, false, "");
         assertThat(dto.points()).hasSize(2);
 
         CategoryStatsDto placeStats = dto.summary().get("MAKER_PLACE");
@@ -121,7 +121,7 @@ class OrderLatencyTrackerTest {
         tracker.onHttpCompleted("0x1111", OrderLatencyCategory.MAKER_PLACE, t2, true, "OK");
 
         // Before 2s grace expires, sample is not yet finalized
-        assertThat(tracker.query(null, null, "ALL", "ALL", "RAW", 0, true, 10).points()).isEmpty();
+        assertThat(tracker.query(null, null, "ALL", "ALL", "RAW", 0, true, 10, false, "").points()).isEmpty();
 
         clock.advanceMs(2_050L);
         tracker.sweepExpiredInFlight();
@@ -135,7 +135,7 @@ class OrderLatencyTrackerTest {
                 "", "5m", 29_000L, 1.0, 200.0, 201.0, 220.0, 15L, true, "OK"));
         clock.advanceMs(5_000L);
 
-        OrderLatencyQueryDto all = tracker.query(baseMs, clock.millis(), "ALL", "ALL", "P95", 10, true, 10);
+        OrderLatencyQueryDto all = tracker.query(baseMs, clock.millis(), "ALL", "ALL", "P95", 10, true, 10, false, "");
         CategoryStatsDto allPlace = all.summary().get("MAKER_PLACE");
         assertThat(allPlace.count()).isEqualTo(3);
         assertThat(allPlace.probeCount()).isEqualTo(2);
@@ -146,7 +146,7 @@ class OrderLatencyTrackerTest {
         assertThat(all.points().getFirst().tf()).isEqualTo("5m");
         assertThat(all.points().getFirst().cnt()).isEqualTo(3);
 
-        OrderLatencyQueryDto liveOnly = tracker.query(baseMs, clock.millis(), "LIVE_ORDER", "ALL", "RAW", 0, true, 10);
+        OrderLatencyQueryDto liveOnly = tracker.query(baseMs, clock.millis(), "LIVE_ORDER", "ALL", "RAW", 0, true, 10, false, "");
         assertThat(liveOnly.points()).hasSize(1);
         assertThat(liveOnly.points().getFirst().inst()).isEqualTo("almach-5m");
         assertThat(liveOnly.points().getFirst().wsMs()).isNull();
@@ -154,7 +154,7 @@ class OrderLatencyTrackerTest {
         // Advance past UTC midnight and verify pruning of previous UTC day
         long nextDayMs = LocalDate.of(2026, 12, 6).atTime(0, 0, 10).toInstant(ZoneOffset.UTC).toEpochMilli();
         clock.advanceMs(nextDayMs - clock.millis());
-        OrderLatencyQueryDto afterMidnight = tracker.query(null, null, "ALL", "ALL", "RAW", 0, true, 10);
+        OrderLatencyQueryDto afterMidnight = tracker.query(null, null, "ALL", "ALL", "RAW", 0, true, 10, false, "");
         assertThat(afterMidnight.totalSamplesToday()).isZero();
         storage.close();
     }
@@ -173,10 +173,10 @@ class OrderLatencyTrackerTest {
         tracker.onHttpCompleted("0xcancel-only", OrderLatencyCategory.MAKER_CANCEL, ct0 + 120_000_000L, true, "OK");
         tracker.onUserWsEvent("0xcancel-only", "TRADE", ct0 + 130_000_000L);
         // Should still be waiting for CANCELLATION (not finalized by TRADE)
-        assertThat(tracker.query(baseMs - 1000, baseMs + 10_000, "ALL", "ALL", "RAW", 0, true, 10).points()).isEmpty();
+        assertThat(tracker.query(baseMs - 1000, baseMs + 10_000, "ALL", "ALL", "RAW", 0, true, 10, false, "").points()).isEmpty();
 
         tracker.onUserWsEvent("0xcancel-only", "CANCELLATION", ct0 + 155_000_000L);
-        assertThat(tracker.query(baseMs - 1000, baseMs + 10_000, "ALL", "ALL", "RAW", 0, true, 10).points())
+        assertThat(tracker.query(baseMs - 1000, baseMs + 10_000, "ALL", "ALL", "RAW", 0, true, 10, false, "").points())
                 .singleElement()
                 .satisfies(p -> assertThat(p.wsMs()).isCloseTo(155.0, within(0.05)));
 
@@ -189,7 +189,7 @@ class OrderLatencyTrackerTest {
                 "", "", -1L, 0.0, 10.0, 10.0, null, -1L, true, "OK"));
         clock.advanceMs(6_000L);
 
-        OrderLatencyQueryDto sortedDto = tracker.query(baseMs, clock.millis(), "ALL", "ALL", "RAW", 0, true, 10);
+        OrderLatencyQueryDto sortedDto = tracker.query(baseMs, clock.millis(), "ALL", "ALL", "RAW", 0, true, 10, false, "");
         assertThat(sortedDto.summary().get("BASELINE_TIME").lastMs()).isCloseTo(30.0, within(0.05));
         assertThat(sortedDto.points())
                 .filteredOn(p -> "BASELINE_TIME".equals(p.cat()))
@@ -215,7 +215,7 @@ class OrderLatencyTrackerTest {
                 baseMs + 2_800L, OrderLatencyCategory.MAKER_PLACE, OrderLatencySource.PROBE,
                 "", "15m", 140_000L, 1.0, 180.0, 181.0, 190.0, 10L, true, "OK"));
 
-        OrderLatencyQueryDto bucketedAll = tracker.query(baseMs, clock.millis(), "ALL", "ALL", "P50", 10, true, 10);
+        OrderLatencyQueryDto bucketedAll = tracker.query(baseMs, clock.millis(), "ALL", "ALL", "P50", 10, true, 10, false, "");
         assertThat(bucketedAll.points())
                 .filteredOn(p -> "MAKER_PLACE".equals(p.cat()))
                 .extracting(OrderLatencyQueryDto.LatencyPointDto::tf, OrderLatencyQueryDto.LatencyPointDto::totMs)
@@ -226,7 +226,7 @@ class OrderLatencyTrackerTest {
         assertThat(bucketedAll.timeframeSummary().get("5m").get("MAKER_PLACE").p50Ms()).isCloseTo(951.0, within(0.05));
         assertThat(bucketedAll.timeframeSummary().get("15m").get("MAKER_PLACE").p50Ms()).isCloseTo(181.0, within(0.05));
 
-        OrderLatencyQueryDto only15m = tracker.query(baseMs, clock.millis(), "ALL", "15m", "RAW", 0, true, 10);
+        OrderLatencyQueryDto only15m = tracker.query(baseMs, clock.millis(), "ALL", "15m", "RAW", 0, true, 10, false, "");
         assertThat(only15m.points())
                 .extracting(OrderLatencyQueryDto.LatencyPointDto::cat, OrderLatencyQueryDto.LatencyPointDto::tf)
                 .containsExactlyInAnyOrder(
@@ -354,13 +354,65 @@ class OrderLatencyTrackerTest {
         assertThat(recentOne).extracting(OrderLatencySample::timestampMs)
                 .containsExactly(baseMs + 5_000L);
 
-        OrderLatencyQueryDto raw = tracker.query(baseMs - 1_000L, baseMs + 10_000L, "LIVE_ORDER", "5m", "RAW", 0, true, 10);
+        OrderLatencyQueryDto raw = tracker.query(baseMs - 1_000L, baseMs + 10_000L, "LIVE_ORDER", "5m", "RAW", 0, true, 10, false, "");
         assertThat(raw.points())
                 .extracting(OrderLatencyQueryDto.LatencyPointDto::cat, OrderLatencyQueryDto.LatencyPointDto::out)
                 .contains(
                         org.assertj.core.groups.Tuple.tuple("MAKER_CANCEL", "EARLY_MISS"),
                         org.assertj.core.groups.Tuple.tuple("MAKER_PLACE", "ALREADY_CANCELED"));
 
+        storage.close();
+    }
+
+    @Test
+    void shouldDetectAllUnexpectedProbeFillSignalsClassifyMaintenanceAndNotifyProbeFillListener() {
+        long baseMs = LocalDate.of(2026, 12, 16).atTime(15, 25, 0).toInstant(ZoneOffset.UTC).toEpochMilli();
+        MutableClock clock = new MutableClock(baseMs);
+        DailyOrderLatencyStorageManager storage = new DailyOrderLatencyStorageManager(tempDir.toString(), new ObjectMapper());
+        OrderLatencyTracker tracker = new OrderLatencyTracker(storage, clock);
+
+        // Matched status or txHashes or non-zero makingAmount must NEVER be treated as expected FOK miss
+        var matchedNoAmt = new cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse(
+                "", "0x1", "0", "0", "matched", java.util.List.of(), true);
+        var txHashOnly = new cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse(
+                "", "0x2", "0", "0", "live", java.util.List.of("0xtxhash"), true);
+        var usdcFilledOnly = new cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse(
+                "", "0x3", "0", "1.00", "live", java.util.List.of(), true);
+        assertThat(OrderLatencyTracker.isUnexpectedProbeFill(matchedNoAmt)).isTrue();
+        assertThat(OrderLatencyTracker.isExpectedFokMiss(matchedNoAmt, null)).isFalse();
+        assertThat(OrderLatencyTracker.classifyOrderOutcome(matchedNoAmt, null, true, true)).isEqualTo("UNEXPECTED_FILL");
+        assertThat(OrderLatencyTracker.isUnexpectedProbeFill(txHashOnly)).isTrue();
+        assertThat(OrderLatencyTracker.isUnexpectedProbeFill(usdcFilledOnly)).isTrue();
+
+        // Polymarket daily maintenance classifications (must take precedence over FOK text and never false-match generic errors)
+        var restartResp = new cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse(
+                "HTTP 425: matching engine restarting", "", "", "", "rejected", java.util.List.of(), false);
+        var postOnlyModeResp = new cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse(
+                "HTTP 400: FOK rejected — market is in post-only mode", "", "", "", "rejected", java.util.List.of(), false);
+        var genericBusyResp = new cz.polymarket.bot.connector.polymarket.clob.ClobOrderResponse(
+                "matching engine busy on order 0x425abc", "", "", "", "rejected", java.util.List.of(), false);
+        assertThat(OrderLatencyTracker.classifyOrderOutcome(restartResp, null, true, true)).isEqualTo("ENGINE_RESTARTING");
+        assertThat(OrderLatencyTracker.classifyOrderOutcome(postOnlyModeResp, null, true, true)).isEqualTo("MARKET_POST_ONLY");
+        assertThat(OrderLatencyTracker.classifyOrderOutcome(genericBusyResp, null, false, false)).isEqualTo("REJECTED");
+
+        // /ws/user TRADE event on a probe order ID fires ProbeFillListener immediately; live order ID does NOT
+        java.util.List<String> trips = new java.util.ArrayList<>();
+        tracker.setProbeFillListener((orderId, reason) -> trips.add(orderId + ":" + reason));
+
+        tracker.registerInFlight("0xProbeFill", OrderLatencyCategory.MAKER_PLACE, OrderLatencySource.PROBE,
+                "", "15m", 120_000L, 4L, 1_000L, 2_000L, true);
+        tracker.registerInFlight("0xLiveFill", OrderLatencyCategory.MAKER_PLACE, OrderLatencySource.LIVE_ORDER,
+                "pm-15m", "15m", 120_000L, 4L, 1_000L, 2_000L, true);
+
+        tracker.onUserWsEvent("0xLiveFill", "TRADE", 3_000L);
+        assertThat(trips).isEmpty();
+
+        tracker.onUserWsEvent("0xProbeFill", "TRADE", 4_000L);
+        assertThat(trips).containsExactly("0xprobefill:WS_USER_TRADE");
+
+        OrderLatencyQueryDto dto = tracker.query(null, null, "ALL", "ALL", "RAW", 0, true, 10, true, "WS_USER_TRADE");
+        assertThat(dto.probeOrderTripped()).isTrue();
+        assertThat(dto.probeTripReason()).isEqualTo("WS_USER_TRADE");
         storage.close();
     }
 }

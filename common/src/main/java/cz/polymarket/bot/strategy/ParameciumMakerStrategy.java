@@ -592,6 +592,17 @@ public class ParameciumMakerStrategy
     }
 
     @Override
+    public void onOrderBookDegraded(long timestampMs) {
+        if (context == null || !hasAnyLocalRestingOrder()) {
+            return;
+        }
+        long nowMs = timestampMs > 0L ? timestampMs : lastQuoteTsMs;
+        cancelAllSideSlots(true, nowMs);
+        cancelAllSideSlots(false, nowMs);
+        flushPreparedCancels();
+    }
+
+    @Override
     public void onExecutionReport(ExecutionReport report) {
         if (report == null) {
             return;
@@ -905,7 +916,7 @@ public class ParameciumMakerStrategy
                 return;
             }
         }
-        if (shutdownRequested || (activeCandleEndMs - nowMs) < minTauMs) {
+        if (shutdownRequested || (activeCandleEndMs - nowMs) < minTauMs || !context.isOrderBookHealthy()) {
             cancelAllSideSlots(true, nowMs);
             cancelAllSideSlots(false, nowMs);
             flushPreparedCancels();
@@ -1086,6 +1097,12 @@ public class ParameciumMakerStrategy
             }
 
             long bookTsMs = latestBookTimestampMs();
+            if (!context.isOrderBookHealthy()) {
+                cancelAllSideSlots(true, nowMs);
+                cancelAllSideSlots(false, nowMs);
+                flushPreparedCancels();
+                return;
+            }
             boolean bookFresh = bookTsMs > 0L
                     && (nowMs - bookTsMs) <= maxQuoteAgeMs
                     && Double.isFinite(lastBestBidUp) && Double.isFinite(lastBestAskUp)

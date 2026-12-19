@@ -118,6 +118,16 @@ public interface StrategyContext {
     }
 
     /**
+     * Returns whether the underlying Polymarket CLOB order book is currently healthy, synchronized
+     * with live exchange {@code best_bid_ask} hints, and free of sustained degradation anomalies.
+     *
+     * @return {@code true} if the order book is safe to quote and sweep against
+     */
+    default boolean isOrderBookHealthy() {
+        return true;
+    }
+
+    /**
      * Returns the effective peer resting share depth at {@code tick} on {@code side}, automatically
      * subtracting the strategy's own resting shares on {@code LIVE} gateways so {@code LIVE}, {@code PAPER},
      * and {@code BACKTEST} observe identical peer-only depth.

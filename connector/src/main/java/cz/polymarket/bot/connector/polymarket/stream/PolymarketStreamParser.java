@@ -36,6 +36,7 @@ public class PolymarketStreamParser {
 
     private static final byte[] BYTES_BIDS = "\"bids\"".getBytes(StandardCharsets.UTF_8);
     private static final byte[] BYTES_ASKS = "\"asks\"".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] BYTES_PRICE_KEY = "\"price\"".getBytes(StandardCharsets.UTF_8);
     private static final byte[] BYTES_PRICE_CHANGES = "\"price_changes\"".getBytes(StandardCharsets.UTF_8);
     private static final byte[] BYTES_BEST_BID_ASK = "best_bid_ask".getBytes(StandardCharsets.UTF_8);
     private static final byte[] BYTES_PRICE_CHANGE = "price_change".getBytes(StandardCharsets.UTF_8);
@@ -449,10 +450,6 @@ public class PolymarketStreamParser {
             }
         }
 
-        if (serverTimestampMs > 0L) {
-            sink.updateObservedLatency(recvTimestampMs, serverTimestampMs);
-        }
-
         if ("book".equals(eventType) || (eventType.isEmpty() && hasBookArrays)) {
             int side = sink.resolveTokenSide(assetId);
             if (side < 0) {
@@ -461,6 +458,13 @@ public class PolymarketStreamParser {
             boolean isUp = (side == 1);
             if (!sink.tryAcceptServerTimestamp(isUp, serverTimestampMs)) {
                 return false;
+            }
+            if (serverTimestampMs > 0L) {
+                sink.updateObservedLatency(recvTimestampMs, serverTimestampMs);
+            }
+            if (scratch.bookBidsCount == 0 && scratch.bookAsksCount == 0) {
+                sink.onEmptyBookSnapshot(isUp, recvTimestampMs);
+                return true;
             }
             sink.onBookSnapshotStart(isUp);
             for (int i = 0; i < scratch.bookBidsCount; i++) {
@@ -490,6 +494,9 @@ public class PolymarketStreamParser {
             boolean acceptDown = touchesDown && sink.tryAcceptServerTimestamp(false, serverTimestampMs);
             if (!acceptUp && !acceptDown) {
                 return false;
+            }
+            if (serverTimestampMs > 0L) {
+                sink.updateObservedLatency(recvTimestampMs, serverTimestampMs);
             }
 
             boolean mutated = false;
@@ -550,6 +557,9 @@ public class PolymarketStreamParser {
             if (!sink.tryAcceptServerTimestamp(isUp, serverTimestampMs)) {
                 return false;
             }
+            if (serverTimestampMs > 0L) {
+                sink.updateObservedLatency(recvTimestampMs, serverTimestampMs);
+            }
             sink.onBboHint(isUp, bestBidTick, bestAskTick, recvTimestampMs);
             sink.onPriceChangeFrameEnd(recvTimestampMs);
             return true;
@@ -558,6 +568,9 @@ public class PolymarketStreamParser {
         if ("last_trade_price".equals(eventType) && tradePrice > 0.0 && tradeSize > 0.0) {
             int side = sink.resolveTokenSide(assetId);
             if (side >= 0) {
+                if (serverTimestampMs > 0L) {
+                    sink.updateObservedLatency(recvTimestampMs, serverTimestampMs);
+                }
                 int tick = priceToValidTick(tradePrice);
                 if (tick > 0) {
                     sink.onLastTrade(side == 1, tradeIsBuy, tick, tradeSize, serverTimestampMs, recvTimestampMs);
@@ -727,12 +740,19 @@ public class PolymarketStreamParser {
         return false;
     }
 
+    /**
+     * Zero-allocation byte scan detecting a non-empty dual-book snapshot frame so batch ingestion can
+     * fast-forward superseded prior frames. Requiring {@code "price"} prevents both-sides-empty dual-book
+     * frames from dropping real deltas; a mixed frame with one populated side and one empty side can still
+     * pass this coarse pre-filter, and its empty side is safely absorbed downstream by {@code onEmptyBookSnapshot}.
+     */
     private static boolean isFullDualBookSnapshot(byte[] rawBytes, byte[] upTokenBytes, byte[] downTokenBytes) {
         if (rawBytes == null || rawBytes.length < 64) {
             return false;
         }
         return indexOfBytes(rawBytes, BYTES_BIDS, 0) >= 0
                 && indexOfBytes(rawBytes, BYTES_ASKS, 0) >= 0
+                && indexOfBytes(rawBytes, BYTES_PRICE_KEY, 0) >= 0
                 && indexOfBytes(rawBytes, upTokenBytes, 0) >= 0
                 && indexOfBytes(rawBytes, downTokenBytes, 0) >= 0;
     }

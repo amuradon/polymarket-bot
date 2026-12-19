@@ -1482,7 +1482,6 @@ public class BacktestEngine {
             BacktestEvent.PolymarketClobFrameEvent frame) {
         long receiptTs = frame.timestampMs();
         long serverTs = frame.serverTimestampMs();
-        orderBook.updateObservedLatency(receiptTs, serverTs);
 
         return switch (frame.eventCode()) {
             case BacktestEvent.PolymarketClobFrameEvent.EVENT_BOOK -> {
@@ -1490,11 +1489,17 @@ public class BacktestEngine {
                 if (!orderBook.tryAcceptServerTimestamp(isUp, serverTs)) {
                     yield false;
                 }
+                orderBook.updateObservedLatency(receiptTs, serverTs);
+                int n = frame.levelCount();
+                if (n == 0) {
+                    orderBook.onEmptyBookSnapshot(isUp, receiptTs);
+                    yield true;
+                }
                 orderBook.clearSideForSnapshot(isUp);
                 boolean[] isBidFlags = frame.isBidFlags();
                 int[] ticks = frame.ticks();
                 double[] sizes = frame.sizes();
-                for (int i = 0, n = frame.levelCount(); i < n; i++) {
+                for (int i = 0; i < n; i++) {
                     orderBook.setSnapshotLevel(isUp, isBidFlags[i], ticks[i], sizes[i]);
                 }
                 orderBook.finishBookSnapshot(isUp, receiptTs);
@@ -1524,6 +1529,7 @@ public class BacktestEngine {
                 if (!acceptUp && !acceptDown) {
                     yield false;
                 }
+                orderBook.updateObservedLatency(receiptTs, serverTs);
                 for (int i = 0; i < n; i++) {
                     boolean sideUp = isUpFlags[i];
                     if ((sideUp && acceptUp) || (!sideUp && acceptDown)) {
@@ -1577,10 +1583,14 @@ public class BacktestEngine {
 
         boolean applied = false;
         if (hasUp && (!checkServerTimestamp || orderBook.tryAcceptServerTimestamp(true, frame.serverTimestampMs()))) {
+            orderBook.updateObservedLatency(frame.timestampMs(), frame.serverTimestampMs());
             orderBook.applyBboHint(true, upBid, upAsk, frame.timestampMs());
             applied = true;
         }
         if (hasDown && (!checkServerTimestamp || orderBook.tryAcceptServerTimestamp(false, frame.serverTimestampMs()))) {
+            if (!applied) {
+                orderBook.updateObservedLatency(frame.timestampMs(), frame.serverTimestampMs());
+            }
             orderBook.applyBboHint(false, downBid, downAsk, frame.timestampMs());
             applied = true;
         }

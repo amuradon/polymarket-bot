@@ -1057,4 +1057,47 @@ class ReconnectingWebSocketStreamTest {
 
         stream.stop();
     }
+
+    @Test
+    void shouldForceReconnectWhenTriggeredByExternalDegradationWatchdog() throws Exception {
+        AtomicInteger connectionCount = new AtomicInteger(0);
+        List<String> receivedData = new CopyOnWriteArrayList<>();
+
+        server = vertx.createHttpServer()
+                .webSocketHandler(ws -> {
+                    int attempt = connectionCount.incrementAndGet();
+                    ws.textMessageHandler(msg -> ws.writeTextMessage("{\"attempt\":" + attempt + "}"));
+                });
+
+        int port = server.listen(0).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS).actualPort();
+        ReconnectingWebSocketStream stream = new ReconnectingWebSocketStream(
+                vertx,
+                "FORCE-RECONNECT-WS",
+                "ws://127.0.0.1:" + port + "/ws/force-reconnect",
+                () -> List.of("{\"action\":\"subscribe\"}"),
+                (rawJson, recvTs) -> receivedData.add(rawJson),
+                60L,
+                0L
+        );
+        stream.start();
+
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> {
+                    assertThat(stream.getState()).isEqualTo(ConnectionState.CONNECTED);
+                    assertThat(receivedData).contains("{\"attempt\":1}");
+                });
+
+        assertThat(stream.forceReconnect("book_hint_divergence")).isTrue();
+
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> {
+                    assertThat(connectionCount.get()).isGreaterThanOrEqualTo(2);
+                    assertThat(receivedData).contains("{\"attempt\":2}");
+                });
+
+        stream.stop();
+        assertThat(stream.forceReconnect("stopped")).isFalse();
+    }
 }

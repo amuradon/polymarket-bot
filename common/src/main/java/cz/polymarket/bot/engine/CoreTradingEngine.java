@@ -69,6 +69,21 @@ public class CoreTradingEngine implements
     /** Default maximum allowed quote age in milliseconds ({@code 0} disables engine-level staleness rejection so strategy-level guards govern). */
     public static final long DEFAULT_MAX_QUOTE_AGE_MS = 0L;
 
+    /** Default maximum L2 depth age (ms) used by canonical orderbook health checks when {@code maxQuoteAgeMs == 0}. */
+    public static final long DEFAULT_BOOK_HEALTH_MAX_DEPTH_AGE_MS = 10_000L;
+
+    /** Default maximum allowed CLOB exchange-to-local server lag (ms) before treating the orderbook as degraded. */
+    public static final long DEFAULT_BOOK_HEALTH_MAX_SERVER_LAG_MS = 5_000L;
+
+    /** Default maximum allowed book-vs-hint BBO divergence in 1-bps ticks ({@code 500 = $0.05}) before treating the orderbook as degraded. */
+    public static final int DEFAULT_BOOK_HEALTH_MAX_HINT_DIVERGENCE_TICKS = 500;
+
+    /** Default persistence threshold (ms) before an unrecovered one-sided empty {@code book} snapshot degrades health. */
+    public static final long DEFAULT_BOOK_HEALTH_EMPTY_BOOK_PERSIST_MS = 1_000L;
+
+    /** Maximum oracle lag (ms) accepted on live {@code price.crypto} reconnect replay ticks before dropping stale historical bursts. */
+    public static final long MAX_POLYBOLT_REPLAY_LAG_MS = 15_000L;
+
     /** Default simulated mid-candle {@code MERGE} settlement delay in milliseconds ({@code 5,000 ms}). */
     public static final long DEFAULT_MERGE_SETTLEMENT_DELAY_MS = 5_000L;
     /** Default simulated post-resolution {@code REDEEM} settlement delay in milliseconds ({@code 31,000 ms}). */
@@ -387,6 +402,8 @@ public class CoreTradingEngine implements
 
     // Diagnostics counters updated lazily or on rare order/stale events
     private long staleQuotesSkipped = 0L;
+    private long degradedOrderBookSkips = 0L;
+    private boolean orderBookDegradedNotified = false;
     private long lastQuoteAgeMs = 0L;
     private long maxQuoteAgeMsObserved = 0L;
     private long ordersSubmitted = 0L;
@@ -726,6 +743,8 @@ public class CoreTradingEngine implements
         this.pendingMissedRolloverCandles.clear();
         this.completedTradesHistory.clear();
         this.staleQuotesSkipped = 0L;
+        this.degradedOrderBookSkips = 0L;
+        this.orderBookDegradedNotified = false;
         this.lastQuoteAgeMs = 0L;
         this.maxQuoteAgeMsObserved = 0L;
         this.ordersSubmitted = 0L;
@@ -968,9 +987,12 @@ public class CoreTradingEngine implements
     public void setActiveMarketTokens(String upTokenId, String downTokenId, boolean clearBook) {
         boolean changed = (upTokenId != null && !upTokenId.equals(orderBook.getUpTokenId()))
                 || (downTokenId != null && !downTokenId.equals(orderBook.getDownTokenId()));
-        if (clearBook && changed) {
-            orderBook.clear();
-            invalidateLatestDispatchedQuote();
+        if (clearBook) {
+            this.orderBookDegradedNotified = false;
+            if (changed) {
+                orderBook.clear();
+                invalidateLatestDispatchedQuote();
+            }
         }
         orderBook.setMarketTokenIds(upTokenId, downTokenId);
     }
@@ -1128,6 +1150,18 @@ public class CoreTradingEngine implements
     @Override
     public long getOrderBookMutationVersion() {
         return orderBook.getMutationVersion();
+    }
+
+    @Override
+    public boolean isOrderBookHealthy() {
+        long nowMs = currentClockMs;
+        long effectiveDepthAgeMs = maxQuoteAgeMs > 0L ? maxQuoteAgeMs : DEFAULT_BOOK_HEALTH_MAX_DEPTH_AGE_MS;
+        return orderBook.isHealthyForTrading(
+                nowMs,
+                effectiveDepthAgeMs,
+                DEFAULT_BOOK_HEALTH_MAX_SERVER_LAG_MS,
+                DEFAULT_BOOK_HEALTH_MAX_HINT_DIVERGENCE_TICKS,
+                DEFAULT_BOOK_HEALTH_EMPTY_BOOK_PERSIST_MS);
     }
 
     @Override
@@ -1368,6 +1402,11 @@ public class CoreTradingEngine implements
                 return false;
             }
             lastPolyBoltPriceOracleTsMs = oracleTimestampMs;
+            if (!warmupMode
+                    && receiptTimestampMs > 0L
+                    && (receiptTimestampMs - oracleTimestampMs) > MAX_POLYBOLT_REPLAY_LAG_MS) {
+                return false;
+            }
         }
         advanceClock(receiptTimestampMs);
         this.lastChainlinkSpotPrice = price;
@@ -1551,7 +1590,8 @@ public class CoreTradingEngine implements
      */
     public void onOrderBookUpdated(long evalTimestampMs) {
         advanceClock(evalTimestampMs);
-        long bookTs = orderBook.getLastUpdateTimeMs();
+        long depthTs = orderBook.getLastDepthUpdateTimeMs();
+        long bookTs = depthTs > 0L ? depthTs : orderBook.getLastUpdateTimeMs();
         long nowMs = currentClockMs > 0L ? currentClockMs : evalTimestampMs;
         if (bookTs > 0L && nowMs >= bookTs) {
             long ageMs = nowMs - bookTs;
@@ -1561,15 +1601,39 @@ public class CoreTradingEngine implements
             }
             if (maxQuoteAgeMs > 0L && ageMs > maxQuoteAgeMs) {
                 staleQuotesSkipped++;
+                notifyOrderBookDegradedIfNeeded(nowMs);
                 return;
             }
         }
 
+        long effectiveDepthAgeMs = maxQuoteAgeMs > 0L ? maxQuoteAgeMs : DEFAULT_BOOK_HEALTH_MAX_DEPTH_AGE_MS;
+        if (!orderBook.isHealthyForTrading(
+                nowMs,
+                effectiveDepthAgeMs,
+                DEFAULT_BOOK_HEALTH_MAX_SERVER_LAG_MS,
+                DEFAULT_BOOK_HEALTH_MAX_HINT_DIVERGENCE_TICKS,
+                DEFAULT_BOOK_HEALTH_EMPTY_BOOK_PERSIST_MS)) {
+            if (orderBook.getLastDepthUpdateTimeMs() > 0L || orderBook.getLastUpdateTimeMs() > 0L) {
+                degradedOrderBookSkips++;
+                notifyOrderBookDegradedIfNeeded(nowMs);
+            }
+            return;
+        }
+
+        this.orderBookDegradedNotified = false;
         OrderBookQuote nextQuote = orderBook.toOrderBookQuoteOrNull(evalTimestampMs > 0L ? evalTimestampMs : bookTs);
         if (nextQuote == null) {
             return;
         }
         dispatchOrderBookQuoteIfChanged(nextQuote);
+    }
+
+    private void notifyOrderBookDegradedIfNeeded(long timestampMs) {
+        if (!orderBookDegradedNotified) {
+            orderBookDegradedNotified = true;
+            invalidateLatestDispatchedQuote();
+            activeStrategy.onOrderBookDegraded(timestampMs);
+        }
     }
 
     private void dispatchOrderBookQuoteIfChanged(OrderBookQuote nextQuote) {
@@ -2700,6 +2764,11 @@ public class CoreTradingEngine implements
     /** Returns count of stale orderbook updates skipped due to {@code maxQuoteAgeMs}. */
     public long getStaleQuotesSkipped() {
         return staleQuotesSkipped;
+    }
+
+    /** Returns count of degraded/desynchronized orderbook updates blocked by canonical integrity guards. */
+    public long getDegradedOrderBookSkips() {
+        return degradedOrderBookSkips;
     }
 
     /** Returns the age in milliseconds of the most recently evaluated orderbook quote. */

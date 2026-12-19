@@ -2391,6 +2391,45 @@ class AlmachMakerStrategyTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void shouldImmediatelyCancelAllRestingOrdersAndPauseQuotingWhenOrderBookDegrades() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        AlmachMakerStrategy strategy = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        EngineFixture fx = createFixture(book, strategy, 10_000.0);
+        CoreTradingEngine engine = fx.engine();
+
+        // Candle [900_000 .. 1_800_000] (15m); lock-in starts at 1_740_000
+        long candleStart = 900_000L;
+        long t0 = 1_760_000L; // tau = 40s
+        engine.onPolyBoltCryptoTwap60s(candleStart, "btcusd", "chainlink", 90_000.0, 60, candleStart);
+        for (long ts = t0 - 60_000L; ts <= t0; ts += 1_000L) {
+            engine.onPolyBoltCryptoPrice(ts, "btcusd", "chainlink", 90_020.0, ts - 50L);
+        }
+        engine.onPolyBoltCryptoTwap60s(t0, "btcusd", "chainlink", 90_020.0, 60, t0 - 1_200L);
+        setBook(book, t0, 7500, 7800, 2200, 2500);
+
+        // 1. Healthy book -> strategy posts resting UP bid
+        engine.onOrderBookUpdated(t0);
+        assertThat(engine.getOpenOrders()).isNotEmpty();
+        assertThat(engine.isOrderBookHealthy()).isTrue();
+
+        // 2. Book degrades (frozen L2 depth + >$0.05 divergent exchange BBO hint) -> immediate cancel-all & pause
+        long tDeg = t0 + 1_000L;
+        book.applyBboHint(true, 1000, 1100, tDeg);
+        book.applyBboHint(false, 8900, 9000, tDeg);
+        engine.onOrderBookUpdated(tDeg);
+        assertThat(engine.isOrderBookHealthy()).isFalse();
+        assertThat(engine.getOpenOrders()).isEmpty();
+        assertThat(engine.getDegradedOrderBookSkips()).isEqualTo(1L);
+
+        // 3. Fresh full L2 snapshot restores healthy book -> quoting resumes cleanly
+        long tRec = tDeg + 1_000L;
+        setBook(book, tRec, 7500, 7800, 2200, 2500);
+        engine.onOrderBookUpdated(tRec);
+        assertThat(engine.isOrderBookHealthy()).isTrue();
+        assertThat(engine.getOpenOrders()).isNotEmpty();
+    }
+
     private static void setBook(
             PolymarketOrderBook book,
             long tsMs,

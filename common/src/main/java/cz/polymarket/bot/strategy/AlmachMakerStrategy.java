@@ -817,6 +817,15 @@ public class AlmachMakerStrategy
     }
 
     @Override
+    public void onOrderBookDegraded(long timestampMs) {
+        if (context == null) {
+            return;
+        }
+        cancelAllRestingOnSide(true);
+        cancelAllRestingOnSide(false);
+    }
+
+    @Override
     public void onExecutionReport(ExecutionReport report) {
         if (report == null || report.clientOrderId() == null) {
             return;
@@ -976,6 +985,11 @@ public class AlmachMakerStrategy
                     : Math.max(config.minTauMs(), NORMAL_LOCK_IN_MIN_TAU_MS);
 
             if (tauMs < PAIRING_MIN_TAU_MS || (tauMs < effFreshCutoffMs && roundedAbsDeltaQ < config.baseClipShares())) {
+                cancelAllRestingOnSide(true);
+                cancelAllRestingOnSide(false);
+                return;
+            }
+            if (!context.isOrderBookHealthy()) {
                 cancelAllRestingOnSide(true);
                 cancelAllRestingOnSide(false);
                 return;

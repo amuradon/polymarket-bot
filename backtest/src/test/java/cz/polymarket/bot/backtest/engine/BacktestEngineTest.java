@@ -2630,4 +2630,103 @@ class BacktestEngineTest {
             }
         }
     }
+
+    @Test
+    @DisplayName("Backtest absorbs transient one-sided empty EVENT_BOOK without wiping populated depth")
+    void shouldAbsorbTransientOneSidedEmptyBookSnapshotWithoutWipingPopulatedDepth(@TempDir Path tempDir) throws Exception {
+        try (DuckDbSessionManager localDuckDb = new DuckDbSessionManager("256MB", 1, tempDir.resolve("duck-tmp-empty").toString())) {
+            CollectorParquetDatasetService localDataset =
+                    new CollectorParquetDatasetService(tempDir.resolve("collector-empty").toString(), localDuckDb);
+
+            String curDate = "2026-08-06";
+            long c1Start = 1785974400L; // 2026-08-06 00:00:00 UTC
+            long c1Ms = c1Start * 1_000L;
+            Path pmFile1 = localDataset.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, c1Start);
+            Files.createDirectories(pmFile1.getParent());
+
+            try (Connection conn = localDuckDb.openSession();
+                 Statement stmt = conn.createStatement()) {
+                TypedClobParquetTestHelper.writeParquet(stmt, pmFile1, List.of(
+                        ClobRow.discovered(c1Ms - 2_000L, "up-e1", "dn-e1"),
+                        // UP has tighter direct levels (0.49/0.505) than DOWN mirror (0.48/0.52) so any wipe of UP is observable
+                        ClobRow.bookLevel(c1Ms + 10_000L, c1Ms + 9_990L, 1, true, true, 4900, 100.0),
+                        ClobRow.bookLevel(c1Ms + 10_000L, c1Ms + 9_990L, 1, true, false, 5050, 100.0),
+                        ClobRow.bookLevel(c1Ms + 10_000L, c1Ms + 9_990L, 2, false, true, 4800, 100.0),
+                        ClobRow.bookLevel(c1Ms + 10_000L, c1Ms + 9_990L, 2, false, false, 5200, 100.0),
+                        // Transient one-sided empty UP book snapshot (A1 anomaly) — must NOT wipe populated UP depth
+                        ClobRow.emptyBook(c1Ms + 10_100L, c1Ms + 10_090L, 3, true),
+                        // Subsequent UP bid improvement dispatches a second quote; UP ask MUST stay at 0.505 (not 0.52 mirror)
+                        ClobRow.priceChange(c1Ms + 10_200L, c1Ms + 10_190L, 4, true, true, 4950, 120.0)
+                ));
+                TypedClobParquetTestHelper.ensureMinimalRequiredDayStreams(
+                        stmt,
+                        localDataset,
+                        "BTCUSDT",
+                        Timeframe.FIVE_MINUTES,
+                        curDate,
+                        (c1Start - 7_200L) * 1_000L,
+                        60_000.0,
+                        List.of(GammaMetadataRow.of("BTCUSDT", c1Start, 300L, "up-e1", "dn-e1", 60_000.0, 60_100.0))
+                );
+            }
+
+            List<OrderBookQuote> observedQuotes = new ArrayList<>();
+            TradingStrategy probeStrategy = new TradingStrategy() {
+                @Override
+                public String getName() {
+                    return "EmptyBookObserverStrategy";
+                }
+
+                @Override
+                public Timeframe getTimeframe() {
+                    return Timeframe.FIVE_MINUTES;
+                }
+
+                @Override
+                public void init(StrategyContext context) {
+                }
+
+                @Override
+                public void onOrderBookQuote(OrderBookQuote quote) {
+                    observedQuotes.add(quote);
+                }
+
+                @Override
+                public void onExecutionReport(ExecutionReport report) {
+                }
+            };
+
+            PerformanceMetricsCalculator calc = new PerformanceMetricsCalculator();
+            try (BacktestHistoryRepository localHistory = new BacktestHistoryRepository(
+                    tempDir.resolve("history_empty_book.duckdb"), new ObjectMapper(), calc)) {
+                BacktestEngine engine = new BacktestEngine(
+                        localDataset,
+                        new StrategyParameterService(new StrategyRegistry(Map.of(probeStrategy.getName(), probeStrategy))),
+                        calc,
+                        localHistory,
+                        SpotTwapIndicatorConfig.defaults(),
+                        FastSpotMicroIndicatorConfig.defaults(),
+                        SpotVolatilityIndicatorConfig.defaults(),
+                        SpotFlowToxicityIndicatorConfig.defaults(),
+                        probeStrategy.getName(),
+                        curDate,
+                        1_000.0,
+                        0L, 0L, 0L, 0L, 0.0, 0L, 0L, 0L, 25L);
+
+                engine.runBacktest(null, new BacktestRunRequest(
+                        "Empty Book Absorb", probeStrategy.getName(), "BTCUSDT", "5m", null, null,
+                        true, 1_000.0, 0L, null, 0L, 0L, "STATIC", null, null, 0.0, 0L, 0L, 0L, null, false, false),
+                        BacktestProgressListener.NOOP);
+
+                assertThat(observedQuotes).hasSize(3);
+                assertThat(observedQuotes.get(0).bestBidUp()).isCloseTo(0.49, within(1e-6));
+                assertThat(observedQuotes.get(0).bestAskUp()).isCloseTo(0.505, within(1e-6));
+                OrderBookQuote afterEmptyAndDelta = observedQuotes.get(2);
+                assertThat(afterEmptyAndDelta.timestampMs()).isEqualTo(c1Ms + 10_200L);
+                assertThat(afterEmptyAndDelta.bestBidUp()).isCloseTo(0.495, within(1e-6));
+                // Unwiped direct UP ask 0.505 survives the transient empty UP book snapshot (would be 0.52 if wiped!)
+                assertThat(afterEmptyAndDelta.bestAskUp()).isCloseTo(0.505, within(1e-6));
+            }
+        }
+    }
 }

@@ -1663,6 +1663,7 @@ public class StrategyTradingEngine {
             }
             if (nowNs - lastTelemetrySampleNs >= 1_000_000_000L) {
                 lastTelemetrySampleNs = nowNs;
+                checkDegradedClobBookWatchdog(System.currentTimeMillis());
                 SystemTelemetrySnapshot sysSnap = telemetryMonitor.sample(buildMonitoredThreadSpecs());
                 if (lastHistoryRecordNs == 0L || nowNs - lastHistoryRecordNs >= 10_000_000_000L) {
                     lastHistoryRecordNs = nowNs;
@@ -2189,6 +2190,8 @@ public class StrategyTradingEngine {
                 if (tokensChanged) {
                     tfCtx.liveOrderBook.clear();
                     tfCtx.publishedProbeState = null;
+                    tfCtx.degradedSinceMs = 0L;
+                    tfCtx.lastForcedReconnectMs = 0L;
                 }
                 tfCtx.liveOrderBook.setMarketTokenIds(nextMarket.yesTokenId(), nextMarket.noTokenId());
                 tfCtx.clobBookSink.updateTokens(nextMarket.yesTokenId(), nextMarket.noTokenId());
@@ -3092,19 +3095,32 @@ public class StrategyTradingEngine {
         return countLiveInstances() > 0;
     }
 
+    private static final long CLOB_DEGRADED_RECONNECT_PERSIST_MS = 3_000L;
+    private static final long CLOB_DEGRADED_RECONNECT_COOLDOWN_MS = 30_000L;
+    private static final long CLOB_DEGRADED_START_GRACE_MS = 5_000L;
+    private static final long CLOB_DEGRADED_END_CUTOFF_MS = 10_000L;
+
     /**
      * Immutable market snapshot used by {@link cz.polymarket.bot.monitoring.ClobLatencyProbeService}
-     * to verify BBO safety thresholds before dispatching {@code $0.01} canary orders.
+     * to verify BBO, L2 freshness, hint consistency, and lag safety guards before dispatching {@code $0.01} canary orders.
      *
-     * @param timeframe     timeframe code (e.g. {@code "5m"} or {@code "15m"})
-     * @param upTokenId     active UP conditional token ID
-     * @param downTokenId   active DOWN conditional token ID
-     * @param bestBidUp     current best bid on UP token
-     * @param bestAskUp     current best ask on UP token
-     * @param bestBidDown   current best bid on DOWN token
-     * @param bestAskDown   current best ask on DOWN token
-     * @param tauMs         remaining candle time in milliseconds
-     * @param wsMarketLagMs observed Polymarket CLOB market WS one-way lag in ms
+     * @param timeframe               timeframe code (e.g. {@code "5m"} or {@code "15m"})
+     * @param upTokenId               active UP conditional token ID
+     * @param downTokenId             active DOWN conditional token ID
+     * @param bestBidUp               current effective best bid on UP token
+     * @param bestAskUp               current effective best ask on UP token
+     * @param bestBidDown             current effective best bid on DOWN token
+     * @param bestAskDown             current effective best ask on DOWN token
+     * @param hintBestBidUp           latest fresh exchange {@code best_bid_ask} hint best bid on UP (or {@code NaN})
+     * @param hintBestAskUp           latest fresh exchange {@code best_bid_ask} hint best ask on UP (or {@code NaN})
+     * @param hintBestBidDown         latest fresh exchange {@code best_bid_ask} hint best bid on DOWN (or {@code NaN})
+     * @param hintBestAskDown         latest fresh exchange {@code best_bid_ask} hint best ask on DOWN (or {@code NaN})
+     * @param tauMs                   remaining candle time in milliseconds
+     * @param wsMarketLagMs           observed Polymarket CLOB market WS one-way lag in ms
+     * @param depthAgeMs              age in ms since the latest genuine L2 depth update ({@code -1} if none)
+     * @param depthServerLagMs        exchange-to-local lag in ms observed on the latest genuine L2 depth frame
+     * @param hasDirectDepthBothSides {@code true} when both UP and DOWN raw L2 books hold at least one resting level
+     * @param hasEmptyBookAnomaly     {@code true} when a sustained one-sided empty {@code book} anomaly is active
      */
     public record ProbeTargetSnapshot(
             String timeframe,
@@ -3114,8 +3130,16 @@ public class StrategyTradingEngine {
             double bestAskUp,
             double bestBidDown,
             double bestAskDown,
+            double hintBestBidUp,
+            double hintBestAskUp,
+            double hintBestBidDown,
+            double hintBestAskDown,
             long tauMs,
-            long wsMarketLagMs
+            long wsMarketLagMs,
+            long depthAgeMs,
+            long depthServerLagMs,
+            boolean hasDirectDepthBothSides,
+            boolean hasEmptyBookAnomaly
     ) {
     }
 
@@ -3208,6 +3232,12 @@ public class StrategyTradingEngine {
                 continue;
             }
             long tauMs = published.endSec() > 0L ? Math.max(0L, published.endSec() * 1_000L - nowMs) : -1L;
+            long depthAgeMs = published.lastDepthUpdateTimeMs() > 0L
+                    ? Math.max(0L, nowMs - published.lastDepthUpdateTimeMs())
+                    : -1L;
+            boolean emptyAnomaly = published.emptyBookAnomalySinceMs() > 0L
+                    && (nowMs - published.emptyBookAnomalySinceMs())
+                    >= CoreTradingEngine.DEFAULT_BOOK_HEALTH_EMPTY_BOOK_PERSIST_MS;
             ProbeTargetSnapshot s = published.snapshot();
             targets.add(new ProbeTargetSnapshot(
                     s.timeframe(),
@@ -3217,8 +3247,16 @@ public class StrategyTradingEngine {
                     s.bestAskUp(),
                     s.bestBidDown(),
                     s.bestAskDown(),
+                    s.hintBestBidUp(),
+                    s.hintBestAskUp(),
+                    s.hintBestBidDown(),
+                    s.hintBestAskDown(),
                     tauMs,
-                    s.wsMarketLagMs()
+                    s.wsMarketLagMs(),
+                    depthAgeMs,
+                    s.depthServerLagMs(),
+                    s.hasDirectDepthBothSides(),
+                    emptyAnomaly
             ));
         }
         return List.copyOf(targets);
@@ -3237,6 +3275,8 @@ public class StrategyTradingEngine {
             tfCtx.publishedProbeState = null;
             return;
         }
+        long refTs = Math.max(book.getLastUpdateTimeMs(), book.getLastDepthUpdateTimeMs());
+        long hintWindowMs = PolymarketOrderBook.DEFAULT_HINT_FRESHNESS_WINDOW_MS;
         ProbeTargetSnapshot snap = new ProbeTargetSnapshot(
                 tfCtx.timeframe.getCode(),
                 info.yesTokenId(),
@@ -3245,10 +3285,99 @@ public class StrategyTradingEngine {
                 book.getBestAskUp(),
                 book.getBestBidDown(),
                 book.getBestAskDown(),
+                book.getHintBestBidUp(refTs, hintWindowMs),
+                book.getHintBestAskUp(refTs, hintWindowMs),
+                book.getHintBestBidDown(refTs, hintWindowMs),
+                book.getHintBestAskDown(refTs, hintWindowMs),
                 -1L,
-                book.getLastObservedOneWayLatencyMs()
+                book.getLastObservedOneWayLatencyMs(),
+                -1L,
+                book.getLastDepthServerLagMs(),
+                book.hasDirectDepthOnBothSides(),
+                book.hasSustainedEmptyBookAnomaly(refTs, CoreTradingEngine.DEFAULT_BOOK_HEALTH_EMPTY_BOOK_PERSIST_MS)
         );
-        tfCtx.publishedProbeState = new PublishedProbeState(snap, info.endSec());
+        tfCtx.publishedProbeState = new PublishedProbeState(
+                snap, info.endSec(), book.getLastDepthUpdateTimeMs(), book.getEarliestEmptyBookAnomalySinceMs());
+    }
+
+    /**
+     * Off-hot-path self-healing watchdog invoked once per second from {@code telemetry-maintenance-worker}
+     * ({@code CPU #0}). Detects sustained CLOB orderbook desynchronization (e.g. frozen {@code price_change}
+     * stream masked by {@code best_bid_ask} hints, multi-minute zombie snapshots, or persistent one-sided empty
+     * {@code book} shards) and triggers a rate-limited forced reconnect of both {@code PRIMARY} and {@code BACKUP}
+     * market WebSockets to acquire a fresh full L2 snapshot and rotate edge nodes.
+     *
+     * @param nowMs current epoch timestamp in milliseconds UTC
+     */
+    void checkDegradedClobBookWatchdog(long nowMs) {
+        if (!streamsEnabled || nowMs <= 0L) {
+            return;
+        }
+        for (Timeframe tf : Timeframe.values()) {
+            TimeframeMarketContext tfCtx = timeframeContexts.get(tf);
+            if (tfCtx == null || tfCtx.activeInstances.isEmpty()) {
+                continue;
+            }
+            String slug = tfCtx.subscribedMarketSlug;
+            PolymarketMarketInfo info = tfCtx.activeMarketInfo.get();
+            if (slug == null || info == null || !slug.equals(info.slug())) {
+                continue;
+            }
+            long startMs = info.startSec() * 1_000L;
+            long endMs = info.endSec() * 1_000L;
+            if (startMs <= 0L || endMs <= startMs
+                    || nowMs < startMs + CLOB_DEGRADED_START_GRACE_MS
+                    || nowMs > endMs - CLOB_DEGRADED_END_CUTOFF_MS) {
+                continue;
+            }
+
+            String reconnectReason = null;
+            synchronized (strategyLock) {
+                PolymarketOrderBook book = tfCtx.liveOrderBook;
+                if (book.getLastUpdateTimeMs() <= 0L && book.getLastDepthUpdateTimeMs() <= 0L) {
+                    continue;
+                }
+                boolean healthy = book.isHealthyForTrading(
+                        nowMs,
+                        CoreTradingEngine.DEFAULT_BOOK_HEALTH_MAX_DEPTH_AGE_MS,
+                        CoreTradingEngine.DEFAULT_BOOK_HEALTH_MAX_SERVER_LAG_MS,
+                        CoreTradingEngine.DEFAULT_BOOK_HEALTH_MAX_HINT_DIVERGENCE_TICKS,
+                        CoreTradingEngine.DEFAULT_BOOK_HEALTH_EMPTY_BOOK_PERSIST_MS);
+                if (healthy) {
+                    tfCtx.degradedSinceMs = 0L;
+                    continue;
+                }
+                if (tfCtx.degradedSinceMs == 0L) {
+                    tfCtx.degradedSinceMs = nowMs;
+                    continue;
+                }
+                long persistedMs = nowMs - tfCtx.degradedSinceMs;
+                boolean cooldownElapsed = tfCtx.lastForcedReconnectMs == 0L
+                        || (nowMs - tfCtx.lastForcedReconnectMs) >= CLOB_DEGRADED_RECONNECT_COOLDOWN_MS;
+                if (persistedMs >= CLOB_DEGRADED_RECONNECT_PERSIST_MS && cooldownElapsed) {
+                    long depthAgeMs = book.getLastDepthUpdateTimeMs() > 0L
+                            ? Math.max(0L, nowMs - book.getLastDepthUpdateTimeMs())
+                            : -1L;
+                    long serverLagMs = book.getLastDepthServerLagMs();
+                    int hintDivTicks = book.getMaxBookHintDivergenceTicks(
+                            nowMs, PolymarketOrderBook.DEFAULT_HINT_FRESHNESS_WINDOW_MS);
+                    boolean emptyAnomaly = book.hasSustainedEmptyBookAnomaly(
+                            nowMs, CoreTradingEngine.DEFAULT_BOOK_HEALTH_EMPTY_BOOK_PERSIST_MS);
+                    reconnectReason = String.format(
+                            Locale.ROOT,
+                            "degraded_clob_book tf=%s persistedMs=%d depthAgeMs=%d serverLagMs=%d hintDivTicks=%d emptyAnomaly=%s",
+                            tf.getCode(), persistedMs, depthAgeMs, serverLagMs, hintDivTicks, emptyAnomaly);
+                    tfCtx.lastForcedReconnectMs = nowMs;
+                    tfCtx.degradedSinceMs = 0L;
+                    tfCtx.publishedProbeState = null;
+                }
+            }
+            if (reconnectReason != null) {
+                Log.warnf("CLOB book integrity watchdog triggering forced WS reconnect for %s (%s)",
+                        slug, reconnectReason);
+                clobWsClient.forceReconnectMarketStream(slug, reconnectReason);
+            }
+        }
     }
 
     /**
@@ -3877,7 +4006,11 @@ public class StrategyTradingEngine {
     // Internal Supporting Types
     // -------------------------------------------------------------------------
 
-    private record PublishedProbeState(ProbeTargetSnapshot snapshot, long endSec) {
+    private record PublishedProbeState(
+            ProbeTargetSnapshot snapshot,
+            long endSec,
+            long lastDepthUpdateTimeMs,
+            long emptyBookAnomalySinceMs) {
     }
 
     private final class TimeframeMarketContext {
@@ -3896,6 +4029,8 @@ public class StrategyTradingEngine {
         final Object boundaryTimerLock = new Object();
         volatile String subscribedMarketSlug;
         volatile PublishedProbeState publishedProbeState;
+        long degradedSinceMs = 0L;
+        long lastForcedReconnectMs = 0L;
         long boundaryRotationTimerId = -1L;
         long boundaryRotationTargetSec = 0L;
         volatile long lastBoundaryTwapStartSec = 0L;
@@ -4812,6 +4947,17 @@ public class StrategyTradingEngine {
                             paperInst.lastError = t.getMessage();
                         }
                     }
+                }
+            }
+        }
+
+        @Override
+        public void onEmptyBookSnapshot(boolean isUp, long recvTimestampMs) {
+            tfCtx.liveOrderBook.onEmptyBookSnapshot(isUp, recvTimestampMs);
+            for (int i = 0, n = tfCtx.activePaperInstances.size(); i < n; i++) {
+                ManagedStrategyInstance paperInst = tfCtx.activePaperInstances.get(i);
+                if (paperInst.privatePaperBook != null) {
+                    paperInst.privatePaperBook.onEmptyBookSnapshot(isUp, recvTimestampMs);
                 }
             }
         }

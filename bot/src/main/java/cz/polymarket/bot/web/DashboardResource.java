@@ -173,7 +173,9 @@ public class DashboardResource {
                 stat,
                 resolvedBucket,
                 latencyProbeService.isEnabled(),
-                latencyProbeService.getProbeIntervalSec()
+                latencyProbeService.getProbeIntervalSec(),
+                latencyProbeService.isOrderProbesTripped(),
+                latencyProbeService.getOrderProbesTripReason()
         );
         return Response.ok(dto).build();
     }
@@ -192,7 +194,9 @@ public class DashboardResource {
         latencyProbeService.setEnabled(target);
         return Response.ok(Map.of(
                 "enabled", latencyProbeService.isEnabled(),
-                "intervalSec", latencyProbeService.getProbeIntervalSec()
+                "intervalSec", latencyProbeService.getProbeIntervalSec(),
+                "orderTripped", latencyProbeService.isOrderProbesTripped(),
+                "tripReason", latencyProbeService.getOrderProbesTripReason()
         )).build();
     }
 

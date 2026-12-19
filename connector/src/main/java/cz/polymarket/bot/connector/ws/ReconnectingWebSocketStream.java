@@ -779,6 +779,40 @@ public class ReconnectingWebSocketStream {
     }
 
     /**
+     * Forces an immediate reconnection of the active WebSocket connection (e.g. when upstream
+     * market data is detected as desynchronized/degraded while heartbeats keep flowing).
+     * Records the current remote IP as failed so slot selection rotates away from a degraded edge node.
+     *
+     * @param reason human-readable diagnostic reason for logging
+     * @return {@code true} if an active socket was targeted for reconnect, {@code false} if stopped or disconnected
+     */
+    public boolean forceReconnect(String reason) {
+        if (!running.get()) {
+            return false;
+        }
+        WebSocket ws = this.currentWebSocket;
+        if (ws == null || ws.isClosed()) {
+            return false;
+        }
+        String label = (reason != null && !reason.isBlank()) ? reason : "forced_reconnect";
+        recordFailedIp();
+        lastCloseCode.set(-1);
+        lastCloseReason.set(label);
+        Log.warnf("[%s] Forcing WebSocket reconnect (remote=%s): %s",
+                streamName, lastRemoteAddress.get().isEmpty() ? "unknown" : lastRemoteAddress.get(), label);
+        vertx.runOnContext(v -> {
+            if (!running.get() || this.currentWebSocket != ws || ws.isClosed()) {
+                return;
+            }
+            try {
+                ws.close();
+            } catch (Exception ignored) {
+            }
+        });
+        return true;
+    }
+
+    /**
      * Returns the human-readable stream identifier.
      *
      * @return stream name

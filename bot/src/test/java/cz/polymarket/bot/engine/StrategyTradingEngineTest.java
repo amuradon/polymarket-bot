@@ -1628,6 +1628,135 @@ class StrategyTradingEngineTest {
                 .hasMessageContaining("Reset is only supported for PAPER instances");
     }
 
+    @Test
+    void degradedClobBookWatchdogForcesReconnectAfterPersistenceAndRespectsCooldown() {
+        List<String> forcedReconnects = new CopyOnWriteArrayList<>();
+        PolymarketSecretsResolver secretsResolver = new PolymarketSecretsResolver(
+                Optional.of(TEST_PRIVATE_KEY),
+                Optional.of("api-key-live"),
+                Optional.of("passphrase-live"),
+                Optional.of("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="),
+                Optional.of(TEST_MAKER_ADDRESS),
+                Optional.of(TEST_EOA_ADDRESS),
+                Optional.empty()
+        );
+        HttpClient httpClient = HttpClient.newHttpClient();
+        String baseHttpUrl = "http://localhost:" + port;
+        PolymarketGammaClient gammaClient = new PolymarketGammaClient(baseHttpUrl, httpClient, objectMapper);
+        PolymarketClobClient recordingClobClient = new PolymarketClobClient(
+                vertx, marketWsRuntime, "ws://localhost:" + port + "/ws/clob", 1000L, 10000L) {
+            @Override
+            public synchronized void openMarketStreamBatch(
+                    String marketSlug,
+                    List<String> tokenIds,
+                    cz.polymarket.bot.connector.ws.RawWebSocketBatchListener batchListener,
+                    Thread externalWorker) {
+                // No-op in unit test; synthetic frames are injected deterministically via onRawClobFrame
+            }
+
+            @Override
+            public boolean forceReconnectMarketStream(String marketSlug, String reason) {
+                forcedReconnects.add(marketSlug + "|" + reason);
+                return true;
+            }
+        };
+        StrategyTradingEngine engine = new StrategyTradingEngine(
+                createParameterService(),
+                secretsResolver,
+                new PolymarketClobRestClient(baseHttpUrl, httpClient, objectMapper, secretsResolver),
+                new PolymarketRelayerClient(baseHttpUrl, "", httpClient, objectMapper, secretsResolver, 20L, 2),
+                gammaClient,
+                recordingClobClient,
+                new PolymarketPolyBoltClient(
+                        marketWsRuntime, "ws://localhost:" + port + "/ws/polybolt",
+                        Optional.of("api-key-live"),
+                        Optional.of("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="),
+                        Optional.of("passphrase-live"),
+                        1000L, 10000L, 30_000L),
+                binanceConnector,
+                krakenConnector,
+                coinbaseConnector,
+                new SpotHistoryBackfillClient(httpClient, objectMapper, baseHttpUrl, baseHttpUrl, baseHttpUrl),
+                new PolymarketLifecycleCoordinator(gammaClient, recordingClobClient,
+                        new PolymarketMarketStorageManager(tempDir.resolve("collector-wd").toString()),
+                        "BTCUSDT", List.of("15m", "5m"), 1),
+                new PolymarketStreamParser(objectMapper, "BTCUSDT"),
+                spotStreamProcessor,
+                tradeHistoryRepository,
+                stateStore,
+                new SystemNetworkTelemetryMonitor(),
+                new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("lat-wd").toString(), objectMapper)),
+                vertx,
+                "BTCUSDT",
+                true,
+                false,
+                15,
+                false,
+                0.0,
+                5_000L,
+                1000.0,
+                0L,
+                0L,
+                0L,
+                0L,
+                "STATIC",
+                "EMPIRICAL",
+                15L
+        );
+        createdEngines.add(engine);
+
+        engine.createInstance(new StrategyInstanceRequestDto(
+                null, "Paper-Watchdog-15m", "AlmachMakerStrategy", "15m", "PAPER",
+                1_000.0, 0.0, 5_000L, null, null, null, Map.of()));
+
+        // Use a future candle window so the background 1s maintenance timer stays in start-grace and never races
+        long futureCycleStartSec = ((System.currentTimeMillis() / 1_000L / 900L) + 4L) * 900L;
+        engine.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, futureCycleStartSec + 1L);
+
+        long t0 = (futureCycleStartSec + 60L) * 1_000L;
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                [
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.33","size":"100"}],"asks":[{"price":"0.34","size":"100"}]},
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.66","size":"100"}],"asks":[{"price":"0.67","size":"100"}]}
+                ]
+                """.formatted(TEST_TOKEN_UP_15M, t0, TEST_TOKEN_DOWN_15M, t0), t0);
+
+        // Healthy book -> watchdog stays silent
+        engine.checkDegradedClobBookWatchdog(t0 + 500L);
+        assertThat(forcedReconnects).isEmpty();
+        assertThat(engine.getActiveProbeTargets()).isNotEmpty();
+
+        // Dec 16 signature: frozen L2 depth + >$0.05 divergent exchange best_bid_ask hints
+        long tDeg = t0 + 1_000L;
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"best_bid_ask","asset_id":"%s","best_bid":"0.007","best_ask":"0.008","timestamp":"%d"}
+                """.formatted(TEST_TOKEN_UP_15M, tDeg), tDeg);
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"best_bid_ask","asset_id":"%s","best_bid":"0.992","best_ask":"0.993","timestamp":"%d"}
+                """.formatted(TEST_TOKEN_DOWN_15M, tDeg), tDeg);
+
+        // First detection arms degradedSinceMs; at +2.0s (< 3.0s) still no reconnect
+        engine.checkDegradedClobBookWatchdog(tDeg);
+        engine.checkDegradedClobBookWatchdog(tDeg + 2_000L);
+        assertThat(forcedReconnects).isEmpty();
+
+        // At +3.5s (>= 3.0s) triggers forced WS reconnect and clears published probe snapshot
+        engine.checkDegradedClobBookWatchdog(tDeg + 3_500L);
+        assertThat(forcedReconnects).hasSize(1);
+        assertThat(forcedReconnects.get(0)).contains("btc-updown-15m-" + futureCycleStartSec);
+        assertThat(forcedReconnects.get(0)).contains("degraded_clob_book");
+        assertThat(engine.getActiveProbeTargets()).isEmpty();
+
+        // Inside 30s cooldown -> second reconnect must be suppressed even if still degraded
+        engine.checkDegradedClobBookWatchdog(tDeg + 10_000L);
+        engine.checkDegradedClobBookWatchdog(tDeg + 15_000L);
+        assertThat(forcedReconnects).hasSize(1);
+
+        // After 30s cooldown + 3s continuous degradation -> second reconnect fires
+        engine.checkDegradedClobBookWatchdog(tDeg + 34_000L);
+        assertThat(forcedReconnects).hasSize(2);
+    }
+
     private StrategyParameterService createParameterService() {
         AlmachMakerStrategy almach = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
         return new StrategyParameterService(new StrategyRegistry(Map.of(

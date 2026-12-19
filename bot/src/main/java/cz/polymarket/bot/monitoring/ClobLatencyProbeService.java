@@ -48,7 +48,15 @@ public class ClobLatencyProbeService {
     private static final long MAKER_DELAY_MS = 300L;
     private static final long TAKER_DELAY_MS = 1_500L;
     private static final long TARGET_SLOT_STAGGER_MS = 2_500L;
-    private static final long MIN_TAKER_FOK_PROBE_TAU_MS = 20_000L;
+    private static final long MIN_TAKER_FOK_PROBE_TAU_MS = 45_000L;
+    private static final long MIN_MAKER_CANARY_PROBE_TAU_MS = 15_000L;
+    private static final long MAX_PROBE_DEPTH_AGE_MS = 5_000L;
+    private static final long MAX_PROBE_WS_LAG_MS = 500L;
+    private static final double MAX_PROBE_BOOK_HINT_DIVERGENCE = 0.05;
+    private static final double MIN_COMPLEMENT_ASK_SUM = 0.95;
+    private static final double MAX_COMPLEMENT_ASK_SUM = 1.15;
+    private static final double MIN_SAFE_FAVORITE_ASK = 0.50;
+    private static final double MIN_CONFIGURED_SAFE_BBO = 0.40;
 
     private final PolymarketClobRestClient clobRestClient;
     private final StrategyTradingEngine tradingEngine;
@@ -57,6 +65,8 @@ public class ClobLatencyProbeService {
     private final int probeIntervalSec;
     private final boolean takerFokEnabled;
     private final AtomicBoolean enabled;
+    private final AtomicBoolean orderProbesTripped = new AtomicBoolean(false);
+    private volatile String orderProbesTripReason = "";
     private final ConcurrentHashMap<String, Boolean> activeProbeOrderIds = new ConcurrentHashMap<>(16);
     private final ScheduledExecutorService probeExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
         Thread t = Thread.ofPlatform().daemon(true).name("clob-latency-probe-worker").unstarted(runnable);
@@ -72,7 +82,7 @@ public class ClobLatencyProbeService {
      * @param enabled         whether periodic probing starts enabled
      * @param takerFokEnabled whether periodic {@code FOK} taker canary probes are enabled (default {@code true})
      * @param intervalStr     configured probe interval duration (e.g. {@code "10s"})
-     * @param minSafeBbo      minimum BBO price required before submitting {@code $0.01} canary orders (default {@code 0.15})
+     * @param minSafeBbo      minimum safe bid price required on the chosen favorite token before submitting {@code $0.01} canary orders (default {@code 0.45}, floor {@code 0.40})
      */
     @Inject
     public ClobLatencyProbeService(
@@ -82,7 +92,7 @@ public class ClobLatencyProbeService {
             @ConfigProperty(name = "polymarket.latency-probe.enabled", defaultValue = "true") boolean enabled,
             @ConfigProperty(name = "polymarket.latency-probe.taker-fok-enabled", defaultValue = "true") boolean takerFokEnabled,
             @ConfigProperty(name = "polymarket.latency-probe.interval", defaultValue = "10s") String intervalStr,
-            @ConfigProperty(name = "polymarket.latency-probe.min-safe-bbo", defaultValue = "0.15") double minSafeBbo) {
+            @ConfigProperty(name = "polymarket.latency-probe.min-safe-bbo", defaultValue = "0.45") double minSafeBbo) {
         if (clobRestClient == null || tradingEngine == null || latencyTracker == null) {
             throw new IllegalArgumentException("ClobLatencyProbeService dependencies cannot be null");
         }
@@ -91,8 +101,10 @@ public class ClobLatencyProbeService {
         this.latencyTracker = latencyTracker;
         this.enabled = new AtomicBoolean(enabled);
         this.takerFokEnabled = takerFokEnabled;
-        this.minSafeBbo = Math.max(0.05, Math.min(0.95, minSafeBbo));
+        this.minSafeBbo = Math.max(MIN_CONFIGURED_SAFE_BBO, Math.min(0.95, minSafeBbo));
         this.probeIntervalSec = parseIntervalSeconds(intervalStr);
+        this.latencyTracker.setProbeFillListener((orderId, reason) ->
+                tripOrderProbes(reason + " orderId=" + orderId));
     }
 
     /**
@@ -105,12 +117,37 @@ public class ClobLatencyProbeService {
     }
 
     /**
+     * Returns whether order-submitting canary probes ({@code MAKER_PLACE} and {@code TAKER_ORDER})
+     * are currently halted by the latched unexpected-fill circuit breaker.
+     *
+     * @return {@code true} if tripped and awaiting explicit operator reset
+     */
+    public boolean isOrderProbesTripped() {
+        return orderProbesTripped.get();
+    }
+
+    /**
+     * Returns the diagnostic reason recorded when the unexpected-fill circuit breaker tripped, or {@code ""} if healthy.
+     *
+     * @return trip reason string
+     */
+    public String getOrderProbesTripReason() {
+        return orderProbesTripReason;
+    }
+
+    /**
      * Enables or disables periodic latency probing at runtime, synchronizing {@code /ws/user} stream readiness.
+     * Explicitly enabling ({@code newState == true}) also clears any latched unexpected-fill circuit breaker.
      *
      * @param newState desired probe state
      */
     public void setEnabled(boolean newState) {
         boolean prev = enabled.getAndSet(newState);
+        if (newState && orderProbesTripped.getAndSet(false)) {
+            String priorReason = orderProbesTripReason;
+            orderProbesTripReason = "";
+            Log.warnf("CLOB latency order probe circuit breaker manually reset by operator (priorReason=%s)", priorReason);
+        }
         tradingEngine.setLatencyProbeEnabled(newState);
         if (prev != newState) {
             Log.infof("CLOB latency probe toggled: %s -> %s", prev, newState);
@@ -143,6 +180,9 @@ public class ClobLatencyProbeService {
         }
         probeExecutor.execute(this::runTimeBaselineProbe);
         probeExecutor.schedule(this::runHeartbeatBaselineProbe, HEARTBEAT_DELAY_MS, TimeUnit.MILLISECONDS);
+        if (orderProbesTripped.get()) {
+            return;
+        }
         List<ProbeTargetSnapshot> targets = tradingEngine.getActiveProbeTargets();
         for (int i = 0; i < targets.size(); i++) {
             String timeframe = targets.get(i).timeframe();
@@ -250,14 +290,17 @@ public class ClobLatencyProbeService {
     }
 
     void runMakerCanaryProbe(String timeframe) {
-        if (!enabled.get()) {
+        if (!enabled.get() || orderProbesTripped.get()) {
             return;
         }
         ProbeTargetSnapshot target = findActiveTarget(timeframe);
         if (target == null) {
             return;
         }
-        String tokenId = selectSafeBidToken(target);
+        if (target.tauMs() >= 0L && target.tauMs() < MIN_MAKER_CANARY_PROBE_TAU_MS) {
+            return;
+        }
+        String tokenId = selectSafestFavoriteToken(target);
         if (tokenId == null) {
             return;
         }
@@ -327,13 +370,16 @@ public class ClobLatencyProbeService {
                     ? resp.orderID().trim()
                     : preId;
             boolean shouldCancel = accepted || ex != null;
+            if (shouldCancel && !respId.equals(preId)) {
+                activeProbeOrderIds.remove(preId);
+                activeProbeOrderIds.put(respId, Boolean.TRUE);
+            }
+            if (OrderLatencyTracker.isUnexpectedProbeFill(resp)) {
+                tripOrderProbes("MAKER_HTTP_UNEXPECTED_FILL tf=" + target.timeframe() + " orderId=" + respId);
+            }
             if (!shouldCancel) {
                 activeProbeOrderIds.remove(preId);
                 return;
-            }
-            if (!respId.equals(preId)) {
-                activeProbeOrderIds.remove(preId);
-                activeProbeOrderIds.put(respId, Boolean.TRUE);
             }
 
             long ct0Ns = System.nanoTime();
@@ -375,7 +421,7 @@ public class ClobLatencyProbeService {
     }
 
     void runTakerFokProbe(String timeframe) {
-        if (!enabled.get() || !takerFokEnabled) {
+        if (!enabled.get() || !takerFokEnabled || orderProbesTripped.get()) {
             return;
         }
         ProbeTargetSnapshot target = findActiveTarget(timeframe);
@@ -385,7 +431,7 @@ public class ClobLatencyProbeService {
         if (target.tauMs() >= 0L && target.tauMs() < MIN_TAKER_FOK_PROBE_TAU_MS) {
             return;
         }
-        String tokenId = selectSafeAskToken(target);
+        String tokenId = selectSafestFavoriteToken(target);
         if (tokenId == null) {
             return;
         }
@@ -446,10 +492,30 @@ public class ClobLatencyProbeService {
 
         clobRestClient.submitProbeOrderAsync(envelope).whenComplete((resp, ex) -> {
             long t2Ns = System.nanoTime();
-            boolean expectedMiss = OrderLatencyTracker.isExpectedFokMiss(resp, ex);
-            String outcome = OrderLatencyTracker.classifyOrderOutcome(resp, ex, true, true);
+            boolean unexpectedFill = OrderLatencyTracker.isUnexpectedProbeFill(resp);
+            boolean expectedMiss = !unexpectedFill && OrderLatencyTracker.isExpectedFokMiss(resp, ex);
+            String outcome = unexpectedFill
+                    ? "UNEXPECTED_FILL"
+                    : OrderLatencyTracker.classifyOrderOutcome(resp, ex, true, true);
             latencyTracker.onHttpCompleted(preId, OrderLatencyCategory.TAKER_ORDER, t2Ns, expectedMiss, outcome);
+            if (unexpectedFill || "UNEXPECTED_FILL".equals(outcome)) {
+                String respId = (resp != null && resp.orderID() != null && !resp.orderID().isBlank())
+                        ? resp.orderID().trim()
+                        : preId;
+                tripOrderProbes("TAKER_FOK_UNEXPECTED_FILL tf=" + target.timeframe() + " orderId=" + respId);
+            }
         });
+    }
+
+    void tripOrderProbes(String reason) {
+        String safeReason = (reason != null && !reason.isBlank()) ? reason : "UNEXPECTED_PROBE_FILL";
+        if (orderProbesTripped.compareAndSet(false, true)) {
+            orderProbesTripReason = safeReason;
+            Log.errorf("CIRCUIT BREAKER TRIPPED: CLOB latency order probes HALTED (%s). "
+                    + "Read-only baseline probes continue; reset via POST /api/telemetry/order-latency/probe?enabled=true.",
+                    safeReason);
+            cancelAnyLingeringProbeOrders(false);
+        }
     }
 
     private ProbeTargetSnapshot findActiveTarget(String timeframe) {
@@ -465,24 +531,74 @@ public class ClobLatencyProbeService {
         return null;
     }
 
-    private String selectSafeBidToken(ProbeTargetSnapshot target) {
-        if (target.bestBidUp() >= minSafeBbo && !target.upTokenId().isBlank()) {
+    private String selectSafestFavoriteToken(ProbeTargetSnapshot target) {
+        if (!target.hasDirectDepthBothSides() || target.hasEmptyBookAnomaly()) {
+            return null;
+        }
+        if (target.depthAgeMs() < 0L || target.depthAgeMs() > MAX_PROBE_DEPTH_AGE_MS) {
+            return null;
+        }
+        if (target.depthServerLagMs() < 0L || target.depthServerLagMs() > MAX_PROBE_WS_LAG_MS) {
+            return null;
+        }
+        if (target.wsMarketLagMs() < 0L || target.wsMarketLagMs() > MAX_PROBE_WS_LAG_MS) {
+            return null;
+        }
+        double bookBidUp = target.bestBidUp();
+        double bookAskUp = target.bestAskUp();
+        double bookBidDown = target.bestBidDown();
+        double bookAskDown = target.bestAskDown();
+        if (!Double.isFinite(bookBidUp) || !Double.isFinite(bookAskUp)
+                || !Double.isFinite(bookBidDown) || !Double.isFinite(bookAskDown)) {
+            return null;
+        }
+        double askSum = bookAskUp + bookAskDown;
+        if (askSum < MIN_COMPLEMENT_ASK_SUM || askSum > MAX_COMPLEMENT_ASK_SUM) {
+            return null;
+        }
+
+        double minAskThreshold = Math.max(MIN_SAFE_FAVORITE_ASK, minSafeBbo);
+        double safeBidUp = resolveConsistentSafePrice(bookBidUp, target.hintBestBidUp());
+        double safeAskUp = resolveConsistentSafePrice(bookAskUp, target.hintBestAskUp());
+        boolean upEligible = !target.upTokenId().isBlank()
+                && Double.isFinite(safeBidUp) && Double.isFinite(safeAskUp)
+                && safeBidUp >= minSafeBbo && safeAskUp >= minAskThreshold;
+
+        double safeBidDown = resolveConsistentSafePrice(bookBidDown, target.hintBestBidDown());
+        double safeAskDown = resolveConsistentSafePrice(bookAskDown, target.hintBestAskDown());
+        boolean downEligible = !target.downTokenId().isBlank()
+                && Double.isFinite(safeBidDown) && Double.isFinite(safeAskDown)
+                && safeBidDown >= minSafeBbo && safeAskDown >= minAskThreshold;
+
+        if (upEligible && downEligible) {
+            if (safeAskUp > safeAskDown) {
+                return target.upTokenId();
+            }
+            if (safeAskDown > safeAskUp) {
+                return target.downTokenId();
+            }
+            return safeBidUp >= safeBidDown ? target.upTokenId() : target.downTokenId();
+        }
+        if (upEligible) {
             return target.upTokenId();
         }
-        if (target.bestBidDown() >= minSafeBbo && !target.downTokenId().isBlank()) {
+        if (downEligible) {
             return target.downTokenId();
         }
         return null;
     }
 
-    private String selectSafeAskToken(ProbeTargetSnapshot target) {
-        if (target.bestAskUp() >= minSafeBbo && !target.upTokenId().isBlank()) {
-            return target.upTokenId();
+    private static double resolveConsistentSafePrice(double bookPrice, double hintPrice) {
+        if (!Double.isFinite(bookPrice) || bookPrice <= 0.0) {
+            return Double.NaN;
         }
-        if (target.bestAskDown() >= minSafeBbo && !target.downTokenId().isBlank()) {
-            return target.downTokenId();
+        if (Double.isFinite(hintPrice) && hintPrice > 0.0) {
+            if (Math.abs(bookPrice - hintPrice) > MAX_PROBE_BOOK_HINT_DIVERGENCE) {
+                return Double.NaN;
+            }
+            return Math.min(bookPrice, hintPrice);
         }
-        return null;
+        return bookPrice;
     }
 
     private void cancelAnyLingeringProbeOrders(boolean awaitCompletion) {

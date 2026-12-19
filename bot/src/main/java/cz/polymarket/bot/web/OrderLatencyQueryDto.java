@@ -11,6 +11,8 @@ import java.util.Map;
  * @param serverNowMs       current server UTC epoch timestamp in milliseconds
  * @param probeEnabled      whether the 10-second canary probe loop is currently active
  * @param probeIntervalSec  configured probe interval in seconds
+ * @param probeOrderTripped whether order-submitting probes are currently halted by the unexpected-fill circuit breaker
+ * @param probeTripReason   diagnostic reason for the active circuit-breaker trip (empty string when healthy)
  * @param totalSamplesToday total number of samples retained in memory for the current UTC day
  * @param bucketSec         effective aggregation bucket size in seconds ({@code 0} for unbucketed raw points)
  * @param stat              effective aggregation statistic ({@code "RAW"}, {@code "AVG"}, {@code "P50"}, {@code "P95"}, {@code "P99"}, or {@code "MAX"})
@@ -24,6 +26,8 @@ public record OrderLatencyQueryDto(
         long serverNowMs,
         boolean probeEnabled,
         int probeIntervalSec,
+        boolean probeOrderTripped,
+        String probeTripReason,
         int totalSamplesToday,
         int bucketSec,
         String stat,

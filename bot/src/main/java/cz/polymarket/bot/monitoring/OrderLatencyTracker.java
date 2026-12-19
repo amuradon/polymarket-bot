@@ -79,6 +79,21 @@ public class OrderLatencyTracker {
                 boolean timedOut);
     }
 
+    /**
+     * Zero-delay callback notified immediately if {@code /ws/user} delivers a {@code TRADE} or {@code MATCHED}
+     * event for any synthetic canary probe order ID so {@link ClobLatencyProbeService} can trip its circuit breaker.
+     */
+    @FunctionalInterface
+    public interface ProbeFillListener {
+        /**
+         * Invoked when an unexpected {@code /ws/user} trade/match event arrives for a probe order ID.
+         *
+         * @param clobOrderId normalized CLOB order ID
+         * @param reason      diagnostic event label (e.g. {@code "WS_USER_TRADE"})
+         */
+        void onUnexpectedProbeFill(String clobOrderId, String reason);
+    }
+
     private static final class PendingTiming {
         final String mapKey;
         final OrderLatencyCategory category;
@@ -134,6 +149,7 @@ public class OrderLatencyTracker {
     private final Deque<OrderLatencySample> todaySamples = new ArrayDeque<>(4_096);
     private LocalDate currentUtcDate;
     private volatile FastLatencyListener fastLatencyListener;
+    private volatile ProbeFillListener probeFillListener;
 
     /**
      * Constructs the tracker with daily Zstd persistence.
@@ -182,6 +198,16 @@ public class OrderLatencyTracker {
      */
     public void setFastLatencyListener(FastLatencyListener listener) {
         this.fastLatencyListener = listener;
+    }
+
+    /**
+     * Registers a callback notified immediately when {@code /ws/user} reports an unexpected {@code TRADE}
+     * or {@code MATCHED} event for any registered synthetic probe order ID.
+     *
+     * @param listener unexpected probe fill listener, or {@code null} to clear
+     */
+    public void setProbeFillListener(ProbeFillListener listener) {
+        this.probeFillListener = listener;
     }
 
     /**
@@ -333,6 +359,12 @@ public class OrderLatencyTracker {
             return;
         }
         String typeUpper = eventSubType != null ? eventSubType.trim().toUpperCase(Locale.ROOT) : "";
+        if (("TRADE".equals(typeUpper) || "MATCHED".equals(typeUpper)) && isProbeOrderId(normId)) {
+            ProbeFillListener fillListener = this.probeFillListener;
+            if (fillListener != null) {
+                fillListener.onUnexpectedProbeFill(normId, "WS_USER_" + typeUpper);
+            }
+        }
         PendingTiming pending = resolvePendingForWs(normId, typeUpper);
         if (pending == null) {
             return;
@@ -521,8 +553,10 @@ public class OrderLatencyTracker {
      * @param timeframeFilter  timeframe filter ({@code "ALL"}, {@code "5m"}, or {@code "15m"}); global network baselines are retained
      * @param statParam        aggregation statistic ({@code "RAW"}, {@code "AVG"}, {@code "P50"}, {@code "P95"}, {@code "P99"}, or {@code "MAX"})
      * @param requestedBucketS bucket interval in seconds ({@code 0} for raw points or {@code > 0} for time buckets)
-     * @param probeEnabled     current runtime state of the canary probe toggle
-     * @param probeIntervalSec configured probe interval in seconds
+     * @param probeEnabled      current runtime state of the canary probe toggle
+     * @param probeIntervalSec  configured probe interval in seconds
+     * @param probeOrderTripped whether order-submitting probes are currently halted by the fill circuit breaker
+     * @param probeTripReason   diagnostic reason for the active circuit-breaker trip (nullable/empty when healthy)
      * @return populated {@link OrderLatencyQueryDto}
      */
     public OrderLatencyQueryDto query(
@@ -533,7 +567,9 @@ public class OrderLatencyTracker {
             String statParam,
             int requestedBucketS,
             boolean probeEnabled,
-            int probeIntervalSec) {
+            int probeIntervalSec,
+            boolean probeOrderTripped,
+            String probeTripReason) {
         long nowMs = clock.millis();
         LocalDate todayUtc = Instant.ofEpochMilli(nowMs).atZone(ZoneOffset.UTC).toLocalDate();
         long todayStartMs = todayUtc.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
@@ -589,6 +625,8 @@ public class OrderLatencyTracker {
                 nowMs,
                 probeEnabled,
                 probeIntervalSec,
+                probeOrderTripped,
+                probeTripReason != null ? probeTripReason : "",
                 totalToday,
                 effectiveBucketSec,
                 effectiveStat,
@@ -599,6 +637,27 @@ public class OrderLatencyTracker {
     }
 
     /**
+     * Determines whether a CLOB {@code POST /order} response indicates an unexpected fill on a synthetic probe
+     * (either non-zero filled shares/USDC, non-empty settlement transaction hashes, or {@code status == "matched"}).
+     *
+     * @param resp response from {@code POST /order} (nullable)
+     * @return {@code true} if the response indicates a fill occurred
+     */
+    public static boolean isUnexpectedProbeFill(ClobOrderResponse resp) {
+        if (resp == null) {
+            return false;
+        }
+        if (resp.filledMicroShares("BUY") > 0L || resp.filledMicroUsdc("BUY") > 0L) {
+            return true;
+        }
+        if (resp.transactionsHashes() != null && !resp.transactionsHashes().isEmpty()) {
+            return true;
+        }
+        String status = resp.status() != null ? resp.status().trim() : "";
+        return "matched".equalsIgnoreCase(status);
+    }
+
+    /**
      * Classifies whether a CLOB {@code FOK} probe response represents an expected zero-fill miss.
      *
      * @param resp response from {@code POST /order}
@@ -606,10 +665,7 @@ public class OrderLatencyTracker {
      * @return {@code true} when the FOK order missed without filling or failing transport
      */
     public static boolean isExpectedFokMiss(ClobOrderResponse resp, Throwable ex) {
-        if (ex != null || resp == null) {
-            return false;
-        }
-        if (resp.filledMicroShares("BUY") > 0L) {
+        if (ex != null || resp == null || isUnexpectedProbeFill(resp)) {
             return false;
         }
         if (resp.success()) {
@@ -643,16 +699,31 @@ public class OrderLatencyTracker {
         if (resp == null) {
             return "NULL";
         }
+        if (probeFokTag && isUnexpectedProbeFill(resp)) {
+            return "UNEXPECTED_FILL";
+        }
+        String err = resp.errorMsg() != null ? resp.errorMsg().toLowerCase(Locale.ROOT) : "";
+        if (!resp.success()) {
+            if (err.contains("http 425")
+                    || err.contains("status 425")
+                    || err.contains("too early")
+                    || err.contains("engine restarting")
+                    || err.contains("matching engine restarting")) {
+                return "ENGINE_RESTARTING";
+            }
+            if (err.contains("post-only mode") || err.contains("post only mode")) {
+                return "MARKET_POST_ONLY";
+            }
+        }
         if (probeFokTag && isExpectedFokMiss(resp, null)) {
             return "FOK_MISS";
         }
         if (resp.success()) {
-            return (probeFokTag && isTaker && resp.filledMicroShares("BUY") > 0L) ? "UNEXPECTED_FILL" : "OK";
+            return "OK";
         }
         if (resp.isAlreadyCanceledRejection()) {
             return "ALREADY_CANCELED";
         }
-        String err = resp.errorMsg() != null ? resp.errorMsg().toLowerCase(Locale.ROOT) : "";
         if (err.contains("post-only") || err.contains("post only")) {
             return "POST_ONLY_REJECT";
         }

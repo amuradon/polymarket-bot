@@ -619,4 +619,71 @@ class CoreTradingEngineTest {
         assertThat(lossMerge.modelProbability()).isCloseTo(1.00, within(1e-9));
         assertThat(lossMerge.edge()).isCloseTo(-0.03, within(1e-9));
     }
+
+    @Test
+    @DisplayName("Should block degraded orderbook quotes, invoke onOrderBookDegraded once until recovery, and drop stale PolyBolt replay bursts")
+    void shouldGuardAgainstDegradedOrderBookAndStalePolyBoltReconnectReplay() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        List<OrderBookQuote> deliveredQuotes = new ArrayList<>();
+        List<Long> degradedTimestamps = new ArrayList<>();
+        List<Double> deliveredPolyBoltPrices = new ArrayList<>();
+        StrategyContext[] ctxHolder = {null};
+
+        TradingStrategy spyStrategy = new TradingStrategy() {
+            @Override public String getName() { return "DegradationSpy"; }
+            @Override public void init(StrategyContext context) { ctxHolder[0] = context; }
+            @Override public void onExecutionReport(ExecutionReport report) {}
+            @Override public void onOrderBookQuote(OrderBookQuote quote) { deliveredQuotes.add(quote); }
+            @Override public void onOrderBookDegraded(long timestampMs) { degradedTimestamps.add(timestampMs); }
+            @Override public void onPolymarketCryptoPrice(long ts, String sym, String src, double px, long oracleTs) {
+                deliveredPolyBoltPrices.add(px);
+            }
+        };
+
+        CoreTradingEngine engine = new CoreTradingEngine(book, List.of(), spyStrategy, "BTCUSDT", 1_000.0);
+        long t0 = 1_797_434_221_000L;
+        book.applyTickDelta(true, true, 3_300, 100.0, t0);
+        book.applyTickDelta(true, false, 3_400, 100.0, t0);
+        book.applyTickDelta(false, true, 6_600, 100.0, t0);
+        book.applyTickDelta(false, false, 6_700, 100.0, t0);
+        book.applyTickDelta(false, false, 9_930, 100.0, t0);
+        engine.onOrderBookUpdated(t0);
+        assertThat(deliveredQuotes).hasSize(1);
+        assertThat(ctxHolder[0].isOrderBookHealthy()).isTrue();
+
+        // Dec 16 split-brain degradation: hint diverges 33.2c from stale book -> blocked & onOrderBookDegraded fires ONCE
+        long tBad = t0 + 1_000L;
+        book.clearSideForSnapshot(true);
+        book.finishBookSnapshot(true, tBad - 100L);
+        book.applyBboHint(true, 70, 80, tBad);
+        book.applyBboHint(false, 9_920, 9_930, tBad);
+        engine.onOrderBookUpdated(tBad);
+        engine.onOrderBookUpdated(tBad + 100L);
+        assertThat(deliveredQuotes).hasSize(1);
+        assertThat(degradedTimestamps).containsExactly(tBad);
+        assertThat(engine.getDegradedOrderBookSkips()).isEqualTo(2L);
+        assertThat(ctxHolder[0].isOrderBookHealthy()).isFalse();
+
+        // Recovery via fresh full snapshot -> resumes quote dispatch
+        long tRecover = tBad + 500L;
+        book.clearSideForSnapshot(true);
+        book.setSnapshotLevel(true, true, 3_300, 100.0);
+        book.setSnapshotLevel(true, false, 3_400, 100.0);
+        book.finishBookSnapshot(true, tRecover);
+        book.clearSideForSnapshot(false);
+        book.setSnapshotLevel(false, true, 6_600, 100.0);
+        book.setSnapshotLevel(false, false, 6_700, 100.0);
+        book.finishBookSnapshot(false, tRecover);
+        engine.onOrderBookUpdated(tRecover);
+        assertThat(deliveredQuotes).hasSize(2);
+        assertThat(ctxHolder[0].isOrderBookHealthy()).isTrue();
+
+        // PolyBolt 120s reconnect replay burst: stale > 15s spot ticks dropped; live edge <= 15s accepted
+        long nowMs = 1_797_600_000_000L;
+        assertThat(engine.onPolyBoltCryptoPrice(nowMs, "btcusd", "chainlink", 45_000.0, nowMs - 119_000L)).isFalse();
+        assertThat(engine.onPolyBoltCryptoPrice(nowMs, "btcusd", "chainlink", 45_100.0, nowMs - 20_000L)).isFalse();
+        assertThat(engine.onPolyBoltCryptoPrice(nowMs, "btcusd", "chainlink", 45_250.0, nowMs - 1_200L)).isTrue();
+        assertThat(deliveredPolyBoltPrices).containsExactly(45_250.0);
+        assertThat(engine.getLastChainlinkSpotPrice()).isCloseTo(45_250.0, within(1e-6));
+    }
 }

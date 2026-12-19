@@ -290,6 +290,30 @@ public class PolymarketClobClient {
     }
 
     /**
+     * Forces reconnection of both {@code PRIMARY} and {@code BACKUP} CLOB market WebSocket streams
+     * for {@code marketSlug} when upstream orderbook degradation is detected.
+     *
+     * @param marketSlug active Polymarket market slug
+     * @param reason     diagnostic reason for logging
+     * @return {@code true} if at least one active stream leg was scheduled for reconnect
+     */
+    public synchronized boolean forceReconnectMarketStream(String marketSlug, String reason) {
+        if (marketSlug == null || marketSlug.isBlank()) {
+            return false;
+        }
+        SharedMarketSubscription sub = marketSubscriptions.get(marketSlug);
+        if (sub == null) {
+            return false;
+        }
+        boolean triggered = sub.primaryStream.forceReconnect(reason);
+        ReconnectingWebSocketStream backup = sub.backupStream;
+        if (backup != null) {
+            triggered |= backup.forceReconnect(reason);
+        }
+        return triggered;
+    }
+
+    /**
      * Detaches Strategy from {@code marketSlug} and immediately closes {@code POLYMARKET-CLOB-<slug>-BACKUP}.
      * If Data Collector is still recording {@code marketSlug} (e.g. awaiting post-end {@code code=1000} resolution
      * or switching Strategy to {@code OFF}), {@code POLYMARKET-CLOB-<slug>} remains open with Strategy queueing disabled.
