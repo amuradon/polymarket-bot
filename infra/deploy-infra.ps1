@@ -29,7 +29,7 @@
     EBS volume size in GiB (default: 100).
 
 .PARAMETER InstanceType
-    EC2 instance type (default: c8gn.xlarge).
+    EC2 instance type (default: c8g.xlarge).
 
 .PARAMETER AllowedInboundCidr
     Authorized CIDR for inbound HTTPS (443) and SSH (22) (default: 178.17.13.13/32).
@@ -39,6 +39,9 @@
 
 .PARAMETER LogRetentionDays
     CloudWatch Logs retention days (default: 7).
+
+.PARAMETER AlertEmail
+    SNS email address for CloudWatch capacity and loss alarm notifications (default: amuradon@gmail.com; pass "" to disable).
 
 .PARAMETER DryRun
     Validates templates, resolves live AWS IDs, and checks secret metadata without modifying stacks.
@@ -74,7 +77,7 @@ param(
     [int]$EbsVolumeSizeGb = 100,
 
     [Parameter(Mandatory = $false)]
-    [string]$InstanceType = "c8gn.xlarge",
+    [string]$InstanceType = "c8g.xlarge",
 
     [Parameter(Mandatory = $false)]
     [string]$AllowedInboundCidr = "178.17.13.13/32",
@@ -84,6 +87,9 @@ param(
 
     [Parameter(Mandatory = $false)]
     [int]$LogRetentionDays = 7,
+
+    [Parameter(Mandatory = $false)]
+    [string]$AlertEmail = "amuradon@gmail.com",
 
     [Parameter(Mandatory = $false)]
     [switch]$DryRun
@@ -274,7 +280,8 @@ aws cloudformation deploy `
         "InstanceType=$InstanceType" `
         "AvailabilityZoneId=$ZoneId" `
         "SubnetId=$SubnetId" `
-        "PolymarketSecretId=$PolymarketSecretId"
+        "PolymarketSecretId=$PolymarketSecretId" `
+        "AlertEmail=$AlertEmail"
 if ($LASTEXITCODE -ne 0) { throw "Failed deploying stack '$Ec2StackName'." }
 
 Write-Host "---------------- Stack Outputs ($Region) ----------------" -ForegroundColor Cyan

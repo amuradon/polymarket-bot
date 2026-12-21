@@ -226,6 +226,14 @@ Resources:
                   - logs:PutLogEvents
                   - logs:DescribeLogStreams
                 Resource: !GetAtt PolymarketBotLogGroup.Arn
+              - Sid: PublishHostMetricsToCloudWatchAgentNamespace
+                Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: CWAgent
               - Sid: EbsAttachAndDescribe
                 Effect: Allow
                 Action:

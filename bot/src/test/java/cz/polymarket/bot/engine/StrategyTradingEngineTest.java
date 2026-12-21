@@ -22,6 +22,7 @@ import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
+import cz.polymarket.bot.monitoring.CloudWatchEmfMetricsPublisher;
 import cz.polymarket.bot.monitoring.OrderLatencyTracker;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor;
 import cz.polymarket.bot.state.RuntimeStateSnapshot;
@@ -709,6 +710,7 @@ class StrategyTradingEngineTest {
                 new PolymarketStreamParser(objectMapper, "BTCUSDT"),
                 spotStreamProcessor, tradeHistoryRepository, stateStore,
                 new SystemNetworkTelemetryMonitor(),
+                new CloudWatchEmfMetricsPublisher(false, "127.0.0.1", 25888, "/test", "emf", "PolymarketBot/App", "polymarket-bot"),
                 new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-1").toString(), objectMapper)),
                 vertx,
                 "BTCUSDT", false, false, 15, false, 0.0, 250L, 1000.0, 0L, 0L, 0L, 0L, "STATIC", "EMPIRICAL", 15L
@@ -1565,6 +1567,7 @@ class StrategyTradingEngineTest {
                 tradeHistoryRepository,
                 stateStore,
                 new SystemNetworkTelemetryMonitor(),
+                new CloudWatchEmfMetricsPublisher(false, "127.0.0.1", 25888, "/test", "emf", "PolymarketBot/App", "polymarket-bot"),
                 tracker,
                 vertx,
                 "BTCUSDT",
@@ -1685,6 +1688,7 @@ class StrategyTradingEngineTest {
                 tradeHistoryRepository,
                 stateStore,
                 new SystemNetworkTelemetryMonitor(),
+                new CloudWatchEmfMetricsPublisher(false, "127.0.0.1", 25888, "/test", "emf", "PolymarketBot/App", "polymarket-bot"),
                 new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("lat-wd").toString(), objectMapper)),
                 vertx,
                 "BTCUSDT",

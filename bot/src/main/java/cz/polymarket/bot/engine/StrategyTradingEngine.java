@@ -42,6 +42,10 @@ import cz.polymarket.bot.engine.LiveOrderExecutionManager.LiveMarketTelemetryCon
 import cz.polymarket.bot.engine.LiveOrderExecutionManager.LocalRestFill;
 import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireUserOrderEvent;
 import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireUserTradeEvent;
+import cz.polymarket.bot.monitoring.CloudWatchEmfMetricsPublisher;
+import cz.polymarket.bot.monitoring.CloudWatchEmfMetricsPublisher.AppMetricsInterval;
+import cz.polymarket.bot.monitoring.EmfIntervalAccumulator;
+import cz.polymarket.bot.monitoring.EmfIntervalAccumulator.InstanceMetricsSample;
 import cz.polymarket.bot.monitoring.OrderLatencyCategory;
 import cz.polymarket.bot.monitoring.OrderLatencySample;
 import cz.polymarket.bot.monitoring.OrderLatencySource;
@@ -128,6 +132,7 @@ public class StrategyTradingEngine {
     private static final int GAMMA_OUTCOME_CHECK_MAX_ATTEMPTS = 20;
     private static final int MAX_TRACKED_GAMMA_OUTCOME_CHECKS = 256;
     private static final long CEX_LATENCY_LOG_INTERVAL_NS = 300_000_000_000L;
+    private static final long EMF_PUBLISH_INTERVAL_NS = 60_000_000_000L;
 
     private final StrategyParameterService strategyParameterService;
     private final PolymarketSecretsResolver secretsResolver;
@@ -146,6 +151,7 @@ public class StrategyTradingEngine {
     private final TradeHistoryRepository tradeHistoryRepository;
     private final RuntimeStateStore stateStore;
     private final SystemNetworkTelemetryMonitor telemetryMonitor;
+    private final CloudWatchEmfMetricsPublisher emfMetricsPublisher;
     private final OrderLatencyTracker latencyTracker;
     private final Vertx vertx;
 
@@ -303,6 +309,7 @@ public class StrategyTradingEngine {
             TradeHistoryRepository tradeHistoryRepository,
             RuntimeStateStore stateStore,
             SystemNetworkTelemetryMonitor telemetryMonitor,
+            CloudWatchEmfMetricsPublisher emfMetricsPublisher,
             OrderLatencyTracker latencyTracker,
             Vertx vertx,
             @ConfigProperty(name = "polymarket.trading.symbol", defaultValue = "BTCUSDT") String symbol,
@@ -325,7 +332,7 @@ public class StrategyTradingEngine {
                 || binanceConnector == null || krakenConnector == null || coinbaseConnector == null
                 || spotHistoryBackfillClient == null || polymarketLifecycleCoordinator == null
                 || streamParser == null || spotStreamProcessor == null || tradeHistoryRepository == null
-                || stateStore == null || telemetryMonitor == null || latencyTracker == null) {
+                || stateStore == null || telemetryMonitor == null || emfMetricsPublisher == null || latencyTracker == null) {
             throw new IllegalArgumentException("StrategyTradingEngine dependencies cannot be null");
         }
         this.strategyParameterService = strategyParameterService;
@@ -345,6 +352,7 @@ public class StrategyTradingEngine {
         this.tradeHistoryRepository = tradeHistoryRepository;
         this.stateStore = stateStore;
         this.telemetryMonitor = telemetryMonitor;
+        this.emfMetricsPublisher = emfMetricsPublisher;
         this.latencyTracker = latencyTracker;
         this.vertx = vertx;
         this.symbol = (symbol != null && !symbol.isBlank()) ? symbol.trim() : "BTCUSDT";
@@ -1630,6 +1638,8 @@ public class StrategyTradingEngine {
         long lastOrderHeartbeatNs = 0L;
         long lastAmbiguousCancelSweepNs = 0L;
         long lastCexLatencyLogNs = System.nanoTime();
+        long lastEmfPublishNs = System.nanoTime();
+        EmfIntervalAccumulator emfAccumulator = new EmfIntervalAccumulator();
 
         while (workersRunning.get()) {
             if (balanceSyncRequested.compareAndSet(true, false)) {
@@ -1665,11 +1675,31 @@ public class StrategyTradingEngine {
                 lastTelemetrySampleNs = nowNs;
                 checkDegradedClobBookWatchdog(System.currentTimeMillis());
                 SystemTelemetrySnapshot sysSnap = telemetryMonitor.sample(buildMonitoredThreadSpecs());
-                if (lastHistoryRecordNs == 0L || nowNs - lastHistoryRecordNs >= 10_000_000_000L) {
+                boolean recordHistory = lastHistoryRecordNs == 0L || nowNs - lastHistoryRecordNs >= 10_000_000_000L;
+                boolean emfEnabled = emfMetricsPublisher.isEnabled();
+                List<WebSocketStreamTelemetry> clobStreams = (recordHistory || emfEnabled)
+                        ? clobWsClient.getStreamTelemetries()
+                        : List.of();
+                if (recordHistory) {
                     lastHistoryRecordNs = nowNs;
-                    recordTelemetryHistorySnapshot(sysSnap, clobWsClient.getStreamTelemetries());
+                    recordTelemetryHistorySnapshot(sysSnap, clobStreams);
                     spotStreamProcessor.processPendingLatencySamples();
                     spotStreamProcessor.requestLatencySamples();
+                }
+
+                if (emfEnabled) {
+                    List<InstanceMetricsSample> instanceSamples = snapshotInstanceMetricsForEmf();
+                    long curConflated = conflatedQuotesCount.get();
+                    long curWs1013 = telemetryMonitor.getSlowConsumer1013DisconnectsTotal();
+                    long curBothDown = telemetryMonitor.getBothStreamsDownEventsTotal();
+                    boolean accumulated = emfAccumulator.recordSample(
+                            sysSnap, clobStreams, instanceSamples, curConflated, curWs1013, curBothDown);
+                    if (accumulated && nowNs - lastEmfPublishNs >= EMF_PUBLISH_INTERVAL_NS) {
+                        lastEmfPublishNs = nowNs;
+                        AppMetricsInterval interval = emfAccumulator.flushInterval(
+                                System.currentTimeMillis(), sysSnap, curConflated, curWs1013, curBothDown);
+                        emfMetricsPublisher.publish(interval);
+                    }
                 }
             }
             if (nowNs - lastCexLatencyLogNs >= CEX_LATENCY_LOG_INTERVAL_NS) {
@@ -1687,6 +1717,35 @@ public class StrategyTradingEngine {
                 continue;
             }
             LockSupport.parkNanos(this, 100_000_000L);
+        }
+    }
+
+    private List<InstanceMetricsSample> snapshotInstanceMetricsForEmf() {
+        synchronized (strategyLock) {
+            if (instances.isEmpty()) {
+                return List.of();
+            }
+            List<InstanceMetricsSample> list = new ArrayList<>(instances.size());
+            for (ManagedStrategyInstance inst : instances.values()) {
+                boolean isLive = inst.config.mode() == StrategyMode.LIVE;
+                long orderActivity = isLive
+                        ? inst.coreEngine.getOrdersSubmitted()
+                                + inst.coreEngine.getFillEvents()
+                                + inst.coreEngine.getOrdersCancelled()
+                                + inst.coreEngine.getOrdersRejected()
+                        : 0L;
+                list.add(new InstanceMetricsSample(
+                        inst.config.instanceId(),
+                        isLive,
+                        inst.coreEngine.getStaleQuotesSkipped(),
+                        inst.coreEngine.getLastQuoteAgeMs(),
+                        inst.coreEngine.getMaxQuoteAgeMsObserved(),
+                        orderActivity,
+                        inst.coreEngine.getLastOrderRttMs(),
+                        inst.coreEngine.getMaxOrderRttMs()
+                ));
+            }
+            return list;
         }
     }
 

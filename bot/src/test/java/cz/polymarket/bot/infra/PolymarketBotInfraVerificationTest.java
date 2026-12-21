@@ -75,6 +75,8 @@ class PolymarketBotInfraVerificationTest {
 
         assertThat(deployInfraSh)
                 .contains("REGION=\"eu-west-2\"")
+                .contains("INSTANCE_TYPE=\"c8g.xlarge\"")
+                .contains("ALERT_EMAIL=\"amuradon@gmail.com\"")
                 .contains("euw2-az2")
                 .contains("euw1-az2")
                 .contains("describe-availability-zones")
@@ -82,6 +84,8 @@ class PolymarketBotInfraVerificationTest {
                 .doesNotContain("get-secret-value");
         assertThat(deployInfraPs1)
                 .contains("$Region = \"eu-west-2\"")
+                .contains("$InstanceType = \"c8g.xlarge\"")
+                .contains("$AlertEmail = \"amuradon@gmail.com\"")
                 .contains("euw2-az2")
                 .contains("euw1-az2")
                 .contains("Invoke-AwsText")
@@ -90,6 +94,7 @@ class PolymarketBotInfraVerificationTest {
                 .contains("ActualVpcId -ne $VpcId")
                 .contains("AvailabilityZoneId=$ZoneId")
                 .contains("SubnetId=$SubnetId")
+                .contains("AlertEmail=$AlertEmail")
                 .doesNotContain("get-secret-value");
 
         assertThat(downloadSh).contains("AWS_REGION=\"eu-west-2\"");
@@ -106,7 +111,8 @@ class PolymarketBotInfraVerificationTest {
 
         assertThat(ec2Yaml)
                 .contains("Default: polymarket-bot-base")
-                .contains("Default: c8gn.xlarge")
+                .contains("Default: c8g.xlarge")
+                .contains("Default: amuradon@gmail.com")
                 .contains("AvailabilityZoneId:")
                 .contains("ZoneSubnetDefaults:")
                 .contains("DefaultSubnetId")
@@ -125,10 +131,48 @@ class PolymarketBotInfraVerificationTest {
                 .contains("\"$MOUNT_DIR/live\"")
                 .contains("POLYMARKET_TRADING_DATA_DIR=/mnt/ebs/polymarket-bot")
                 .contains("/mnt/ebs/polymarket-bot/state/runtime-state.json")
+                .contains("POLYMARKET_EMF_LOG_GROUP=${LogGroupName}")
+                .contains("\"emf\": {}")
+                .contains("\"InstanceId\": \"${!aws:InstanceId}\"")
+                .contains("\"ethtool\"")
+                .contains("\"pps_allowance_exceeded\"")
+                .contains("\"mem_used_percent\"")
+                .contains("PolymarketBotCapacityDashboard:")
+                .contains("EnaAllowanceExceededAlarm:")
+                .contains("FILL(DIFF(m_bwin),0)+FILL(DIFF(m_bwout),0)+FILL(DIFF(m_pps),0)+FILL(DIFF(m_ct),0)")
+                .doesNotContain("DIFF(FILL(")
+                .contains("Threshold: 1610612736")
+                .contains("StrategyTrueBusyHighAlarm:")
+                .contains("PolymarketBotAlertTopic:")
                 .contains("-Xms4g")
                 .contains("-Xmx4g")
                 .contains("polymarket-bot.service")
                 .doesNotContain("/usr/local/bin/deploy-polymarket-bot.sh");
+
+        // Validate base IAM least-privilege PutMetricData scope and embedded CWAgent + Dashboard JSON
+        assertThat(baseYaml)
+                .contains("PublishHostMetricsToCloudWatchAgentNamespace")
+                .contains("cloudwatch:PutMetricData")
+                .contains("cloudwatch:namespace: CWAgent");
+
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        Matcher cwMatcher = Pattern.compile(
+                "amazon-cloudwatch-agent\\.json\\R(.*?)\\R\\s*EOF", Pattern.DOTALL
+        ).matcher(ec2Yaml);
+        assertThat(cwMatcher.find()).isTrue();
+        var cwJson = mapper.readTree(cwMatcher.group(1));
+        assertThat(cwJson.path("logs").path("metrics_collected").has("emf")).isTrue();
+        assertThat(cwJson.path("metrics").path("namespace").asText()).isEqualTo("CWAgent");
+        assertThat(cwJson.path("metrics").path("append_dimensions").path("InstanceId").asText())
+                .isEqualTo("${!aws:InstanceId}");
+        assertThat(cwJson.path("metrics").path("metrics_collected").has("ethtool")).isTrue();
+
+        Matcher dashMatcher = Pattern.compile(
+                "DashboardBody: !Sub \\|\\R(.*?)\\R\\ROutputs:", Pattern.DOTALL
+        ).matcher(ec2Yaml);
+        assertThat(dashMatcher.find()).isTrue();
+        var dashJson = mapper.readTree(dashMatcher.group(1));
+        assertThat(dashJson.path("widgets")).hasSize(8);
 
         String canonicalScript = Files.readString(repoRoot.resolve("infra/deploy-polymarket-bot.sh"));
         assertThat(canonicalScript)

@@ -25,6 +25,7 @@ import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
+import cz.polymarket.bot.monitoring.CloudWatchEmfMetricsPublisher;
 import cz.polymarket.bot.monitoring.OrderLatencyTracker;
 import cz.polymarket.bot.monitoring.SystemNetworkTelemetryMonitor;
 import cz.polymarket.bot.state.RuntimeStateSnapshot;
@@ -1235,6 +1236,7 @@ class StrategyTradingEngineUserWsMakerTest {
                 tradeHistoryRepository,
                 stateStore,
                 new SystemNetworkTelemetryMonitor(),
+                new CloudWatchEmfMetricsPublisher(false, "127.0.0.1", 25888, "/test", "emf", "PolymarketBot/App", "polymarket-bot"),
                 new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("latency-ws").toString(), objectMapper)),
                 vertx,
                 "BTCUSDT",

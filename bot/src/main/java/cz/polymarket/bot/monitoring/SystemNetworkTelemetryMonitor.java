@@ -150,6 +150,9 @@ public class SystemNetworkTelemetryMonitor {
 
     private final AtomicLong maxTcpRxQueueBytes = new AtomicLong(0L);
     private final AtomicLong maxTcpTxQueueBytes = new AtomicLong(0L);
+    private final AtomicLong unexpectedDisconnectsTotal = new AtomicLong(0L);
+    private final AtomicLong slowConsumer1013DisconnectsTotal = new AtomicLong(0L);
+    private final AtomicLong bothStreamsDownEventsTotal = new AtomicLong(0L);
     private volatile double maxProcessCpuLoadPct = 0.0;
     private final AtomicReference<SystemTelemetrySnapshot> latestSnapshot = new AtomicReference<>(emptySnapshot());
 
@@ -299,12 +302,49 @@ public class SystemNetworkTelemetryMonitor {
         if (event == null) {
             return;
         }
+        unexpectedDisconnectsTotal.incrementAndGet();
+        if (event.closeCode() == 1013) {
+            slowConsumer1013DisconnectsTotal.incrementAndGet();
+        }
+        if (event.peerState() != null
+                && !event.peerState().isBlank()
+                && !"SINGLE_STREAM".equals(event.peerState())
+                && !event.failoverActive()) {
+            bothStreamsDownEventsTotal.incrementAndGet();
+        }
         synchronized (disconnectEventsRing) {
             while (disconnectEventsRing.size() >= MAX_DISCONNECT_EVENTS) {
                 disconnectEventsRing.pollFirst();
             }
             disconnectEventsRing.addLast(event);
         }
+    }
+
+    /**
+     * Returns the cumulative count of unexpected WebSocket disconnect events recorded since startup.
+     *
+     * @return cumulative unexpected disconnect count
+     */
+    public long getUnexpectedDisconnectsTotal() {
+        return unexpectedDisconnectsTotal.get();
+    }
+
+    /**
+     * Returns the cumulative count of WebSocket slow-consumer ({@code code=1013}) disconnects recorded since startup.
+     *
+     * @return cumulative HTTP/WS 1013 disconnect count
+     */
+    public long getSlowConsumer1013DisconnectsTotal() {
+        return slowConsumer1013DisconnectsTotal.get();
+    }
+
+    /**
+     * Returns the cumulative count of dual-stream simultaneous outage events (both primary and backup down).
+     *
+     * @return cumulative dual-stream outage count
+     */
+    public long getBothStreamsDownEventsTotal() {
+        return bothStreamsDownEventsTotal.get();
     }
 
     /**
@@ -338,7 +378,7 @@ public class SystemNetworkTelemetryMonitor {
                 } catch (Exception ignored) {
                 }
             }
-            long busyNs = spec.cumulativeBusyNs() >= 0L ? Math.max(cpuNs, spec.cumulativeBusyNs()) : cpuNs;
+            long busyNs = spec.cumulativeBusyNs() >= 0L ? spec.cumulativeBusyNs() : cpuNs;
 
             ThreadHistory hist = threadHistories.computeIfAbsent(spec.role(), k -> new ThreadHistory());
             synchronized (hist) {

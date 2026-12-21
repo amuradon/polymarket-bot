@@ -95,4 +95,68 @@ class SystemNetworkTelemetryMonitorTest {
         }
         assertThat(monitor.getHistory()).hasSize(SystemNetworkTelemetryMonitor.MAX_HISTORY_POINTS);
     }
+
+    @Test
+    void shouldReportPureBusyDutyCycleSeparatelyFromOsThreadCpuTimeIncludingSpinWait() throws Exception {
+        SystemNetworkTelemetryMonitor monitor = new SystemNetworkTelemetryMonitor();
+        Thread current = Thread.currentThread();
+
+        // Establish baseline for current thread with explicit cumulativeBusyNs = 0
+        monitor.sample(List.of(
+                new MonitoredThreadSpec("vCPU #2: Book & Strategy", "market-strategy-worker", current, 0L),
+                new MonitoredThreadSpec("vCPU #1: Market WS I/O", "market-ws-io-reader", current, -1L)
+        ));
+
+        // Burn real CPU (~80 ms) simulating spin-wait while cumulativeBusyNs advances by only 5 ms
+        long deadline = System.nanoTime() + 80_000_000L;
+        long acc = 0L;
+        while (System.nanoTime() < deadline) {
+            acc += System.nanoTime() & 1L;
+        }
+        assertThat(acc).isGreaterThanOrEqualTo(0L);
+
+        SystemTelemetrySnapshot snap = monitor.sample(List.of(
+                new MonitoredThreadSpec("vCPU #2: Book & Strategy", "market-strategy-worker", current, 5_000_000L),
+                new MonitoredThreadSpec("vCPU #1: Market WS I/O", "market-ws-io-reader", current, -1L)
+        ));
+
+        ThreadUtilizationTelemetry strategy = snap.threads().get(0);
+        ThreadUtilizationTelemetry ioReader = snap.threads().get(1);
+
+        // Strategy thread reports high OS CPU (spin-wait + work) but low true busy duty cycle (~6%)
+        assertThat(strategy.cpuUtilizationPct()).isGreaterThan(30.0);
+        assertThat(strategy.busyDutyCyclePct()).isGreaterThan(0.0).isLessThan(20.0);
+        assertThat(strategy.busyDutyCyclePct()).isLessThan(strategy.cpuUtilizationPct());
+
+        // IO reader passes -1L -> busyDutyCyclePct falls back to cpuUtilizationPct
+        assertThat(ioReader.busyDutyCyclePct()).isEqualTo(ioReader.cpuUtilizationPct());
+    }
+
+    @Test
+    void shouldCountUnexpected1013AndBothStreamsDownDisconnectEventsAccurately() {
+        SystemNetworkTelemetryMonitor monitor = new SystemNetworkTelemetryMonitor();
+
+        // 1. Dual stream 1013 with healthy backup failover -> counts unexpected + 1013, NOT both-streams-down
+        monitor.recordDisconnectEvent(new WebSocketDisconnectEvent(
+                1_700_000_000_000L, "POLYMARKET-CLOB-5m", "1.2.3.4:443", 1013, "slow consumer",
+                1, "POLYMARKET-CLOB-5m-BACKUP", "CONNECTED", true,
+                0, 5, 0, 4, 10, 50, 0, 0, 12.0, 10.0, 20.0
+        ));
+        // 2. Dual stream disconnect while peer is also down -> counts unexpected + both-streams-down
+        monitor.recordDisconnectEvent(new WebSocketDisconnectEvent(
+                1_700_000_001_000L, "POLYMARKET-CLOB-5m-BACKUP", "5.6.7.8:443", -1, "reset",
+                2, "POLYMARKET-CLOB-5m", "RECONNECTING", false,
+                0, 5, 0, 4, 10, 50, 0, 0, 12.0, 10.0, 20.0
+        ));
+        // 3. Single-stream disconnect -> counts unexpected only (never both-streams-down)
+        monitor.recordDisconnectEvent(new WebSocketDisconnectEvent(
+                1_700_000_002_000L, "POLYMARKET-POLYBOLT-TWAP", "9.9.9.9:443", -1, "closed",
+                3, "", "SINGLE_STREAM", false,
+                0, 2, 0, 2, 5, 20, 0, 0, 12.0, 10.0, 20.0
+        ));
+
+        assertThat(monitor.getUnexpectedDisconnectsTotal()).isEqualTo(3L);
+        assertThat(monitor.getSlowConsumer1013DisconnectsTotal()).isEqualTo(1L);
+        assertThat(monitor.getBothStreamsDownEventsTotal()).isEqualTo(1L);
+    }
 }

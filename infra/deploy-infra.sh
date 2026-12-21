@@ -22,10 +22,11 @@ VPC_ID=""
 SUBNET_ID=""
 EXISTING_EBS_VOLUME_ID=""
 EBS_VOLUME_SIZE_GB="100"
-INSTANCE_TYPE="c8gn.xlarge"
+INSTANCE_TYPE="c8g.xlarge"
 ALLOWED_INBOUND_CIDR="178.17.13.13/32"
 POLYMARKET_SECRET_ID="polymarket-sniper/clob-credentials"
 LOG_RETENTION_DAYS="7"
+ALERT_EMAIL="amuradon@gmail.com"
 DRY_RUN="false"
 
 usage() {
@@ -41,10 +42,11 @@ Options:
       --subnet-id <subnet-id>            Optional public Subnet ID override (must belong to --zone-id and --vpc-id)
       --existing-ebs-volume-id <vol-id>  Optional existing EBS Volume ID to reuse (default: create fresh 100 GiB gp3)
       --ebs-size-gb <gb>                 EBS volume size in GiB (default: 100)
-      --instance-type <type>             EC2 instance type (default: c8gn.xlarge)
+      --instance-type <type>             EC2 instance type (default: c8g.xlarge)
       --allowed-inbound-cidr <cidr>      CIDR allowed inbound 443 and 22 (default: 178.17.13.13/32)
       --secret-id <secret-id>            Secrets Manager secret ID (default: polymarket-sniper/clob-credentials)
       --log-retention-days <days>        CloudWatch Logs retention days (default: 7)
+      --alert-email <email>              SNS email for CloudWatch alarms (default: amuradon@gmail.com; pass "" to disable)
       --dry-run                          Validate templates, resolve live AWS IDs, and check secret metadata without deploying
   -h, --help                             Show this help message
 EOF
@@ -118,6 +120,14 @@ while [[ $# -gt 0 ]]; do
         --log-retention-days)
             require_arg "$1" "${2:-}"
             LOG_RETENTION_DAYS="$2"
+            shift 2
+            ;;
+        --alert-email)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: Missing value for option '$1'." >&2
+                exit 1
+            fi
+            ALERT_EMAIL="$2"
             shift 2
             ;;
         --dry-run)
@@ -286,7 +296,8 @@ aws cloudformation deploy \
         "InstanceType=${INSTANCE_TYPE}" \
         "AvailabilityZoneId=${ZONE_ID}" \
         "SubnetId=${SUBNET_ID}" \
-        "PolymarketSecretId=${POLYMARKET_SECRET_ID}"
+        "PolymarketSecretId=${POLYMARKET_SECRET_ID}" \
+        "AlertEmail=${ALERT_EMAIL}"
 
 echo "---------------- Stack Outputs (${REGION}) ----------------"
 aws cloudformation describe-stacks --region "${REGION}" --stack-name "${BASE_STACK_NAME}" --query "Stacks[0].Outputs" --output table

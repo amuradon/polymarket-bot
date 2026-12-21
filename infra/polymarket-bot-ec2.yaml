@@ -1,11 +1,12 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   Polymarket Bot Compute Infrastructure (default eu-west-2 London, supports eu-west-1 fallback). Provisions a 24/7
-  c8gn.xlarge EC2 instance (4 vCPU Graviton4 ARM64, 30 Gbps Enhanced Networking) in an explicit AvailabilityZoneId
+  c8g.xlarge EC2 instance (4 vCPU Graviton4 ARM64, 12.5 Gbps Enhanced Networking) in an explicit AvailabilityZoneId
   running the unified Polymarket Bot (Multi-Strategy Engine + continuous Zstandard Data Collector) directly on Amazon
   Linux 2023 via systemd (Bare-OS, zero Docker/NAT overhead), with Temurin Java 25, persistent 100 GiB gp3 EBS XFS
   auto-mounting, multi-strategy runtime-state.json persistence & cooperative restart handshake across upgrades,
-  automatic rollback on failed health check, HFT kernel TCP/busy-poll tuning, ENA IRQ isolation on CPU 0, and IMDSv2.
+  automatic rollback on failed health check, HFT kernel TCP/busy-poll tuning, ENA IRQ isolation on CPU 0, IMDSv2,
+  CloudWatch Agent host/ENA/EMF telemetry, capacity dashboard, and SNS-backed CloudWatch alarms.
 
 Metadata:
   AWSToolsMetrics:
@@ -36,8 +37,8 @@ Parameters:
 
   InstanceType:
     Type: String
-    Default: c8gn.xlarge
-    Description: EC2 instance type (arm64 / Graviton4 4 vCPU + 30 Gbps ENA) for running the 4-Core Polymarket Bot.
+    Default: c8g.xlarge
+    Description: EC2 instance type (arm64 / Graviton4 4 vCPU + 12.5 Gbps ENA) for running the 4-Core Polymarket Bot.
 
   LatestAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
@@ -63,16 +64,37 @@ Parameters:
     Default: polymarket-sniper/clob-credentials
     Description: AWS Secrets Manager secret ID storing Polymarket CLOB L2, PolyBolt, and EIP-712 signing credentials.
 
+  AlertEmail:
+    Type: String
+    Default: amuradon@gmail.com
+    AllowedPattern: "^(|[^@\\s]+@[^@\\s]+\\.[^@\\s]+)$"
+    Description: Optional email address subscribed to the SNS topic for CloudWatch capacity and loss alarms (leave empty to disable email notifications).
+
 Conditions:
   HasExplicitZoneId: !Not [!Equals [!Ref AvailabilityZoneId, ""]]
   HasExplicitSubnetId: !Not [!Equals [!Ref SubnetId, ""]]
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
 
 Resources:
+  PolymarketBotAlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlertEmail
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: SNS notification topic delivering CloudWatch capacity, ENA saturation, and application loss alarms by email.
+        must: Only provisioned when AlertEmail is non-empty.
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-alerts"
+      DisplayName: Polymarket Bot Alerts
+      Subscription:
+        - Endpoint: !Ref AlertEmail
+          Protocol: email
+
   PolymarketBotInstance:
     Type: AWS::EC2::Instance
     Metadata:
       com.aws.cloudformation.Context:
-        why: 24/7 c8gn.xlarge EC2 host in the target region (default eu-west-2 London) running the unified 4-Core Quarkus Polymarket Bot (Strategy + Data Collector) via systemd on Temurin JDK 25 with persistent 100 GiB EBS volume at /mnt/ebs/polymarket-bot, HFT sysctl tuning, and CloudWatch Agent log shipping.
+        why: 24/7 c8g.xlarge EC2 host in the target region (default eu-west-2 London) running the unified 4-Core Quarkus Polymarket Bot (Strategy + Data Collector) via systemd on Temurin JDK 25 with persistent 100 GiB EBS volume at /mnt/ebs/polymarket-bot, HFT sysctl tuning, and CloudWatch Agent logs, host/ENA metrics, and EMF ingestion.
         must: Enforce IMDSv2 (HttpTokens required, HttpPutResponseHopLimit 1), preserve existing XFS data on the attached EBS volume without reformatting, and automatically roll back failed deployments to .previous.
     Properties:
       InstanceType: !Ref InstanceType
@@ -224,11 +246,18 @@ Resources:
               }
               EOF
 
-              # Configure Amazon CloudWatch Agent for systemd service and host logs
+              # Configure Amazon CloudWatch Agent for logs, EMF UDP/TCP :25888 ingestion, and host/ENA metrics (CWAgent namespace)
               mkdir -p /opt/aws/amazon-cloudwatch-agent/etc
               cat << 'EOF' > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
               {
+                "agent": {
+                  "metrics_collection_interval": 60,
+                  "run_as_user": "root"
+                },
                 "logs": {
+                  "metrics_collected": {
+                    "emf": {}
+                  },
                   "logs_collected": {
                     "files": {
                       "collect_list": [
@@ -247,6 +276,57 @@ Resources:
                           "log_group_name": "${LogGroupName}",
                           "log_stream_name": "{instance_id}/messages"
                         }
+                      ]
+                    }
+                  }
+                },
+                "metrics": {
+                  "namespace": "CWAgent",
+                  "append_dimensions": {
+                    "InstanceId": "${!aws:InstanceId}"
+                  },
+                  "aggregation_dimensions": [
+                    ["InstanceId"],
+                    ["InstanceId", "cpu"],
+                    ["InstanceId", "path"]
+                  ],
+                  "metrics_collected": {
+                    "ethtool": {
+                      "metrics_include": [
+                        "bw_in_allowance_exceeded",
+                        "bw_out_allowance_exceeded",
+                        "pps_allowance_exceeded",
+                        "conntrack_allowance_exceeded",
+                        "conntrack_allowance_available",
+                        "linklocal_allowance_exceeded"
+                      ]
+                    },
+                    "cpu": {
+                      "resources": ["*"],
+                      "measurement": [
+                        "cpu_usage_active",
+                        "cpu_usage_softirq"
+                      ],
+                      "totalcpu": true
+                    },
+                    "mem": {
+                      "measurement": [
+                        "mem_used_percent",
+                        "mem_available"
+                      ]
+                    },
+                    "disk": {
+                      "resources": [
+                        "/",
+                        "/mnt/ebs/polymarket-bot"
+                      ],
+                      "measurement": [
+                        "used_percent"
+                      ],
+                      "ignore_file_system_types": [
+                        "sysfs",
+                        "devtmpfs",
+                        "tmpfs"
                       ]
                     }
                   }
@@ -352,6 +432,7 @@ Resources:
               Environment="POLYMARKET_COLLECTOR_DATA_DIR=/mnt/ebs/polymarket-bot/collector"
               Environment="POLYMARKET_TRADING_DATA_DIR=/mnt/ebs/polymarket-bot"
               Environment="POLYMARKET_STATE_FILE=/mnt/ebs/polymarket-bot/state/runtime-state.json"
+              Environment="POLYMARKET_EMF_LOG_GROUP=${LogGroupName}"
               AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SYS_NICE CAP_IPC_LOCK
               CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYS_NICE CAP_IPC_LOCK
               CPUAffinity=0
@@ -395,6 +476,363 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-instance"
 
+  EnaAllowanceExceededAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Alerts immediately if any ENA network bandwidth, PPS, or conntrack allowance counter increments on the EC2 host.
+        must: Use DIFF over cumulative ethtool counters aggregated by InstanceId so alerts work across NIC names and never stick after a single event.
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-ena-allowance-exceeded"
+      AlarmDescription: ENA network bandwidth, PPS, or conntrack allowance exceeded on Polymarket Bot EC2 instance (evaluate vpc-1 weighting or c8gn.xlarge scale-up).
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref PolymarketBotAlertTopic], !Ref "AWS::NoValue"]
+      Metrics:
+        - Id: e_delta
+          Expression: "FILL(DIFF(m_bwin),0)+FILL(DIFF(m_bwout),0)+FILL(DIFF(m_pps),0)+FILL(DIFF(m_ct),0)"
+          Label: ENA Allowance Exceeded Delta
+          ReturnData: true
+        - Id: m_bwin
+          ReturnData: false
+          MetricStat:
+            Period: 60
+            Stat: Maximum
+            Metric:
+              Namespace: CWAgent
+              MetricName: ethtool_bw_in_allowance_exceeded
+              Dimensions:
+                - Name: InstanceId
+                  Value: !Ref PolymarketBotInstance
+        - Id: m_bwout
+          ReturnData: false
+          MetricStat:
+            Period: 60
+            Stat: Maximum
+            Metric:
+              Namespace: CWAgent
+              MetricName: ethtool_bw_out_allowance_exceeded
+              Dimensions:
+                - Name: InstanceId
+                  Value: !Ref PolymarketBotInstance
+        - Id: m_pps
+          ReturnData: false
+          MetricStat:
+            Period: 60
+            Stat: Maximum
+            Metric:
+              Namespace: CWAgent
+              MetricName: ethtool_pps_allowance_exceeded
+              Dimensions:
+                - Name: InstanceId
+                  Value: !Ref PolymarketBotInstance
+        - Id: m_ct
+          ReturnData: false
+          MetricStat:
+            Period: 60
+            Stat: Maximum
+            Metric:
+              Namespace: CWAgent
+              MetricName: ethtool_conntrack_allowance_exceeded
+              Dimensions:
+                - Name: InstanceId
+                  Value: !Ref PolymarketBotInstance
+
+  StrategyTrueBusyHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Alerts when pure market-strategy-worker compute duty cycle (excluding 300 us spin-wait) exceeds 70 percent for 3 consecutive minutes.
+        must: Monitor Cpu2StrategyTrueBusyPct in PolymarketBot/App namespace.
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-strategy-true-busy-high"
+      AlarmDescription: market-strategy-worker pure compute duty cycle exceeded 70 percent on CPU 2 for 3 consecutive minutes (consider optimization or c8g.2xlarge).
+      Namespace: PolymarketBot/App
+      MetricName: Cpu2StrategyTrueBusyPct
+      Dimensions:
+        - Name: Service
+          Value: polymarket-bot
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 70
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref PolymarketBotAlertTopic], !Ref "AWS::NoValue"]
+
+  ClobQueueLagHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Alerts when Polymarket CLOB market stream queue lag exceeds 25 ms in 2 of 3 minutes.
+        must: Monitor ClobMaxQueueLagMs in PolymarketBot/App namespace.
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-clob-queue-lag-high"
+      AlarmDescription: Polymarket CLOB market stream queue lag exceeded 25 ms in 2 of 3 minutes.
+      Namespace: PolymarketBot/App
+      MetricName: ClobMaxQueueLagMs
+      Dimensions:
+        - Name: Service
+          Value: polymarket-bot
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 25
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref PolymarketBotAlertTopic], !Ref "AWS::NoValue"]
+
+  BothStreamsDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Alerts immediately if both primary and backup redundant market WebSocket legs go down simultaneously.
+        must: Monitor BothStreamsDown delta in PolymarketBot/App namespace.
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-both-streams-down"
+      AlarmDescription: Both primary and backup redundant WebSocket legs disconnected simultaneously.
+      Namespace: PolymarketBot/App
+      MetricName: BothStreamsDown
+      Dimensions:
+        - Name: Service
+          Value: polymarket-bot
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref PolymarketBotAlertTopic], !Ref "AWS::NoValue"]
+
+  StaleQuotesSkippedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Alerts immediately if LIVE orderbook quotes are skipped due to staleness.
+        must: Monitor StaleQuotesSkipped delta in PolymarketBot/App namespace.
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-stale-quotes-skipped"
+      AlarmDescription: One or more LIVE orderbook quotes were skipped due to exceeding maxQuoteAgeMs.
+      Namespace: PolymarketBot/App
+      MetricName: StaleQuotesSkipped
+      Dimensions:
+        - Name: Service
+          Value: polymarket-bot
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref PolymarketBotAlertTopic], !Ref "AWS::NoValue"]
+
+  LowAvailableMemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Prevents Linux OOM Killer by alerting when available OS RAM drops below 1.5 GiB around the 4 GiB ZGC heap (Swap = 0).
+        must: Monitor CWAgent mem_available on InstanceId.
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-low-available-memory"
+      AlarmDescription: Available OS RAM dropped below 1.5 GiB for 3 consecutive minutes (OOM risk with Swap=0 and 4 GiB ZGC heap).
+      Namespace: CWAgent
+      MetricName: mem_available
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref PolymarketBotInstance
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1610612736
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref PolymarketBotAlertTopic], !Ref "AWS::NoValue"]
+
+  DataDiskUsageHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Alerts when the 100 GiB persistent EBS collector volume exceeds 80 percent utilization.
+        must: Monitor CWAgent disk_used_percent on InstanceId and /mnt/ebs/polymarket-bot path.
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-data-disk-usage-high"
+      AlarmDescription: Persistent EBS volume /mnt/ebs/polymarket-bot exceeded 80 percent capacity (sync and prune old .jsonl.zst archives).
+      Namespace: CWAgent
+      MetricName: disk_used_percent
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref PolymarketBotInstance
+        - Name: path
+          Value: /mnt/ebs/polymarket-bot
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref PolymarketBotAlertTopic], !Ref "AWS::NoValue"]
+
+  PolymarketBotCapacityDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Unified CloudWatch dashboard for continuous right-sizing and bottleneck visibility across ENA NIC, 4-core CPU, memory/ZGC, EBS, and application loss KPIs.
+        must: Bind dynamically to PolymarketBotInstance and AWS::Region.
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}-capacity"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "ENA Allowance Exceeded Deltas (Must Stay 0)",
+                "region": "${AWS::Region}",
+                "period": 60,
+                "view": "timeSeries",
+                "metrics": [
+                  [ { "expression": "DIFF(m_bwin)", "label": "bw_in_exceeded/min", "id": "e1" } ],
+                  [ { "expression": "DIFF(m_bwout)", "label": "bw_out_exceeded/min", "id": "e2" } ],
+                  [ { "expression": "DIFF(m_pps)", "label": "pps_exceeded/min", "id": "e3" } ],
+                  [ { "expression": "DIFF(m_ct)", "label": "conntrack_exceeded/min", "id": "e4" } ],
+                  [ "CWAgent", "ethtool_bw_in_allowance_exceeded", "InstanceId", "${PolymarketBotInstance}", { "id": "m_bwin", "visible": false, "stat": "Maximum" } ],
+                  [ ".", "ethtool_bw_out_allowance_exceeded", ".", ".", { "id": "m_bwout", "visible": false, "stat": "Maximum" } ],
+                  [ ".", "ethtool_pps_allowance_exceeded", ".", ".", { "id": "m_pps", "visible": false, "stat": "Maximum" } ],
+                  [ ".", "ethtool_conntrack_allowance_exceeded", ".", ".", { "id": "m_ct", "visible": false, "stat": "Maximum" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "EC2 Network Throughput (Mbps) & Packet Rate (PPS)",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "view": "timeSeries",
+                "metrics": [
+                  [ { "expression": "m_in*8/(PERIOD(m_in)*1000000)", "label": "NetworkIn (Mbps)", "id": "e_in", "yAxis": "left" } ],
+                  [ { "expression": "m_out*8/(PERIOD(m_out)*1000000)", "label": "NetworkOut (Mbps)", "id": "e_out", "yAxis": "left" } ],
+                  [ { "expression": "m_pin/PERIOD(m_pin)", "label": "PacketsIn (PPS)", "id": "e_pin", "yAxis": "right" } ],
+                  [ { "expression": "m_pout/PERIOD(m_pout)", "label": "PacketsOut (PPS)", "id": "e_pout", "yAxis": "right" } ],
+                  [ "AWS/EC2", "NetworkIn", "InstanceId", "${PolymarketBotInstance}", { "id": "m_in", "visible": false, "stat": "Sum" } ],
+                  [ ".", "NetworkOut", ".", ".", { "id": "m_out", "visible": false, "stat": "Sum" } ],
+                  [ ".", "NetworkPacketsIn", ".", ".", { "id": "m_pin", "visible": false, "stat": "Sum" } ],
+                  [ ".", "NetworkPacketsOut", ".", ".", { "id": "m_pout", "visible": false, "stat": "Sum" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Application Hot-Path Latency & Queue Lag (ms)",
+                "region": "${AWS::Region}",
+                "period": 60,
+                "view": "timeSeries",
+                "metrics": [
+                  [ "PolymarketBot/App", "ClobMaxQueueLagMs", "Service", "polymarket-bot", { "stat": "Maximum" } ],
+                  [ ".", "MaxQuoteAgeMs", ".", ".", { "stat": "Maximum" } ],
+                  [ ".", "GcPauseMs", ".", ".", { "stat": "Sum" } ],
+                  [ ".", "MaxOrderRttMs", ".", ".", { "stat": "Maximum", "yAxis": "right" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Application & Kernel Loss Counters (1m Sum)",
+                "region": "${AWS::Region}",
+                "period": 60,
+                "view": "timeSeries",
+                "metrics": [
+                  [ "PolymarketBot/App", "BothStreamsDown", "Service", "polymarket-bot", { "stat": "Sum" } ],
+                  [ ".", "StaleQuotesSkipped", ".", ".", { "stat": "Sum" } ],
+                  [ ".", "Ws1013Disconnects", ".", ".", { "stat": "Sum" } ],
+                  [ ".", "TcpRcvCollapsed", ".", ".", { "stat": "Sum" } ],
+                  [ ".", "TcpBacklogDrop", ".", ".", { "stat": "Sum" } ],
+                  [ ".", "ConflatedQuotes", ".", ".", { "stat": "Sum", "yAxis": "right" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "Dedicated Pipeline Threads: OS CPU % vs True Compute Duty Cycle %",
+                "region": "${AWS::Region}",
+                "period": 60,
+                "view": "timeSeries",
+                "metrics": [
+                  [ "PolymarketBot/App", "Cpu2StrategyTrueBusyPct", "Service", "polymarket-bot", { "stat": "Maximum", "label": "CPU #2 Strategy True Busy %" } ],
+                  [ ".", "Cpu2StrategyCpuPct", ".", ".", { "stat": "Maximum", "label": "CPU #2 Strategy OS CPU % (incl. spin)" } ],
+                  [ ".", "Cpu1IoReaderPct", ".", ".", { "stat": "Maximum", "label": "CPU #1 Market WS IO %" } ],
+                  [ ".", "Cpu3OrderExecPct", ".", ".", { "stat": "Maximum", "label": "CPU #3 Order Exec %" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "OS Per-Core Active CPU % (cpu0..cpu3)",
+                "region": "${AWS::Region}",
+                "period": 60,
+                "view": "timeSeries",
+                "metrics": [
+                  [ "CWAgent", "cpu_usage_active", "InstanceId", "${PolymarketBotInstance}", "cpu", "cpu0", { "stat": "Average" } ],
+                  [ "...", "cpu1", { "stat": "Average" } ],
+                  [ "...", "cpu2", { "stat": "Average" } ],
+                  [ "...", "cpu3", { "stat": "Average" } ],
+                  [ "...", "cpu-total", { "stat": "Average" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 18, "width": 12, "height": 6,
+              "properties": {
+                "title": "Memory & ZGC Heap Headroom",
+                "region": "${AWS::Region}",
+                "period": 60,
+                "view": "timeSeries",
+                "metrics": [
+                  [ { "expression": "m_avail/1048576", "label": "OS Available RAM (MiB)", "id": "e_avail", "yAxis": "left" } ],
+                  [ "PolymarketBot/App", "UsedHeapMb", "Service", "polymarket-bot", { "stat": "Maximum", "label": "JVM Used Heap (MiB)", "yAxis": "left" } ],
+                  [ "CWAgent", "mem_used_percent", "InstanceId", "${PolymarketBotInstance}", { "stat": "Average", "label": "OS Mem Used %", "yAxis": "right" } ],
+                  [ "CWAgent", "mem_available", "InstanceId", "${PolymarketBotInstance}", { "id": "m_avail", "visible": false, "stat": "Minimum" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 18, "width": 12, "height": 6,
+              "properties": {
+                "title": "Disk Usage % & TCP RX Queue High-Water",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "view": "timeSeries",
+                "metrics": [
+                  [ "CWAgent", "disk_used_percent", "InstanceId", "${PolymarketBotInstance}", "path", "/mnt/ebs/polymarket-bot", { "stat": "Maximum", "yAxis": "left" } ],
+                  [ "...", "/", { "stat": "Maximum", "yAxis": "left" } ],
+                  [ "PolymarketBot/App", "MaxTcpRxQueueBytes", "Service", "polymarket-bot", { "stat": "Maximum", "yAxis": "right" } ]
+                ]
+              }
+            }
+          ]
+        }
+
 Outputs:
   InstanceId:
     Description: EC2 Instance ID of the Polymarket Bot host
@@ -414,3 +852,14 @@ Outputs:
       - Fn::ImportValue: !Sub "${BaseStackName}-AvailabilityZoneId"
     Export:
       Name: !Sub "${AWS::StackName}-AvailabilityZoneId"
+  DashboardName:
+    Description: CloudWatch Capacity and Right-Sizing Dashboard name
+    Value: !Ref PolymarketBotCapacityDashboard
+    Export:
+      Name: !Sub "${AWS::StackName}-DashboardName"
+  AlertTopicArn:
+    Condition: HasAlertEmail
+    Description: SNS Topic ARN for CloudWatch capacity and loss alarm notifications
+    Value: !Ref PolymarketBotAlertTopic
+    Export:
+      Name: !Sub "${AWS::StackName}-AlertTopicArn"
