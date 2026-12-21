@@ -1537,6 +1537,37 @@ public class CoreTradingEngine implements
     }
 
     /**
+     * Rolls the active candle window forward on market rotation when live PolyBolt {@code price.crypto.twap}
+     * boundary ticks are unavailable. Defers any open positions from the ended candle into the authoritative
+     * Gamma reconciliation queue, clears {@code twapOpenPrice} so the new candle accepts its Gamma
+     * {@code priceToBeat}, and switches the active orderbook tokens.
+     *
+     * @param nextCandleStartSec next candle start in epoch seconds UTC
+     * @param nextCandleEndSec   next candle end in epoch seconds UTC
+     * @param upTokenId          next UP conditional token ID
+     * @param downTokenId        next DOWN conditional token ID
+     * @param nowMs              current timestamp in epoch milliseconds UTC
+     */
+    public void rolloverCandleCycleForMarketRotation(
+            long nextCandleStartSec,
+            long nextCandleEndSec,
+            String upTokenId,
+            String downTokenId,
+            long nowMs) {
+        if (activeCandleStartSec == 0L) {
+            beginCandleCycle(nextCandleStartSec, nextCandleEndSec, 0.0, upTokenId, downTokenId, true);
+            return;
+        }
+        if (nextCandleStartSec > activeCandleStartSec) {
+            advanceClock(nowMs);
+            deferMissedRolloverCandle();
+            this.twapOpenPrice = 0.0;
+            updateActiveCandleWindow(nextCandleStartSec, nextCandleEndSec);
+        }
+        setActiveMarketTokens(upTokenId, downTokenId, true);
+    }
+
+    /**
      * Applies an authoritative target price (such as Gamma {@code eventMetadata.priceToBeat})
      * to the active candle cycle and replays it into the active strategy with zero boundary offset.
      * Ignored if the engine is already on a different candle cycle.

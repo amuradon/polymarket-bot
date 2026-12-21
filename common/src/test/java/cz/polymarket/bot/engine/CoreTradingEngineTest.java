@@ -686,4 +686,70 @@ class CoreTradingEngineTest {
         assertThat(deliveredPolyBoltPrices).containsExactly(45_250.0);
         assertThat(engine.getLastChainlinkSpotPrice()).isCloseTo(45_250.0, within(1e-6));
     }
+
+    @Test
+    @DisplayName("Should roll active candle forward on market rotation without TWAP, defer open positions to Gamma, and accept next priceToBeat")
+    void shouldRolloverCandleCycleOnMarketRotationWithoutTwapAndAcceptNextPriceToBeat() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        List<Long> missedRollovers = new ArrayList<>();
+        List<Double> forwardedGammaStrikes = new ArrayList<>();
+
+        TradingStrategy spyStrategy = new TradingStrategy() {
+            @Override public String getName() { return "NoTwapRolloverSpy"; }
+            @Override public Timeframe getTimeframe() { return Timeframe.FIVE_MINUTES; }
+            @Override public void init(StrategyContext context) {}
+            @Override public void onOrderBookQuote(OrderBookQuote quote) {}
+            @Override public void onExecutionReport(ExecutionReport report) {}
+            @Override public void onPolymarketCryptoTwap60s(
+                    long ts, String sym, String src, double px, int win, long oracleTs) {
+                if ("gamma-api".equals(src)) {
+                    forwardedGammaStrikes.add(px);
+                }
+            }
+        };
+
+        CoreTradingEngine engine = new CoreTradingEngine(book, List.of(), spyStrategy, "BTCUSDT", 1_000.0);
+        SimulatedClobExecutionEngine sim = new SimulatedClobExecutionEngine(book, 0L, 0L, 0L);
+        sim.bind((ts, action) -> action.run(), engine::onExecutionReport);
+        engine.setExecutionGateway(sim);
+        engine.setTradeLifecycleListener(new CoreTradingEngine.TradeLifecycleListener() {
+            @Override
+            public void onCandleRolloverMissed(long candleStartSec) {
+                missedRollovers.add(candleStartSec);
+            }
+        });
+
+        long c1Start = 1_797_870_000L;
+        long c1End = c1Start + 300L;
+        long c2Start = c1End;
+        long c2End = c2Start + 300L;
+
+        // Candle 1 starts and locks Gamma priceToBeat, then opens a position
+        engine.beginCandleCycle(c1Start, c1End, 0.0, "C1-UP", "C1-DOWN", true);
+        assertThat(engine.applyAuthoritativeTargetPrice(c1Start, 45_100.0, (c1Start + 15L) * 1_000L)).isTrue();
+        assertThat(engine.getTwapOpenPrice()).isCloseTo(45_100.0, within(1e-6));
+
+        book.applyTickDelta(true, false, 5_000, 100.0, (c1Start + 20L) * 1_000L);
+        engine.setCurrentClockMs((c1Start + 20L) * 1_000L);
+        engine.submitOrder(new OrderCommand(
+                "buy-c1", "mkt-c1", "C1-UP", Timeframe.FIVE_MINUTES,
+                "BUY", new BigDecimal("0.50"), new BigDecimal("10"), OrderType.FAK
+        ));
+        assertThat(engine.getOpenPositions()).hasSize(1);
+
+        // Market rotates at c2Start without any PolyBolt TWAP tick -> must defer c1 positions and advance window
+        engine.rolloverCandleCycleForMarketRotation(c2Start, c2End, "C2-UP", "C2-DOWN", c2Start * 1_000L);
+
+        assertThat(missedRollovers).containsExactly(c1Start);
+        assertThat(engine.getOpenPositions()).isEmpty();
+        assertThat(engine.getActiveCandleStartSec()).isEqualTo(c2Start);
+        assertThat(engine.getTwapOpenPrice()).isZero();
+        assertThat(book.getUpTokenId()).isEqualTo("C2-UP");
+        assertThat(book.getDownTokenId()).isEqualTo("C2-DOWN");
+
+        // Next candle's Gamma priceToBeat arrives 15s later -> accepted and forwarded to strategy!
+        assertThat(engine.applyAuthoritativeTargetPrice(c2Start, 45_250.0, (c2Start + 15L) * 1_000L)).isTrue();
+        assertThat(engine.getTwapOpenPrice()).isCloseTo(45_250.0, within(1e-6));
+        assertThat(forwardedGammaStrikes).containsExactly(45_100.0, 45_250.0);
+    }
 }

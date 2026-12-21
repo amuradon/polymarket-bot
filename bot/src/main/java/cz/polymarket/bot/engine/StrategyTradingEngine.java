@@ -2269,6 +2269,19 @@ public class StrategyTradingEngine {
                                     nextMarket.noTokenId(),
                                     true
                             );
+                        } else if (!polyBoltClient.isTwapEnabled()
+                                && nextMarket.startSec() > inst.coreEngine.getActiveCandleStartSec()) {
+                            if (inst.paperExecutionEngine != null) {
+                                inst.paperExecutionEngine.clearAllRestingOrders();
+                            }
+                            long rotationNowMs = useWallClockAfterFetch ? System.currentTimeMillis() : (nowEpochSec * 1_000L);
+                            inst.coreEngine.rolloverCandleCycleForMarketRotation(
+                                    nextMarket.startSec(),
+                                    nextMarket.endSec(),
+                                    nextMarket.yesTokenId(),
+                                    nextMarket.noTokenId(),
+                                    rotationNowMs
+                            );
                         } else {
                             inst.coreEngine.setActiveMarketTokens(nextMarket.yesTokenId(), nextMarket.noTokenId(), true);
                         }
@@ -2806,7 +2819,7 @@ public class StrategyTradingEngine {
                 ok = false;
             }
         }
-        if (polyBoltClient.getTwapState() != ConnectionState.CONNECTED
+        if ((polyBoltClient.isTwapEnabled() && polyBoltClient.getTwapState() != ConnectionState.CONNECTED)
                 || polyBoltClient.getCryptoPriceState() != ConnectionState.CONNECTED) {
             issues.add("PolyBolt WebSocket streams are not CONNECTED");
             ok = false;

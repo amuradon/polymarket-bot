@@ -854,7 +854,7 @@
         <div class="market-kv" style="grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));">
             <div class="pos-item">
                 <span class="pos-label">PolyBolt TWAP</span>
-                <span id="collectorTwapState" class="pos-val {#if status.collector.polymarketPolyBoltTwapState == 'CONNECTED'}text-green{#else}text-orange{/if}">
+                <span id="collectorTwapState" class="pos-val {#if status.collector.polymarketPolyBoltTwapState == 'CONNECTED'}text-green{#else if status.collector.polymarketPolyBoltTwapState == 'DISABLED'}text-muted{#else}text-orange{/if}">
                     {status.collector.polymarketPolyBoltTwapState}
                 </span>
             </div>
@@ -1651,8 +1651,9 @@
             }
             var twapEl = document.getElementById('collectorTwapState');
             if (twapEl) {
-                twapEl.className = 'pos-val ' + (col.polymarketPolyBoltTwapState === 'CONNECTED' ? 'text-green' : 'text-orange');
-                twapEl.textContent = col.polymarketPolyBoltTwapState || 'DISCONNECTED';
+                var twapState = col.polymarketPolyBoltTwapState || 'DISCONNECTED';
+                twapEl.className = 'pos-val ' + (twapState === 'CONNECTED' ? 'text-green' : (twapState === 'DISABLED' ? 'text-muted' : 'text-orange'));
+                twapEl.textContent = twapState;
             }
             var priceEl = document.getElementById('collectorCryptoPriceState');
             if (priceEl) {

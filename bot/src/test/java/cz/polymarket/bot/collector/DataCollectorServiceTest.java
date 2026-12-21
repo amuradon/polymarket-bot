@@ -49,6 +49,7 @@ class DataCollectorServiceTest {
                 "BTCUSDT", "5m", PolymarketMarketInfo.alignCycleStart(nowSec, 300L));
 
         when(polymarketCoordinator.getLookaheadCount()).thenReturn(1);
+        when(polyBoltClient.isTwapEnabled()).thenReturn(true);
         when(polyBoltClient.getTwapState()).thenReturn(ConnectionState.CONNECTED);
         when(polyBoltClient.getCryptoPriceState()).thenReturn(ConnectionState.CONNECTED);
         when(polymarketCoordinator.getTrackedMarketSlugs()).thenReturn(List.of(active15mSlug, active5mSlug));
@@ -121,6 +122,7 @@ class DataCollectorServiceTest {
         bookTickerStates.put(BinanceStreamType.FUTURES_BOOK_TICKER, ConnectionState.CONNECTED);
 
         when(binanceConnector.getBookTickerConnectionStates()).thenReturn(bookTickerStates);
+        when(polyBoltClient.isTwapEnabled()).thenReturn(true);
         when(polyBoltClient.getTwapState()).thenReturn(ConnectionState.CONNECTED);
         when(polyBoltClient.getCryptoPriceState()).thenReturn(ConnectionState.CONNECTED);
         when(polymarketCoordinator.getTrackedMarketSlugs()).thenReturn(List.of(activeSlug));
@@ -153,6 +155,41 @@ class DataCollectorServiceTest {
         assertThat(service.getStatus().healthy()).isTrue();
 
         bookTickerStates.put(BinanceStreamType.FUTURES_BOOK_TICKER, ConnectionState.RECONNECTING);
+        assertThat(service.getStatus().healthy()).isFalse();
+    }
+
+    @Test
+    void shouldReportHealthyWithTwapDisabledWhenChainlinkApiKeyIsNotConfigured() {
+        BinanceStreamConnector binanceConnector = mock(BinanceStreamConnector.class);
+        DailyBinanceStorageManager binanceStorage = mock(DailyBinanceStorageManager.class);
+        DailyPolyBoltStorageManager polyBoltDailyStorage = mock(DailyPolyBoltStorageManager.class);
+        PolymarketLifecycleCoordinator polymarketCoordinator = mock(PolymarketLifecycleCoordinator.class);
+        PolymarketMarketStorageManager polymarketStorage = mock(PolymarketMarketStorageManager.class);
+        PolymarketPolyBoltClient polyBoltClient = mock(PolymarketPolyBoltClient.class);
+        PolymarketClobClient clobClient = mock(PolymarketClobClient.class);
+
+        long nowSec = Instant.now().getEpochSecond();
+        String activeSlug = PolymarketMarketInfo.buildMarketSlug(
+                "BTCUSDT", "5m", PolymarketMarketInfo.alignCycleStart(nowSec, 300L));
+
+        when(polyBoltClient.isTwapEnabled()).thenReturn(false);
+        when(polyBoltClient.getCryptoPriceState()).thenReturn(ConnectionState.CONNECTED);
+        when(polymarketCoordinator.getTrackedMarketSlugs()).thenReturn(List.of(activeSlug));
+        when(clobClient.getCollectorConnectionStates()).thenReturn(Map.of(activeSlug, ConnectionState.CONNECTED));
+        when(polyBoltDailyStorage.getTotalRecordsWritten()).thenReturn(3L);
+
+        DataCollectorService service = new DataCollectorService(
+                binanceConnector, binanceStorage, polyBoltDailyStorage, polymarketCoordinator, polymarketStorage,
+                polyBoltClient, clobClient, "BTCUSDT", List.of("5m"), true, false, false, 15L
+        );
+
+        CollectorStatusDto status = service.getStatus();
+        assertThat(status.healthy()).isTrue();
+        assertThat(status.polymarketPolyBoltTwapState()).isEqualTo("DISABLED");
+        assertThat(status.polymarketPolyBoltCryptoPriceState()).isEqualTo("CONNECTED");
+
+        // Still unhealthy when crypto price stream itself disconnects
+        when(polyBoltClient.getCryptoPriceState()).thenReturn(ConnectionState.RECONNECTING);
         assertThat(service.getStatus().healthy()).isFalse();
     }
 }

@@ -17,6 +17,7 @@ import cz.polymarket.bot.connector.polymarket.clob.PolymarketClobRestClient;
 import cz.polymarket.bot.connector.polymarket.relayer.PolymarketRelayerClient;
 import cz.polymarket.bot.connector.polymarket.stream.PolymarketStreamParser;
 import cz.polymarket.bot.connector.spot.SpotHistoryBackfillClient;
+import cz.polymarket.bot.connector.ws.ConnectionState;
 import cz.polymarket.bot.connector.ws.MarketWebSocketRuntime;
 import cz.polymarket.bot.domain.Timeframe;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
@@ -701,7 +702,7 @@ class StrategyTradingEngineTest {
                 gammaClient,
                 clobClient,
                 new PolymarketPolyBoltClient(marketWsRuntime, "ws://localhost:" + port + "/ws/polybolt",
-                        Optional.empty(), Optional.empty(), Optional.empty(), 1000L, 10000L, 30_000L),
+                        Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), "auto", 1000L, 10000L, 30_000L),
                 binanceConnector, krakenConnector, coinbaseConnector,
                 new SpotHistoryBackfillClient(httpClient, objectMapper, baseHttpUrl, baseHttpUrl, baseHttpUrl),
                 new PolymarketLifecycleCoordinator(gammaClient, clobClient,
@@ -1554,6 +1555,8 @@ class StrategyTradingEngineTest {
                         Optional.of("api-key-live"),
                         Optional.of("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="),
                         Optional.of("passphrase-live"),
+                        Optional.of("test-chainlink-key"),
+                        "auto",
                         1000L, 10000L, 30_000L),
                 binanceConnector,
                 krakenConnector,
@@ -1675,6 +1678,8 @@ class StrategyTradingEngineTest {
                         Optional.of("api-key-live"),
                         Optional.of("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="),
                         Optional.of("passphrase-live"),
+                        Optional.of("test-chainlink-key"),
+                        "auto",
                         1000L, 10000L, 30_000L),
                 binanceConnector,
                 krakenConnector,
@@ -1759,6 +1764,150 @@ class StrategyTradingEngineTest {
         // After 30s cooldown + 3s continuous degradation -> second reconnect fires
         engine.checkDegradedClobBookWatchdog(tDeg + 34_000L);
         assertThat(forcedReconnects).hasSize(2);
+    }
+
+    @Test
+    void shouldRolloverCandleWithoutTwapOnMarketRotationAndEvaluateHealthWithDisabledTwap() {
+        PolymarketSecretsResolver secretsResolver = new PolymarketSecretsResolver(
+                Optional.of(TEST_PRIVATE_KEY),
+                Optional.of("api-key-live"),
+                Optional.of("passphrase-live"),
+                Optional.of("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="),
+                Optional.of(TEST_MAKER_ADDRESS),
+                Optional.of(TEST_EOA_ADDRESS),
+                Optional.empty()
+        );
+        HttpClient httpClient = HttpClient.newHttpClient();
+        String baseHttpUrl = "http://localhost:" + port;
+
+        long c1Start = ((System.currentTimeMillis() / 1_000L / 300L) + 10L) * 300L;
+        long c2Start = c1Start + 300L;
+        String c1Slug = "btc-updown-5m-" + c1Start;
+        String c2Slug = "btc-updown-5m-" + c2Start;
+
+        PolymarketMarketInfo c1Market = new PolymarketMarketInfo(
+                c1Slug, "cond-c1", c1Start, c1Start + 300L, List.of("C1-UP", "C1-DOWN"), false, 45_100.0, "{}");
+        PolymarketMarketInfo c2Market = new PolymarketMarketInfo(
+                c2Slug, "cond-c2", c2Start, c2Start + 300L, List.of("C2-UP", "C2-DOWN"), false, 45_300.0, "{}");
+
+        PolymarketGammaClient stubGamma = new PolymarketGammaClient(baseHttpUrl, httpClient, objectMapper) {
+            @Override
+            public Optional<PolymarketMarketInfo> fetchMarketBySlug(String slug, long durationSeconds) {
+                if (c1Slug.equals(slug)) {
+                    return Optional.of(c1Market);
+                }
+                if (c2Slug.equals(slug)) {
+                    return Optional.of(c2Market);
+                }
+                return Optional.empty();
+            }
+        };
+
+        PolymarketClobClient stubClob = new PolymarketClobClient(
+                vertx, marketWsRuntime, "ws://localhost:" + port + "/ws/clob", 1000L, 10000L) {
+            @Override
+            public synchronized void openMarketStreamBatch(
+                    String marketSlug, List<String> tokenIds,
+                    cz.polymarket.bot.connector.ws.RawWebSocketBatchListener batchListener, Thread externalWorker) {
+            }
+
+            @Override
+            public Map<String, ConnectionState> getConnectionStates() {
+                return Map.of(c1Slug, ConnectionState.CONNECTED, c2Slug, ConnectionState.CONNECTED);
+            }
+        };
+
+        java.util.concurrent.atomic.AtomicReference<ConnectionState> cryptoState =
+                new java.util.concurrent.atomic.AtomicReference<>(ConnectionState.CONNECTED);
+        PolymarketPolyBoltClient noTwapPolyBolt = new PolymarketPolyBoltClient(
+                marketWsRuntime, "ws://localhost:" + port + "/ws/polybolt",
+                Optional.of("api-key-live"),
+                Optional.of("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="),
+                Optional.of("passphrase-live"),
+                Optional.empty(),
+                "auto",
+                1000L, 10000L, 30_000L) {
+            @Override
+            public synchronized void startCollectorStreams(
+                    String sym,
+                    cz.polymarket.bot.connector.ws.RawWebSocketListener cryptoListener,
+                    cz.polymarket.bot.connector.ws.RawWebSocketListener twapListener) {
+            }
+
+            @Override
+            public ConnectionState getCryptoPriceState() {
+                return cryptoState.get();
+            }
+
+            @Override
+            public ConnectionState getTwapState() {
+                return ConnectionState.DISCONNECTED;
+            }
+        };
+        assertThat(noTwapPolyBolt.isTwapEnabled()).isFalse();
+
+        BinanceStreamConnector stubBinance = org.mockito.Mockito.mock(BinanceStreamConnector.class);
+        org.mockito.Mockito.when(stubBinance.getSpotAggTradesState()).thenReturn(ConnectionState.CONNECTED);
+        KrakenStreamConnector stubKraken = org.mockito.Mockito.mock(KrakenStreamConnector.class);
+        org.mockito.Mockito.when(stubKraken.getConnectionStates())
+                .thenReturn(Map.of("BTC/USD", ConnectionState.CONNECTED));
+        CoinbaseStreamConnector stubCoinbase = org.mockito.Mockito.mock(CoinbaseStreamConnector.class);
+        org.mockito.Mockito.when(stubCoinbase.getState()).thenReturn(ConnectionState.CONNECTED);
+
+        StrategyTradingEngine engine = new StrategyTradingEngine(
+                createParameterService(),
+                secretsResolver,
+                new PolymarketClobRestClient(baseHttpUrl, httpClient, objectMapper, secretsResolver),
+                new PolymarketRelayerClient(baseHttpUrl, "", httpClient, objectMapper, secretsResolver, 20L, 2),
+                stubGamma,
+                stubClob,
+                noTwapPolyBolt,
+                stubBinance,
+                stubKraken,
+                stubCoinbase,
+                new SpotHistoryBackfillClient(httpClient, objectMapper, baseHttpUrl, baseHttpUrl, baseHttpUrl),
+                new PolymarketLifecycleCoordinator(stubGamma, stubClob,
+                        new PolymarketMarketStorageManager(tempDir.resolve("collector-notwap").toString()),
+                        "BTCUSDT", List.of("15m", "5m"), 1),
+                new PolymarketStreamParser(objectMapper, "BTCUSDT"),
+                spotStreamProcessor,
+                tradeHistoryRepository,
+                stateStore,
+                new SystemNetworkTelemetryMonitor(),
+                new CloudWatchEmfMetricsPublisher(false, "127.0.0.1", 25888, "/test", "emf", "PolymarketBot/App", "polymarket-bot"),
+                new OrderLatencyTracker(new DailyOrderLatencyStorageManager(tempDir.resolve("lat-notwap").toString(), objectMapper)),
+                vertx,
+                "BTCUSDT",
+                true, false, 15, false, 0.0, 0L, 1000.0, 0L, 0L, 0L, 0L, "STATIC", "EMPIRICAL", 15L
+        );
+        createdEngines.add(engine);
+
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "paper-notwap-5m", "Paper-NoTwap-5m", "AlmachMakerStrategy", "5m", "PAPER",
+                1_000.0, 0.0, 0L, null, null, null, Map.of()));
+        CoreTradingEngine core = engine.getCoreEngine("paper-notwap-5m");
+
+        // 1. Candle 1 opens and locks Gamma priceToBeat ($45,100) on the instance's CoreTradingEngine
+        engine.discoverAndRotateMarket(Timeframe.FIVE_MINUTES, c1Start + 1L);
+        assertThat(core.getActiveCandleStartSec()).isEqualTo(c1Start);
+        assertThat(core.getTwapOpenPrice()).isCloseTo(45_100.0, org.assertj.core.data.Offset.offset(1e-6));
+
+        // 2. Health check passes with TWAP DISABLED (DISCONNECTED) while cryptoPrice is CONNECTED
+        List<String> issues = new ArrayList<>();
+        assertThat(engine.evaluateStrategyHealth(issues)).isTrue();
+        assertThat(issues).isEmpty();
+
+        // 3. Health check fails if cryptoPrice itself drops even with TWAP DISABLED
+        cryptoState.set(ConnectionState.RECONNECTING);
+        assertThat(engine.evaluateStrategyHealth(issues)).isFalse();
+        assertThat(issues).anyMatch(msg -> msg.contains("PolyBolt WebSocket streams are not CONNECTED"));
+        cryptoState.set(ConnectionState.CONNECTED);
+
+        // 4. Candle 2 rotates WITHOUT any PolyBolt TWAP tick -> rolls CoreTradingEngine candle forward and locks new Gamma priceToBeat ($45,300)!
+        engine.discoverAndRotateMarket(Timeframe.FIVE_MINUTES, c2Start + 1L);
+        assertThat(core.getActiveCandleStartSec()).isEqualTo(c2Start);
+        assertThat(core.getTwapOpenPrice()).isCloseTo(45_300.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(engine.captureStateSnapshot().instances().getFirst().activeCandleStartSec()).isEqualTo(c2Start);
     }
 
     private StrategyParameterService createParameterService() {

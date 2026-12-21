@@ -264,7 +264,8 @@ public class DataCollectorService {
             rawClobStates.forEach((slug, state) -> clobStates.put(slug, state.name()));
         }
 
-        ConnectionState polyBoltTwapState = polyBoltClient.getTwapState();
+        boolean polyBoltTwapEnabled = polyBoltClient.isTwapEnabled();
+        ConnectionState polyBoltTwapState = polyBoltTwapEnabled ? polyBoltClient.getTwapState() : null;
         ConnectionState polyBoltCryptoState = polyBoltClient.getCryptoPriceState();
         List<String> trackedSlugs = polymarketCoordinator.getTrackedMarketSlugs();
 
@@ -286,6 +287,7 @@ public class DataCollectorService {
         boolean healthy = evaluateHealthy(
                 enabledBinanceStreams,
                 rawBinanceStates,
+                polyBoltTwapEnabled,
                 polyBoltTwapState,
                 polyBoltCryptoState,
                 trackedSlugs,
@@ -302,7 +304,9 @@ public class DataCollectorService {
                 binanceSpotBookTickerEnabled,
                 binanceFuturesBookTickerEnabled,
                 binanceStates,
-                polyBoltTwapState != null ? polyBoltTwapState.name() : ConnectionState.DISCONNECTED.name(),
+                !polyBoltTwapEnabled
+                        ? "DISABLED"
+                        : (polyBoltTwapState != null ? polyBoltTwapState.name() : ConnectionState.DISCONNECTED.name()),
                 polyBoltCryptoState != null ? polyBoltCryptoState.name() : ConnectionState.DISCONNECTED.name(),
                 clobStates,
                 trackedSlugs,
@@ -326,6 +330,7 @@ public class DataCollectorService {
     private boolean evaluateHealthy(
             Set<BinanceStreamType> enabledBinanceStreams,
             Map<BinanceStreamType, ConnectionState> binanceStates,
+            boolean polyBoltTwapEnabled,
             ConnectionState polyBoltTwapState,
             ConnectionState polyBoltCryptoState,
             List<String> trackedSlugs,
@@ -348,7 +353,7 @@ public class DataCollectorService {
                 }
             }
         }
-        if (polyBoltTwapState != ConnectionState.CONNECTED
+        if ((polyBoltTwapEnabled && polyBoltTwapState != ConnectionState.CONNECTED)
                 || polyBoltCryptoState != ConnectionState.CONNECTED) {
             return false;
         }
