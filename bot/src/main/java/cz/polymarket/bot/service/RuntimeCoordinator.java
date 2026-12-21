@@ -15,6 +15,7 @@ import io.quarkus.runtime.StartupEvent;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -32,19 +33,24 @@ public class RuntimeCoordinator {
     private final DataCollectorService collectorService;
     private final StrategyTradingEngine tradingEngine;
     private final RuntimeStateStore stateStore;
+    private final boolean standbyCollectorOnly;
 
     /**
      * Constructs the runtime coordinator.
      *
-     * @param collectorService Data Collector orchestrator service
-     * @param tradingEngine    multi-strategy trading engine
-     * @param stateStore       atomic runtime state store
+     * @param collectorService     Data Collector orchestrator service
+     * @param tradingEngine        multi-strategy trading engine
+     * @param stateStore           atomic runtime state store
+     * @param standbyCollectorOnly when {@code true}, starts only Data Collector streams and suppresses
+     *                             strategy restoration/execution (used on Blue/Green standby hosts)
      */
     @Inject
     public RuntimeCoordinator(
             DataCollectorService collectorService,
             StrategyTradingEngine tradingEngine,
-            RuntimeStateStore stateStore) {
+            RuntimeStateStore stateStore,
+            @ConfigProperty(name = "polymarket.runtime.standby-collector-only", defaultValue = "false")
+            boolean standbyCollectorOnly) {
         if (collectorService == null) {
             throw new IllegalArgumentException("collectorService cannot be null");
         }
@@ -57,6 +63,7 @@ public class RuntimeCoordinator {
         this.collectorService = collectorService;
         this.tradingEngine = tradingEngine;
         this.stateStore = stateStore;
+        this.standbyCollectorOnly = standbyCollectorOnly;
     }
 
     /**
@@ -75,6 +82,11 @@ public class RuntimeCoordinator {
      * @param nowEpochSec current epoch timestamp in seconds UTC
      */
     public synchronized void startRuntime(long nowEpochSec) {
+        if (standbyCollectorOnly) {
+            Log.info("Starting Polymarket Bot in STANDBY Collector-Only mode (strategy execution suppressed; Data Collector active)");
+            collectorService.startStreams(nowEpochSec);
+            return;
+        }
         Optional<RuntimeStateSnapshot> saved = stateStore.load();
         saved.ifPresent(snapshot -> tradingEngine.restoreStateSnapshot(snapshot, nowEpochSec));
 
@@ -94,8 +106,15 @@ public class RuntimeCoordinator {
 
     /**
      * Synchronously saves {@link RuntimeStateSnapshot}, stops strategy workers/streams, and flushes Data Collector.
+     * In standby Collector-Only mode, skips touching {@code runtime-state.json} so staged handover state is preserved.
      */
     public synchronized void stopRuntime() {
+        if (standbyCollectorOnly) {
+            Log.info("Shutting down Polymarket Bot (STANDBY Collector-Only): flushing Data Collector without overwriting runtime-state.json...");
+            collectorService.stopAndCloseAll();
+            Log.info("Polymarket Bot standby shutdown complete");
+            return;
+        }
         Log.info("Shutting down Polymarket Bot: saving RuntimeStateSnapshot, stopping Strategy pipeline, and flushing Data Collector...");
         stateStore.save(tradingEngine.captureStateSnapshot());
         tradingEngine.stopStrategyStreams();

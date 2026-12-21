@@ -1,10 +1,11 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   Polymarket Bot Base Infrastructure (default eu-west-2 London, supports eu-west-1 fallback). Provisions an encrypted
-  private S3 release artifact bucket, CloudWatch Logs group, least-privilege IAM role with SSM Session Manager,
-  S3 artifact read, Secrets Manager, and EBS volume attachment access, a persistent 100 GiB gp3 encrypted EBS volume
-  in an explicit AvailabilityZoneId (or references an existing retained EBS volume), and a security group restricting
-  inbound HTTPS (port 443) and SSH (port 22) strictly to authorized management IP (178.17.13.13/32).
+  private S3 release artifact bucket, an encrypted S3 market data bucket (raw/ + parquet/ + handover/) with lifecycle
+  retention rules, a free S3 Gateway VPC Endpoint, a persistent Elastic IP for zero-downtime Blue/Green cutovers,
+  CloudWatch Logs group, least-privilege IAM role with SSM Session Manager, S3 artifact/data access, CloudWatch metrics,
+  and Secrets Manager access, a retained legacy 100 GiB gp3 EBS volume, and a security group restricting inbound HTTPS
+  (port 443) and SSH (port 22) strictly to authorized management IP (178.17.13.13/32).
 
 Metadata:
   AWSToolsMetrics:
@@ -16,10 +17,12 @@ Mappings:
       ZoneId: euw2-az2
       VpcId: vpc-0128278c950a358bd
       SubnetId: subnet-0bccb84e4eed0a5aa
+      RouteTableId: rtb-0962b89d9fb371751
     eu-west-1:
       ZoneId: euw1-az2
       VpcId: vpc-0ebc7d75fbfa0bf7f
       SubnetId: subnet-0b1537e6f83a86b05
+      RouteTableId: ""
   ZoneSubnetDefaults:
     euw2-az1:
       SubnetId: subnet-029975ab55c2d8118
@@ -75,6 +78,26 @@ Parameters:
     AllowedPattern: "^(|vpc-[0-9a-f]+)$"
     Description: VPC ID in the target AWS region for the Polymarket Bot security group (leave empty to use RegionDefaults).
 
+  RouteTableId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(|rtb-[0-9a-f]+)$"
+    Description: Main VPC Route Table ID for the free S3 Gateway VPC Endpoint (leave empty to use RegionDefaults).
+
+  RawDataRetentionDays:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 30
+    Description: Retention period in days for raw .jsonl.zst collector archives in the S3 Data Bucket after nightly Parquet conversion.
+
+  ParquetDataRetentionDays:
+    Type: Number
+    Default: 14
+    MinValue: 3
+    MaxValue: 90
+    Description: Retention period in days for converted .parquet market archives in the S3 Data Bucket.
+
   AllowedInboundCidr:
     Type: String
     Default: 178.17.13.13/32
@@ -84,6 +107,7 @@ Conditions:
   CreateNewEbsVolume: !Equals [!Ref ExistingEbsVolumeId, ""]
   UseDefaultZoneId: !Equals [!Ref AvailabilityZoneId, ""]
   UseDefaultVpc: !Equals [!Ref VpcId, ""]
+  UseDefaultRouteTable: !Equals [!Ref RouteTableId, ""]
 
 Resources:
   PolymarketBotArtifactBucket:
@@ -133,6 +157,103 @@ Resources:
             Condition:
               Bool:
                 aws:SecureTransport: 'false'
+
+  PolymarketBotDataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Durable S3 data lake storing continuous raw .jsonl.zst collector archives (raw/), nightly converted Parquet datasets (parquet/), and Blue/Green handover state snapshots (handover/).
+        must: Block all public access, encrypt at rest with AES256, retain bucket on stack deletion, and expire raw/parquet/handover prefixes automatically.
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-data-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireRawCollectorArchives
+            Prefix: raw/
+            Status: Enabled
+            ExpirationInDays: !Ref RawDataRetentionDays
+          - Id: ExpireConvertedParquetArchives
+            Prefix: parquet/
+            Status: Enabled
+            ExpirationInDays: !Ref ParquetDataRetentionDays
+          - Id: ExpireBlueGreenHandoverSnapshots
+            Prefix: handover/
+            Status: Enabled
+            ExpirationInDays: 7
+
+  PolymarketBotDataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Enforces TLS-only transport for all requests to PolymarketBotDataBucket.
+        must: Deny any S3 operation where aws:SecureTransport is false.
+    Properties:
+      Bucket: !Ref PolymarketBotDataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt PolymarketBotDataBucket.Arn
+              - !Sub "${PolymarketBotDataBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  PolymarketBotS3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Routes all EC2-to-S3 collector uploads and Spot Parquet converter transfers over the private AWS network at zero data transfer cost.
+        must: Use Gateway endpoint type bound to the VPC main route table.
+    Properties:
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcId: !If
+        - UseDefaultVpc
+        - Fn::FindInMap:
+            - RegionDefaults
+            - !Ref AWS::Region
+            - VpcId
+            - DefaultValue: ""
+        - !Ref VpcId
+      RouteTableIds:
+        - !If
+          - UseDefaultRouteTable
+          - Fn::FindInMap:
+              - RegionDefaults
+              - !Ref AWS::Region
+              - RouteTableId
+              - DefaultValue: ""
+          - !Ref RouteTableId
+
+  PolymarketBotEip:
+    Type: AWS::EC2::EIP
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Stable public IPv4 address atomically re-associated from Blue to Green EC2 during zero-downtime Blue/Green stack rotations.
+        must: Use VPC domain and retain across stack updates.
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-eip"
 
   PolymarketBotLogGroup:
     Type: AWS::Logs::LogGroup
@@ -208,7 +329,22 @@ Resources:
                 Effect: Allow
                 Action:
                   - s3:GetObject
-                Resource: !Sub "${PolymarketBotArtifactBucket.Arn}/releases/*"
+                Resource:
+                  - !Sub "${PolymarketBotArtifactBucket.Arn}/releases/*"
+                  - !Sub "${PolymarketBotArtifactBucket.Arn}/scripts/*"
+              - Sid: S3ListDataBucket
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !GetAtt PolymarketBotDataBucket.Arn
+              - Sid: S3ReadWriteDataBucketRawAndHandover
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - !Sub "${PolymarketBotDataBucket.Arn}/raw/*"
+                  - !Sub "${PolymarketBotDataBucket.Arn}/handover/*"
               - Sid: ListSecretsForQuarkusSecretsManagerConfigSource
                 Effect: Allow
                 Action:
@@ -289,6 +425,31 @@ Outputs:
     Value: !GetAtt PolymarketBotArtifactBucket.Arn
     Export:
       Name: !Sub "${AWS::StackName}-ArtifactBucketArn"
+  DataBucketName:
+    Description: S3 Bucket name storing raw .jsonl.zst archives, converted .parquet datasets, and Blue/Green handover state
+    Value: !Ref PolymarketBotDataBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-DataBucketName"
+  DataBucketArn:
+    Description: S3 Bucket ARN storing raw .jsonl.zst archives, converted .parquet datasets, and Blue/Green handover state
+    Value: !GetAtt PolymarketBotDataBucket.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-DataBucketArn"
+  EipAllocationId:
+    Description: Allocation ID of the stable Elastic IP used for Blue/Green EC2 cutovers
+    Value: !GetAtt PolymarketBotEip.AllocationId
+    Export:
+      Name: !Sub "${AWS::StackName}-EipAllocationId"
+  EipPublicIp:
+    Description: Stable public IPv4 address of the Polymarket Bot Elastic IP
+    Value: !Ref PolymarketBotEip
+    Export:
+      Name: !Sub "${AWS::StackName}-EipPublicIp"
+  S3GatewayEndpointId:
+    Description: VPC Gateway Endpoint ID for zero-cost private S3 traffic
+    Value: !Ref PolymarketBotS3GatewayEndpoint
+    Export:
+      Name: !Sub "${AWS::StackName}-S3GatewayEndpointId"
   LogGroupName:
     Description: CloudWatch Logs log group name for Polymarket Bot logs
     Value: !Ref PolymarketBotLogGroup

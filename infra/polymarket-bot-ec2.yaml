@@ -1,12 +1,11 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  Polymarket Bot Compute Infrastructure (default eu-west-2 London, supports eu-west-1 fallback). Provisions a 24/7
-  c8g.xlarge EC2 instance (4 vCPU Graviton4 ARM64, 12.5 Gbps Enhanced Networking) in an explicit AvailabilityZoneId
-  running the unified Polymarket Bot (Multi-Strategy Engine + continuous Zstandard Data Collector) directly on Amazon
-  Linux 2023 via systemd (Bare-OS, zero Docker/NAT overhead), with Temurin Java 25, persistent 100 GiB gp3 EBS XFS
-  auto-mounting, multi-strategy runtime-state.json persistence & cooperative restart handshake across upgrades,
-  automatic rollback on failed health check, HFT kernel TCP/busy-poll tuning, ENA IRQ isolation on CPU 0, IMDSv2,
-  CloudWatch Agent host/ENA/EMF telemetry, capacity dashboard, and SNS-backed CloudWatch alarms.
+  Polymarket Bot Blue/Green Compute Infrastructure (default eu-west-2 London, supports eu-west-1 fallback). Provisions a
+  24/7 c8g.xlarge EC2 instance (4 vCPU Graviton4 ARM64, 12.5 Gbps Enhanced Networking) with an isolated per-instance
+  encrypted gp3 EBS data volume, continuous 15-minute S3 raw archive sync on CPU 0, optional Standby Collector-Only mode
+  for zero-downtime Blue/Green stack rotations, Temurin Java 25, cooperative restart handshake, automatic rollback on
+  failed health check, HFT kernel TCP/busy-poll tuning, ENA IRQ isolation on CPU 0, IMDSv2, CloudWatch Agent
+  host/ENA/EMF telemetry, capacity dashboard, and SNS-backed CloudWatch alarms.
 
 Metadata:
   AWSToolsMetrics:
@@ -64,6 +63,19 @@ Parameters:
     Default: polymarket-sniper/clob-credentials
     Description: AWS Secrets Manager secret ID storing Polymarket CLOB L2, PolyBolt, and EIP-712 signing credentials.
 
+  DataEbsVolumeSizeGb:
+    Type: Number
+    Default: 50
+    MinValue: 20
+    MaxValue: 500
+    Description: Size in GiB of the per-instance encrypted gp3 EBS volume mounted at /mnt/ebs/polymarket-bot (continuous sync to S3 keeps local usage bounded).
+
+  StandbyMode:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: Set to true when launching a Blue/Green standby stack (runs Data Collector only with zero strategies and suppresses duplicate app alarms/EMF until cutover).
+
   AlertEmail:
     Type: String
     Default: amuradon@gmail.com
@@ -74,6 +86,7 @@ Conditions:
   HasExplicitZoneId: !Not [!Equals [!Ref AvailabilityZoneId, ""]]
   HasExplicitSubnetId: !Not [!Equals [!Ref SubnetId, ""]]
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  IsActiveStack: !Equals [!Ref StandbyMode, "false"]
 
 Resources:
   PolymarketBotAlertTopic:
@@ -94,7 +107,7 @@ Resources:
     Type: AWS::EC2::Instance
     Metadata:
       com.aws.cloudformation.Context:
-        why: 24/7 c8g.xlarge EC2 host in the target region (default eu-west-2 London) running the unified 4-Core Quarkus Polymarket Bot (Strategy + Data Collector) via systemd on Temurin JDK 25 with persistent 100 GiB EBS volume at /mnt/ebs/polymarket-bot, HFT sysctl tuning, and CloudWatch Agent logs, host/ENA metrics, and EMF ingestion.
+        why: 24/7 c8g.xlarge EC2 host in the target region (default eu-west-2 London) running the unified 4-Core Quarkus Polymarket Bot (Strategy + Data Collector) via systemd on Temurin JDK 25 with per-instance encrypted 50 GiB gp3 EBS volume at /mnt/ebs/polymarket-bot, 15-minute S3 raw sync, HFT sysctl tuning, and CloudWatch Agent logs, host/ENA metrics, and EMF ingestion.
         must: Enforce IMDSv2 (HttpTokens required, HttpPutResponseHopLimit 1), preserve existing XFS data on the attached EBS volume without reformatting, and automatically roll back failed deployments to .previous.
     Properties:
       InstanceType: !Ref InstanceType
@@ -118,10 +131,18 @@ Resources:
         Fn::ImportValue: !Sub "${BaseStackName}-InstanceProfileName"
       SecurityGroupIds:
         - Fn::ImportValue: !Sub "${BaseStackName}-SecurityGroupId"
+      BlockDeviceMappings:
+        - DeviceName: /dev/sdf
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: !Ref DataEbsVolumeSizeGb
+            Encrypted: true
+            DeleteOnTermination: true
       MetadataOptions:
         HttpEndpoint: enabled
         HttpTokens: required
         HttpPutResponseHopLimit: 1
+        InstanceMetadataTags: enabled
       UserData:
         Fn::Base64:
           Fn::Sub:
@@ -147,7 +168,7 @@ Resources:
               touch /var/log/polymarket-bot/bot.log
               chown -R polymarket:polymarket /opt/polymarket-bot /var/log/polymarket-bot
 
-              # Configure SSH public key for ec2-user (used by scripts/download-collector-data.ps1 & .sh via direct SSH)
+              # Configure SSH public key for ec2-user (for break-glass SSH administration)
               mkdir -p /home/ec2-user/.ssh
               if ! grep -q "amuradon@gmail.com" /home/ec2-user/.ssh/authorized_keys 2>/dev/null; then
                 echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICZCdXFERd9b2J0Y/AaI6cNEzlHOQIXHP6ffee948/aR amuradon@gmail.com' >> /home/ec2-user/.ssh/authorized_keys
@@ -156,12 +177,10 @@ Resources:
               chmod 700 /home/ec2-user/.ssh
               chmod 600 /home/ec2-user/.ssh/authorized_keys
 
-              # Create idempotent EBS volume attach & XFS mount helper at /mnt/ebs/polymarket-bot
+              # Create idempotent local per-instance EBS XFS mount helper at /mnt/ebs/polymarket-bot
               cat << 'EOF' > /usr/local/bin/mount-polymarket-ebs.sh
               #!/bin/bash
               set -euo pipefail
-              REGION="${AWS::Region}"
-              VOLUME_ID="${EbsVolumeId}"
               MOUNT_DIR="/mnt/ebs/polymarket-bot"
 
               if mountpoint -q "$MOUNT_DIR"; then
@@ -171,45 +190,20 @@ Resources:
                 exit 0
               fi
 
-              TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
-              INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
-
-              VOL_STATE=$(aws ec2 describe-volumes --region "$REGION" --volume-ids "$VOLUME_ID" --query "Volumes[0].State" --output text || true)
-              if [ "$VOL_STATE" = "in-use" ]; then
-                ATTACHED_ID=$(aws ec2 describe-volumes --region "$REGION" --volume-ids "$VOLUME_ID" --query "Volumes[0].Attachments[0].InstanceId" --output text || true)
-                if [ -n "$ATTACHED_ID" ] && [ "$ATTACHED_ID" != "None" ] && [ "$ATTACHED_ID" != "$INSTANCE_ID" ]; then
-                  echo "Detaching EBS volume $VOLUME_ID from previous instance $ATTACHED_ID..."
-                  aws ec2 detach-volume --region "$REGION" --volume-id "$VOLUME_ID" --instance-id "$ATTACHED_ID" || true
-                  for i in $(seq 1 120); do
-                    VOL_STATE=$(aws ec2 describe-volumes --region "$REGION" --volume-ids "$VOLUME_ID" --query "Volumes[0].State" --output text || true)
-                    if [ "$VOL_STATE" = "available" ]; then
-                      break
-                    fi
-                    sleep 1
-                  done
-                fi
-              fi
-
-              if [ "$VOL_STATE" = "available" ]; then
-                aws ec2 attach-volume --region "$REGION" --volume-id "$VOLUME_ID" --instance-id "$INSTANCE_ID" --device /dev/sdf
-              fi
-
+              ROOT_DEV=$(findmnt -n -o SOURCE / | sed 's/p[0-9]*$//')
               DATA_DEV=""
               for i in $(seq 1 60); do
                 for candidate in /dev/nvme1n1 /dev/xvdf /dev/sdf; do
-                  if [ -b "$candidate" ]; then
-                    ROOT_DEV=$(findmnt -n -o SOURCE / | sed 's/p[0-9]*$//')
-                    if [ "$candidate" != "$ROOT_DEV" ]; then
-                      DATA_DEV="$candidate"
-                      break 2
-                    fi
+                  if [ -b "$candidate" ] && [ "$candidate" != "$ROOT_DEV" ]; then
+                    DATA_DEV="$candidate"
+                    break 2
                   fi
                 done
                 sleep 0.5
               done
 
               if [ -z "$DATA_DEV" ]; then
-                echo "Error: Secondary EBS block device for volume $VOLUME_ID not found." >&2
+                echo "Error: Per-instance secondary EBS block device not found." >&2
                 exit 1
               fi
 
@@ -231,6 +225,47 @@ Resources:
               EOF
               chmod +x /usr/local/bin/mount-polymarket-ebs.sh
               /usr/local/bin/mount-polymarket-ebs.sh || true
+
+              # Install continuous S3 collector sync script and 15-minute systemd timer (strictly pinned to CPU 0)
+              cat << 'EOF' > /etc/polymarket-bot/s3-sync.env
+              AWS_REGION=${AWS::Region}
+              DATA_BUCKET=${DataBucketName}
+              COLLECTOR_DIR=/mnt/ebs/polymarket-bot/collector
+              EOF
+              aws s3 cp "s3://${ArtifactBucketName}/scripts/sync-collector-to-s3.sh" \
+                /usr/local/bin/sync-collector-to-s3.sh --region "${AWS::Region}" || true
+              if [ -f /usr/local/bin/sync-collector-to-s3.sh ]; then
+                chmod 0755 /usr/local/bin/sync-collector-to-s3.sh
+              fi
+
+              cat << 'EOF' > /etc/systemd/system/polymarket-s3-sync.service
+              [Unit]
+              Description=Sync Polymarket Bot collector .jsonl.zst archives to S3 raw/ (CPU 0 idle priority)
+              After=network-online.target
+
+              [Service]
+              Type=oneshot
+              EnvironmentFile=/etc/polymarket-bot/s3-sync.env
+              CPUAffinity=0
+              Nice=19
+              IOSchedulingClass=idle
+              ExecStart=/usr/local/bin/sync-collector-to-s3.sh
+              EOF
+
+              cat << 'EOF' > /etc/systemd/system/polymarket-s3-sync.timer
+              [Unit]
+              Description=Run Polymarket Bot S3 collector sync every 15 minutes (calendar-aligned at :06/:21/:36/:51)
+
+              [Timer]
+              OnCalendar=*-*-* *:06/15:00
+              RandomizedDelaySec=15
+              Persistent=true
+
+              [Install]
+              WantedBy=timers.target
+              EOF
+              systemctl daemon-reload
+              systemctl enable --now polymarket-s3-sync.timer || true
 
               # Configure logrotate for /var/log/polymarket-bot/bot.log
               cat << 'EOF' > /etc/logrotate.d/polymarket-bot
@@ -407,9 +442,30 @@ Resources:
               EOF
 
               if [ ! -f /etc/polymarket-bot/bot.env ]; then
-                cat << 'EOF' > /etc/polymarket-bot/bot.env
+                BOOT_STANDBY=""
+                for attempt in $(seq 1 10); do
+                  IMDS_TOKEN=$(curl -fsS --max-time 2 -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600" 2>/dev/null || true)
+                  if [ -n "$IMDS_TOKEN" ]; then
+                    BOOT_STANDBY=$(curl -fsS --max-time 2 -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" http://169.254.169.254/latest/meta-data/tags/instance/BootStandby 2>/dev/null || true)
+                  fi
+                  if [ "$BOOT_STANDBY" = "true" ] || [ "$BOOT_STANDBY" = "false" ]; then
+                    break
+                  fi
+                  sleep 1
+                done
+                if [ "$BOOT_STANDBY" != "true" ] && [ "$BOOT_STANDBY" != "false" ]; then
+                  echo "ERROR: Could not read valid BootStandby EC2 instance tag via IMDSv2 (got '$BOOT_STANDBY'). Refusing to fail open." >&2
+                  exit 1
+                fi
+                EMF_ON="true"
+                if [ "$BOOT_STANDBY" = "true" ]; then
+                  EMF_ON="false"
+                fi
+                cat << BOT_ENV_EOF > /etc/polymarket-bot/bot.env
               # Strategy instances are configured via Web UI / REST API and persisted in runtime-state.json.
-              EOF
+              POLYMARKET_STANDBY_COLLECTOR_ONLY=$BOOT_STANDBY
+              POLYMARKET_EMF_ENABLED=$EMF_ON
+              BOT_ENV_EOF
               fi
 
               # Configure systemd service for Bare-OS 24/7 execution (housekeeping + Collector pinned to CPU 0; Strategy hot threads self-pin to CPU 1..3)
@@ -440,6 +496,7 @@ Resources:
               LimitMEMLOCK=infinity
               LimitNOFILE=1048576
               ExecStartPre=+/usr/local/bin/mount-polymarket-ebs.sh
+              ExecStopPost=+-/bin/bash -c '[ -x /usr/local/bin/sync-collector-to-s3.sh ] && set -a && source /etc/polymarket-bot/s3-sync.env && set +a && /usr/local/bin/sync-collector-to-s3.sh --final'
               ExecStart=/usr/lib/jvm/temurin-25/bin/java \
                 -XX:+UseZGC \
                 -XX:+AlwaysPreTouch \
@@ -462,7 +519,7 @@ Resources:
               StandardError=append:/var/log/polymarket-bot/bot.log
               Restart=always
               RestartSec=2
-              TimeoutStopSec=15
+              TimeoutStopSec=45
 
               [Install]
               WantedBy=multi-user.target
@@ -470,11 +527,15 @@ Resources:
               systemctl daemon-reload
             - LogGroupName:
                 Fn::ImportValue: !Sub "${BaseStackName}-LogGroupName"
-              EbsVolumeId:
-                Fn::ImportValue: !Sub "${BaseStackName}-EbsVolumeId"
+              ArtifactBucketName:
+                Fn::ImportValue: !Sub "${BaseStackName}-ArtifactBucketName"
+              DataBucketName:
+                Fn::ImportValue: !Sub "${BaseStackName}-DataBucketName"
       Tags:
         - Key: Name
           Value: !Sub "${AWS::StackName}-instance"
+        - Key: BootStandby
+          Value: !Ref StandbyMode
 
   EnaAllowanceExceededAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -543,6 +604,7 @@ Resources:
 
   StrategyTrueBusyHighAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsActiveStack
     Metadata:
       com.aws.cloudformation.Context:
         why: Alerts when pure market-strategy-worker compute duty cycle (excluding 300 us spin-wait) exceeds 70 percent for 3 consecutive minutes.
@@ -566,6 +628,7 @@ Resources:
 
   ClobQueueLagHighAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsActiveStack
     Metadata:
       com.aws.cloudformation.Context:
         why: Alerts when Polymarket CLOB market stream queue lag exceeds 25 ms in 2 of 3 minutes.
@@ -589,6 +652,7 @@ Resources:
 
   BothStreamsDownAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsActiveStack
     Metadata:
       com.aws.cloudformation.Context:
         why: Alerts immediately if both primary and backup redundant market WebSocket legs go down simultaneously.
@@ -612,6 +676,7 @@ Resources:
 
   StaleQuotesSkippedAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsActiveStack
     Metadata:
       com.aws.cloudformation.Context:
         why: Alerts immediately if LIVE orderbook quotes are skipped due to staleness.
@@ -660,7 +725,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Metadata:
       com.aws.cloudformation.Context:
-        why: Alerts when the 100 GiB persistent EBS collector volume exceeds 80 percent utilization.
+        why: Alerts when the 50 GiB local EBS collector buffer volume exceeds 80 percent utilization.
         must: Monitor CWAgent disk_used_percent on InstanceId and /mnt/ebs/polymarket-bot path.
     Properties:
       AlarmName: !Sub "${AWS::StackName}-data-disk-usage-high"

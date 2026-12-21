@@ -17,16 +17,23 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REGION="eu-west-2"
 ZONE_ID=""
 BASE_STACK_NAME="polymarket-bot-base"
-EC2_STACK_NAME="polymarket-bot-ec2"
+EC2_STACK_NAME="polymarket-bot-ec2-green"
+CONVERTER_STACK_NAME="polymarket-bot-parquet-converter"
 VPC_ID=""
 SUBNET_ID=""
+ROUTE_TABLE_ID=""
 EXISTING_EBS_VOLUME_ID=""
 EBS_VOLUME_SIZE_GB="100"
+DATA_EBS_VOLUME_SIZE_GB="50"
 INSTANCE_TYPE="c8g.xlarge"
+STANDBY_MODE="false"
 ALLOWED_INBOUND_CIDR="178.17.13.13/32"
 POLYMARKET_SECRET_ID="polymarket-sniper/clob-credentials"
 LOG_RETENTION_DAYS="7"
 ALERT_EMAIL="amuradon@gmail.com"
+BASE_ONLY="false"
+CONVERTER_ONLY="false"
+SKIP_CONVERTER="false"
 DRY_RUN="false"
 
 usage() {
@@ -37,17 +44,24 @@ Options:
   -r, --region <region>                  Target AWS Region (default: eu-west-2)
   -z, --zone-id <zone-id>                Physical AvailabilityZoneId (default: euw2-az2 for eu-west-2, euw1-az2 for eu-west-1)
   -b, --base-stack <name>                Base Infrastructure Stack Name (default: polymarket-bot-base)
-  -e, --ec2-stack <name>                 EC2 Compute Stack Name (default: polymarket-bot-ec2)
+  -e, --ec2-stack <name>                 EC2 Compute Stack Name (default: polymarket-bot-ec2-green)
+      --converter-stack <name>           Nightly Spot Parquet Converter Stack Name (default: polymarket-bot-parquet-converter)
       --vpc-id <vpc-id>                  Optional VPC ID override (default: region default VPC)
       --subnet-id <subnet-id>            Optional public Subnet ID override (must belong to --zone-id and --vpc-id)
-      --existing-ebs-volume-id <vol-id>  Optional existing EBS Volume ID to reuse (default: create fresh 100 GiB gp3)
-      --ebs-size-gb <gb>                 EBS volume size in GiB (default: 100)
+      --route-table-id <rtb-id>          Optional main Route Table ID for S3 Gateway VPC Endpoint (auto-resolved if omitted)
+      --existing-ebs-volume-id <vol-id>  Optional existing legacy EBS Volume ID in base stack
+      --ebs-size-gb <gb>                 Legacy base EBS volume size in GiB (default: 100)
+      --data-ebs-size-gb <gb>            Per-instance gp3 data EBS size in GiB for EC2 stack (default: 50)
       --instance-type <type>             EC2 instance type (default: c8g.xlarge)
+      --standby-mode <true|false>        Launch EC2 stack in Standby Collector-Only mode (default: false)
       --allowed-inbound-cidr <cidr>      CIDR allowed inbound 443 and 22 (default: 178.17.13.13/32)
       --secret-id <secret-id>            Secrets Manager secret ID (default: polymarket-sniper/clob-credentials)
       --log-retention-days <days>        CloudWatch Logs retention days (default: 7)
       --alert-email <email>              SNS email for CloudWatch alarms (default: amuradon@gmail.com; pass "" to disable)
-      --dry-run                          Validate templates, resolve live AWS IDs, and check secret metadata without deploying
+      --base-only                        Deploy only polymarket-bot-base (and upload S3 helper scripts)
+      --converter-only                   Deploy only polymarket-bot-parquet-converter (and upload S3 helper scripts)
+      --skip-converter                   Skip deploying polymarket-bot-parquet-converter
+      --dry-run                          Validate all templates, resolve live AWS IDs, and check secret metadata without deploying
   -h, --help                             Show this help message
 EOF
     exit 1
@@ -82,6 +96,11 @@ while [[ $# -gt 0 ]]; do
             EC2_STACK_NAME="$2"
             shift 2
             ;;
+        --converter-stack)
+            require_arg "$1" "${2:-}"
+            CONVERTER_STACK_NAME="$2"
+            shift 2
+            ;;
         --vpc-id)
             require_arg "$1" "${2:-}"
             VPC_ID="$2"
@@ -90,6 +109,11 @@ while [[ $# -gt 0 ]]; do
         --subnet-id)
             require_arg "$1" "${2:-}"
             SUBNET_ID="$2"
+            shift 2
+            ;;
+        --route-table-id)
+            require_arg "$1" "${2:-}"
+            ROUTE_TABLE_ID="$2"
             shift 2
             ;;
         --existing-ebs-volume-id)
@@ -102,9 +126,19 @@ while [[ $# -gt 0 ]]; do
             EBS_VOLUME_SIZE_GB="$2"
             shift 2
             ;;
+        --data-ebs-size-gb)
+            require_arg "$1" "${2:-}"
+            DATA_EBS_VOLUME_SIZE_GB="$2"
+            shift 2
+            ;;
         --instance-type)
             require_arg "$1" "${2:-}"
             INSTANCE_TYPE="$2"
+            shift 2
+            ;;
+        --standby-mode)
+            require_arg "$1" "${2:-}"
+            STANDBY_MODE="$2"
             shift 2
             ;;
         --allowed-inbound-cidr)
@@ -129,6 +163,18 @@ while [[ $# -gt 0 ]]; do
             fi
             ALERT_EMAIL="$2"
             shift 2
+            ;;
+        --base-only)
+            BASE_ONLY="true"
+            shift 1
+            ;;
+        --converter-only)
+            CONVERTER_ONLY="true"
+            shift 1
+            ;;
+        --skip-converter)
+            SKIP_CONVERTER="true"
+            shift 1
             ;;
         --dry-run)
             DRY_RUN="true"
@@ -161,7 +207,9 @@ fi
 
 BASE_TEMPLATE="${SCRIPT_DIR}/polymarket-bot-base.yaml"
 EC2_TEMPLATE="${SCRIPT_DIR}/polymarket-bot-ec2.yaml"
-if [ ! -f "$BASE_TEMPLATE" ] || [ ! -f "$EC2_TEMPLATE" ]; then
+CONVERTER_TEMPLATE="${SCRIPT_DIR}/polymarket-bot-parquet-converter.yaml"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [ ! -f "$BASE_TEMPLATE" ] || [ ! -f "$EC2_TEMPLATE" ] || [ ! -f "$CONVERTER_TEMPLATE" ]; then
     echo "ERROR: CloudFormation templates not found in '${SCRIPT_DIR}'." >&2
     exit 1
 fi
@@ -235,7 +283,19 @@ if [ -z "$SUBNET_ID" ] || [ "$SUBNET_ID" = "None" ]; then
     echo "ERROR: No subnet found in VPC '${VPC_ID}' for ZoneId '${ZONE_ID}' in '${REGION}'." >&2
     exit 1
 fi
-echo "      Resolved VpcId=${VPC_ID}, SubnetId=${SUBNET_ID} (${ZONE_ID})"
+
+if [ -z "$ROUTE_TABLE_ID" ]; then
+    ROUTE_TABLE_ID=$(aws ec2 describe-route-tables \
+        --region "${REGION}" \
+        --filters "Name=vpc-id,Values=${VPC_ID}" "Name=association.main,Values=true" \
+        --query "RouteTables[0].RouteTableId" \
+        --output text)
+fi
+if [ -z "$ROUTE_TABLE_ID" ] || [ "$ROUTE_TABLE_ID" = "None" ]; then
+    echo "ERROR: Could not resolve main RouteTableId in VPC '${VPC_ID}'. Pass --route-table-id explicitly." >&2
+    exit 1
+fi
+echo "      Resolved VpcId=${VPC_ID}, SubnetId=${SUBNET_ID} (${ZONE_ID}), RouteTableId=${ROUTE_TABLE_ID}"
 
 # 3. Pre-flight check for Secrets Manager secret metadata (never reads secret values)
 echo "[3/5] Verifying Secrets Manager metadata for '${POLYMARKET_SECRET_ID}' in '${REGION}'..."
@@ -253,52 +313,88 @@ echo "      Secret '${POLYMARKET_SECRET_ID}' exists in '${REGION}'."
 echo "[4/5] Validating CloudFormation templates..."
 aws cloudformation validate-template --region "${REGION}" --template-body "file://${BASE_TEMPLATE}" >/dev/null
 aws cloudformation validate-template --region "${REGION}" --template-body "file://${EC2_TEMPLATE}" >/dev/null
-echo "      Both CloudFormation templates passed validation."
+aws cloudformation validate-template --region "${REGION}" --template-body "file://${CONVERTER_TEMPLATE}" >/dev/null
+echo "      All three CloudFormation templates passed validation."
 
 if [ "$DRY_RUN" = "true" ]; then
     echo "[5/5] Dry-run complete. No CloudFormation stacks were modified."
     exit 0
 fi
 
-# 5. Deploy Base and Compute CloudFormation stacks
-echo "[5/5] Deploying CloudFormation stacks '${BASE_STACK_NAME}' and '${EC2_STACK_NAME}'..."
-EC2_STACK_STATUS=$(aws cloudformation describe-stacks \
-    --region "${REGION}" \
-    --stack-name "${EC2_STACK_NAME}" \
-    --query "Stacks[0].StackStatus" \
-    --output text 2>/dev/null || true)
-if [ "$EC2_STACK_STATUS" = "ROLLBACK_COMPLETE" ]; then
-    echo "      Stack '${EC2_STACK_NAME}' is in ROLLBACK_COMPLETE; deleting before redeploy..."
-    aws cloudformation delete-stack --region "${REGION}" --stack-name "${EC2_STACK_NAME}"
-    aws cloudformation wait stack-delete-complete --region "${REGION}" --stack-name "${EC2_STACK_NAME}"
+# 5. Deploy requested CloudFormation stacks and sync helper scripts to S3
+echo "[5/5] Deploying CloudFormation stacks..."
+if [ "$CONVERTER_ONLY" != "true" ]; then
+    aws cloudformation deploy \
+        --region "${REGION}" \
+        --stack-name "${BASE_STACK_NAME}" \
+        --template-file "${BASE_TEMPLATE}" \
+        --capabilities CAPABILITY_NAMED_IAM \
+        --parameter-overrides \
+            "AvailabilityZoneId=${ZONE_ID}" \
+            "VpcId=${VPC_ID}" \
+            "RouteTableId=${ROUTE_TABLE_ID}" \
+            "ExistingEbsVolumeId=${EXISTING_EBS_VOLUME_ID}" \
+            "EbsVolumeSizeGb=${EBS_VOLUME_SIZE_GB}" \
+            "LogRetentionDays=${LOG_RETENTION_DAYS}" \
+            "AllowedInboundCidr=${ALLOWED_INBOUND_CIDR}" \
+            "PolymarketSecretId=${POLYMARKET_SECRET_ID}"
 fi
 
-aws cloudformation deploy \
+ARTIFACT_BUCKET=$(aws cloudformation describe-stacks \
     --region "${REGION}" \
     --stack-name "${BASE_STACK_NAME}" \
-    --template-file "${BASE_TEMPLATE}" \
-    --capabilities CAPABILITY_NAMED_IAM \
-    --parameter-overrides \
-        "AvailabilityZoneId=${ZONE_ID}" \
-        "VpcId=${VPC_ID}" \
-        "ExistingEbsVolumeId=${EXISTING_EBS_VOLUME_ID}" \
-        "EbsVolumeSizeGb=${EBS_VOLUME_SIZE_GB}" \
-        "LogRetentionDays=${LOG_RETENTION_DAYS}" \
-        "AllowedInboundCidr=${ALLOWED_INBOUND_CIDR}" \
-        "PolymarketSecretId=${POLYMARKET_SECRET_ID}"
+    --query "Stacks[0].Outputs[?OutputKey=='ArtifactBucketName'].OutputValue" \
+    --output text)
+if [ -n "$ARTIFACT_BUCKET" ] && [ "$ARTIFACT_BUCKET" != "None" ]; then
+    echo "      Uploading helper scripts to s3://${ARTIFACT_BUCKET}/scripts/..."
+    aws s3 cp "${SCRIPT_DIR}/sync-collector-to-s3.sh" "s3://${ARTIFACT_BUCKET}/scripts/sync-collector-to-s3.sh" --region "${REGION}" --only-show-errors
+    aws s3 cp "${REPO_ROOT}/scripts/convert-to-parquet.sh" "s3://${ARTIFACT_BUCKET}/scripts/convert-to-parquet.sh" --region "${REGION}" --only-show-errors
+fi
 
-aws cloudformation deploy \
-    --region "${REGION}" \
-    --stack-name "${EC2_STACK_NAME}" \
-    --template-file "${EC2_TEMPLATE}" \
-    --parameter-overrides \
-        "BaseStackName=${BASE_STACK_NAME}" \
-        "InstanceType=${INSTANCE_TYPE}" \
-        "AvailabilityZoneId=${ZONE_ID}" \
-        "SubnetId=${SUBNET_ID}" \
-        "PolymarketSecretId=${POLYMARKET_SECRET_ID}" \
-        "AlertEmail=${ALERT_EMAIL}"
+if [ "$BASE_ONLY" != "true" ] && [ "$SKIP_CONVERTER" != "true" ]; then
+    aws cloudformation deploy \
+        --region "${REGION}" \
+        --stack-name "${CONVERTER_STACK_NAME}" \
+        --template-file "${CONVERTER_TEMPLATE}" \
+        --capabilities CAPABILITY_NAMED_IAM \
+        --parameter-overrides \
+            "BaseStackName=${BASE_STACK_NAME}" \
+            "SubnetId=${SUBNET_ID}" \
+            "AlertEmail=${ALERT_EMAIL}"
+fi
+
+if [ "$BASE_ONLY" != "true" ] && [ "$CONVERTER_ONLY" != "true" ]; then
+    EC2_STACK_STATUS=$(aws cloudformation describe-stacks \
+        --region "${REGION}" \
+        --stack-name "${EC2_STACK_NAME}" \
+        --query "Stacks[0].StackStatus" \
+        --output text 2>/dev/null || true)
+    if [ "$EC2_STACK_STATUS" = "ROLLBACK_COMPLETE" ]; then
+        echo "      Stack '${EC2_STACK_NAME}' is in ROLLBACK_COMPLETE; deleting before redeploy..."
+        aws cloudformation delete-stack --region "${REGION}" --stack-name "${EC2_STACK_NAME}"
+        aws cloudformation wait stack-delete-complete --region "${REGION}" --stack-name "${EC2_STACK_NAME}"
+    fi
+
+    aws cloudformation deploy \
+        --region "${REGION}" \
+        --stack-name "${EC2_STACK_NAME}" \
+        --template-file "${EC2_TEMPLATE}" \
+        --parameter-overrides \
+            "BaseStackName=${BASE_STACK_NAME}" \
+            "InstanceType=${INSTANCE_TYPE}" \
+            "DataEbsVolumeSizeGb=${DATA_EBS_VOLUME_SIZE_GB}" \
+            "StandbyMode=${STANDBY_MODE}" \
+            "AvailabilityZoneId=${ZONE_ID}" \
+            "SubnetId=${SUBNET_ID}" \
+            "PolymarketSecretId=${POLYMARKET_SECRET_ID}" \
+            "AlertEmail=${ALERT_EMAIL}"
+fi
 
 echo "---------------- Stack Outputs (${REGION}) ----------------"
 aws cloudformation describe-stacks --region "${REGION}" --stack-name "${BASE_STACK_NAME}" --query "Stacks[0].Outputs" --output table
-aws cloudformation describe-stacks --region "${REGION}" --stack-name "${EC2_STACK_NAME}" --query "Stacks[0].Outputs" --output table
+if [ "$BASE_ONLY" != "true" ] && [ "$SKIP_CONVERTER" != "true" ]; then
+    aws cloudformation describe-stacks --region "${REGION}" --stack-name "${CONVERTER_STACK_NAME}" --query "Stacks[0].Outputs" --output table
+fi
+if [ "$BASE_ONLY" != "true" ] && [ "$CONVERTER_ONLY" != "true" ]; then
+    aws cloudformation describe-stacks --region "${REGION}" --stack-name "${EC2_STACK_NAME}" --query "Stacks[0].Outputs" --output table
+fi

@@ -238,6 +238,11 @@ price_to_beat_rows AS (
     FROM raw_numbered r
     WHERE r.event_type = 'price_to_beat_confirmed'
       AND TRY_CAST(r.payload->>'priceToBeat' AS DOUBLE) > 0.0
+    QUALIFY row_number() OVER (
+        PARTITION BY COALESCE(TRY_CAST(r.payload->>'candleStartSec' AS UBIGINT), 0::UBIGINT),
+                     TRY_CAST(r.payload->>'priceToBeat' AS DOUBLE)
+        ORDER BY r.ts ASC
+    ) = 1
 ),
 unwrapped_objects AS (
     SELECT
@@ -422,25 +427,26 @@ EOF
 
 get_convert_query() {
     local stream_type="$1"
-    local input_path="$2"
+    local input_expr="$2"
 
     case "$stream_type" in
         "binance-spot-bookticker")
             cat <<EOF
-SELECT 
+SELECT
     CAST(json->>'u' AS UBIGINT) AS update_id,
     json->>'s' AS symbol,
     CAST(json->>'b' AS DOUBLE) AS best_bid_price,
     CAST(json->>'B' AS DOUBLE) AS best_bid_qty,
     CAST(json->>'a' AS DOUBLE) AS best_ask_price,
     CAST(json->>'A' AS DOUBLE) AS best_ask_qty
-FROM read_json_objects('$input_path', format='newline_delimited', maximum_object_size=67108864)
+FROM read_json_objects($input_expr, format='newline_delimited', maximum_object_size=67108864)
+QUALIFY row_number() OVER (PARTITION BY CAST(json->>'u' AS UBIGINT) ORDER BY CAST(json->>'u' AS UBIGINT) ASC) = 1
 ORDER BY update_id ASC
 EOF
             ;;
         "binance-futures-bookticker")
             cat <<EOF
-SELECT 
+SELECT
     CAST(json->>'E' AS UBIGINT) AS event_time,
     CAST(json->>'T' AS UBIGINT) AS transaction_time,
     CAST(json->>'u' AS UBIGINT) AS update_id,
@@ -449,7 +455,8 @@ SELECT
     CAST(json->>'B' AS DOUBLE) AS best_bid_qty,
     CAST(json->>'a' AS DOUBLE) AS best_ask_price,
     CAST(json->>'A' AS DOUBLE) AS best_ask_qty
-FROM read_json_objects('$input_path', format='newline_delimited', maximum_object_size=67108864)
+FROM read_json_objects($input_expr, format='newline_delimited', maximum_object_size=67108864)
+QUALIFY row_number() OVER (PARTITION BY CAST(json->>'u' AS UBIGINT) ORDER BY CAST(json->>'E' AS UBIGINT) ASC) = 1
 ORDER BY event_time ASC, update_id ASC
 EOF
             ;;
@@ -457,34 +464,42 @@ EOF
             cat <<EOF
 WITH raw_data AS (
     SELECT ts, payload
-    FROM read_json('$input_path', columns={'ts': 'UBIGINT', 'payload': 'JSON'}, format='newline_delimited', maximum_object_size=67108864)
-)
-SELECT 
-    ts,
-    CAST(payload->>'seq' AS UBIGINT) AS seq,
-    payload->'payload'->>'symbol' AS symbol,
-    payload->'payload'->>'source' AS source,
-    CAST(payload->'payload'->>'value' AS DOUBLE) AS price,
-    payload->'payload'->>'full_accuracy_value' AS full_accuracy_price,
-    CAST(payload->'payload'->>'timestamp' AS UBIGINT) AS price_timestamp
-FROM raw_data
-WHERE payload->>'snapshot' IS NULL OR payload->>'snapshot' != 'true'
-
-UNION ALL
-
-SELECT 
-    ts,
-    CAST(payload->>'seq' AS UBIGINT) AS seq,
-    payload->'payload'->>'symbol' AS symbol,
-    payload->'payload'->>'source' AS source,
-    CAST(d->>'value' AS DOUBLE) AS price,
-    d->>'full_accuracy_value' AS full_accuracy_price,
-    CAST(d->>'timestamp' AS UBIGINT) AS price_timestamp
-FROM (
-    SELECT ts, payload, UNNEST(CAST(payload->'payload'->'data' AS JSON[])) AS d
+    FROM read_json($input_expr, columns={'ts': 'UBIGINT', 'payload': 'JSON'}, format='newline_delimited', maximum_object_size=67108864)
+),
+expanded AS (
+    SELECT
+        ts,
+        CAST(payload->>'seq' AS UBIGINT) AS seq,
+        payload->'payload'->>'symbol' AS symbol,
+        payload->'payload'->>'source' AS source,
+        CAST(payload->'payload'->>'value' AS DOUBLE) AS price,
+        payload->'payload'->>'full_accuracy_value' AS full_accuracy_price,
+        CAST(payload->'payload'->>'timestamp' AS UBIGINT) AS price_timestamp
     FROM raw_data
-    WHERE payload->>'snapshot' = 'true'
+    WHERE payload->>'snapshot' IS NULL OR payload->>'snapshot' != 'true'
+
+    UNION ALL
+
+    SELECT
+        ts,
+        CAST(payload->>'seq' AS UBIGINT) AS seq,
+        payload->'payload'->>'symbol' AS symbol,
+        payload->'payload'->>'source' AS source,
+        CAST(d->>'value' AS DOUBLE) AS price,
+        d->>'full_accuracy_value' AS full_accuracy_price,
+        CAST(d->>'timestamp' AS UBIGINT) AS price_timestamp
+    FROM (
+        SELECT ts, payload, UNNEST(CAST(payload->'payload'->'data' AS JSON[])) AS d
+        FROM raw_data
+        WHERE payload->>'snapshot' = 'true'
+    )
 )
+SELECT ts, seq, symbol, source, price, full_accuracy_price, price_timestamp
+FROM expanded
+QUALIFY row_number() OVER (
+    PARTITION BY symbol, source, price_timestamp
+    ORDER BY ts ASC
+) = 1
 ORDER BY ts ASC, price_timestamp ASC
 EOF
             ;;
@@ -492,36 +507,44 @@ EOF
             cat <<EOF
 WITH raw_data AS (
     SELECT ts, payload
-    FROM read_json('$input_path', columns={'ts': 'UBIGINT', 'payload': 'JSON'}, format='newline_delimited', maximum_object_size=67108864)
-)
-SELECT 
-    ts,
-    CAST(payload->>'seq' AS UBIGINT) AS seq,
-    payload->'payload'->>'symbol' AS symbol,
-    payload->'payload'->>'source' AS source,
-    CAST(payload->'payload'->>'value' AS DOUBLE) AS twap_price,
-    payload->'payload'->>'full_accuracy_value' AS full_accuracy_twap_price,
-    CAST(payload->'payload'->>'window_seconds' AS INT) AS window_seconds,
-    CAST(payload->'payload'->>'timestamp' AS UBIGINT) AS twap_timestamp
-FROM raw_data
-WHERE payload->>'snapshot' IS NULL OR payload->>'snapshot' != 'true'
-
-UNION ALL
-
-SELECT 
-    ts,
-    CAST(payload->>'seq' AS UBIGINT) AS seq,
-    payload->'payload'->>'symbol' AS symbol,
-    payload->'payload'->>'source' AS source,
-    CAST(d->>'value' AS DOUBLE) AS twap_price,
-    d->>'full_accuracy_value' AS full_accuracy_twap_price,
-    CAST(payload->'payload'->>'window_seconds' AS INT) AS window_seconds,
-    CAST(d->>'timestamp' AS UBIGINT) AS twap_timestamp
-FROM (
-    SELECT ts, payload, UNNEST(CAST(payload->'payload'->'data' AS JSON[])) AS d
+    FROM read_json($input_expr, columns={'ts': 'UBIGINT', 'payload': 'JSON'}, format='newline_delimited', maximum_object_size=67108864)
+),
+expanded AS (
+    SELECT
+        ts,
+        CAST(payload->>'seq' AS UBIGINT) AS seq,
+        payload->'payload'->>'symbol' AS symbol,
+        payload->'payload'->>'source' AS source,
+        CAST(payload->'payload'->>'value' AS DOUBLE) AS twap_price,
+        payload->'payload'->>'full_accuracy_value' AS full_accuracy_twap_price,
+        CAST(payload->'payload'->>'window_seconds' AS INT) AS window_seconds,
+        CAST(payload->'payload'->>'timestamp' AS UBIGINT) AS twap_timestamp
     FROM raw_data
-    WHERE payload->>'snapshot' = 'true'
+    WHERE payload->>'snapshot' IS NULL OR payload->>'snapshot' != 'true'
+
+    UNION ALL
+
+    SELECT
+        ts,
+        CAST(payload->>'seq' AS UBIGINT) AS seq,
+        payload->'payload'->>'symbol' AS symbol,
+        payload->'payload'->>'source' AS source,
+        CAST(d->>'value' AS DOUBLE) AS twap_price,
+        d->>'full_accuracy_value' AS full_accuracy_twap_price,
+        CAST(payload->'payload'->>'window_seconds' AS INT) AS window_seconds,
+        CAST(d->>'timestamp' AS UBIGINT) AS twap_timestamp
+    FROM (
+        SELECT ts, payload, UNNEST(CAST(payload->'payload'->'data' AS JSON[])) AS d
+        FROM raw_data
+        WHERE payload->>'snapshot' = 'true'
+    )
 )
+SELECT ts, seq, symbol, source, twap_price, full_accuracy_twap_price, window_seconds, twap_timestamp
+FROM expanded
+QUALIFY row_number() OVER (
+    PARTITION BY symbol, source, window_seconds, twap_timestamp
+    ORDER BY ts ASC
+) = 1
 ORDER BY ts ASC, twap_timestamp ASC
 EOF
             ;;
@@ -529,7 +552,7 @@ EOF
             local raw_src
             raw_src=$(cat <<EOF
     SELECT
-        row_number() OVER (ORDER BY orig_row_num ASC) AS frame_id,
+        row_number() OVER (ORDER BY ts ASC, orig_row_num ASC) AS frame_id,
         ts,
         event_type,
         payload
@@ -549,7 +572,7 @@ EOF
                 ts,
                 COALESCE(payload->>'event_type', type) AS event_type,
                 payload
-            FROM read_json('$input_path', columns={'ts': 'UBIGINT', 'type': 'VARCHAR', 'payload': 'JSON'}, format='newline_delimited', maximum_object_size=67108864)
+            FROM read_json($input_expr, columns={'ts': 'UBIGINT', 'type': 'VARCHAR', 'payload': 'JSON'}, format='newline_delimited', maximum_object_size=67108864)
         )
     )
     WHERE event_type IN ('market_discovered', 'price_to_beat_confirmed')
@@ -575,7 +598,7 @@ SELECT
     wsMarketLagMs,
     success,
     outcome
-FROM read_json('$input_path', columns={
+FROM read_json($input_expr, columns={
     'timestampMs': 'UBIGINT',
     'category': 'VARCHAR',
     'source': 'VARCHAR',
@@ -590,15 +613,19 @@ FROM read_json('$input_path', columns={
     'success': 'BOOLEAN',
     'outcome': 'VARCHAR'
 }, format='newline_delimited', maximum_object_size=67108864)
+QUALIFY row_number() OVER (
+    PARTITION BY timestampMs, category, source, instanceId
+    ORDER BY totalRttMs ASC
+) = 1
 ORDER BY timestampMs ASC
 EOF
             ;;
         *)
             cat <<EOF
-SELECT 
+SELECT
     ts,
     payload
-FROM read_json('$input_path', columns={'ts': 'UBIGINT', 'payload': 'JSON'}, format='newline_delimited', maximum_object_size=67108864)
+FROM read_json($input_expr, columns={'ts': 'UBIGINT', 'payload': 'JSON'}, format='newline_delimited', maximum_object_size=67108864)
 ORDER BY ts ASC
 EOF
             ;;
@@ -649,9 +676,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Scan files using python for exact matching across daily subdirectories
+# Scan files and group multi-part Blue/Green archives (optional .i-<hex> instance suffix) by canonical .parquet target
 python3 - << EOF > "$TEMP_FILE_LIST"
-import os, sys, fnmatch, re
+import collections, fnmatch, os, re, sys
 
 target = "$TARGET_DIR_RESOLVED"
 date_filter = "$DATE_FILTER"
@@ -659,8 +686,19 @@ stream_filter = "$STREAM_FILTER".lower()
 file_filter = "$FILE_FILTER"
 
 date_dir_re = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+instance_suffix_re = re.compile(r"\.i-[0-9a-f]+$")
 
-matched = []
+def canonical_parquet_path(full_path: str) -> str:
+    for ext in (".jsonl.zst", ".jsonl", ".zst"):
+        if full_path.endswith(ext):
+            stem = full_path[:-len(ext)]
+            break
+    else:
+        stem = full_path
+    stem = instance_suffix_re.sub("", stem)
+    return stem + ".parquet"
+
+groups = collections.defaultdict(list)
 for root, dirs, files in os.walk(target):
     dirs[:] = sorted(
         d for d in dirs
@@ -673,11 +711,14 @@ for root, dirs, files in os.walk(target):
                 continue
             if stream_filter and (stream_filter not in full.lower()):
                 continue
-            matched.append((full, os.path.getsize(full)))
+            dest = canonical_parquet_path(full)
+            groups[dest].append((full, os.path.getsize(full)))
 
-matched.sort(key=lambda item: item[0])
-for full, size in matched:
-    sys.stdout.write(f"{full}\t{size}\n")
+for dest in sorted(groups.keys()):
+    parts = sorted(groups[dest], key=lambda item: item[0])
+    total_size = sum(sz for _, sz in parts)
+    joined_paths = "|".join(p for p, _ in parts)
+    sys.stdout.write(f"{dest}\t{total_size}\t{len(parts)}\t{joined_paths}\n")
 EOF
 
 TOTAL_ARCHIVES=$(wc -l < "$TEMP_FILE_LIST" | tr -d ' ')
@@ -687,10 +728,11 @@ if [ "$TOTAL_ARCHIVES" -eq 0 ]; then
 fi
 
 TOTAL_INPUT_BYTES=$(awk -F'\t' '{sum += $2} END {print sum}' "$TEMP_FILE_LIST")
+TOTAL_INPUT_FILES=$(awk -F'\t' '{sum += $3} END {print sum}' "$TEMP_FILE_LIST")
 TOTAL_INPUT_MB=$(awk -v b="$TOTAL_INPUT_BYTES" 'BEGIN { printf "%.2f", b / (1024*1024) }')
 TOTAL_INPUT_GB=$(awk -v b="$TOTAL_INPUT_BYTES" 'BEGIN { printf "%.2f", b / (1024*1024*1024) }')
 
-log_success "      Discovered $TOTAL_ARCHIVES archives (Total: $TOTAL_INPUT_MB MB / $TOTAL_INPUT_GB GB)."
+log_success "      Discovered $TOTAL_ARCHIVES canonical dataset(s) across $TOTAL_INPUT_FILES archive file(s) (Total: $TOTAL_INPUT_MB MB / $TOTAL_INPUT_GB GB)."
 
 log_info "[2/3] Converting archives to Parquet (DuckDB)..."
 
@@ -701,28 +743,23 @@ FAILED_COUNT=0
 TOTAL_PARQUET_BYTES=0
 
 CURRENT_INDEX=0
-while IFS=$'\t' read -r src_path src_size; do
-    [ -z "$src_path" ] && continue
+while IFS=$'\t' read -r dest_path src_size part_count joined_paths; do
+    [ -z "$dest_path" ] && continue
     CURRENT_INDEX=$(( CURRENT_INDEX + 1 ))
-    rel_path="${src_path#"${TARGET_DIR_RESOLVED}/"}"
+    IFS='|' read -r -a part_paths <<< "$joined_paths"
+    first_src="${part_paths[0]}"
+    rel_dest="${dest_path#"${TARGET_DIR_RESOLVED}/"}"
     size_mb=$(awk -v b="$src_size" 'BEGIN { printf "%.2f", b / (1024*1024) }')
-
-    stream_type=$(get_stream_type "$src_path")
-    if [ -z "$stream_type" ]; then
-        log_warn "  [$CURRENT_INDEX/$TOTAL_ARCHIVES] [WARN] Skipping unknown stream type: $rel_path ($size_mb MB)"
-        SKIPPED_COUNT=$(( SKIPPED_COUNT + 1 ))
-        continue
+    part_label=""
+    if [ "$part_count" -gt 1 ]; then
+        part_label=" [merging ${part_count} parts]"
     fi
 
-    # Determine destination .parquet filename
-    if [[ "$src_path" == *.jsonl.zst ]]; then
-        dest_path="${src_path%.jsonl.zst}.parquet"
-    elif [[ "$src_path" == *.jsonl ]]; then
-        dest_path="${src_path%.jsonl}.parquet"
-    elif [[ "$src_path" == *.zst ]]; then
-        dest_path="${src_path%.zst}.parquet"
-    else
-        dest_path="${src_path}.parquet"
+    stream_type=$(get_stream_type "$first_src")
+    if [ -z "$stream_type" ]; then
+        log_warn "  [$CURRENT_INDEX/$TOTAL_ARCHIVES] [WARN] Skipping unknown stream type: $rel_dest ($size_mb MB)"
+        SKIPPED_COUNT=$(( SKIPPED_COUNT + 1 ))
+        continue
     fi
 
     # Check if target exists
@@ -730,26 +767,42 @@ while IFS=$'\t' read -r src_path src_size; do
         dest_size=$(stat -c%s "$dest_path" 2>/dev/null || stat -f%z "$dest_path" 2>/dev/null || echo 0)
         if [ "$dest_size" -gt 0 ]; then
             dest_mb=$(awk -v b="$dest_size" 'BEGIN { printf "%.2f", b / (1024*1024) }')
-            echo -e "${COLOR_GRAY}  [$CURRENT_INDEX/$TOTAL_ARCHIVES] [SKIP] $rel_path (Parquet already exists: $dest_mb MB)${COLOR_RESET}"
+            echo -e "${COLOR_GRAY}  [$CURRENT_INDEX/$TOTAL_ARCHIVES] [SKIP] $rel_dest (Parquet already exists: $dest_mb MB)${COLOR_RESET}"
             SKIPPED_COUNT=$(( SKIPPED_COUNT + 1 ))
             continue
         fi
     fi
 
     if [ "$DRY_RUN" = true ]; then
-        rel_dest="${dest_path#"${TARGET_DIR_RESOLVED}/"}"
-        log_warn "  [$CURRENT_INDEX/$TOTAL_ARCHIVES] [DRY-RUN] Would convert [$stream_type] $rel_path ($size_mb MB) -> $rel_dest"
+        log_warn "  [$CURRENT_INDEX/$TOTAL_ARCHIVES] [DRY-RUN] Would convert [$stream_type]${part_label} ($size_mb MB) -> $rel_dest"
         SUCCESS_COUNT=$(( SUCCESS_COUNT + 1 ))
         continue
     fi
 
-    echo -ne "${COLOR_WHITE}  [$CURRENT_INDEX/$TOTAL_ARCHIVES] Converting [$stream_type] $rel_path ($size_mb MB)...${COLOR_RESET}"
+    echo -ne "${COLOR_WHITE}  [$CURRENT_INDEX/$TOTAL_ARCHIVES] Converting [$stream_type]${part_label} $rel_dest ($size_mb MB)...${COLOR_RESET}"
 
     mkdir -p "$(dirname "$dest_path")"
     temp_parquet_path="${dest_path}.tmp.parquet"
     rm -f "$temp_parquet_path"
 
-    SELECT_QUERY=$(get_convert_query "$stream_type" "$src_path")
+    # Build DuckDB SQL file input expression ('single_path' or ['part1', 'part2'])
+    if [ "$part_count" -eq 1 ]; then
+        escaped="${first_src//\'/\'\'}"
+        input_sql_expr="'${escaped}'"
+    else
+        input_sql_expr="["
+        for idx in "${!part_paths[@]}"; do
+            p="${part_paths[$idx]}"
+            escaped="${p//\'/\'\'}"
+            if [ "$idx" -gt 0 ]; then
+                input_sql_expr+=", "
+            fi
+            input_sql_expr+="'${escaped}'"
+        done
+        input_sql_expr+="]"
+    fi
+
+    SELECT_QUERY=$(get_convert_query "$stream_type" "$input_sql_expr")
 
     effective_threads=$THREADS
     effective_row_group_size=50000
@@ -768,12 +821,17 @@ $SELECT_QUERY
 ) TO '$temp_parquet_path' (FORMAT PARQUET, COMPRESSION $COMPRESSION, ROW_GROUP_SIZE $effective_row_group_size);
 EOF
 
-    if ! "$DUCKDB_PATH" -c ".read '$TEMP_SQL_FILE'" >/dev/null 2>&1; then
+    duckdb_err_file="${TEMP_SQL_FILE}.err"
+    if ! "$DUCKDB_PATH" -c ".read '$TEMP_SQL_FILE'" >/dev/null 2>"$duckdb_err_file"; then
         echo -e "${COLOR_RED} FAILED (DuckDB error)${COLOR_RESET}"
+        if [ -s "$duckdb_err_file" ]; then
+            sed 's/^/      [duckdb] /' "$duckdb_err_file" >&2
+        fi
+        rm -f "$duckdb_err_file" "$temp_parquet_path"
         FAILED_COUNT=$(( FAILED_COUNT + 1 ))
-        rm -f "$temp_parquet_path"
         continue
     fi
+    rm -f "$duckdb_err_file"
 
     if [ ! -f "$temp_parquet_path" ]; then
         echo -e "${COLOR_RED} FAILED (Output file missing)${COLOR_RESET}"
@@ -804,10 +862,10 @@ EOF
     TOTAL_PARQUET_BYTES=$(( TOTAL_PARQUET_BYTES + final_size ))
 
     if [ "$KEEP_ORIGINAL" = false ]; then
-        rm -f "$src_path"
-        echo -e "${COLOR_GREEN} OK ($final_mb MB, archive deleted)${COLOR_RESET}"
+        rm -f "${part_paths[@]}"
+        echo -e "${COLOR_GREEN} OK ($final_mb MB, ${part_count} archive(s) deleted)${COLOR_RESET}"
     else
-        echo -e "${COLOR_GREEN} OK ($final_mb MB, archive kept)${COLOR_RESET}"
+        echo -e "${COLOR_GREEN} OK ($final_mb MB, ${part_count} archive(s) kept)${COLOR_RESET}"
     fi
     SUCCESS_COUNT=$(( SUCCESS_COUNT + 1 ))
 

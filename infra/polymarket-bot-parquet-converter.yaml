@@ -1,0 +1,528 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Polymarket Bot Nightly Isolated Spot Parquet Converter (default eu-west-2 London, supports eu-west-1 fallback).
+  Provisions an EventBridge Scheduler rule (00:25 UTC daily) invoking a Python 3.14 inline Lambda launcher that starts
+  an ephemeral Graviton4 Spot EC2 instance (c8g.2xlarge -> m8g.2xlarge -> c8g.2xlarge On-Demand fallback) to merge,
+  deduplicate, and convert yesterday's raw .jsonl.zst archives in S3 into canonical Apache Parquet datasets in S3,
+  publishes CloudWatch completion metrics, alarms via SNS on failure, and auto-terminates upon completion.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  BaseStackName:
+    Type: String
+    Default: polymarket-bot-base
+    Description: Name of the Polymarket Bot Base Infrastructure CloudFormation stack exporting S3 buckets, VPC, and Subnet.
+
+  ScheduleExpression:
+    Type: String
+    Default: "cron(25 0 * * ? *)"
+    Description: EventBridge Scheduler UTC cron expression triggering nightly Parquet conversion (default 00:25 UTC daily).
+
+  SpotInstanceType:
+    Type: String
+    Default: c8g.2xlarge
+    Description: Primary ARM64 Graviton4 EC2 Spot instance type (8 vCPU, 16 GiB RAM) for fast DuckDB Parquet conversion.
+
+  FallbackSpotInstanceType:
+    Type: String
+    Default: m8g.2xlarge
+    Description: Secondary ARM64 Graviton4 EC2 Spot instance type tried before falling back to On-Demand.
+
+  ScratchVolumeSizeGb:
+    Type: Number
+    Default: 50
+    MinValue: 30
+    MaxValue: 200
+    Description: Size in GiB of the ephemeral encrypted gp3 scratch EBS volume (deleted automatically on termination).
+
+  DuckDbVersion:
+    Type: String
+    Default: 2.0.1
+    Description: DuckDB CLI version installed on the ephemeral ARM64 converter instance.
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: Latest Amazon Linux 2023 arm64 AMI ID from SSM Parameter Store.
+
+  SubnetId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(|subnet-[0-9a-f]+)$"
+    Description: Optional public Subnet ID override (leave empty to import DefaultSubnetId from BaseStackName).
+
+  AlertEmail:
+    Type: String
+    Default: amuradon@gmail.com
+    AllowedPattern: "^(|[^@\\s]+@[^@\\s]+\\.[^@\\s]+)$"
+    Description: Optional email address for nightly Parquet conversion failure alarms via SNS.
+
+Conditions:
+  HasExplicitSubnetId: !Not [!Equals [!Ref SubnetId, ""]]
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Resources:
+  ParquetConverterAlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlertEmail
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: SNS email notification topic for nightly Parquet conversion failures or missed runs.
+        must: Provisioned only when AlertEmail is non-empty.
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-alerts"
+      DisplayName: Polymarket Parquet Converter Alerts
+      Subscription:
+        - Endpoint: !Ref AlertEmail
+          Protocol: email
+
+  ParquetConverterSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Egress-only security group for ephemeral Spot Parquet converter instances with zero inbound exposure.
+        must: Allow zero inbound ports; permit outbound HTTPS to S3, CloudWatch, and DuckDB binary mirrors.
+    Properties:
+      GroupDescription: Egress-only security group for ephemeral Polymarket Parquet converter instances
+      VpcId:
+        Fn::ImportValue: !Sub "${BaseStackName}-VpcId"
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Allow outbound traffic for S3 Gateway Endpoint, CloudWatch, SSM, and DuckDB CLI download
+
+  ParquetConverterInstanceRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Least-privilege IAM role for ephemeral Spot Parquet converter instances reading S3 raw/ archives, writing S3 parquet/ datasets, and emitting CloudWatch completion metrics.
+        must: Restrict S3 writes strictly to parquet/* and CloudWatch PutMetricData strictly to PolymarketBot/Converter.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: ParquetConverterS3AndMetricsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadConverterScriptsFromArtifactBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource:
+                  - !Sub
+                    - "${ArtifactBucketArn}/scripts/*"
+                    - ArtifactBucketArn:
+                        Fn::ImportValue: !Sub "${BaseStackName}-ArtifactBucketArn"
+              - Sid: ListDataBucket
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource:
+                  Fn::ImportValue: !Sub "${BaseStackName}-DataBucketArn"
+              - Sid: ReadRawCollectorArchives
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource:
+                  - !Sub
+                    - "${DataBucketArn}/raw/*"
+                    - DataBucketArn:
+                        Fn::ImportValue: !Sub "${BaseStackName}-DataBucketArn"
+              - Sid: WriteConvertedParquetDatasets
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource:
+                  - !Sub
+                    - "${DataBucketArn}/parquet/*"
+                    - DataBucketArn:
+                        Fn::ImportValue: !Sub "${BaseStackName}-DataBucketArn"
+              - Sid: ReadOwnEc2TagsForTargetDate
+                Effect: Allow
+                Action:
+                  - ec2:DescribeTags
+                Resource: '*'
+              - Sid: PublishConverterMetrics
+                Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: PolymarketBot/Converter
+
+  ParquetConverterInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref ParquetConverterInstanceRole
+
+  ParquetConverterLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Defines ephemeral Graviton4 ARM64 EC2 Spot worker running DuckDB merge/dedup Parquet conversion and auto-terminating immediately on completion or after a 45-minute hard watchdog.
+        must: Enforce IMDSv2, InstanceInitiatedShutdownBehavior terminate, and encrypted DeleteOnTermination scratch EBS.
+    Properties:
+      LaunchTemplateName: !Sub "${AWS::StackName}-lt"
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref SpotInstanceType
+        InstanceInitiatedShutdownBehavior: terminate
+        IamInstanceProfile:
+          Arn: !GetAtt ParquetConverterInstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref ParquetConverterSecurityGroup
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: !Ref ScratchVolumeSizeGb
+              Encrypted: true
+              DeleteOnTermination: true
+        UserData:
+          Fn::Base64:
+            Fn::Sub:
+              - |
+                #!/bin/bash
+                set -euo pipefail
+                exec > >(tee -a /var/log/parquet-converter.log) 2>&1
+
+                # Hard safety watchdog: guarantee termination within 45 minutes no matter what fails
+                shutdown -h +45 "Parquet converter hard safety timeout" || true
+
+                REGION="${AWS::Region}"
+                ARTIFACT_BUCKET="${ArtifactBucketName}"
+                DATA_BUCKET="${DataBucketName}"
+                DUCKDB_VERSION="${DuckDbVersion}"
+                START_TS=$(date +%s)
+                CONVERSION_OK=0
+                PARQUET_BYTES=0
+                TARGET_DATE=""
+                INSTANCE_ID=""
+
+                finish_and_terminate() {
+                  local rc=$?
+                  local elapsed=$(( $(date +%s) - START_TS ))
+                  if [ "$rc" -ne 0 ]; then
+                    CONVERSION_OK=0
+                  fi
+                  echo "=== Parquet Converter Finished (ok=$CONVERSION_OK, rc=$rc, elapsed=${!elapsed}s, bytes=$PARQUET_BYTES) ==="
+                  aws cloudwatch put-metric-data \
+                    --region "$REGION" \
+                    --namespace "PolymarketBot/Converter" \
+                    --metric-data \
+                      "MetricName=ParquetConversionSuccess,Value=$CONVERSION_OK,Unit=Count" \
+                      "MetricName=ParquetConversionDurationSec,Value=$elapsed,Unit=Seconds" \
+                      "MetricName=ParquetOutputBytes,Value=$PARQUET_BYTES,Unit=Bytes" || true
+                  if [ -n "$TARGET_DATE" ] && [ -n "$INSTANCE_ID" ]; then
+                    aws s3 cp /var/log/parquet-converter.log \
+                      "s3://${!DATA_BUCKET}/parquet/_logs/converter-${!TARGET_DATE}-${!INSTANCE_ID}.log" \
+                      --region "$REGION" --only-show-errors || true
+                  fi
+                  shutdown -h now || poweroff -f
+                }
+                trap finish_and_terminate EXIT
+
+                dnf install -y awscli jq unzip zstd python3
+                TOKEN=$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+                INSTANCE_ID=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+
+                TARGET_DATE=$(aws ec2 describe-tags \
+                  --region "$REGION" \
+                  --filters "Name=resource-id,Values=$INSTANCE_ID" "Name=key,Values=TargetDate" \
+                  --query "Tags[0].Value" --output text 2>/dev/null || true)
+                if [ -z "$TARGET_DATE" ] || [ "$TARGET_DATE" = "None" ]; then
+                  TARGET_DATE=$(date -u -d "yesterday" +%Y-%m-%d)
+                fi
+                echo "=== Starting Nightly Parquet Conversion for UTC date: $TARGET_DATE (instance=$INSTANCE_ID) ==="
+
+                # Install DuckDB ARM64 CLI matching repository version
+                curl -fsSL "https://github.com/duckdb/duckdb/releases/download/v${!DUCKDB_VERSION}/duckdb_cli-linux-arm64.zip" -o /tmp/duckdb.zip
+                unzip -qo /tmp/duckdb.zip -d /usr/local/bin
+                chmod 0755 /usr/local/bin/duckdb
+                rm -f /tmp/duckdb.zip
+                duckdb --version
+
+                # Fetch canonical repository convert-to-parquet.sh from S3 Artifact Bucket
+                aws s3 cp "s3://${!ARTIFACT_BUCKET}/scripts/convert-to-parquet.sh" /usr/local/bin/convert-to-parquet.sh --region "$REGION"
+                chmod 0755 /usr/local/bin/convert-to-parquet.sh
+
+                WORK_DIR="/var/tmp/parquet-work"
+                mkdir -p "$WORK_DIR/data" "$WORK_DIR/tmp"
+
+                echo "Downloading raw .jsonl.zst archives for $TARGET_DATE from s3://${!DATA_BUCKET}/raw/ ..."
+                aws s3 sync "s3://${!DATA_BUCKET}/raw/" "$WORK_DIR/data/" \
+                  --region "$REGION" \
+                  --exclude "*" \
+                  --include "*${!TARGET_DATE}*" \
+                  --only-show-errors
+
+                FILE_COUNT=$(find "$WORK_DIR/data" -type f -name "*.jsonl.zst" | wc -l | tr -d ' ')
+                echo "Downloaded $FILE_COUNT raw archive(s) for $TARGET_DATE."
+                if [ "$FILE_COUNT" -eq 0 ]; then
+                  echo "ERROR: Zero raw .jsonl.zst archives found in S3 for $TARGET_DATE!" >&2
+                  exit 1
+                fi
+
+                /usr/local/bin/convert-to-parquet.sh \
+                  -t "$WORK_DIR/data" \
+                  -d "$TARGET_DATE" \
+                  -m 12GB \
+                  --threads 8 \
+                  --temp-dir "$WORK_DIR/tmp"
+
+                PARQUET_COUNT=$(find "$WORK_DIR/data" -type f -name "*.parquet" | wc -l | tr -d ' ')
+                PARQUET_BYTES=$(find "$WORK_DIR/data" -type f -name "*.parquet" -printf "%s\n" | awk '{s+=$1} END {print s+0}')
+                if [ "$PARQUET_COUNT" -eq 0 ] || [ "$PARQUET_BYTES" -le 0 ]; then
+                  echo "ERROR: Conversion produced zero Parquet files!" >&2
+                  exit 1
+                fi
+
+                echo "Uploading $PARQUET_COUNT Parquet file(s) ($PARQUET_BYTES bytes) to s3://${!DATA_BUCKET}/parquet/ ..."
+                aws s3 sync "$WORK_DIR/data/" "s3://${!DATA_BUCKET}/parquet/" \
+                  --region "$REGION" \
+                  --exclude "*" \
+                  --include "*.parquet" \
+                  --only-show-errors
+
+                cat << MANIFEST_EOF > "$WORK_DIR/manifest.json"
+                {
+                  "date": "$TARGET_DATE",
+                  "instanceId": "$INSTANCE_ID",
+                  "rawFilesDownloaded": $FILE_COUNT,
+                  "parquetFilesUploaded": $PARQUET_COUNT,
+                  "parquetTotalBytes": $PARQUET_BYTES,
+                  "completedAtUtc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                }
+                MANIFEST_EOF
+                aws s3 cp "$WORK_DIR/manifest.json" \
+                  "s3://${!DATA_BUCKET}/parquet/_manifests/parquet-${!TARGET_DATE}.json" \
+                  --region "$REGION" \
+                  --only-show-errors
+
+                CONVERSION_OK=1
+              - ArtifactBucketName:
+                  Fn::ImportValue: !Sub "${BaseStackName}-ArtifactBucketName"
+                DataBucketName:
+                  Fn::ImportValue: !Sub "${BaseStackName}-DataBucketName"
+
+  ParquetConverterLauncherRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Least-privilege execution role for the Python 3.14 Spot converter launcher Lambda.
+        must: Restrict iam:PassRole strictly to ParquetConverterInstanceRole.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LaunchEphemeralParquetConverterInstance
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: LaunchConverterInstance
+                Effect: Allow
+                Action:
+                  - ec2:RunInstances
+                Resource: '*'
+              - Sid: TagConverterInstanceOnLaunch
+                Effect: Allow
+                Action:
+                  - ec2:CreateTags
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction: RunInstances
+              - Sid: PassConverterInstanceRoleOnly
+                Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource: !GetAtt ParquetConverterInstanceRole.Arn
+
+  ParquetConverterLauncherFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Launches ephemeral Graviton4 Spot EC2 converter with automatic Spot-to-On-Demand fallback and optional manual TargetDate backfill payload.
+        must: Run on managed python3.14 ARM64 runtime with zero external packaging dependencies.
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-launcher"
+      Description: Launches ephemeral Spot c8g.2xlarge EC2 for nightly S3 raw-to-Parquet conversion with On-Demand fallback
+      Runtime: python3.14
+      Architectures:
+        - arm64
+      Handler: index.handler
+      Timeout: 60
+      MemorySize: 128
+      Role: !GetAtt ParquetConverterLauncherRole.Arn
+      Environment:
+        Variables:
+          LAUNCH_TEMPLATE_ID: !Ref ParquetConverterLaunchTemplate
+          SUBNET_ID: !If
+            - HasExplicitSubnetId
+            - !Ref SubnetId
+            - Fn::ImportValue: !Sub "${BaseStackName}-DefaultSubnetId"
+          PRIMARY_SPOT_TYPE: !Ref SpotInstanceType
+          FALLBACK_SPOT_TYPE: !Ref FallbackSpotInstanceType
+      Code:
+        ZipFile: |
+          import datetime
+          import json
+          import os
+          import re
+          import boto3
+          from botocore.exceptions import ClientError
+
+          ec2 = boto3.client("ec2")
+          DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+          def handler(event, context):
+              target_date = None
+              if isinstance(event, dict) and event.get("date"):
+                  candidate = str(event["date"]).strip()
+                  if not DATE_RE.fullmatch(candidate):
+                      raise ValueError(f"Invalid target date format (expected YYYY-MM-DD): {candidate}")
+                  target_date = candidate
+              if not target_date:
+                  target_date = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+
+              lt_id = os.environ["LAUNCH_TEMPLATE_ID"]
+              subnet_id = os.environ["SUBNET_ID"]
+              primary_type = os.environ["PRIMARY_SPOT_TYPE"]
+              fallback_type = os.environ["FALLBACK_SPOT_TYPE"]
+
+              attempts = [
+                  (primary_type, True),
+                  (fallback_type, True),
+                  (primary_type, False),
+              ]
+              errors = []
+              for instance_type, use_spot in attempts:
+                  params = {
+                      "LaunchTemplate": {"LaunchTemplateId": lt_id, "Version": "$Latest"},
+                      "InstanceType": instance_type,
+                      "SubnetId": subnet_id,
+                      "MinCount": 1,
+                      "MaxCount": 1,
+                      "TagSpecifications": [
+                          {
+                              "ResourceType": "instance",
+                              "Tags": [
+                                  {"Key": "Name", "Value": f"polymarket-parquet-converter-{target_date}"},
+                                  {"Key": "TargetDate", "Value": target_date},
+                                  {"Key": "ManagedBy", "Value": "polymarket-bot-parquet-converter"},
+                              ],
+                          }
+                      ],
+                  }
+                  if use_spot:
+                      params["InstanceMarketOptions"] = {
+                          "MarketType": "spot",
+                          "SpotOptions": {"SpotInstanceType": "one-time"},
+                      }
+                  try:
+                      resp = ec2.run_instances(**params)
+                      iid = resp["Instances"][0]["InstanceId"]
+                      mode = "spot" if use_spot else "on-demand"
+                      print(json.dumps({"launched": iid, "instanceType": instance_type, "market": mode, "targetDate": target_date}))
+                      return {"instanceId": iid, "instanceType": instance_type, "market": mode, "targetDate": target_date}
+                  except ClientError as exc:
+                      code = exc.response.get("Error", {}).get("Code", "Unknown")
+                      errors.append(f"{instance_type}({'spot' if use_spot else 'on-demand'}): {code}")
+                      if code not in ("InsufficientInstanceCapacity", "SpotMaxPriceTooLow", "InstanceLimitExceeded", "MaxSpotInstanceCountExceeded", "Unsupported"):
+                          raise
+
+              raise RuntimeError("Failed launching Parquet converter instance across all fallbacks: " + "; ".join(errors))
+
+  ParquetConverterSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeParquetConverterLauncher
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt ParquetConverterLauncherFunction.Arn
+
+  ParquetConverterSchedule:
+    Type: AWS::Scheduler::Schedule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Triggers nightly S3-to-S3 Parquet conversion at 00:25 UTC every day (after calendar-aligned 00:06/00:21 UTC S3 syncs).
+        must: Run strictly in UTC without jitter distortion on date boundaries.
+    Properties:
+      Name: !Sub "${AWS::StackName}-daily"
+      Description: Triggers nightly ephemeral Spot Parquet conversion for yesterday's UTC market archives
+      ScheduleExpression: !Ref ScheduleExpression
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt ParquetConverterLauncherFunction.Arn
+        RoleArn: !GetAtt ParquetConverterSchedulerRole.Arn
+        Input: "{}"
+
+  ParquetConversionFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Alerts via SNS if nightly Parquet conversion fails or misses its daily 24-hour window.
+        must: TreatMissingData as breaching so silent launcher failures are caught immediately.
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-conversion-failed"
+      AlarmDescription: Nightly S3-to-S3 Parquet conversion failed or did not report success within 24 hours.
+      Namespace: PolymarketBot/Converter
+      MetricName: ParquetConversionSuccess
+      Statistic: Minimum
+      Period: 86400
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: !If [HasAlertEmail, [!Ref ParquetConverterAlertTopic], !Ref "AWS::NoValue"]
+
+Outputs:
+  LauncherFunctionName:
+    Description: Lambda function name to invoke manually for ad-hoc or historical date Parquet conversion
+    Value: !Ref ParquetConverterLauncherFunction
+    Export:
+      Name: !Sub "${AWS::StackName}-LauncherFunctionName"
+  LaunchTemplateId:
+    Description: Launch Template ID for the ephemeral Graviton4 Spot Parquet converter
+    Value: !Ref ParquetConverterLaunchTemplate
+    Export:
+      Name: !Sub "${AWS::StackName}-LaunchTemplateId"

@@ -27,14 +27,14 @@ class PolymarketBotInfraVerificationTest {
         Path repoRoot = resolveRepoRoot();
         String baseYaml = Files.readString(repoRoot.resolve("infra/polymarket-bot-base.yaml"));
         String ec2Yaml = Files.readString(repoRoot.resolve("infra/polymarket-bot-ec2.yaml"));
+        String converterYaml = Files.readString(repoRoot.resolve("infra/polymarket-bot-parquet-converter.yaml"));
         String deploySh = Files.readString(repoRoot.resolve("infra/deploy-bot.sh"));
-        String deployPs1 = Files.readString(repoRoot.resolve("infra/deploy-bot.ps1"));
         String deployInfraSh = Files.readString(repoRoot.resolve("infra/deploy-infra.sh"));
-        String deployInfraPs1 = Files.readString(repoRoot.resolve("infra/deploy-infra.ps1"));
+        String syncS3Sh = Files.readString(repoRoot.resolve("infra/sync-collector-to-s3.sh"));
+        String blueGreenSh = Files.readString(repoRoot.resolve("infra/blue-green-rotate.sh"));
         String downloadSh = Files.readString(repoRoot.resolve("scripts/download-collector-data.sh"));
         String convertSh = Files.readString(repoRoot.resolve("scripts/convert-to-parquet.sh"));
         String latencySh = Files.readString(repoRoot.resolve("scripts/measure-exchange-ws-latency.sh"));
-        String latencyPs1 = Files.readString(repoRoot.resolve("scripts/measure-exchange-ws-latency.ps1"));
         String appProps = Files.readString(repoRoot.resolve("bot/src/main/resources/application.properties"));
 
         assertThat(baseYaml)
@@ -55,64 +55,101 @@ class PolymarketBotInfraVerificationTest {
                 .doesNotContain("Type: AWS::EC2::VPC::Id")
                 .contains("/polymarket-bot/${AWS::StackName}/bot")
                 .contains("${PolymarketBotArtifactBucket.Arn}/releases/*")
+                .contains("${PolymarketBotArtifactBucket.Arn}/scripts/*")
+                .contains("PolymarketBotDataBucket:")
+                .contains("ExpireRawCollectorArchives")
+                .contains("ExpireConvertedParquetArchives")
+                .contains("PolymarketBotS3GatewayEndpoint:")
+                .contains("VpcEndpointType: Gateway")
+                .contains("PolymarketBotEip:")
+                .contains("DataBucketName:")
+                .contains("EipAllocationId:")
                 .contains("LogGroupName:")
                 .contains("LogGroupArn:");
 
-        // Verify both deploy wrappers sync deploy-polymarket-bot.sh under the IAM-authorized releases/ prefix,
-        // forward AWS_REGION across sudo env_reset, and default to eu-west-2
+        // Verify shell deploy wrappers sync deploy-polymarket-bot.sh under the IAM-authorized releases/ prefix,
+        // forward AWS_REGION across sudo env_reset, default to eu-west-2, and zero PowerShell scripts remain
         assertThat(deploySh)
                 .contains("REGION=\"eu-west-2\"")
                 .contains("releases/deploy-polymarket-bot.sh")
                 .doesNotContain("scripts/deploy-polymarket-bot.sh")
                 .contains("sudo AWS_REGION=")
                 .contains("sudo install -m 0755 -o root -g root");
-        assertThat(deployPs1)
-                .contains("$Region = \"eu-west-2\"")
-                .contains("releases/deploy-polymarket-bot.sh")
-                .doesNotContain("scripts/deploy-polymarket-bot.sh")
-                .contains("sudo AWS_REGION=")
-                .contains("sudo install -m 0755 -o root -g root");
+        assertThat(repoRoot.resolve("infra/deploy-bot.ps1")).doesNotExist();
+        assertThat(repoRoot.resolve("infra/deploy-infra.ps1")).doesNotExist();
+        assertThat(repoRoot.resolve("scripts/measure-exchange-ws-latency.ps1")).doesNotExist();
 
         assertThat(deployInfraSh)
                 .contains("REGION=\"eu-west-2\"")
                 .contains("INSTANCE_TYPE=\"c8g.xlarge\"")
                 .contains("ALERT_EMAIL=\"amuradon@gmail.com\"")
+                .contains("polymarket-bot-parquet-converter.yaml")
+                .contains("describe-route-tables")
                 .contains("euw2-az2")
                 .contains("euw1-az2")
                 .contains("describe-availability-zones")
                 .contains("availability-zone-id")
-                .doesNotContain("get-secret-value");
-        assertThat(deployInfraPs1)
-                .contains("$Region = \"eu-west-2\"")
-                .contains("$InstanceType = \"c8g.xlarge\"")
-                .contains("$AlertEmail = \"amuradon@gmail.com\"")
-                .contains("euw2-az2")
-                .contains("euw1-az2")
-                .contains("Invoke-AwsText")
-                .contains("describe-availability-zones")
-                .contains("availability-zone-id")
-                .contains("ActualVpcId -ne $VpcId")
-                .contains("AvailabilityZoneId=$ZoneId")
-                .contains("SubnetId=$SubnetId")
-                .contains("AlertEmail=$AlertEmail")
                 .doesNotContain("get-secret-value");
 
-        assertThat(downloadSh).contains("AWS_REGION=\"eu-west-2\"");
-        assertThat(convertSh).contains("positionIds");
+        assertThat(downloadSh)
+                .contains("AWS_REGION=\"eu-west-2\"")
+                .contains("DataBucketName")
+                .contains("aws s3 sync")
+                .doesNotContain("scp ");
+        assertThat(convertSh)
+                .contains("positionIds")
+                .contains("instance_suffix_re")
+                .contains("QUALIFY row_number()");
         assertThat(repoRoot.resolve("scripts/download-collector-data.ps1")).doesNotExist();
         assertThat(repoRoot.resolve("scripts/convert-to-parquet.ps1")).doesNotExist();
         assertThat(latencySh)
                 .contains("AWS_REGION=\"eu-west-2\"")
                 .doesNotContain("i-0e826b5eb507d87be");
-        assertThat(latencyPs1)
-                .contains("$Region = \"eu-west-2\"")
-                .doesNotContain("i-0e826b5eb507d87be");
-        assertThat(appProps).contains("%prod.quarkus.secretsmanager.aws.region=${AWS_REGION:eu-west-2}");
+        assertThat(appProps)
+                .contains("%prod.quarkus.secretsmanager.aws.region=${AWS_REGION:eu-west-2}")
+                .contains("polymarket.runtime.standby-collector-only=${POLYMARKET_STANDBY_COLLECTOR_ONLY:false}");
+
+        assertThat(syncS3Sh)
+                .contains("raw/")
+                .contains("--final")
+                .contains("flock");
+        assertThat(blueGreenSh)
+                .contains("StandbyMode=true")
+                .contains("StandbyMode=false")
+                .contains("cloud-init status --wait")
+                .contains("systemctl disable polymarket-bot")
+                .contains("POLYMARKET_STANDBY_COLLECTOR_ONLY=false")
+                .contains("associate-address")
+                .contains("sync-collector-to-s3.sh --final");
+        assertThat(blueGreenSh.indexOf("sync-collector-to-s3.sh --final"))
+                .as("Blue final S3 flush must execute via SSM before EIP is moved off Blue")
+                .isLessThan(blueGreenSh.indexOf("aws ec2 associate-address"));
+        assertThat(converterYaml)
+                .contains("Runtime: python3.14")
+                .contains("set -euo pipefail")
+                .contains("cron(25 0 * * ? *)")
+                .contains("MaxSpotInstanceCountExceeded")
+                .contains("ec2:CreateAction: RunInstances")
+                .contains("Default: c8g.2xlarge")
+                .contains("Default: m8g.2xlarge")
+                .contains("InstanceInitiatedShutdownBehavior: terminate")
+                .contains("AWS::Scheduler::Schedule")
+                .contains("ParquetConversionFailureAlarm:")
+                .contains("Default: amuradon@gmail.com");
 
         assertThat(ec2Yaml)
                 .contains("Default: polymarket-bot-base")
                 .contains("Default: c8g.xlarge")
                 .contains("Default: amuradon@gmail.com")
+                .contains("DataEbsVolumeSizeGb:")
+                .contains("StandbyMode:")
+                .contains("InstanceMetadataTags: enabled")
+                .contains("BootStandby")
+                .contains("BlockDeviceMappings:")
+                .contains("polymarket-s3-sync.timer")
+                .contains("OnCalendar=*-*-* *:06/15:00")
+                .contains("set -a && source /etc/polymarket-bot/s3-sync.env && set +a")
+                .contains("sync-collector-to-s3.sh --final")
                 .contains("AvailabilityZoneId:")
                 .contains("ZoneSubnetDefaults:")
                 .contains("DefaultSubnetId")
@@ -220,7 +257,8 @@ class PolymarketBotInfraVerificationTest {
                 .replace("${AWS::Region}", "eu-west-2")
                 .replace("${PolymarketSecretId}", "polymarket-sniper/clob-credentials")
                 .replace("${LogGroupName}", "/polymarket-bot/polymarket-bot-base/bot")
-                .replace("${EbsVolumeId}", "vol-0123456789abcdef0");
+                .replace("${ArtifactBucketName}", "polymarket-bot-base-artifacts-943563765293-eu-west-2")
+                .replace("${DataBucketName}", "polymarket-bot-base-data-943563765293-eu-west-2");
         assertThat(renderedUserData)
                 .doesNotContain("${!")
                 .doesNotContain("${AWS::");
@@ -347,6 +385,18 @@ class PolymarketBotInfraVerificationTest {
                   fi
                   exit 0
                 fi
+                if [[ "$ARGS" == *"describe-route-tables"* ]]; then
+                  if [[ "$ARGS" == *"eu-west-1"* ]]; then
+                    echo "rtb-mock-w1"
+                  else
+                    echo "rtb-mock-w2"
+                  fi
+                  exit 0
+                fi
+                if [[ "$ARGS" == *"describe-stacks"* ]]; then
+                  echo "polymarket-bot-artifacts-mock"
+                  exit 0
+                fi
                 if [[ "$ARGS" == *"describe-secret"* ]]; then
                   if [[ "${MOCK_MISSING_SECRET:-false}" == "true" ]]; then
                     exit 254
@@ -398,8 +448,13 @@ class PolymarketBotInfraVerificationTest {
                 .contains("cloudformation deploy --region eu-west-2 --stack-name polymarket-bot-base")
                 .contains("AvailabilityZoneId=euw2-az2")
                 .contains("VpcId=vpc-mock-w2")
+                .contains("RouteTableId=rtb-mock-w2")
+                .contains("s3 cp")
+                .contains("scripts/sync-collector-to-s3.sh")
+                .contains("scripts/convert-to-parquet.sh")
                 .contains("cloudformation deploy --region eu-west-2 --stack-name polymarket-bot-ec2")
-                .contains("SubnetId=subnet-mock-az2");
+                .contains("SubnetId=subnet-mock-az2")
+                .contains("cloudformation deploy --region eu-west-2 --stack-name polymarket-bot-parquet-converter");
 
         // 4. Mismatched subnet ZoneId or VPC must fail fast
         for (String badSubnet : new String[]{"subnet-wrong-az", "subnet-wrong-vpc"}) {
@@ -442,8 +497,10 @@ class PolymarketBotInfraVerificationTest {
                 if [[ "$ARGS" == *"describe-availability-zones"* ]]; then echo -e "eu-west-2a\\tavailable"; exit 0; fi
                 if [[ "$ARGS" == *"describe-vpcs"* ]]; then echo "vpc-mock-w2"; exit 0; fi
                 if [[ "$ARGS" == *"describe-subnets"* ]]; then echo "subnet-mock-az2"; exit 0; fi
+                if [[ "$ARGS" == *"describe-route-tables"* ]]; then echo "rtb-mock-w2"; exit 0; fi
                 if [[ "$ARGS" == *"describe-secret"* ]]; then echo "arn:secret"; exit 0; fi
                 if [[ "$ARGS" == *"describe-stacks"* && "$ARGS" == *"polymarket-bot-ec2"* ]]; then echo "ROLLBACK_COMPLETE"; exit 0; fi
+                if [[ "$ARGS" == *"describe-stacks"* && "$ARGS" == *"polymarket-bot-base"* && "$ARGS" == *"ArtifactBucketName"* ]]; then echo "polymarket-bot-artifacts-mock"; exit 0; fi
                 exit 0
                 """.formatted(toBashPath(awsLog)), StandardCharsets.UTF_8);
         makeExecutableIfSupported(binDir.resolve("aws"));
