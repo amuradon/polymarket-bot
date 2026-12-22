@@ -18,7 +18,7 @@
 ## 2. Polymarket WebSocket Stream Quirks (`/ws/market`, `/ws/user`, PolyBolt)
 
 - **Payload Shapes & Key Order (`/ws/market`)**:
-  - Frames arrive both as standalone JSON objects `{...}` and JSON array batches `[{...}]` (`book`, `price_change`, `best_bid_ask`, `last_trade_price`) with non-deterministic JSON key ordering. Both live `PolymarketStreamParser` and Parquet converters (`convert-to-parquet.sh` / `.ps1`) must unwrap arrays per element `event_type` and parse fields regardless of key order.
+  - Frames arrive both as standalone JSON objects `{...}` and JSON array batches `[{...}]` (`book`, `price_change`, `best_bid_ask`, `last_trade_price`) with non-deterministic JSON key ordering. Both live `PolymarketStreamParser` and the Parquet converter (`convert-to-parquet.sh`) must unwrap arrays per element `event_type` and parse fields regardless of key order.
 - **Per-Side Monotonic `server_ts` Filtering**:
   - `UP` and `DOWN` assets maintain independent server timestamps. Always enforce `tryAcceptServerTimestamp(isUp, serverTsMs)` **per token side** (never a single market-wide watermark), especially across redundant `PRIMARY` + `BACKUP` WebSocket legs.
 - **Non-Fabricating BBO Hints (`event_code = 4`)**:

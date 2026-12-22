@@ -14,7 +14,7 @@ description: >-
 
 ## 1. Scope & Guardrails
 
-- **AWS Region & Access**: Production runs in **`eu-west-2` (London)** by default (with parameterized `eu-west-1` Dublin fallback; `c8gn.xlarge`, Amazon Linux 2023 ARM64, `polymarket-bot.service`). Public SSH (`:22`) is closed; collect all host diagnostics non-interactively via **AWS MCP Server** (`aws___run_script` calling `ssm:SendCommand` with `AWS-RunShellScript`).
+- **AWS Region & Access**: Production runs in **`eu-west-2` (London)** by default (with parameterized `eu-west-1` Dublin fallback; **`c8g.xlarge`**, Amazon Linux 2023 ARM64, `polymarket-bot.service`, Blue/Green stacks `polymarket-bot-ec2-green` / `polymarket-bot-ec2-blue`). Inbound SSH (`:22`) is completely closed; collect all host diagnostics non-interactively via **AWS MCP Server** (`aws___run_script` calling `ssm:SendCommand` with `AWS-RunShellScript`).
 - **Secret Safety**: NEVER run `secretsmanager get-secret-value`, dump `/proc/$PID/environ`, or print private keys/API credentials during diagnostics.
 - **Evidence Before Hypotheses**: Never assume WebSocket disconnects or scary `ss -tinp` flags mean host overload. Execute the **7-layer bottom-up sweep** first, separate **upstream CDN behavior & measurement artifacts** from **local OS/JVM/code bottlenecks**, and quantify every claim with counters and 5-second deltas.
 
@@ -27,7 +27,7 @@ Run [scripts/collect-host-diagnostics.sh](scripts/collect-host-diagnostics.sh) o
 
 ### Step 2 — Evaluate the 7-Layer Health & Telemetry Matrix
 
-| Layer | Primary Data Sources | Healthy Production Baseline (`c8gn.xlarge`) | Actionable Failure Signature |
+| Layer | Primary Data Sources | Healthy Production Baseline (`c8g.xlarge`) | Actionable Failure Signature |
 | :--- | :--- | :--- | :--- |
 | **1. Nitro & ENA NIC** | `ethtool -S ens34` (5s delta), `ethtool -c ens34`, `ip -s -s link`, `/proc/interrupts` | `dropped = 0`, `missed = 0`, `overrun = 0`; `+0/5s` delta on `bw_in/out_allowance_exceeded`, `pps_allowance_exceeded`, `conntrack_allowance_exceeded`; ENA IRQs pinned to `CPU #0` (`irqbalance` inactive, `rx-usecs=25`, `tx-usecs=64`) | Positive 5s delta on any `*_allowance_exceeded` (undersized instance like `t4g.small`) or ENA IRQs firing on `CPU #1..#3` |
 | **2. Kernel SoftIRQ & TCP Stack** | `/proc/net/softnet_stat`, `nstat -az` (5s delta), `sysctl` (`/etc/sysctl.d/99-polymarket-network.conf`) | `softnet_stat` col 2 (`dropped`) = `0` & col 3 (`time_squeeze`) = `0` on all 4 cores; `TCPRcvCollapsed = 0`, `TCPBacklogDrop = 0`; `fq` + `bbr` active; `rmem_default = 16777216`, `tcp_rmem = 4096 16777216 33554432`, `tcp_wmem = 4096 262144 16777216`, `tcp_reordering = 32`, `tcp_early_retrans = 0`; `Ip6OutNoRoutes = 0` | `cubic` collapsing `cwnd:7` after ping TLP; `rmem_default = 256 KiB` shrinking `rcv_wnd` to `121–285 KB`; dual-stack IPv6 sockets (`[::ffff:...]`) incrementing `Ip6OutNoRoutes` |
@@ -64,6 +64,6 @@ Before proposing fixes, validate every suspect metric against known Linux/CDN pi
 Load **only** when needed for your current investigation:
 
 - **[references/tcp-and-disconnect-forensics.md](references/tcp-and-disconnect-forensics.md)**: `ss -tinp` & `/proc/net/tcp` little-endian hex reference, VPC Jumbo MTU + low-RTT `rcv_wnd` math, WebSocket close-code taxonomy (`1000`, `1001`, `1013`, `4003`, `-104`), Vert.x multi-edge IPv4 routing, and Tokyo Binance (`217 ms` RTT) TLS 1.3 reordering mitigation.
-- **[references/cpu-memory-and-capacity-model.md](references/cpu-memory-and-capacity-model.md)**: `c8gn.xlarge` vs burstable Nitro architecture, 4-core pinning & `futex` context-switch diagnostics, Quarkus ArC / Vert.x worker affinity pitfalls, ZGC `memfd` RAM sizing, and Zstandard `.jsonl.zst` + EBS capacity formulas.
+- **[references/cpu-memory-and-capacity-model.md](references/cpu-memory-and-capacity-model.md)**: `c8g.xlarge` vs `c8gn.xlarge` vs burstable Nitro architecture, 4-core pinning & `futex` context-switch diagnostics, Quarkus ArC / Vert.x worker affinity pitfalls, ZGC `memfd` RAM sizing, and Zstandard `.jsonl.zst` + EBS/S3 capacity formulas.
 - **[scripts/collect-host-diagnostics.sh](scripts/collect-host-diagnostics.sh)**: Read-only 7-layer bash collector with 5-second delta sampling for AWS SSM `AWS-RunShellScript`.
 - **[../project-architecture/references/polymarket-mechanics-and-latencies.md](../project-architecture/references/polymarket-mechanics-and-latencies.md)**: Empirically measured `eu-west-1` baseline latencies across CEX WebSockets, PolyBolt, CLOB `/ws/market`, HTTP/2 `GET /time` (`23–30 ms`), and `POST /order` (`208–226 ms` including Polymarket's `~180 ms` server-side Taker Speed Bump).

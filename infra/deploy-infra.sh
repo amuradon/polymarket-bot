@@ -3,7 +3,8 @@
 # Resolves live AWS AvailabilityZoneId -> ZoneName, default VPC, and matching
 # public SubnetId via AWS EC2 API (never relying on static AZ-letter mapping),
 # verifies Secrets Manager secret existence (metadata only), validates templates,
-# and deploys polymarket-bot-base + polymarket-bot-ec2 CloudFormation stacks.
+# and deploys polymarket-bot-base, polymarket-bot-parquet-converter, and the active
+# Blue/Green EC2 CloudFormation stack (use blue-green-rotate.sh for zero-downtime EC2 replacements).
 #
 # Usage:
 #   ./infra/deploy-infra.sh [OPTIONS]
@@ -17,7 +18,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REGION="eu-west-2"
 ZONE_ID=""
 BASE_STACK_NAME="polymarket-bot-base"
-EC2_STACK_NAME="polymarket-bot-ec2-green"
+EC2_STACK_NAME=""
 CONVERTER_STACK_NAME="polymarket-bot-parquet-converter"
 CONVERTER_SPOT_INSTANCE_TYPE="c8g.4xlarge"
 CONVERTER_FALLBACK_SPOT_INSTANCE_TYPE="m8g.4xlarge"
@@ -25,8 +26,6 @@ CONVERTER_SCHEDULE="cron(30 2 * * ? *)"
 VPC_ID=""
 SUBNET_ID=""
 ROUTE_TABLE_ID=""
-EXISTING_EBS_VOLUME_ID=""
-EBS_VOLUME_SIZE_GB="100"
 DATA_EBS_VOLUME_SIZE_GB="50"
 INSTANCE_TYPE="c8g.xlarge"
 STANDBY_MODE="false"
@@ -47,17 +46,15 @@ Options:
   -r, --region <region>                  Target AWS Region (default: eu-west-2)
   -z, --zone-id <zone-id>                Physical AvailabilityZoneId (default: euw2-az2 for eu-west-2, euw1-az2 for eu-west-1)
   -b, --base-stack <name>                Base Infrastructure Stack Name (default: polymarket-bot-base)
-  -e, --ec2-stack <name>                 EC2 Compute Stack Name (default: polymarket-bot-ec2-green)
+  -e, --ec2-stack <name>                 EC2 Compute Stack Name (auto-detects active blue/green stack, or defaults to polymarket-bot-ec2-green on fresh deploy)
       --converter-stack <name>           Nightly Spot Parquet Converter Stack Name (default: polymarket-bot-parquet-converter)
       --vpc-id <vpc-id>                  Optional VPC ID override (default: region default VPC)
       --subnet-id <subnet-id>            Optional public Subnet ID override (must belong to --zone-id and --vpc-id)
       --route-table-id <rtb-id>          Optional main Route Table ID for S3 Gateway VPC Endpoint (auto-resolved if omitted)
-      --existing-ebs-volume-id <vol-id>  Optional existing legacy EBS Volume ID in base stack
-      --ebs-size-gb <gb>                 Legacy base EBS volume size in GiB (default: 100)
       --data-ebs-size-gb <gb>            Per-instance gp3 data EBS size in GiB for EC2 stack (default: 50)
       --instance-type <type>             EC2 instance type (default: c8g.xlarge)
       --standby-mode <true|false>        Launch EC2 stack in Standby Collector-Only mode (default: false)
-      --allowed-inbound-cidr <cidr>      CIDR allowed inbound 443 and 22 (default: 178.17.13.13/32)
+      --allowed-inbound-cidr <cidr>      CIDR allowed inbound HTTPS port 443 (default: 178.17.13.13/32)
       --secret-id <secret-id>            Secrets Manager secret ID (default: polymarket-sniper/clob-credentials)
       --log-retention-days <days>        CloudWatch Logs retention days (default: 7)
       --alert-email <email>              SNS email for CloudWatch alarms (default: amuradon@gmail.com; pass "" to disable)
@@ -117,16 +114,6 @@ while [[ $# -gt 0 ]]; do
         --route-table-id)
             require_arg "$1" "${2:-}"
             ROUTE_TABLE_ID="$2"
-            shift 2
-            ;;
-        --existing-ebs-volume-id)
-            require_arg "$1" "${2:-}"
-            EXISTING_EBS_VOLUME_ID="$2"
-            shift 2
-            ;;
-        --ebs-size-gb)
-            require_arg "$1" "${2:-}"
-            EBS_VOLUME_SIZE_GB="$2"
             shift 2
             ;;
         --data-ebs-size-gb)
@@ -336,8 +323,6 @@ if [ "$CONVERTER_ONLY" != "true" ]; then
             "AvailabilityZoneId=${ZONE_ID}" \
             "VpcId=${VPC_ID}" \
             "RouteTableId=${ROUTE_TABLE_ID}" \
-            "ExistingEbsVolumeId=${EXISTING_EBS_VOLUME_ID}" \
-            "EbsVolumeSizeGb=${EBS_VOLUME_SIZE_GB}" \
             "LogRetentionDays=${LOG_RETENTION_DAYS}" \
             "AllowedInboundCidr=${ALLOWED_INBOUND_CIDR}" \
             "PolymarketSecretId=${POLYMARKET_SECRET_ID}"
@@ -370,6 +355,29 @@ if [ "$BASE_ONLY" != "true" ] && [ "$SKIP_CONVERTER" != "true" ]; then
 fi
 
 if [ "$BASE_ONLY" != "true" ] && [ "$CONVERTER_ONLY" != "true" ]; then
+    if [ -z "$EC2_STACK_NAME" ]; then
+        EXISTING_EC2_STACKS=()
+        for candidate in "polymarket-bot-ec2-green" "polymarket-bot-ec2-blue"; do
+            CAND_STATUS=$(aws cloudformation describe-stacks \
+                --region "${REGION}" \
+                --stack-name "${candidate}" \
+                --query "Stacks[0].StackStatus" \
+                --output text 2>/dev/null || true)
+            if [ -n "$CAND_STATUS" ] && [ "$CAND_STATUS" != "None" ] && [ "$CAND_STATUS" != "DELETE_COMPLETE" ]; then
+                EXISTING_EC2_STACKS+=("$candidate")
+            fi
+        done
+        if [ "${#EXISTING_EC2_STACKS[@]}" -gt 1 ]; then
+            echo "ERROR: Multiple Blue/Green EC2 stacks exist (${EXISTING_EC2_STACKS[*]}). Specify -e|--ec2-stack explicitly or use infra/blue-green-rotate.sh." >&2
+            exit 1
+        elif [ "${#EXISTING_EC2_STACKS[@]}" -eq 1 ]; then
+            EC2_STACK_NAME="${EXISTING_EC2_STACKS[0]}"
+        else
+            EC2_STACK_NAME="polymarket-bot-ec2-green"
+        fi
+        echo "      Resolved target EC2 stack: ${EC2_STACK_NAME}"
+    fi
+
     EC2_STACK_STATUS=$(aws cloudformation describe-stacks \
         --region "${REGION}" \
         --stack-name "${EC2_STACK_NAME}" \

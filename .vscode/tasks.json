@@ -2,12 +2,9 @@
     "version": "2.0.0",
     "tasks": [
         {
-            "label": "quarkus:dev-data",
+            "label": "quarkus:dev-bot",
             "type": "shell",
-            "command": "./mvnw install -DskipTests -pl connector -am && ./mvnw quarkus:dev -pl data",
-            "windows": {
-                "command": ".\\mvnw.cmd install -DskipTests -pl connector -am; if ($?) { .\\mvnw.cmd quarkus:dev -pl data }"
-            },
+            "command": "./mvnw quarkus:dev -pl bot -am",
             "isBackground": true,
             "problemMatcher": [
                 {
@@ -29,30 +26,15 @@
             "group": "build"
         },
         {
-            "label": "data:compile",
+            "label": "bot:test",
             "type": "shell",
-            "command": "./mvnw compile -pl connector,data",
-            "windows": {
-                "command": ".\\mvnw.cmd compile -pl connector,data"
-            },
-            "group": "build"
-        },
-        {
-            "label": "data:test",
-            "type": "shell",
-            "command": "./mvnw test -pl connector,data",
-            "windows": {
-                "command": ".\\mvnw.cmd test -pl connector,data"
-            },
+            "command": "./mvnw test -pl bot -am",
             "group": "test"
         },
         {
             "label": "quarkus:dev-backtest",
             "type": "shell",
-            "command": "./mvnw quarkus:dev -pl backtest",
-            "windows": {
-                "command": ".\\mvnw.cmd quarkus:dev -pl backtest"
-            },
+            "command": "./mvnw quarkus:dev -pl backtest -am",
             "isBackground": true,
             "problemMatcher": [
                 {
@@ -74,70 +56,19 @@
             "group": "build"
         },
         {
-            "label": "backtest:compile",
-            "type": "shell",
-            "command": "./mvnw compile -pl backtest",
-            "windows": {
-                "command": ".\\mvnw.cmd compile -pl backtest"
-            },
-            "group": "build"
-        },
-        {
             "label": "backtest:test",
             "type": "shell",
-            "command": "./mvnw test -pl backtest",
-            "windows": {
-                "command": ".\\mvnw.cmd test -pl backtest"
-            },
+            "command": "./mvnw test -pl backtest -am",
             "group": "test"
         },
         {
-            "label": "quarkus:dev",
-            "type": "shell",
-            "command": "./mvnw quarkus:dev",
-            "windows": {
-                "command": ".\\mvnw.cmd quarkus:dev"
-            },
-            "isBackground": true,
-            "problemMatcher": [
-                {
-                    "pattern": [
-                        {
-                            "regexp": "\\b\\B",
-                            "file": 1,
-                            "location": 2,
-                            "message": 3
-                        }
-                    ],
-                    "background": {
-                        "activeOnStart": true,
-                        "beginsPattern": "^.*Quarkus .* starting.*",
-                        "endsPattern": "^.*Quarkus .* started in.*"
-                    }
-                }
-            ],
-            "group": "build"
-        },
-        {
-            "label": "maven:compile",
-            "type": "shell",
-            "command": "./mvnw clean compile",
-            "windows": {
-                "command": ".\\mvnw.cmd clean compile"
-            },
-            "group": {
-                "kind": "build",
-                "isDefault": true
-            }
-        },
-        {
-            "label": "maven:test",
+            "label": "test:all",
             "type": "shell",
             "command": "./mvnw test",
-            "windows": {
-                "command": ".\\mvnw.cmd test"
-            },
-            "group": "test"
+            "group": {
+                "kind": "test",
+                "isDefault": true
+            }
         }
     ]
 }

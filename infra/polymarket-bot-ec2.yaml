@@ -32,7 +32,7 @@ Parameters:
   BaseStackName:
     Type: String
     Default: polymarket-bot-base
-    Description: Name of the Polymarket Bot Base Infrastructure CloudFormation stack exporting network, IAM, S3 artifact bucket, EBS volume, and log group resources.
+    Description: Name of the Polymarket Bot Base Infrastructure CloudFormation stack exporting network, IAM, S3 artifact/data buckets, EIP, and log group resources.
 
   InstanceType:
     Type: String
@@ -50,7 +50,7 @@ Parameters:
     AllowedPattern: "^(|[a-z0-9]+-az[0-9]+)$"
     Description: >
       Optional physical AWS Availability Zone ID override (for example euw2-az2). Leave empty to import AvailabilityZoneId
-      from BaseStackName so compute placement strictly matches the EBS volume.
+      from BaseStackName for consistent compute placement.
 
   SubnetId:
     Type: String
@@ -108,7 +108,7 @@ Resources:
     Metadata:
       com.aws.cloudformation.Context:
         why: 24/7 c8g.xlarge EC2 host in the target region (default eu-west-2 London) running the unified 4-Core Quarkus Polymarket Bot (Strategy + Data Collector) via systemd on Temurin JDK 25 with per-instance encrypted 50 GiB gp3 EBS volume at /mnt/ebs/polymarket-bot, 15-minute S3 raw sync, HFT sysctl tuning, and CloudWatch Agent logs, host/ENA metrics, and EMF ingestion.
-        must: Enforce IMDSv2 (HttpTokens required, HttpPutResponseHopLimit 1), preserve existing XFS data on the attached EBS volume without reformatting, and automatically roll back failed deployments to .previous.
+        must: Enforce IMDSv2 (HttpTokens required, HttpPutResponseHopLimit 1), mount the per-instance XFS data EBS volume without reformatting on reboot, and automatically roll back failed deployments to .previous.
     Properties:
       InstanceType: !Ref InstanceType
       ImageId: !Ref LatestAmiId
@@ -167,15 +167,6 @@ Resources:
               mkdir -p /opt/polymarket-bot /etc/polymarket-bot /var/log/polymarket-bot
               touch /var/log/polymarket-bot/bot.log
               chown -R polymarket:polymarket /opt/polymarket-bot /var/log/polymarket-bot
-
-              # Configure SSH public key for ec2-user (for break-glass SSH administration)
-              mkdir -p /home/ec2-user/.ssh
-              if ! grep -q "amuradon@gmail.com" /home/ec2-user/.ssh/authorized_keys 2>/dev/null; then
-                echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICZCdXFERd9b2J0Y/AaI6cNEzlHOQIXHP6ffee948/aR amuradon@gmail.com' >> /home/ec2-user/.ssh/authorized_keys
-              fi
-              chown -R ec2-user:ec2-user /home/ec2-user/.ssh
-              chmod 700 /home/ec2-user/.ssh
-              chmod 600 /home/ec2-user/.ssh/authorized_keys
 
               # Create idempotent local per-instance EBS XFS mount helper at /mnt/ebs/polymarket-bot
               cat << 'EOF' > /usr/local/bin/mount-polymarket-ebs.sh

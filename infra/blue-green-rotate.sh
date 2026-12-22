@@ -23,7 +23,7 @@
 #
 # Usage:
 #   ./infra/blue-green-rotate.sh [OPTIONS]
-#   ./infra/blue-green-rotate.sh --source-stack polymarket-bot-ec2 --target-stack polymarket-bot-ec2-green
+#   ./infra/blue-green-rotate.sh --source-stack polymarket-bot-ec2-green --target-stack polymarket-bot-ec2-blue
 # ==============================================================================
 set -euo pipefail
 
@@ -175,7 +175,7 @@ if [ -z "$SUBNET_ID" ] || [ "$SUBNET_ID" = "None" ]; then
 fi
 
 if [ -z "$SOURCE_STACK" ]; then
-    for candidate in "polymarket-bot-ec2-blue" "polymarket-bot-ec2-green" "polymarket-bot-ec2"; do
+    for candidate in "polymarket-bot-ec2-blue" "polymarket-bot-ec2-green"; do
         if stack_exists "$candidate"; then
             SOURCE_STACK="$candidate"
             break

@@ -1,14 +1,14 @@
 # CPU Affinity, Context-Switch, Memory & Capacity Model
 
-## 1. AWS Nitro Hardware Baseline (`c8gn.xlarge` vs Burstable `t4g.*`)
+## 1. AWS Nitro Hardware Baseline (`c8g.xlarge` vs Burstable `t4g.*`)
 
-Why `t4g.small` / burstable instances fail market-data peaks while `c8gn.xlarge` runs with >85% headroom:
+Why `t4g.small` / burstable instances fail market-data peaks while `c8g.xlarge` runs with >85% headroom (with `c8gn.xlarge` reserved only if CloudWatch ENA allowance alarms ever trigger at multi-token scale):
 
-| Resource | `t4g.small` (Fails Micro-Bursts) | `c8gn.xlarge` (Production Standard) | Operational Implication |
+| Resource | `t4g.small` (Fails Micro-Bursts) | `c8g.xlarge` (Production Standard) | Operational Implication |
 | :--- | :--- | :--- | :--- |
 | **vCPUs** | 2x Graviton2 (burstable CPU credits) | **4x physical Graviton4 cores** (Neoverse-V2, `steal = 0 %`) | Deterministic sub-microsecond L1/L2 cache latency 24/7 |
-| **ENA Network** | Up to 5 Gbps (~80 Mbps baseline, strict Nitro PPS shaper) | **30 Gbps ENA Nitro v5** (12.5 Gbps baseline, high PPS allowance) | Extreme 6,500 msg/s market burst (~48 Mbps) = **0.16 %** of NIC capacity |
-| **EBS Bus** | Shared low baseline (~42 Mbps) | **Dedicated 10 Gbps (1,250 MB/s)** NVMe controller, **physically separate from ENA** | `.jsonl.zst` disk flushes **never** contend with WebSocket NIC bandwidth |
+| **ENA Network** | Up to 5 Gbps (~80 Mbps baseline, strict Nitro PPS shaper) | **12.5 Gbps ENA Nitro v5** (scale-up option: `c8gn.xlarge` 30 Gbps) | Observed market bursts (<10 Mbps, <15k PPS) leave >95% ENA headroom; monitored continuously via `CWAgent` `ethtool` alarms |
+| **EBS Bus** | Shared low baseline (~42 Mbps) | **Dedicated 10 Gbps (1,250 MB/s)** NVMe controller, **physically separate from ENA** | `.jsonl.zst` disk flushes & 15m S3 syncs **never** contend with WebSocket NIC bandwidth |
 | **System RAM** | 2 GiB (~1.7 GiB usable) | **8 GiB** (`7,761 MiB` usable by OS, `Swap = 0`) | With `-Xms4g -Xmx4g`, **`~2.9–3.0 GiB` remains free** for OS, TCP & Zstd |
 
 ---
@@ -67,4 +67,4 @@ Use these measured Graviton4 benchmarks when evaluating new recorded streams or 
     - Optional Binance Spot + Futures `bookTicker`: `~180 KB/s` avg (`1.0 MB/s` peak) -> **`~30 KB/s` avg (`170 KB/s` peak)**, `~2.4–2.8 GB/day`.
   - Total Zstd CPU cost on `CPU #0`: **`~0.08 %` avg, `< 1.5 %` peak**.
   - Native RAM per open `ZstdOutputStream`: `~1.5–2.5 MiB` `ZSTD_CCtx` + `64 KiB` buffer (`~20–25 MiB` total for ~10 open files).
-  - Baseline `100 GiB` `gp3` EBS (`3,000 IOPS`, `125 MB/s`): actual load with `64 KiB` buffer + `5s` flush is **`3–6 IOPS/s` (`~20 IOPS` on flush) and `0.05–0.45 MB/s` (`< 0.5 %` of disk bandwidth)**, storing ~20–45 days depending on enabled streams.
+  - Per-instance `50 GiB` `gp3` EBS (`3,000 IOPS`, `125 MB/s`) with 15-minute S3 sync + 24h local pruning: actual load with `64 KiB` buffer + `5s` flush is **`3–6 IOPS/s` (`~20 IOPS` on flush) and `0.05–0.45 MB/s` (`< 0.5 %` of disk bandwidth)**, keeping local disk utilization bounded under ~10–15%.

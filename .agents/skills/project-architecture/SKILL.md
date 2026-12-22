@@ -43,7 +43,7 @@ Automated low-latency algorithmic trading platform for **Polymarket binary predi
 - **Spot Exchange Connectors**: Dual multi-path `BinanceStreamConnector` (`startSpotAggTradesBatch` for strategy; `startBookTickerStreams` preserved for optional collector recording), lock-free `KrakenStreamConnector` (`USDTUSD` + `<SYMBOL>`), and `CoinbaseStreamConnector` (`matches`).
 
 ### `bot` (Unified Production Quarkus App — `:8080`)
-- **4-Core Pipeline (`c8gn.xlarge`)**:
+- **4-Core Pipeline (`c8g.xlarge`)**:
   - `CPU #0`: OS/ENA IRQs, ZGC, Quarkus HTTP/scheduler, Data Collector Zstd writers, `telemetry-maintenance-worker`, and `clob-user-worker` (`LIVE`).
   - `CPU #1`: `market-ws-io-reader`.
   - `CPU #2`: `market-strategy-worker` (`CoreTradingEngine` + `PolymarketOrderBook` + `PolyBolt` + `SpotTwapProcessor` + `TradingStrategy`).

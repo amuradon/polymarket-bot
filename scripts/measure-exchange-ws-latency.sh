@@ -3,7 +3,8 @@
 # measure-exchange-ws-latency.sh
 #
 # Measures one-way WebSocket network latency from Binance Spot, Coinbase Spot, Kraken Spot,
-# Bitstamp Spot, Gemini Spot, LMAX Digital, and Crypto.com to an AWS EC2 instance (default eu-west-2 London).
+# Bitstamp Spot, Gemini Spot, LMAX Digital, and Crypto.com to the active Blue/Green Polymarket Bot
+# AWS EC2 instance (default eu-west-2 London) via AWS Systems Manager (SSM) without SSH.
 #
 
 set -euo pipefail
@@ -15,7 +16,6 @@ COLOR_GREEN="\033[1;32m"
 COLOR_YELLOW="\033[1;33m"
 COLOR_RED="\033[1;31m"
 COLOR_WHITE="\033[1;37m"
-COLOR_GRAY="\033[0;90m"
 
 log_info() {
     echo -e "${COLOR_CYAN}$*${COLOR_RESET}"
@@ -27,7 +27,7 @@ log_warn() {
     echo -e "${COLOR_YELLOW}$*${COLOR_RESET}"
 }
 log_error() {
-    echo -e "${COLOR_RED}$*${COLOR_RESET}"
+    echo -e "${COLOR_RED}$*${COLOR_RESET}" >&2
 }
 
 usage() {
@@ -36,11 +36,10 @@ Usage:
   $(basename "$0") [options]
 
 Options:
-  -h, --ec2-host <alias>        EC2 SSH host alias, IP, or instance ID (with optional user@).
-                                (Default: InstanceId resolved from stack polymarket-bot-ec2 in --aws-region)
-      --aws-region <region>     AWS Region used to resolve InstanceId/SSM when --ec2-host is omitted or an instance ID (default: eu-west-2)
-  -u, --ssh-user <user>         SSH username when --ec2-host is an instance ID or IP without user@. (Default: ec2-user)
-  -i, --identity-file <path>    Optional SSH private key path. (Default: ~/.ssh/id_ed25519 if present)
+  -i, --instance-id <id>        Target EC2 Instance ID override (default: active Blue/Green instance via EIP on --base-stack)
+      --base-stack <name>       Base infrastructure stack name (default: polymarket-bot-base)
+      --ec2-stack <name>        Optional explicit Blue/Green EC2 stack name (e.g. polymarket-bot-ec2-green)
+      --aws-region <region>     AWS Region (default: eu-west-2)
   -s, --symbol <sym>            Cryptocurrency symbol to benchmark (e.g. BTC, ETH, SOL, BTCUSDT).
                                 (Default: BTC)
   -c, --sample-count <num>      Target trade event samples per exchange (5-5000, Default: 100).
@@ -50,7 +49,7 @@ Options:
                                 (Default: all seven)
   -l, --log-dir <path>          Output directory for benchmark logs.
                                 (Default: ./logs/latency)
-      --clean-remote-env        Removes ~/.ws_bench_env on EC2 after benchmark execution.
+      --clean-remote-env        Removes /var/tmp/ws_bench_env on EC2 after benchmark execution.
       --help                    Display this help message.
 
 Examples:
@@ -63,12 +62,10 @@ EOF
 }
 
 # Defaults
-EC2_HOST=""
+INSTANCE_ID=""
+BASE_STACK_NAME="polymarket-bot-base"
+EC2_STACK_NAME=""
 AWS_REGION="eu-west-2"
-SSH_USER="ec2-user"
-SSH_USER_EXPLICIT=false
-IDENTITY_FILE=""
-IDENTITY_FILE_EXPLICIT=false
 SYMBOL="BTC"
 SAMPLE_COUNT=100
 DURATION_SECONDS=60
@@ -85,26 +82,24 @@ require_arg() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -h|--ec2-host)
+        -i|--instance-id)
             require_arg "$1" "${2:-}"
-            EC2_HOST="$2"
+            INSTANCE_ID="$2"
+            shift 2
+            ;;
+        --base-stack)
+            require_arg "$1" "${2:-}"
+            BASE_STACK_NAME="$2"
+            shift 2
+            ;;
+        --ec2-stack)
+            require_arg "$1" "${2:-}"
+            EC2_STACK_NAME="$2"
             shift 2
             ;;
         --aws-region)
             require_arg "$1" "${2:-}"
             AWS_REGION="$2"
-            shift 2
-            ;;
-        -u|--ssh-user)
-            require_arg "$1" "${2:-}"
-            SSH_USER="$2"
-            SSH_USER_EXPLICIT=true
-            shift 2
-            ;;
-        -i|--identity-file)
-            require_arg "$1" "${2:-}"
-            IDENTITY_FILE="$2"
-            IDENTITY_FILE_EXPLICIT=true
             shift 2
             ;;
         -s|--symbol)
@@ -141,13 +136,12 @@ while [[ $# -gt 0 ]]; do
             ;;
         *)
             log_error "Unknown option: $1"
-            usage
+            usage 1
             ;;
     esac
 done
 
-# Ensure ssh and scp exist
-for bin in ssh scp python3; do
+for bin in aws jq python3 base64; do
     if ! command -v "$bin" >/dev/null 2>&1; then
         log_error "Required command '$bin' is not installed or not in PATH."
         exit 1
@@ -159,75 +153,61 @@ if [[ ! "$AWS_REGION" =~ ^[a-z0-9-]+$ ]]; then
     exit 1
 fi
 
-if [[ "$SSH_USER" =~ [[:space:]@] ]]; then
-    log_error "Invalid SSH username '$SSH_USER'."
+if ! [[ "$SAMPLE_COUNT" =~ ^[0-9]+$ ]] || [ "$SAMPLE_COUNT" -lt 5 ] || [ "$SAMPLE_COUNT" -gt 5000 ]; then
+    log_error "Sample count '$SAMPLE_COUNT' must be an integer between 5 and 5000."
     exit 1
 fi
 
-if [ "$IDENTITY_FILE_EXPLICIT" = true ] && [ ! -f "$IDENTITY_FILE" ]; then
-    log_error "SSH identity file '$IDENTITY_FILE' does not exist."
+if ! [[ "$DURATION_SECONDS" =~ ^[0-9]+$ ]] || [ "$DURATION_SECONDS" -lt 5 ] || [ "$DURATION_SECONDS" -gt 600 ]; then
+    log_error "Duration '$DURATION_SECONDS' must be an integer between 5 and 600."
     exit 1
 fi
 
-if [ -z "$EC2_HOST" ]; then
-    if command -v aws >/dev/null 2>&1; then
-        EC2_HOST=$(aws cloudformation describe-stacks \
-            --stack-name "polymarket-bot-ec2" \
+if [ -z "$INSTANCE_ID" ] && [ -n "$EC2_STACK_NAME" ]; then
+    INSTANCE_ID=$(aws cloudformation describe-stacks \
+        --stack-name "${EC2_STACK_NAME}" \
+        --region "${AWS_REGION}" \
+        --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" \
+        --output text 2>/dev/null || true)
+    if [ "$INSTANCE_ID" = "None" ]; then
+        INSTANCE_ID=""
+    fi
+fi
+
+if [ -z "$INSTANCE_ID" ] && [ -z "$EC2_STACK_NAME" ]; then
+    EIP_ALLOC_ID=$(aws cloudformation describe-stacks \
+        --stack-name "${BASE_STACK_NAME}" \
+        --region "${AWS_REGION}" \
+        --query "Stacks[0].Outputs[?OutputKey=='EipAllocationId'].OutputValue" \
+        --output text 2>/dev/null || true)
+    if [ -n "$EIP_ALLOC_ID" ] && [ "$EIP_ALLOC_ID" != "None" ]; then
+        INSTANCE_ID=$(aws ec2 describe-addresses \
             --region "${AWS_REGION}" \
-            --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" \
+            --allocation-ids "${EIP_ALLOC_ID}" \
+            --query "Addresses[0].InstanceId" \
             --output text 2>/dev/null || true)
-        if [ "$EC2_HOST" = "None" ]; then
-            EC2_HOST=""
+        if [ "$INSTANCE_ID" = "None" ]; then
+            INSTANCE_ID=""
         fi
     fi
-    if [ -z "$EC2_HOST" ]; then
-        log_error "Could not resolve EC2 InstanceId from stack 'polymarket-bot-ec2' in ${AWS_REGION}. Specify -h|--ec2-host explicitly."
-        exit 1
+    if [ -z "$INSTANCE_ID" ]; then
+        for candidate in "polymarket-bot-ec2-green" "polymarket-bot-ec2-blue"; do
+            CAND_ID=$(aws cloudformation describe-stacks \
+                --stack-name "${candidate}" \
+                --region "${AWS_REGION}" \
+                --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" \
+                --output text 2>/dev/null || true)
+            if [ -n "$CAND_ID" ] && [ "$CAND_ID" != "None" ]; then
+                INSTANCE_ID="$CAND_ID"
+                break
+            fi
+        done
     fi
 fi
 
-if [[ "$EC2_HOST" == -* ]] || [[ "$EC2_HOST" =~ [[:space:]] ]]; then
-    log_error "Invalid EC2 host '$EC2_HOST'."
+if [ -z "$INSTANCE_ID" ] || ! [[ "$INSTANCE_ID" =~ ^(i|mi)-[0-9a-f]+$ ]]; then
+    log_error "Could not resolve an active EC2 Instance ID in ${AWS_REGION}. Specify -i|--instance-id or --ec2-stack explicitly."
     exit 1
-fi
-
-HOST_PART="${EC2_HOST#*@}"
-if [[ "$EC2_HOST" == *@* ]]; then
-    if [[ -z "${EC2_HOST%%@*}" || -z "$HOST_PART" ]]; then
-        log_error "Invalid EC2 host '$EC2_HOST'."
-        exit 1
-    fi
-    SSH_TARGET="$EC2_HOST"
-elif [[ "$EC2_HOST" =~ ^(i|mi)-[0-9a-f]+$ ]] || [[ "$EC2_HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "$SSH_USER_EXPLICIT" = true ]; then
-    SSH_TARGET="${SSH_USER}@${EC2_HOST}"
-else
-    SSH_TARGET="$EC2_HOST"
-fi
-
-if [ "$IDENTITY_FILE_EXPLICIT" = false ] && [ -f "$HOME/.ssh/id_ed25519" ]; then
-    IDENTITY_FILE="$HOME/.ssh/id_ed25519"
-fi
-
-SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new)
-if [ -n "$IDENTITY_FILE" ]; then
-    SSH_OPTS+=(-i "$IDENTITY_FILE")
-fi
-
-if ! SSH_CONFIG_OUT=$(ssh -G "${SSH_OPTS[@]}" -- "$SSH_TARGET" 2>&1); then
-    log_error "Invalid SSH target '$SSH_TARGET' or SSH configuration error:\n$SSH_CONFIG_OUT"
-    exit 1
-fi
-
-RESOLVED_HOSTNAME=$(printf '%s\n' "$SSH_CONFIG_OUT" | awk '$1 == "hostname" { print $2; exit }')
-TARGET_HOST_FOR_SSM="${RESOLVED_HOSTNAME:-$HOST_PART}"
-if [[ "$TARGET_HOST_FOR_SSM" =~ ^(i|mi)-[0-9a-f]+$ ]] && ! printf '%s\n' "$SSH_CONFIG_OUT" | grep -qE '^proxy(command|jump) '; then
-    for bin in aws session-manager-plugin; do
-        if ! command -v "$bin" >/dev/null 2>&1; then
-            log_error "EC2 instance ID target '$TARGET_HOST_FOR_SSM' requires '$bin' in PATH for AWS SSM SSH tunneling (or configure ProxyCommand in ~/.ssh/config)."
-            exit 1
-        fi
-    done
-    SSH_OPTS+=(-o "ProxyCommand=aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p --region ${AWS_REGION}")
 fi
 
 # Normalize symbol
@@ -283,9 +263,41 @@ mkdir -p "$LOG_DIR"
 RESOLVED_LOG_DIR=$(cd "$LOG_DIR" && pwd)
 TIMESTAMP_STR=$(date +"%Y%m%d-%H%M%S")
 
+run_ssm_shell() {
+    local script="$1" timeout="${2:-300}"
+    local cmd_id status
+    cmd_id=$(aws ssm send-command \
+        --region "$AWS_REGION" \
+        --instance-ids "$INSTANCE_ID" \
+        --document-name "AWS-RunShellScript" \
+        --timeout-seconds "$timeout" \
+        --parameters "$(jq -nc --arg s "$script" '{commands: [$s]}')" \
+        --query "Command.CommandId" --output text)
+    for _ in $(seq 1 $(( timeout / 2 + 20 ))); do
+        sleep 2
+        status=$(aws ssm get-command-invocation \
+            --region "$AWS_REGION" \
+            --command-id "$cmd_id" \
+            --instance-id "$INSTANCE_ID" \
+            --query "Status" --output text 2>/dev/null || echo "Pending")
+        if [[ "$status" = "Success" || "$status" = "Failed" || "$status" = "Cancelled" || "$status" = "TimedOut" || "$status" = "Undeliverable" || "$status" = "Terminated" ]]; then
+            aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$cmd_id" --instance-id "$INSTANCE_ID" \
+                --query "StandardOutputContent" --output text
+            if [ "$status" != "Success" ]; then
+                aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$cmd_id" --instance-id "$INSTANCE_ID" \
+                    --query "StandardErrorContent" --output text >&2
+                return 1
+            fi
+            return 0
+        fi
+    done
+    log_error "SSM command ${cmd_id} timed out on ${INSTANCE_ID}."
+    return 1
+}
+
 log_info "================================================================="
-log_info " Polymarket Bot - WebSocket One-Way Latency Benchmark (Linux)"
-echo -e "${COLOR_WHITE} EC2 Instance Host : ${EC2_HOST}${COLOR_RESET}"
+log_info " Polymarket Bot - WebSocket One-Way Latency Benchmark (SSM)"
+echo -e "${COLOR_WHITE} EC2 Instance ID   : ${INSTANCE_ID} (AWS ${AWS_REGION})${COLOR_RESET}"
 echo -e "${COLOR_WHITE} Base Symbol       : ${BASE_SYMBOL}${COLOR_RESET}"
 echo -e "${COLOR_WHITE} Target Samples    : ${SAMPLE_COUNT} per exchange${COLOR_RESET}"
 echo -e "${COLOR_WHITE} Max Timeout       : ${DURATION_SECONDS}s${COLOR_RESET}"
@@ -293,37 +305,9 @@ echo -e "${COLOR_WHITE} Target Exchanges  : ${EXCHANGES_ARG}${COLOR_RESET}"
 echo -e "${COLOR_WHITE} Output Directory  : ${RESOLVED_LOG_DIR}${COLOR_RESET}"
 log_info "================================================================="
 
-# Step 1: Chrony clock verification
-log_info "[1/3] Connecting to EC2 host and verifying time synchronization..."
-CHRONY_RAW=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "chronyc tracking 2>&1")
-REF_ID=$(echo "$CHRONY_RAW" | grep -E "Reference ID" | awk -F': ' '{print $2}' || echo "Unknown")
-LAST_OFFSET=$(echo "$CHRONY_RAW" | grep -E "Last offset" | awk -F': ' '{print $2}' || echo "Unknown")
-RMS_OFFSET=$(echo "$CHRONY_RAW" | grep -E "RMS offset" | awk -F': ' '{print $2}' || echo "Unknown")
-
-log_success "      Chrony Reference   : $REF_ID (AWS Time Sync Service)"
-log_success "      Chrony Last Offset : $LAST_OFFSET"
-log_success "      Chrony RMS Offset  : $RMS_OFFSET"
-
-# Step 2: Ensure remote environment on EC2
-log_info "[2/3] Preparing remote benchmarking environment on EC2..."
-ssh "${SSH_OPTS[@]}" "$SSH_TARGET" '
-if [ ! -x "$HOME/.ws_bench_env/bin/python" ] || [ ! -x "$HOME/.ws_bench_env/bin/pip" ]; then
-    python3 -m venv "$HOME/.ws_bench_env" >/dev/null
-fi
-if ! "$HOME/.ws_bench_env/bin/python" -c "import websockets" 2>/dev/null; then
-    "$HOME/.ws_bench_env/bin/pip" install -q --disable-pip-version-check websockets >/dev/null
-fi
-'
-log_success "      Remote environment ~/.ws_bench_env ready."
-
-# Step 3: Run concurrent benchmark
-log_info "[3/3] Running concurrent WebSocket latency measurement on EC2..."
-
-TEMP_REMOTE_SCRIPT="/tmp/ws_bench_$(date +%s)_$$.py"
 TEMP_LOCAL_SCRIPT=$(mktemp /tmp/ws_bench_local_XXXXXX.py)
 cleanup() {
     rm -f "$TEMP_LOCAL_SCRIPT"
-    ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -f '$TEMP_REMOTE_SCRIPT'" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -333,7 +317,6 @@ import json
 import time
 import datetime
 import math
-import sys
 import websockets
 
 def parse_iso(ts_str):
@@ -428,10 +411,7 @@ async def bench_bitstamp(symbol, target, timeout):
     channel = f'live_trades_{symbol.lower()}'
     try:
         async with websockets.connect(uri) as ws:
-            sub = {
-                'event': 'bts:subscribe',
-                'data': {'channel': channel}
-            }
+            sub = {'event': 'bts:subscribe', 'data': {'channel': channel}}
             await ws.send(json.dumps(sub))
             deadline = time.time() + timeout
             while len(samples) < target and time.time() < deadline:
@@ -542,7 +522,7 @@ async def main():
         tasks.append(bench_lmax('$SYM_LMAX', $SAMPLE_COUNT, $DURATION_SECONDS))
     if 'cryptocom' in active_exchanges:
         tasks.append(bench_cryptocom('$SYM_CRYPTOCOM', $SAMPLE_COUNT, $DURATION_SECONDS))
-    
+
     results = await asyncio.gather(*tasks)
     print("---BENCHMARK_RESULT_START---")
     print(json.dumps(results))
@@ -551,10 +531,50 @@ async def main():
 asyncio.run(main())
 EOF
 
-scp -q "${SSH_OPTS[@]}" "$TEMP_LOCAL_SCRIPT" "${SSH_TARGET}:${TEMP_REMOTE_SCRIPT}"
+SCRIPT_B64=$(base64 -w0 "$TEMP_LOCAL_SCRIPT")
+
+# Step 1: Chrony clock verification via SSM
+log_info "[1/3] Connecting to EC2 via SSM and verifying chrony time synchronization..."
+CHRONY_RAW=$(run_ssm_shell "chronyc tracking 2>&1" 60)
+REF_ID=$(echo "$CHRONY_RAW" | grep -E "Reference ID" | awk -F': ' '{print $2}' || echo "Unknown")
+LAST_OFFSET=$(echo "$CHRONY_RAW" | grep -E "Last offset" | awk -F': ' '{print $2}' || echo "Unknown")
+RMS_OFFSET=$(echo "$CHRONY_RAW" | grep -E "RMS offset" | awk -F': ' '{print $2}' || echo "Unknown")
+
+log_success "      Chrony Reference   : $REF_ID (AWS Time Sync Service)"
+log_success "      Chrony Last Offset : $LAST_OFFSET"
+log_success "      Chrony RMS Offset  : $RMS_OFFSET"
+
+# Step 2 & 3: Prepare isolated venv on CPU 0 (low priority) and execute benchmark via SSM
+log_info "[2/3] Preparing /var/tmp/ws_bench_env and running WebSocket latency benchmark on CPU #0..."
+REMOTE_CLEAN_FLAG="false"
+if [ "$CLEAN_REMOTE_ENV" = true ]; then
+    REMOTE_CLEAN_FLAG="true"
+fi
+
+REMOTE_RUNNER=$(cat <<EOF
+set -euo pipefail
+VENV_DIR="/var/tmp/ws_bench_env"
+TMP_PY=\$(mktemp /tmp/ws_bench_XXXXXX.py)
+cleanup() {
+    rm -f "\$TMP_PY"
+    if [ "${REMOTE_CLEAN_FLAG}" = "true" ]; then
+        rm -rf "\$VENV_DIR"
+    fi
+}
+trap cleanup EXIT
+if [ ! -x "\$VENV_DIR/bin/python" ] || [ ! -x "\$VENV_DIR/bin/pip" ]; then
+    taskset -c 0 nice -n 19 python3 -m venv "\$VENV_DIR" >/dev/null
+fi
+if ! "\$VENV_DIR/bin/python" -c "import websockets" 2>/dev/null; then
+    taskset -c 0 nice -n 19 "\$VENV_DIR/bin/pip" install -q --disable-pip-version-check websockets >/dev/null
+fi
+printf '%s' '${SCRIPT_B64}' | base64 -d > "\$TMP_PY"
+taskset -c 0 nice -n 10 "\$VENV_DIR/bin/python" "\$TMP_PY"
+EOF
+)
 
 START_BENCH=$(date +%s)
-BENCH_OUTPUT=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "~/.ws_bench_env/bin/python '$TEMP_REMOTE_SCRIPT'")
+BENCH_OUTPUT=$(run_ssm_shell "$REMOTE_RUNNER" $(( DURATION_SECONDS + 180 )))
 END_BENCH=$(date +%s)
 BENCH_DURATION=$(( END_BENCH - START_BENCH ))
 
@@ -565,23 +585,18 @@ if [ -z "$JSON_PAYLOAD" ]; then
     exit 1
 fi
 
-if [ "$CLEAN_REMOTE_ENV" = true ]; then
-    ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -rf ~/.ws_bench_env" 2>/dev/null || true
-fi
-
-# Format output and write logs using Python formatter
+log_info "[3/3] Formatting results and persisting logs..."
 LOG_FILE_TXT="${RESOLVED_LOG_DIR}/ws-latency-${BASE_SYMBOL}-${TIMESTAMP_STR}.log"
 LOG_FILE_JSON="${RESOLVED_LOG_DIR}/ws-latency-${BASE_SYMBOL}-${TIMESTAMP_STR}.json"
 
-python3 - << EOF
-import json, sys
+python3 - "$JSON_PAYLOAD" "$INSTANCE_ID" "$AWS_REGION" "$BASE_SYMBOL" "$SAMPLE_COUNT" "$BENCH_DURATION" "$REF_ID" "$RMS_OFFSET" "$LOG_FILE_TXT" "$LOG_FILE_JSON" << 'EOF'
+import datetime, json, sys
 
-json_raw = '''$JSON_PAYLOAD'''
+json_raw, instance_id, aws_region, base_symbol, sample_count, bench_duration, ref_id, rms_offset, log_txt, log_json = sys.argv[1:11]
 data = json.loads(json_raw)
 
 header = "+---------------+-----------+---------+---------+---------+---------+---------+---------+---------+---------+---------+"
 title  = "| Exchange      | Symbol    | Samples | Min(ms) | Med(ms) | Avg(ms) | P90(ms) | P95(ms) | P99(ms) | Max(ms) |  StdDev |"
-
 lines = [header, title, header]
 
 def fmt(val):
@@ -601,16 +616,17 @@ for item in data:
 
 lines.append(header)
 table_str = "\n".join(lines)
+ts_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 log_content = f"""===========================================================================================================
- Polymarket Bot - WebSocket One-Way Latency Benchmark (Linux)
- Timestamp          : $(date -u +"%Y-%m-%d %H:%M:%S UTC")
- EC2 Instance Host  : $EC2_HOST (AWS $AWS_REGION)
- Base Symbol        : $BASE_SYMBOL
- Target Samples     : $SAMPLE_COUNT per exchange
- Execution Duration : ${BENCH_DURATION}s
- Chrony Reference   : $REF_ID
- Chrony RMS Offset  : $RMS_OFFSET
+ Polymarket Bot - WebSocket One-Way Latency Benchmark (SSM)
+ Timestamp          : {ts_utc}
+ EC2 Instance ID    : {instance_id} (AWS {aws_region})
+ Base Symbol        : {base_symbol}
+ Target Samples     : {sample_count} per exchange
+ Execution Duration : {bench_duration}s
+ Chrony Reference   : {ref_id}
+ Chrony RMS Offset  : {rms_offset}
 ===========================================================================================================
 
 {table_str}
@@ -618,16 +634,15 @@ log_content = f"""==============================================================
 
 print("\n===========================================================================================================")
 print(" Benchmark Results: One-Way WebSocket Latency (t_recv - t_event)")
-print(" EC2 Region: AWS $AWS_REGION | Execution Time: ${BENCH_DURATION}s")
+print(f" EC2 Region: AWS {aws_region} | Execution Time: {bench_duration}s")
 print("===========================================================================================================")
 print(table_str)
 
-with open("$LOG_FILE_TXT", "w") as f:
+with open(log_txt, "w", encoding="utf-8") as f:
     f.write(log_content)
 
-with open("$LOG_FILE_JSON", "w") as f:
+with open(log_json, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
-
 EOF
 
 log_info " Persistent Text Log : $LOG_FILE_TXT"

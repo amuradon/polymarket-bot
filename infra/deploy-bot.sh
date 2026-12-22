@@ -17,7 +17,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 REGION="eu-west-2"
 BASE_STACK_NAME="polymarket-bot-base"
-EC2_STACK_NAME="polymarket-bot-ec2"
+EC2_STACK_NAME=""
 ARTIFACT_BUCKET=""
 INSTANCE_ID=""
 DRAIN_TIMEOUT_SEC="960"
@@ -30,7 +30,7 @@ Usage: $(basename "$0") [OPTIONS]
 Options:
   -r, --region <region>            AWS Region (default: eu-west-2, supports eu-west-1)
   -b, --base-stack <name>          Base Infrastructure Stack Name (default: polymarket-bot-base)
-  -e, --ec2-stack <name>           EC2 Compute Stack Name (default: polymarket-bot-ec2)
+  -e, --ec2-stack <name>           EC2 Compute Stack Name override (auto-detected via active EIP / Blue-Green stack if omitted)
   -a, --artifact-bucket <bucket>   Amazon S3 artifact bucket name override
   -i, --instance-id <id>           EC2 Instance ID override
       --drain-timeout-sec <sec>    Cooperative restart wait timeout (default: 960)
@@ -82,7 +82,7 @@ done
 
 echo "=========================================================="
 echo " Polymarket Bot: Package & Deploy Unified Bot (Bare-OS)   "
-echo " Region: ${REGION} | Base: ${BASE_STACK_NAME} | EC2: ${EC2_STACK_NAME}"
+echo " Region: ${REGION} | Base: ${BASE_STACK_NAME} | EC2: ${EC2_STACK_NAME:-auto}"
 echo "=========================================================="
 
 # 1. Determine version from ./bot/target/quarkus-app/app/bot-{x.y.z}.jar
@@ -169,7 +169,7 @@ echo "SUCCESS: Uploaded release archive to ${S3_ARTIFACT_URI} and synced ${S3_DE
 
 # 4. Deploy Bare-OS systemd Service on EC2 via AWS Systems Manager (SSM)
 echo "[4/4] Deploying systemd service on EC2 instance via AWS Systems Manager..."
-if [ -z "$INSTANCE_ID" ]; then
+if [ -z "$INSTANCE_ID" ] && [ -n "$EC2_STACK_NAME" ]; then
     INSTANCE_ID=$(aws cloudformation describe-stacks \
         --stack-name "${EC2_STACK_NAME}" \
         --region "${REGION}" \
@@ -178,9 +178,44 @@ if [ -z "$INSTANCE_ID" ]; then
 fi
 
 if [ -z "$INSTANCE_ID" ] || [ "$INSTANCE_ID" = "None" ]; then
-    echo "WARNING: EC2 Instance ID could not be resolved from stack '${EC2_STACK_NAME}'." >&2
-    echo "Please provision the compute stack using 'infra/polymarket-bot-ec2.yaml' or specify -i <instance-id>." >&2
-    exit 0
+    INSTANCE_ID=""
+    if [ -z "$EC2_STACK_NAME" ]; then
+        EIP_ALLOC_ID=$(aws cloudformation describe-stacks \
+            --stack-name "${BASE_STACK_NAME}" \
+            --region "${REGION}" \
+            --query "Stacks[0].Outputs[?OutputKey=='EipAllocationId'].OutputValue" \
+            --output text 2>/dev/null || true)
+        if [ -n "$EIP_ALLOC_ID" ] && [ "$EIP_ALLOC_ID" != "None" ]; then
+            INSTANCE_ID=$(aws ec2 describe-addresses \
+                --region "${REGION}" \
+                --allocation-ids "${EIP_ALLOC_ID}" \
+                --query "Addresses[0].InstanceId" \
+                --output text 2>/dev/null || true)
+            if [ "$INSTANCE_ID" = "None" ]; then
+                INSTANCE_ID=""
+            fi
+        fi
+        if [ -z "$INSTANCE_ID" ]; then
+            for candidate in "polymarket-bot-ec2-green" "polymarket-bot-ec2-blue"; do
+                CAND_ID=$(aws cloudformation describe-stacks \
+                    --stack-name "${candidate}" \
+                    --region "${REGION}" \
+                    --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" \
+                    --output text 2>/dev/null || true)
+                if [ -n "$CAND_ID" ] && [ "$CAND_ID" != "None" ]; then
+                    INSTANCE_ID="$CAND_ID"
+                    EC2_STACK_NAME="$candidate"
+                    break
+                fi
+            done
+        fi
+    fi
+fi
+
+if [ -z "$INSTANCE_ID" ] || [ "$INSTANCE_ID" = "None" ]; then
+    echo "ERROR: Active EC2 Instance ID could not be resolved (checked EIP on '${BASE_STACK_NAME}' and Blue/Green stacks in '${REGION}')." >&2
+    echo "Specify -e <blue|green-stack> or -i <instance-id> explicitly." >&2
+    exit 1
 fi
 
 echo "      Target EC2 Instance ID: ${INSTANCE_ID}"

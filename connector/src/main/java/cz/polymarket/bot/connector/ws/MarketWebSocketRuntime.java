@@ -40,7 +40,7 @@ public class MarketWebSocketRuntime {
     /** Dedicated thread name assigned to the consolidated market-data Netty EventLoop on {@code CPU #1}. */
     public static final String DEDICATED_MARKET_IO_THREAD_NAME = "market-ws-io-reader";
 
-    /** Target physical CPU index on 4-vCPU hosts ({@code c8gn.xlarge}) for market WebSocket I/O reading. */
+    /** Target physical CPU index on 4-vCPU hosts ({@code c8g.xlarge}) for market WebSocket I/O reading. */
     public static final int MARKET_IO_CPU_INDEX = 1;
 
     private static final int HOUSEKEEPING_CPU_INDEX = 0;

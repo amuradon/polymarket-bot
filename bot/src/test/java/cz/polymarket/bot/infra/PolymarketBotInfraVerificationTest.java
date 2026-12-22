@@ -23,7 +23,7 @@ class PolymarketBotInfraVerificationTest {
     Path tempDir;
 
     @Test
-    void shouldDefine100GbEncryptedRetainedEbsVolumeAndUnifiedBotServiceInCloudFormation() throws Exception {
+    void shouldDefineBlueGreenS3InfrastructureWithoutLegacyEbsOrSsh() throws Exception {
         Path repoRoot = resolveRepoRoot();
         String baseYaml = Files.readString(repoRoot.resolve("infra/polymarket-bot-base.yaml"));
         String ec2Yaml = Files.readString(repoRoot.resolve("infra/polymarket-bot-ec2.yaml"));
@@ -38,11 +38,6 @@ class PolymarketBotInfraVerificationTest {
         String appProps = Files.readString(repoRoot.resolve("bot/src/main/resources/application.properties"));
 
         assertThat(baseYaml)
-                .contains("EbsVolumeSizeGb:")
-                .contains("Default: 100")
-                .contains("VolumeType: gp3")
-                .contains("Encrypted: true")
-                .contains("DeletionPolicy: Retain")
                 .contains("AvailabilityZoneId:")
                 .contains("RegionDefaults:")
                 .contains("ZoneSubnetDefaults:")
@@ -53,6 +48,15 @@ class PolymarketBotInfraVerificationTest {
                 .contains("euw1-az2")
                 .doesNotContain("AvailabilityZone: !Sub \"${AWS::Region}a\"")
                 .doesNotContain("Type: AWS::EC2::VPC::Id")
+                .doesNotContain("PolymarketBotEbsVolume")
+                .doesNotContain("ExistingEbsVolumeId")
+                .doesNotContain("EbsVolumeSizeGb")
+                .doesNotContain("EbsVolumeId")
+                .doesNotContain("EbsAttachAndDescribe")
+                .doesNotContain("ec2:AttachVolume")
+                .doesNotContain("FromPort: 22")
+                .contains("FromPort: 443")
+                .contains("PolymarketBotS3SecretsAndCloudWatchAccess")
                 .contains("/polymarket-bot/${AWS::StackName}/bot")
                 .contains("${PolymarketBotArtifactBucket.Arn}/releases/*")
                 .contains("${PolymarketBotArtifactBucket.Arn}/scripts/*")
@@ -68,9 +72,15 @@ class PolymarketBotInfraVerificationTest {
                 .contains("LogGroupArn:");
 
         // Verify shell deploy wrappers sync deploy-polymarket-bot.sh under the IAM-authorized releases/ prefix,
-        // forward AWS_REGION across sudo env_reset, default to eu-west-2, and zero PowerShell scripts remain
+        // auto-detect active Blue/Green instance via EIP, forward AWS_REGION across sudo env_reset, default to eu-west-2,
+        // and zero PowerShell scripts remain
         assertThat(deploySh)
                 .contains("REGION=\"eu-west-2\"")
+                .contains("EipAllocationId")
+                .contains("describe-addresses")
+                .contains("polymarket-bot-ec2-green")
+                .contains("polymarket-bot-ec2-blue")
+                .doesNotContain("EC2_STACK_NAME=\"polymarket-bot-ec2\"")
                 .contains("releases/deploy-polymarket-bot.sh")
                 .doesNotContain("scripts/deploy-polymarket-bot.sh")
                 .contains("sudo AWS_REGION=")
@@ -89,6 +99,9 @@ class PolymarketBotInfraVerificationTest {
                 .contains("euw1-az2")
                 .contains("describe-availability-zones")
                 .contains("availability-zone-id")
+                .doesNotContain("ExistingEbsVolumeId")
+                .doesNotContain("\"EbsVolumeSizeGb=")
+                .doesNotContain("--ebs-size-gb")
                 .doesNotContain("get-secret-value");
 
         assertThat(downloadSh)
@@ -104,6 +117,12 @@ class PolymarketBotInfraVerificationTest {
         assertThat(repoRoot.resolve("scripts/convert-to-parquet.ps1")).doesNotExist();
         assertThat(latencySh)
                 .contains("AWS_REGION=\"eu-west-2\"")
+                .contains("aws ssm send-command")
+                .contains("EipAllocationId")
+                .contains("taskset -c 0")
+                .doesNotContain("ssh ")
+                .doesNotContain("scp ")
+                .doesNotContain("\"polymarket-bot-ec2\"")
                 .doesNotContain("i-0e826b5eb507d87be");
         assertThat(appProps)
                 .contains("%prod.quarkus.secretsmanager.aws.region=${AWS_REGION:eu-west-2}")
@@ -120,7 +139,8 @@ class PolymarketBotInfraVerificationTest {
                 .contains("systemctl disable polymarket-bot")
                 .contains("POLYMARKET_STANDBY_COLLECTOR_ONLY=false")
                 .contains("associate-address")
-                .contains("sync-collector-to-s3.sh --final");
+                .contains("sync-collector-to-s3.sh --final")
+                .doesNotContain("\"polymarket-bot-ec2\"");
         assertThat(blueGreenSh.indexOf("sync-collector-to-s3.sh --final"))
                 .as("Blue final S3 flush must execute via SSM before EIP is moved off Blue")
                 .isLessThan(blueGreenSh.indexOf("aws ec2 associate-address"));
@@ -199,6 +219,7 @@ class PolymarketBotInfraVerificationTest {
                 .contains("-Xms4g")
                 .contains("-Xmx4g")
                 .contains("polymarket-bot.service")
+                .doesNotContain("authorized_keys")
                 .doesNotContain("/usr/local/bin/deploy-polymarket-bot.sh");
 
         // Validate base IAM least-privilege PutMetricData scope and embedded CWAgent + Dashboard JSON
@@ -408,6 +429,13 @@ class PolymarketBotInfraVerificationTest {
                   fi
                   exit 0
                 fi
+                if [[ "$ARGS" == *"describe-stacks"* && "$ARGS" == *"ArtifactBucketName"* ]]; then
+                  echo "polymarket-bot-artifacts-mock"
+                  exit 0
+                fi
+                if [[ "$ARGS" == *"describe-stacks"* && "$ARGS" == *"StackStatus"* ]]; then
+                  exit 254
+                fi
                 if [[ "$ARGS" == *"describe-stacks"* ]]; then
                   echo "polymarket-bot-artifacts-mock"
                   exit 0
@@ -467,7 +495,7 @@ class PolymarketBotInfraVerificationTest {
                 .contains("s3 cp")
                 .contains("scripts/sync-collector-to-s3.sh")
                 .contains("scripts/convert-to-parquet.sh")
-                .contains("cloudformation deploy --region eu-west-2 --stack-name polymarket-bot-ec2")
+                .contains("cloudformation deploy --region eu-west-2 --stack-name polymarket-bot-ec2-green")
                 .contains("SubnetId=subnet-mock-az2")
                 .contains("cloudformation deploy --region eu-west-2 --stack-name polymarket-bot-parquet-converter");
 
@@ -504,7 +532,8 @@ class PolymarketBotInfraVerificationTest {
         assertThat(badRegionProc.waitFor(15, TimeUnit.SECONDS)).isTrue();
         assertThat(badRegionProc.exitValue()).isEqualTo(1);
 
-        // 7. ROLLBACK_COMPLETE EC2 stack is deleted cleanly before redeploy
+        // 7. ROLLBACK_COMPLETE EC2 stack is auto-detected and deleted cleanly before redeploy;
+        //    simultaneous blue+green stacks without -e fail fast
         Files.writeString(binDir.resolve("aws"), """
                 #!/bin/bash
                 echo "$*" >> "%s"
@@ -514,7 +543,11 @@ class PolymarketBotInfraVerificationTest {
                 if [[ "$ARGS" == *"describe-subnets"* ]]; then echo "subnet-mock-az2"; exit 0; fi
                 if [[ "$ARGS" == *"describe-route-tables"* ]]; then echo "rtb-mock-w2"; exit 0; fi
                 if [[ "$ARGS" == *"describe-secret"* ]]; then echo "arn:secret"; exit 0; fi
-                if [[ "$ARGS" == *"describe-stacks"* && "$ARGS" == *"polymarket-bot-ec2"* ]]; then echo "ROLLBACK_COMPLETE"; exit 0; fi
+                if [[ "$ARGS" == *"describe-stacks"* && "$ARGS" == *"polymarket-bot-ec2-blue"* ]]; then echo "ROLLBACK_COMPLETE"; exit 0; fi
+                if [[ "$ARGS" == *"describe-stacks"* && "$ARGS" == *"polymarket-bot-ec2-green"* ]]; then
+                  if [[ "${MOCK_BOTH_BLUE_GREEN:-false}" == "true" ]]; then echo "CREATE_COMPLETE"; exit 0; fi
+                  exit 254
+                fi
                 if [[ "$ARGS" == *"describe-stacks"* && "$ARGS" == *"polymarket-bot-base"* && "$ARGS" == *"ArtifactBucketName"* ]]; then echo "polymarket-bot-artifacts-mock"; exit 0; fi
                 exit 0
                 """.formatted(toBashPath(awsLog)), StandardCharsets.UTF_8);
@@ -524,8 +557,18 @@ class PolymarketBotInfraVerificationTest {
         assertThat(rollbackProc.waitFor(15, TimeUnit.SECONDS)).isTrue();
         assertThat(rollbackProc.exitValue()).isZero();
         assertThat(Files.readString(awsLog))
-                .contains("cloudformation delete-stack --region eu-west-2 --stack-name polymarket-bot-ec2")
-                .contains("cloudformation wait stack-delete-complete --region eu-west-2 --stack-name polymarket-bot-ec2");
+                .contains("cloudformation delete-stack --region eu-west-2 --stack-name polymarket-bot-ec2-blue")
+                .contains("cloudformation wait stack-delete-complete --region eu-west-2 --stack-name polymarket-bot-ec2-blue")
+                .contains("cloudformation deploy --region eu-west-2 --stack-name polymarket-bot-ec2-blue");
+
+        ProcessBuilder ambiguousPb = new ProcessBuilder("bash", toBashPath(deployInfra));
+        ambiguousPb.environment().put("PATH", toBashPath(binDir) + ":" + System.getenv("PATH"));
+        ambiguousPb.environment().put("MOCK_BOTH_BLUE_GREEN", "true");
+        Process ambiguousProc = ambiguousPb.start();
+        assertThat(ambiguousProc.waitFor(15, TimeUnit.SECONDS)).isTrue();
+        assertThat(ambiguousProc.exitValue()).isEqualTo(1);
+        String ambiguousErr = new String(ambiguousProc.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertThat(ambiguousErr).contains("Multiple Blue/Green EC2 stacks exist");
     }
 
     private Path buildReleaseTarball(String version) throws Exception {

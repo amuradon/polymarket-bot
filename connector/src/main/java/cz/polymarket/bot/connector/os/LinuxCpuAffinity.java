@@ -19,8 +19,7 @@ import java.util.Locale;
  * ({@link Linker#nativeLinker()}) invoking glibc {@code sched_setaffinity(2)}.
  * <p>
  * Automatically pins dedicated hot-path threads ({@code CPU 0..3}) on 4-vCPU Linux hosts (such as AWS
- * {@code c8gn.xlarge}) while acting as a safe no-op on Windows/macOS or smaller hosts (&lt; 4 online CPUs,
- * such as {@code t4g.small} Data Collector instances).
+ * {@code c8g.xlarge}) while acting as a safe no-op on Windows/macOS or smaller hosts (&lt; 4 online CPUs).
  */
 public final class LinuxCpuAffinity {
 
