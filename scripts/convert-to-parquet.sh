@@ -47,8 +47,9 @@ Options:
       --force                   Overwrite existing destination .parquet files.
   -c, --compression <codec>     Parquet compression codec (ZSTD, SNAPPY, GZIP, UNCOMPRESSED). Default: ZSTD.
       --duckdb-path <path>      Path to DuckDB executable (Default: duckdb).
-  -m, --memory-limit <limit>    DuckDB max memory limit (Default: 16GB).
-      --threads <num>           DuckDB execution threads (Default: min(nproc, 8)).
+  -m, --memory-limit <limit>    DuckDB max memory limit per worker (Default: 16GB).
+      --threads <num>           DuckDB execution threads per worker (Default: min(nproc, 8)).
+  -j, --jobs <num>              Parallel DuckDB worker jobs (Default: 1).
       --temp-dir <path>         Custom temporary directory for DuckDB operations (Default: /var/tmp/polymarket-parquet-convert-<pid>).
       --help                    Display this help message.
 
@@ -84,6 +85,7 @@ else
     CPU_CORES=4
 fi
 THREADS=$(( CPU_CORES > 8 ? 8 : CPU_CORES ))
+JOBS=1
 TEMP_DIR=""
 
 while [[ $# -gt 0 ]]; do
@@ -132,6 +134,10 @@ while [[ $# -gt 0 ]]; do
             THREADS="$2"
             shift 2
             ;;
+        -j|--jobs)
+            JOBS="$2"
+            shift 2
+            ;;
         --temp-dir)
             TEMP_DIR="$2"
             shift 2
@@ -148,6 +154,11 @@ done
 
 if [ -n "$DATE_FILTER" ] && [[ ! "$DATE_FILTER" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
     log_error "Date filter '$DATE_FILTER' must be in YYYY-MM-DD format."
+    exit 1
+fi
+
+if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+    log_error "Parallel jobs count '$JOBS' must be a positive integer."
     exit 1
 fi
 
@@ -643,8 +654,9 @@ if [ -n "$STREAM_FILTER" ]; then
 fi
 echo -e "${COLOR_WHITE} Search Filter    : ${FILE_FILTER}${COLOR_RESET}"
 echo -e "${COLOR_WHITE} Compression      : ${COMPRESSION}${COLOR_RESET}"
-echo -e "${COLOR_WHITE} Memory Limit     : ${MEMORY_LIMIT}${COLOR_RESET}"
-echo -e "${COLOR_WHITE} Threads          : ${THREADS}${COLOR_RESET}"
+echo -e "${COLOR_WHITE} Memory Limit     : ${MEMORY_LIMIT} (per worker)${COLOR_RESET}"
+echo -e "${COLOR_WHITE} Threads          : ${THREADS} (per worker)${COLOR_RESET}"
+echo -e "${COLOR_WHITE} Parallel Jobs    : ${JOBS}${COLOR_RESET}"
 if [ "$DRY_RUN" = true ]; then
     log_warn " Mode             : DRY-RUN (No files will be converted or deleted)"
 elif [ "$KEEP_ORIGINAL" = true ]; then
@@ -657,7 +669,7 @@ log_info "================================================================="
 log_info "[1/3] Scanning for matching archives in $TARGET_DIR_RESOLVED..."
 
 TEMP_FILE_LIST=$(mktemp /tmp/parquet_convert_files_XXXXXX.txt)
-TEMP_SQL_FILE=$(mktemp /tmp/parquet_convert_sql_XXXXXX.sql)
+JOB_WORK_DIR=$(mktemp -d /tmp/parquet_convert_jobs_XXXXXX)
 
 if [ -z "$TEMP_DIR" ]; then
     DUCKDB_TEMP_DIR="/var/tmp/polymarket-parquet-convert-$$"
@@ -669,7 +681,8 @@ fi
 mkdir -p "$DUCKDB_TEMP_DIR"
 
 cleanup() {
-    rm -f "$TEMP_FILE_LIST" "$TEMP_SQL_FILE"
+    rm -f "$TEMP_FILE_LIST"
+    rm -rf "$JOB_WORK_DIR"
     if [ "$CLEANUP_TEMP_DIR" = true ] && [ -d "$DUCKDB_TEMP_DIR" ]; then
         rm -rf "$DUCKDB_TEMP_DIR"
     fi
@@ -714,8 +727,12 @@ for root, dirs, files in os.walk(target):
             dest = canonical_parquet_path(full)
             groups[dest].append((full, os.path.getsize(full)))
 
-for dest in sorted(groups.keys()):
-    parts = sorted(groups[dest], key=lambda item: item[0])
+ordered = sorted(
+    groups.items(),
+    key=lambda kv: (-sum(sz for _, sz in kv[1]), kv[0])
+)
+for dest, raw_parts in ordered:
+    parts = sorted(raw_parts, key=lambda item: item[0])
     total_size = sum(sz for _, sz in parts)
     joined_paths = "|".join(p for p, _ in parts)
     sys.stdout.write(f"{dest}\t{total_size}\t{len(parts)}\t{joined_paths}\n")
@@ -737,64 +754,66 @@ log_success "      Discovered $TOTAL_ARCHIVES canonical dataset(s) across $TOTAL
 log_info "[2/3] Converting archives to Parquet (DuckDB)..."
 
 START_TIME=$(date +%s)
-SUCCESS_COUNT=0
-SKIPPED_COUNT=0
-FAILED_COUNT=0
-TOTAL_PARQUET_BYTES=0
 
-CURRENT_INDEX=0
-while IFS=$'\t' read -r dest_path src_size part_count joined_paths; do
-    [ -z "$dest_path" ] && continue
-    CURRENT_INDEX=$(( CURRENT_INDEX + 1 ))
+process_dataset() {
+    local idx="$1"
+    local dest_path="$2"
+    local src_size="$3"
+    local part_count="$4"
+    local joined_paths="$5"
+    local res_file="${JOB_WORK_DIR}/res_${idx}"
+
+    local -a part_paths=()
     IFS='|' read -r -a part_paths <<< "$joined_paths"
-    first_src="${part_paths[0]}"
-    rel_dest="${dest_path#"${TARGET_DIR_RESOLVED}/"}"
+    local first_src="${part_paths[0]}"
+    local rel_dest="${dest_path#"${TARGET_DIR_RESOLVED}/"}"
+    local size_mb
     size_mb=$(awk -v b="$src_size" 'BEGIN { printf "%.2f", b / (1024*1024) }')
-    part_label=""
+    local part_label=""
     if [ "$part_count" -gt 1 ]; then
         part_label=" [merging ${part_count} parts]"
     fi
 
+    local stream_type
     stream_type=$(get_stream_type "$first_src")
     if [ -z "$stream_type" ]; then
-        log_warn "  [$CURRENT_INDEX/$TOTAL_ARCHIVES] [WARN] Skipping unknown stream type: $rel_dest ($size_mb MB)"
-        SKIPPED_COUNT=$(( SKIPPED_COUNT + 1 ))
-        continue
+        log_warn "  [$idx/$TOTAL_ARCHIVES] [WARN] Skipping unknown stream type: $rel_dest ($size_mb MB)"
+        printf "SKIP\t0\n" > "$res_file"
+        return 0
     fi
 
-    # Check if target exists
     if [ -f "$dest_path" ] && [ "$FORCE" = false ]; then
+        local dest_size
         dest_size=$(stat -c%s "$dest_path" 2>/dev/null || stat -f%z "$dest_path" 2>/dev/null || echo 0)
         if [ "$dest_size" -gt 0 ]; then
+            local dest_mb
             dest_mb=$(awk -v b="$dest_size" 'BEGIN { printf "%.2f", b / (1024*1024) }')
-            echo -e "${COLOR_GRAY}  [$CURRENT_INDEX/$TOTAL_ARCHIVES] [SKIP] $rel_dest (Parquet already exists: $dest_mb MB)${COLOR_RESET}"
-            SKIPPED_COUNT=$(( SKIPPED_COUNT + 1 ))
-            continue
+            echo -e "${COLOR_GRAY}  [$idx/$TOTAL_ARCHIVES] [SKIP] $rel_dest (Parquet already exists: $dest_mb MB)${COLOR_RESET}"
+            printf "SKIP\t0\n" > "$res_file"
+            return 0
         fi
     fi
 
     if [ "$DRY_RUN" = true ]; then
-        log_warn "  [$CURRENT_INDEX/$TOTAL_ARCHIVES] [DRY-RUN] Would convert [$stream_type]${part_label} ($size_mb MB) -> $rel_dest"
-        SUCCESS_COUNT=$(( SUCCESS_COUNT + 1 ))
-        continue
+        log_warn "  [$idx/$TOTAL_ARCHIVES] [DRY-RUN] Would convert [$stream_type]${part_label} ($size_mb MB) -> $rel_dest"
+        printf "OK\t0\n" > "$res_file"
+        return 0
     fi
 
-    echo -ne "${COLOR_WHITE}  [$CURRENT_INDEX/$TOTAL_ARCHIVES] Converting [$stream_type]${part_label} $rel_dest ($size_mb MB)...${COLOR_RESET}"
-
     mkdir -p "$(dirname "$dest_path")"
-    temp_parquet_path="${dest_path}.tmp.parquet"
+    local temp_parquet_path="${dest_path}.tmp.${idx}.parquet"
     rm -f "$temp_parquet_path"
 
-    # Build DuckDB SQL file input expression ('single_path' or ['part1', 'part2'])
+    local input_sql_expr escaped p p_idx
     if [ "$part_count" -eq 1 ]; then
         escaped="${first_src//\'/\'\'}"
         input_sql_expr="'${escaped}'"
     else
         input_sql_expr="["
-        for idx in "${!part_paths[@]}"; do
-            p="${part_paths[$idx]}"
+        for p_idx in "${!part_paths[@]}"; do
+            p="${part_paths[$p_idx]}"
             escaped="${p//\'/\'\'}"
-            if [ "$idx" -gt 0 ]; then
+            if [ "$p_idx" -gt 0 ]; then
                 input_sql_expr+=", "
             fi
             input_sql_expr+="'${escaped}'"
@@ -802,74 +821,120 @@ while IFS=$'\t' read -r dest_path src_size part_count joined_paths; do
         input_sql_expr+="]"
     fi
 
-    SELECT_QUERY=$(get_convert_query "$stream_type" "$input_sql_expr")
+    local select_query
+    select_query=$(get_convert_query "$stream_type" "$input_sql_expr")
 
-    effective_threads=$THREADS
-    effective_row_group_size=50000
+    local effective_threads="$THREADS"
+    local effective_row_group_size=50000
     if [ "$stream_type" = "polymarket-clob-market" ] || [ "$stream_type" = "binance-spot-bookticker" ] || [ "$stream_type" = "binance-futures-bookticker" ]; then
         effective_row_group_size=100000
     fi
 
-    cat << EOF > "$TEMP_SQL_FILE"
+    local job_sql_file="${JOB_WORK_DIR}/sql_${idx}.sql"
+    local job_err_file="${JOB_WORK_DIR}/err_${idx}.log"
+    local job_duckdb_tmp="${DUCKDB_TEMP_DIR}/job_${idx}"
+    mkdir -p "$job_duckdb_tmp"
+
+    cat << EOF > "$job_sql_file"
 SET max_memory = '$MEMORY_LIMIT';
-SET temp_directory = '$DUCKDB_TEMP_DIR';
+SET temp_directory = '$job_duckdb_tmp';
 SET threads = $effective_threads;
 SET preserve_insertion_order = true;
 
 COPY (
-$SELECT_QUERY
+$select_query
 ) TO '$temp_parquet_path' (FORMAT PARQUET, COMPRESSION $COMPRESSION, ROW_GROUP_SIZE $effective_row_group_size);
 EOF
 
-    duckdb_err_file="${TEMP_SQL_FILE}.err"
-    if ! "$DUCKDB_PATH" -c ".read '$TEMP_SQL_FILE'" >/dev/null 2>"$duckdb_err_file"; then
-        echo -e "${COLOR_RED} FAILED (DuckDB error)${COLOR_RESET}"
-        if [ -s "$duckdb_err_file" ]; then
-            sed 's/^/      [duckdb] /' "$duckdb_err_file" >&2
+    if ! "$DUCKDB_PATH" -c ".read '$job_sql_file'" >/dev/null 2>"$job_err_file"; then
+        echo -e "${COLOR_WHITE}  [$idx/$TOTAL_ARCHIVES] [$stream_type]${part_label} $rel_dest ($size_mb MB)...${COLOR_RED} FAILED (DuckDB error)${COLOR_RESET}"
+        if [ -s "$job_err_file" ]; then
+            sed "s/^/      [duckdb #$idx] /" "$job_err_file" >&2
         fi
-        rm -f "$duckdb_err_file" "$temp_parquet_path"
-        FAILED_COUNT=$(( FAILED_COUNT + 1 ))
-        continue
+        rm -rf "$job_duckdb_tmp" "$job_sql_file" "$job_err_file" "$temp_parquet_path"
+        printf "FAIL\t0\n" > "$res_file"
+        return 0
     fi
-    rm -f "$duckdb_err_file"
+    rm -rf "$job_duckdb_tmp" "$job_sql_file" "$job_err_file"
 
     if [ ! -f "$temp_parquet_path" ]; then
-        echo -e "${COLOR_RED} FAILED (Output file missing)${COLOR_RESET}"
-        FAILED_COUNT=$(( FAILED_COUNT + 1 ))
-        continue
+        echo -e "${COLOR_WHITE}  [$idx/$TOTAL_ARCHIVES] [$stream_type]${part_label} $rel_dest ($size_mb MB)...${COLOR_RED} FAILED (Output file missing)${COLOR_RESET}"
+        printf "FAIL\t0\n" > "$res_file"
+        return 0
     fi
 
+    local temp_size
     temp_size=$(stat -c%s "$temp_parquet_path" 2>/dev/null || stat -f%z "$temp_parquet_path" 2>/dev/null || echo 0)
     if [ "$temp_size" -le 0 ]; then
-        echo -e "${COLOR_RED} FAILED (Output file is empty)${COLOR_RESET}"
+        echo -e "${COLOR_WHITE}  [$idx/$TOTAL_ARCHIVES] [$stream_type]${part_label} $rel_dest ($size_mb MB)...${COLOR_RED} FAILED (Output file is empty)${COLOR_RESET}"
         rm -f "$temp_parquet_path"
-        FAILED_COUNT=$(( FAILED_COUNT + 1 ))
-        continue
+        printf "FAIL\t0\n" > "$res_file"
+        return 0
     fi
 
-    # Verify integrity and row count with DuckDB
     if ! "$DUCKDB_PATH" -no-stdin -c "SELECT count(*) FROM read_parquet('$temp_parquet_path');" >/dev/null 2>&1; then
-        echo -e "${COLOR_RED} FAILED (Parquet integrity verification failed)${COLOR_RESET}"
+        echo -e "${COLOR_WHITE}  [$idx/$TOTAL_ARCHIVES] [$stream_type]${part_label} $rel_dest ($size_mb MB)...${COLOR_RED} FAILED (Parquet integrity verification failed)${COLOR_RESET}"
         rm -f "$temp_parquet_path"
-        FAILED_COUNT=$(( FAILED_COUNT + 1 ))
-        continue
+        printf "FAIL\t0\n" > "$res_file"
+        return 0
     fi
 
-    # Atomically move temp parquet to final destination
     mv "$temp_parquet_path" "$dest_path"
+    local final_size final_mb
     final_size=$(stat -c%s "$dest_path" 2>/dev/null || stat -f%z "$dest_path" 2>/dev/null || echo 0)
     final_mb=$(awk -v b="$final_size" 'BEGIN { printf "%.2f", b / (1024*1024) }')
-    TOTAL_PARQUET_BYTES=$(( TOTAL_PARQUET_BYTES + final_size ))
 
     if [ "$KEEP_ORIGINAL" = false ]; then
         rm -f "${part_paths[@]}"
-        echo -e "${COLOR_GREEN} OK ($final_mb MB, ${part_count} archive(s) deleted)${COLOR_RESET}"
+        echo -e "${COLOR_WHITE}  [$idx/$TOTAL_ARCHIVES] [$stream_type]${part_label} $rel_dest ($size_mb MB)...${COLOR_GREEN} OK ($final_mb MB, ${part_count} archive(s) deleted)${COLOR_RESET}"
     else
-        echo -e "${COLOR_GREEN} OK ($final_mb MB, ${part_count} archive(s) kept)${COLOR_RESET}"
+        echo -e "${COLOR_WHITE}  [$idx/$TOTAL_ARCHIVES] [$stream_type]${part_label} $rel_dest ($size_mb MB)...${COLOR_GREEN} OK ($final_mb MB, ${part_count} archive(s) kept)${COLOR_RESET}"
     fi
-    SUCCESS_COUNT=$(( SUCCESS_COUNT + 1 ))
+    printf "OK\t%s\n" "$final_size" > "$res_file"
+}
 
+CURRENT_INDEX=0
+while IFS=$'\t' read -r dest_path src_size part_count joined_paths; do
+    [ -z "$dest_path" ] && continue
+    CURRENT_INDEX=$(( CURRENT_INDEX + 1 ))
+    if [ "$JOBS" -eq 1 ]; then
+        process_dataset "$CURRENT_INDEX" "$dest_path" "$src_size" "$part_count" "$joined_paths"
+    else
+        while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$JOBS" ]; do
+            wait -n || true
+        done
+        process_dataset "$CURRENT_INDEX" "$dest_path" "$src_size" "$part_count" "$joined_paths" &
+    fi
 done < "$TEMP_FILE_LIST"
+
+if [ "$JOBS" -gt 1 ]; then
+    wait
+fi
+
+SUCCESS_COUNT=0
+SKIPPED_COUNT=0
+FAILED_COUNT=0
+TOTAL_PARQUET_BYTES=0
+for res_idx in $(seq 1 "$CURRENT_INDEX"); do
+    res_file="${JOB_WORK_DIR}/res_${res_idx}"
+    if [ ! -f "$res_file" ]; then
+        FAILED_COUNT=$(( FAILED_COUNT + 1 ))
+        continue
+    fi
+    IFS=$'\t' read -r r_status r_bytes < "$res_file"
+    case "$r_status" in
+        OK)
+            SUCCESS_COUNT=$(( SUCCESS_COUNT + 1 ))
+            TOTAL_PARQUET_BYTES=$(( TOTAL_PARQUET_BYTES + ${r_bytes:-0} ))
+            ;;
+        SKIP)
+            SKIPPED_COUNT=$(( SKIPPED_COUNT + 1 ))
+            ;;
+        *)
+            FAILED_COUNT=$(( FAILED_COUNT + 1 ))
+            ;;
+    esac
+done
 
 END_TIME=$(date +%s)
 ELAPSED_TOTAL=$(( END_TIME - START_TIME ))

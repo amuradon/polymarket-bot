@@ -1,8 +1,8 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   Polymarket Bot Nightly Isolated Spot Parquet Converter (default eu-west-2 London, supports eu-west-1 fallback).
-  Provisions an EventBridge Scheduler rule (00:25 UTC daily) invoking a Python 3.14 inline Lambda launcher that starts
-  an ephemeral Graviton4 Spot EC2 instance (c8g.2xlarge -> m8g.2xlarge -> c8g.2xlarge On-Demand fallback) to merge,
+  Provisions an EventBridge Scheduler rule (02:30 UTC daily) invoking a Python 3.14 inline Lambda launcher that starts
+  an ephemeral Graviton4 Spot EC2 instance (c8g.4xlarge -> m8g.4xlarge Spot-only, no On-Demand fallback) to merge,
   deduplicate, and convert yesterday's raw .jsonl.zst archives in S3 into canonical Apache Parquet datasets in S3,
   publishes CloudWatch completion metrics, alarms via SNS on failure, and auto-terminates upon completion.
 
@@ -18,18 +18,18 @@ Parameters:
 
   ScheduleExpression:
     Type: String
-    Default: "cron(25 0 * * ? *)"
-    Description: EventBridge Scheduler UTC cron expression triggering nightly Parquet conversion (default 00:25 UTC daily).
+    Default: "cron(30 2 * * ? *)"
+    Description: EventBridge Scheduler UTC cron expression triggering nightly Parquet conversion (default 02:30 UTC daily).
 
   SpotInstanceType:
     Type: String
-    Default: c8g.2xlarge
-    Description: Primary ARM64 Graviton4 EC2 Spot instance type (8 vCPU, 16 GiB RAM) for fast DuckDB Parquet conversion.
+    Default: c8g.4xlarge
+    Description: Primary ARM64 Graviton4 EC2 Spot instance type (16 vCPU, 32 GiB RAM) for fast 4-way parallel DuckDB Parquet conversion.
 
   FallbackSpotInstanceType:
     Type: String
-    Default: m8g.2xlarge
-    Description: Secondary ARM64 Graviton4 EC2 Spot instance type tried before falling back to On-Demand.
+    Default: m8g.4xlarge
+    Description: Secondary ARM64 Graviton4 EC2 Spot instance type (16 vCPU, 64 GiB RAM) tried if primary Spot pool has no capacity.
 
   ScratchVolumeSizeGb:
     Type: Number
@@ -172,7 +172,7 @@ Resources:
     Type: AWS::EC2::LaunchTemplate
     Metadata:
       com.aws.cloudformation.Context:
-        why: Defines ephemeral Graviton4 ARM64 EC2 Spot worker running DuckDB merge/dedup Parquet conversion and auto-terminating immediately on completion or after a 45-minute hard watchdog.
+        why: Defines ephemeral Graviton4 ARM64 EC2 Spot worker running 4-way parallel DuckDB merge/dedup Parquet conversion and auto-terminating immediately on completion or after a 90-minute hard watchdog.
         must: Enforce IMDSv2, InstanceInitiatedShutdownBehavior terminate, and encrypted DeleteOnTermination scratch EBS.
     Properties:
       LaunchTemplateName: !Sub "${AWS::StackName}-lt"
@@ -203,8 +203,8 @@ Resources:
                 set -euo pipefail
                 exec > >(tee -a /var/log/parquet-converter.log) 2>&1
 
-                # Hard safety watchdog: guarantee termination within 45 minutes no matter what fails
-                shutdown -h +45 "Parquet converter hard safety timeout" || true
+                # Hard safety watchdog: guarantee termination within 90 minutes no matter what fails
+                shutdown -h +90 "Parquet converter hard safety timeout" || true
 
                 REGION="${AWS::Region}"
                 ARTIFACT_BUCKET="${ArtifactBucketName}"
@@ -283,8 +283,9 @@ Resources:
                 /usr/local/bin/convert-to-parquet.sh \
                   -t "$WORK_DIR/data" \
                   -d "$TARGET_DATE" \
-                  -m 12GB \
-                  --threads 8 \
+                  --jobs 4 \
+                  --threads 4 \
+                  -m 6GB \
                   --temp-dir "$WORK_DIR/tmp"
 
                 PARQUET_COUNT=$(find "$WORK_DIR/data" -type f -name "*.parquet" | wc -l | tr -d ' ')
@@ -374,11 +375,11 @@ Resources:
     Type: AWS::Lambda::Function
     Metadata:
       com.aws.cloudformation.Context:
-        why: Launches ephemeral Graviton4 Spot EC2 converter with automatic Spot-to-On-Demand fallback and optional manual TargetDate backfill payload.
-        must: Run on managed python3.14 ARM64 runtime with zero external packaging dependencies.
+        why: Launches ephemeral Graviton4 Spot EC2 converter (c8g.4xlarge -> m8g.4xlarge Spot-only) with optional manual TargetDate backfill payload.
+        must: Run on managed python3.14 ARM64 runtime with zero external packaging dependencies and Spot-only capacity.
     Properties:
       FunctionName: !Sub "${AWS::StackName}-launcher"
-      Description: Launches ephemeral Spot c8g.2xlarge EC2 for nightly S3 raw-to-Parquet conversion with On-Demand fallback
+      Description: Launches ephemeral Spot c8g.4xlarge (fallback m8g.4xlarge Spot) EC2 for nightly S3 raw-to-Parquet conversion
       Runtime: python3.14
       Architectures:
         - arm64
@@ -422,19 +423,19 @@ Resources:
               primary_type = os.environ["PRIMARY_SPOT_TYPE"]
               fallback_type = os.environ["FALLBACK_SPOT_TYPE"]
 
-              attempts = [
-                  (primary_type, True),
-                  (fallback_type, True),
-                  (primary_type, False),
-              ]
+              attempts = [primary_type, fallback_type]
               errors = []
-              for instance_type, use_spot in attempts:
+              for instance_type in attempts:
                   params = {
                       "LaunchTemplate": {"LaunchTemplateId": lt_id, "Version": "$Latest"},
                       "InstanceType": instance_type,
                       "SubnetId": subnet_id,
                       "MinCount": 1,
                       "MaxCount": 1,
+                      "InstanceMarketOptions": {
+                          "MarketType": "spot",
+                          "SpotOptions": {"SpotInstanceType": "one-time"},
+                      },
                       "TagSpecifications": [
                           {
                               "ResourceType": "instance",
@@ -446,24 +447,18 @@ Resources:
                           }
                       ],
                   }
-                  if use_spot:
-                      params["InstanceMarketOptions"] = {
-                          "MarketType": "spot",
-                          "SpotOptions": {"SpotInstanceType": "one-time"},
-                      }
                   try:
                       resp = ec2.run_instances(**params)
                       iid = resp["Instances"][0]["InstanceId"]
-                      mode = "spot" if use_spot else "on-demand"
-                      print(json.dumps({"launched": iid, "instanceType": instance_type, "market": mode, "targetDate": target_date}))
-                      return {"instanceId": iid, "instanceType": instance_type, "market": mode, "targetDate": target_date}
+                      print(json.dumps({"launched": iid, "instanceType": instance_type, "market": "spot", "targetDate": target_date}))
+                      return {"instanceId": iid, "instanceType": instance_type, "market": "spot", "targetDate": target_date}
                   except ClientError as exc:
                       code = exc.response.get("Error", {}).get("Code", "Unknown")
-                      errors.append(f"{instance_type}({'spot' if use_spot else 'on-demand'}): {code}")
+                      errors.append(f"{instance_type}(spot): {code}")
                       if code not in ("InsufficientInstanceCapacity", "SpotMaxPriceTooLow", "InstanceLimitExceeded", "MaxSpotInstanceCountExceeded", "Unsupported"):
                           raise
 
-              raise RuntimeError("Failed launching Parquet converter instance across all fallbacks: " + "; ".join(errors))
+              raise RuntimeError("Failed launching Spot Parquet converter instance across all Spot pools: " + "; ".join(errors))
 
   ParquetConverterSchedulerRole:
     Type: AWS::IAM::Role
@@ -489,7 +484,7 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Metadata:
       com.aws.cloudformation.Context:
-        why: Triggers nightly S3-to-S3 Parquet conversion at 00:25 UTC every day (after calendar-aligned 00:06/00:21 UTC S3 syncs).
+        why: Triggers nightly S3-to-S3 Parquet conversion at 02:30 UTC every day (off-peak London Spot window).
         must: Run strictly in UTC without jitter distortion on date boundaries.
     Properties:
       Name: !Sub "${AWS::StackName}-daily"
