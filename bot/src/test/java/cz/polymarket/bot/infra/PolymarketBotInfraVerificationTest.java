@@ -130,6 +130,8 @@ class PolymarketBotInfraVerificationTest {
                 .contains("cron(25 0 * * ? *)")
                 .contains("MaxSpotInstanceCountExceeded")
                 .contains("ec2:CreateAction: RunInstances")
+                .contains("iam:CreateServiceLinkedRole")
+                .contains("iam:AWSServiceName: spot.amazonaws.com")
                 .contains("Default: c8g.2xlarge")
                 .contains("Default: m8g.2xlarge")
                 .contains("InstanceInitiatedShutdownBehavior: terminate")

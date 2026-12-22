@@ -361,6 +361,14 @@ Resources:
                 Action:
                   - iam:PassRole
                 Resource: !GetAtt ParquetConverterInstanceRole.Arn
+              - Sid: CreateEc2SpotServiceLinkedRoleIfMissing
+                Effect: Allow
+                Action:
+                  - iam:CreateServiceLinkedRole
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot"
+                Condition:
+                  StringEquals:
+                    iam:AWSServiceName: spot.amazonaws.com
 
   ParquetConverterLauncherFunction:
     Type: AWS::Lambda::Function
