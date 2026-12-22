@@ -132,6 +132,8 @@ class PolymarketBotInfraVerificationTest {
                 .contains("ec2:CreateAction: RunInstances")
                 .contains("iam:CreateServiceLinkedRole")
                 .contains("iam:AWSServiceName: spot.amazonaws.com")
+                .contains("role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot")
+                .contains("duckdb-cli-linux-arm64.tar.gz")
                 .contains("Default: c8g.2xlarge")
                 .contains("Default: m8g.2xlarge")
                 .contains("InstanceInitiatedShutdownBehavior: terminate")
