@@ -77,7 +77,7 @@ class BacktestResourceTest {
                 .then()
                 .statusCode(200)
                 .contentType(ContentType.JSON)
-                .body("defaultStrategy", equalTo("AlmachMakerStrategy"))
+                .body("defaultStrategy", equalTo("LatencyDataCollectingNoopStrategy"))
                 .body("defaultInitialCapital", equalTo(10000.0f))
                 .body("defaultTakerClobLatencyMs", equalTo(100))
                 .body("defaultMakerClobLatencyMs", equalTo(25))
@@ -111,7 +111,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "AlmachMakerStrategy",
+                        "strategyName", "LatencyDataCollectingNoopStrategy",
                         "strategyParams", Map.of("unknownParam", 123)))
                 .when().post("/api/backtest/run")
                 .then()
@@ -121,7 +121,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "AlmachMakerStrategy",
+                        "strategyName", "LatencyDataCollectingNoopStrategy",
                         "takerClobLatencyMs", -10))
                 .when().post("/api/backtest/run")
                 .then()
@@ -131,7 +131,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "AlmachMakerStrategy",
+                        "strategyName", "LatencyDataCollectingNoopStrategy",
                         "makerClobLatencyMs", -5))
                 .when().post("/api/backtest/run")
                 .then()
@@ -141,7 +141,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "AlmachMakerStrategy",
+                        "strategyName", "LatencyDataCollectingNoopStrategy",
                         "maxTakerClobLatencyMs", -5))
                 .when().post("/api/backtest/run")
                 .then()
@@ -151,7 +151,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "AlmachMakerStrategy",
+                        "strategyName", "LatencyDataCollectingNoopStrategy",
                         "timeframe", "10m"))
                 .when().post("/api/backtest/run")
                 .then()
@@ -161,7 +161,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "AlmachMakerStrategy",
+                        "strategyName", "LatencyDataCollectingNoopStrategy",
                         "binanceDelayMs", -5))
                 .when().post("/api/backtest/run")
                 .then()
@@ -223,12 +223,12 @@ class BacktestResourceTest {
                 .contentType(ContentType.JSON)
                 .body(Map.of(
                         "label", "Integration Test Run",
-                        "strategyName", "AlmachMakerStrategy",
+                        "strategyName", "LatencyDataCollectingNoopStrategy",
                         "symbol", "BTCUSDT",
                         "startDate", "2026-08-01",
                         "endDate", "2026-08-01",
                         "initialCapital", 5000.0,
-                        "strategyParams", Map.of("minTauMs", 4000)
+                        "strategyParams", Map.of("timeframeCode", "15m")
                 ))
                 .when().post("/api/backtest/run")
                 .then()
@@ -237,7 +237,7 @@ class BacktestResourceTest {
                 .body("jobId", notNullValue())
                 .body("runId", notNullValue())
                 .body("label", equalTo("Integration Test Run"))
-                .body("strategyName", equalTo("AlmachMakerStrategy"))
+                .body("strategyName", equalTo("LatencyDataCollectingNoopStrategy"))
                 .body("symbol", equalTo("BTCUSDT"))
                 .body("timeframe", equalTo("15m"))
                 .extract();
@@ -261,12 +261,12 @@ class BacktestResourceTest {
         var mergedSubmit = given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "AlmachMakerStrategy",
+                        "strategyName", "LatencyDataCollectingNoopStrategy",
                         "symbol", "BTCUSDT",
                         "startDate", "2026-08-01",
                         "endDate", "2026-08-01",
                         "initialCapital", 5000.0,
-                        "strategyParams", Map.of("minTauMs", 4000)
+                        "strategyParams", Map.of("timeframeCode", "15m")
                 ))
                 .when().post("/api/backtest/run")
                 .then()
@@ -290,12 +290,12 @@ class BacktestResourceTest {
         var forcedSubmit = given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "AlmachMakerStrategy",
+                        "strategyName", "LatencyDataCollectingNoopStrategy",
                         "symbol", "BTCUSDT",
                         "startDate", "2026-08-01",
                         "endDate", "2026-08-01",
                         "initialCapital", 5000.0,
-                        "strategyParams", Map.of("minTauMs", 4000),
+                        "strategyParams", Map.of("timeframeCode", "15m"),
                         "forceNewRun", true
                 ))
                 .when().post("/api/backtest/run")
@@ -330,7 +330,7 @@ class BacktestResourceTest {
                 .body("summary.timeframe", equalTo("15m"))
                 .body("config.timeframe", equalTo("15m"))
                 .body("config.initialCapital", equalTo(5000.0f))
-                .body("config.strategyOverrides.minTauMs", equalTo(4000));
+                .body("config.strategyParams.timeframeCode", equalTo("15m"));
 
         given()
                 .queryParam("timeframe", "15m")
@@ -387,8 +387,8 @@ class BacktestResourceTest {
     }
 
     @Test
-    @DisplayName("POST /api/backtest/run with timeframe=5m should auto-adapt maxTauMs and persist 5m run")
-    void shouldRunFiveMinuteBacktestWithAutoAdaptedMaxTauMs() throws Exception {
+    @DisplayName("POST /api/backtest/run with timeframe=5m should persist 5m run and record timeframeCode override")
+    void shouldRunFiveMinuteBacktestAndPersistTimeframeCodeOverride() throws Exception {
         long tStart5m = 1785542400L; // 2026-08-01 00:00:00 UTC
         Path pm5mFile = datasetService.getPolymarketMarketFile("BTCUSDT", Timeframe.FIVE_MINUTES, tStart5m);
         Path twapFile = datasetService.getPolymarketCryptoTwap60sFile("BTCUSDT", "2026-08-01");
@@ -424,7 +424,7 @@ class BacktestResourceTest {
         var submitResp = given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "AlmachMakerStrategy",
+                        "strategyName", "LatencyDataCollectingNoopStrategy",
                         "symbol", "BTCUSDT",
                         "timeframe", "5m",
                         "startDate", "2026-08-01",
@@ -459,7 +459,7 @@ class BacktestResourceTest {
                 .body("summary.timeframe", equalTo("5m"))
                 .body("config.timeframe", equalTo("5m"))
                 .body("config.strategyParams.timeframeCode", equalTo("5m"))
-                .body("config.strategyParams.maxTauMs", equalTo(285000));
+                .body("config.strategyOverrides.timeframeCode", equalTo("5m"));
 
         given()
                 .queryParam("timeframe", "5m")
@@ -480,7 +480,7 @@ class BacktestResourceTest {
         given()
                 .contentType(ContentType.JSON)
                 .body(Map.of(
-                        "strategyName", "AlmachMakerStrategy",
+                        "strategyName", "LatencyDataCollectingNoopStrategy",
                         "symbol", "BTCUSDT",
                         "timeframe", "15m",
                         "startDate", "2026-09-20",
@@ -501,7 +501,7 @@ class BacktestResourceTest {
     @DisplayName("listJobs and getJobStatus should return null totalMarkets without NPE when job is still QUEUED")
     void shouldReturnNullTotalMarketsWithoutNpeForQueuedJob() {
         BacktestJob queuedJob = new BacktestJob(new BacktestRunRequest(
-                null, "AlmachMakerStrategy", "BTCUSDT", "15m", "2026-10-12", "2026-11-21",
+                null, "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", "2026-10-12", "2026-11-21",
                 false, 10000.0, 100L, null, 25L, 0L, null, null, null, 0.0, 106L, 14L, 53L, Map.of(), false, false
         ));
 
@@ -513,7 +513,7 @@ class BacktestResourceTest {
                 mockJobManager,
                 Mockito.mock(StrategyParameterService.class),
                 datasetService,
-                "AlmachMakerStrategy",
+                "LatencyDataCollectingNoopStrategy",
                 "2026-10-12",
                 10000.0,
                 100L,
@@ -555,7 +555,7 @@ class BacktestResourceTest {
                 .contentType(ContentType.JSON)
                 .body("""
                         {
-                          "strategyName": "AlmachMakerStrategy",
+                          "strategyName": "LatencyDataCollectingNoopStrategy",
                           "symbol": "BTCUSDT",
                           "startDate": "2026-08-01",
                           "endDate": "2026-08-01",
@@ -572,7 +572,7 @@ class BacktestResourceTest {
                 .contentType(ContentType.JSON)
                 .body("""
                         {
-                          "strategyName": "AlmachMakerStrategy",
+                          "strategyName": "LatencyDataCollectingNoopStrategy",
                           "symbol": "BTCUSDT",
                           "startDate": "2026-08-01",
                           "endDate": "2026-08-01",

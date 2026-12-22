@@ -1262,23 +1262,25 @@ public class StrategyTradingEngine {
             stratThread.start();
             maintThread.start();
 
-            polyBoltClient.attachStrategyConsumer(new RawWebSocketListener() {
-                @Override
-                public void onMessage(String rawJson, long recvTs) {
-                    onRawPolyBoltFrame(rawJson, recvTs);
-                }
-
-                @Override
-                public void onMessageBytes(TimestampedFrame frame) {
-                    if (frame != null) {
-                        onRawPolyBoltFrame(frame.rawText(), frame.recvTs());
+            if (polyBoltClient.isEnabled()) {
+                polyBoltClient.attachStrategyConsumer(new RawWebSocketListener() {
+                    @Override
+                    public void onMessage(String rawJson, long recvTs) {
+                        onRawPolyBoltFrame(rawJson, recvTs);
                     }
-                }
-            }, this.marketStrategyThread);
 
-            if (!polyBoltClient.isStreamsActive() && polyBoltClient.hasCredentials()) {
-                polyBoltClient.startCollectorStreams(symbol, null, null);
-                this.polyBoltStartedByEngine = true;
+                    @Override
+                    public void onMessageBytes(TimestampedFrame frame) {
+                        if (frame != null) {
+                            onRawPolyBoltFrame(frame.rawText(), frame.recvTs());
+                        }
+                    }
+                }, this.marketStrategyThread);
+
+                if (!polyBoltClient.isStreamsActive() && polyBoltClient.hasCredentials()) {
+                    polyBoltClient.startCollectorStreams(symbol, null, null);
+                    this.polyBoltStartedByEngine = true;
+                }
             }
 
             binanceConnector.startSpotAggTradesBatch(symbol, this::onRawBinanceFrameBatch, this.marketStrategyThread);
@@ -2269,7 +2271,7 @@ public class StrategyTradingEngine {
                                     nextMarket.noTokenId(),
                                     true
                             );
-                        } else if (!polyBoltClient.isTwapEnabled()
+                        } else if (!polyBoltClient.isEnabled()
                                 && nextMarket.startSec() > inst.coreEngine.getActiveCandleStartSec()) {
                             if (inst.paperExecutionEngine != null) {
                                 inst.paperExecutionEngine.clearAllRestingOrders();
@@ -2819,8 +2821,9 @@ public class StrategyTradingEngine {
                 ok = false;
             }
         }
-        if ((polyBoltClient.isTwapEnabled() && polyBoltClient.getTwapState() != ConnectionState.CONNECTED)
-                || polyBoltClient.getCryptoPriceState() != ConnectionState.CONNECTED) {
+        if (polyBoltClient.isEnabled()
+                && (polyBoltClient.getTwapState() != ConnectionState.CONNECTED
+                        || polyBoltClient.getCryptoPriceState() != ConnectionState.CONNECTED)) {
             issues.add("PolyBolt WebSocket streams are not CONNECTED");
             ok = false;
         }

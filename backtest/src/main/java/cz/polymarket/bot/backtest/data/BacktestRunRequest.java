@@ -32,10 +32,10 @@ import java.util.Map;
  */
 @Schema(name = "BacktestRunRequest", description = "Parameters for executing a backtest simulation run")
 public record BacktestRunRequest(
-        @Schema(description = "Optional custom label for the backtest run", examples = "AlmachMaker tight edge")
+        @Schema(description = "Optional custom label for the backtest run", examples = "Baseline run")
         String label,
 
-        @Schema(description = "Optional trading strategy name to execute (default AlmachMakerStrategy)", examples = "AlmachMakerStrategy")
+        @Schema(description = "Optional trading strategy name to execute (default LatencyDataCollectingNoopStrategy)", examples = "LatencyDataCollectingNoopStrategy")
         String strategyName,
 
         @Schema(description = "Optional symbol to evaluate (default BTCUSDT)", examples = "BTCUSDT")

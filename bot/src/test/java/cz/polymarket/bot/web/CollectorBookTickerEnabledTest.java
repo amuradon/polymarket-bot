@@ -43,7 +43,9 @@ class CollectorBookTickerEnabledTest {
         public Map<String, String> getConfigOverrides() {
             return Map.of(
                     "polymarket.collector.binance.spot-book-ticker-enabled", "true",
-                    "polymarket.collector.binance.futures-book-ticker-enabled", "true"
+                    "polymarket.collector.binance.futures-book-ticker-enabled", "true",
+                    "polymarket.connector.polybolt.enabled", "true",
+                    "polymarket.connector.chainlink-api-key", "test-chainlink-key"
             );
         }
     }

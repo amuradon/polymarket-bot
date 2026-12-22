@@ -41,7 +41,7 @@ class DailyOrderLatencyStorageManagerTest {
         );
         OrderLatencySample s2 = new OrderLatencySample(
                 ts2, OrderLatencyCategory.MAKER_CANCEL, OrderLatencySource.LIVE_ORDER,
-                "almach-5m", "5m", 110_000L, 0.0, 188.40, 188.40, 199.80, 12L, true, "OK"
+                "latency-5m", "5m", 110_000L, 0.0, 188.40, 188.40, 199.80, 12L, true, "OK"
         );
         OrderLatencySample s3 = new OrderLatencySample(
                 ts3, OrderLatencyCategory.BASELINE_TIME, OrderLatencySource.PROBE,

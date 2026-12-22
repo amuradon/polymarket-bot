@@ -33,7 +33,7 @@ class StrategyRegistryTest {
     @DisplayName("Should retrieve strategy by exact or case-insensitive name")
     void shouldFindStrategyByName() {
         TradingStrategy s1 = new DummyStrategy("CustomMomentumStrategy");
-        TradingStrategy s2 = new DummyStrategy("AlmachMakerStrategy");
+        TradingStrategy s2 = new DummyStrategy("LatencyDataCollectingNoopStrategy");
 
         StrategyRegistry registry = new StrategyRegistry(Map.of(
                 s1.getName(), s1,
@@ -42,11 +42,12 @@ class StrategyRegistryTest {
 
         assertThat(registry.getStrategy("CustomMomentumStrategy")).isSameAs(s1);
         assertThat(registry.getStrategy("custommomentumstrategy")).isSameAs(s1);
-        assertThat(registry.getStrategy("AlmachMakerStrategy")).isSameAs(s2);
-        assertThat(registry.getStrategy("almach_maker")).isSameAs(s2);
-        assertThat(registry.getStrategy("almach-maker")).isSameAs(s2);
-        assertThat(registry.getStrategy("AlmachMaker")).isSameAs(s2);
-        assertThat(registry.getAvailableStrategies()).containsExactlyInAnyOrder("CustomMomentumStrategy", "AlmachMakerStrategy");
+        assertThat(registry.getStrategy("LatencyDataCollectingNoopStrategy")).isSameAs(s2);
+        assertThat(registry.getStrategy("latency_data_collecting_noop")).isSameAs(s2);
+        assertThat(registry.getStrategy("latency-data-collecting-noop")).isSameAs(s2);
+        assertThat(registry.getStrategy("LatencyDataCollectingNoop")).isSameAs(s2);
+        assertThat(registry.getAvailableStrategies()).containsExactlyInAnyOrder(
+                "CustomMomentumStrategy", "LatencyDataCollectingNoopStrategy");
     }
 
     @Test

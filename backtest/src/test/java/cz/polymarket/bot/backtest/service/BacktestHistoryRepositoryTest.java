@@ -61,14 +61,14 @@ class BacktestHistoryRepositoryTest {
         );
         ExecutionMetrics em1 = new ExecutionMetrics(17L, 5L, 6L, 11L, 1L, 3L, 1L);
         BacktestRunConfig cfg1 = new BacktestRunConfig(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-03",
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-03",
                 10000.0, 100L, 0L, 25L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 25L, Map.of(),
                 Map.of("minTauMs", 2000L, "maxSpread", 0.026),
                 Map.of()
         );
         BacktestResult res1 = new BacktestResult(
-                "run-1", "Almach Default", "AlmachMakerStrategy", "BTCUSDT",
+                "run-1", "Baseline Default", "LatencyDataCollectingNoopStrategy", "BTCUSDT",
                 Instant.parse("2026-08-04T10:00:00Z"), 150L, 4, cfg1,
                 CALC.calculate(r1Trades, 10000.0, 3.0),
                 em1,
@@ -84,14 +84,14 @@ class BacktestHistoryRepositoryTest {
         );
         ExecutionMetrics em2 = new ExecutionMetrics(2L, 1L, 1L, 1L, 0L, 0L, 0L);
         BacktestRunConfig cfg2 = new BacktestRunConfig(
-                "AlmachMakerStrategy", "BTCUSDT", "5m", "2026-08-01", "2026-08-03",
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "5m", "2026-08-01", "2026-08-03",
                 10000.0, 220L, 0L, 25L, 120L, "HEURISTIC_ONLY", "PESSIMISTIC", Map.of("seed", 42L), 0.0, 106L, 14L, 53L,
                 "BOOK_DELTA_FIFO", 15L, Map.of("SpotTwapIndicator.microVwapTauMs", 50.0),
                 Map.of("minTauMs", 5000L, "maxSpread", 0.026),
                 Map.of("minTauMs", 5000L)
         );
         BacktestResult res2 = new BacktestResult(
-                "run-2", "Almach Tau 5s", "AlmachMakerStrategy", "BTCUSDT",
+                "run-2", "Custom Tau 5s", "LatencyDataCollectingNoopStrategy", "BTCUSDT",
                 Instant.parse("2026-08-04T11:00:00Z"), 120L, 4, cfg2,
                 CALC.calculate(List.of(r2t1), 10000.0, 3.0),
                 em2,
@@ -224,62 +224,62 @@ class BacktestHistoryRepositoryTest {
     @DisplayName("Should match configHash across Integer/Long param types and merge appended/backfilled/overwritten days chronologically")
     void shouldMatchConfigHashAndMergeDaysChronologically(@TempDir Path tempDir) {
         String hashWithInt = BacktestRunConfig.computeConfigHash(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
                 "STATIC", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 25L, Map.of(),
                 Map.of("minTauMs", 2000, "maxSpread", 0.026));
         String hashWithLong = BacktestRunConfig.computeConfigHash(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
                 "STATIC", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 25L, Map.of(),
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentTimeframe = BacktestRunConfig.computeConfigHash(
-                "AlmachMakerStrategy", "BTCUSDT", "5m", 10000.0, 100L, 0L, 25L, 0L,
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "5m", 10000.0, 100L, 0L, 25L, 0L,
                 "STATIC", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 25L, Map.of(),
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentMaxTakerStatic = BacktestRunConfig.computeConfigHash(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", 10000.0, 100L, 3000L, 25L, 0L,
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", 10000.0, 100L, 3000L, 25L, 0L,
                 "STATIC", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 25L, Map.of(),
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentMaker = BacktestRunConfig.computeConfigHash(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 40L, 0L,
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 40L, 0L,
                 "STATIC", "EMPIRICAL", Map.of(), -0.01, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 25L, Map.of(),
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentUserWs = BacktestRunConfig.computeConfigHash(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 120L,
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 120L,
                 "STATIC", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 25L, Map.of(),
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentMode = BacktestRunConfig.computeConfigHash(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
                 "HEURISTIC_ONLY", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 25L, Map.of(),
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashHeuristicIgnoresMaxTaker = BacktestRunConfig.computeConfigHash(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", 10000.0, 100L, 3000L, 25L, 0L,
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", 10000.0, 100L, 3000L, 25L, 0L,
                 "HEURISTIC_ONLY", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 25L, Map.of(),
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentPreset = BacktestRunConfig.computeConfigHash(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
                 "HEURISTIC_ONLY", "SEVERE", Map.of(), 0.0, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 25L, Map.of(),
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentFillMode = BacktestRunConfig.computeConfigHash(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
                 "STATIC", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                 "BOOK_DELTA_FIFO", 25L, Map.of(),
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentPtbDelay = BacktestRunConfig.computeConfigHash(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
                 "STATIC", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 10L, Map.of(),
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
         String hashDifferentIndicator = BacktestRunConfig.computeConfigHash(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", 10000.0, 100L, 0L, 25L, 0L,
                 "STATIC", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 25L, Map.of("SpotTwapIndicator.microVwapTauMs", 50.0),
                 Map.of("maxSpread", 0.026, "minTauMs", 2000L));
@@ -302,13 +302,13 @@ class BacktestHistoryRepositoryTest {
 
         TradeRecord day2Trade = new TradeRecord("2026-08-02T00:10:00Z", day2T1, TradeDirection.UP, 0.50, 1.00, 100.0, 200.0, 2.0, 100.0, "Resolution", 0.70, 0.50, 0.20, true, 10100.0);
         BacktestRunConfig initialCfg = new BacktestRunConfig(
-                "AlmachMakerStrategy", "BTCUSDT", "15m", "2026-08-02", "2026-08-02",
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", "2026-08-02", "2026-08-02",
                 10000.0, 100L, 0L, 25L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 25L, Map.of(),
                 Map.of("minTauMs", 2000, "maxSpread", 0.026), Map.of()
         );
         BacktestResult initialRes = new BacktestResult(
-                "run-merge", "AlmachMakerStrategy (2026-08-02 .. 2026-08-02)", "AlmachMakerStrategy", "BTCUSDT",
+                "run-merge", "LatencyDataCollectingNoopStrategy (2026-08-02 .. 2026-08-02)", "LatencyDataCollectingNoopStrategy", "BTCUSDT",
                 Instant.parse("2026-08-02T23:00:00Z"), 50L, 1, initialCfg,
                 CALC.calculate(List.of(day2Trade), 10000.0, 1.0),
                 new ExecutionMetrics(3L, 1L, 1L, 2L, 0L, 1L, 0L),
@@ -341,7 +341,7 @@ class BacktestHistoryRepositoryTest {
 
             assertThat(merged.mergedIntoExisting()).isTrue();
             assertThat(merged.skippedDays()).isEqualTo(1);
-            assertThat(merged.label()).isEqualTo("AlmachMakerStrategy [15m] (2026-08-01 .. 2026-08-03)");
+            assertThat(merged.label()).isEqualTo("LatencyDataCollectingNoopStrategy [15m] (2026-08-01 .. 2026-08-03)");
             assertThat(merged.config().startDate()).isEqualTo("2026-08-01");
             assertThat(merged.config().endDate()).isEqualTo("2026-08-03");
             assertThat(merged.trades()).hasSize(3);
@@ -413,7 +413,7 @@ class BacktestHistoryRepositoryTest {
         List<TradeRecord> trades350 = trades600.subList(0, 350);
 
         BacktestRunConfig cfg = new BacktestRunConfig(
-                "AlmachMakerStrategy", "BTCUSDT", "5m", "2026-08-01", "2026-08-03",
+                "LatencyDataCollectingNoopStrategy", "BTCUSDT", "5m", "2026-08-01", "2026-08-03",
                 10000.0, 100L, 0L, 25L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                 "TRADE_CORRELATED_FIFO", 25L, Map.of(),
                 Map.of("minTauMs", 2000L), Map.of()
@@ -421,7 +421,7 @@ class BacktestHistoryRepositoryTest {
         BacktestResult largeRun1 = new BacktestResult(
                 "1c2bf32f-7ffa-4980-ae14-f3bf408a6f48",
                 "Oracle Large 600",
-                "AlmachMakerStrategy",
+                "LatencyDataCollectingNoopStrategy",
                 "BTCUSDT",
                 Instant.parse("2026-08-04T10:00:00Z"),
                 250L,
@@ -437,7 +437,7 @@ class BacktestHistoryRepositoryTest {
         BacktestResult largeRun2 = new BacktestResult(
                 "6493f360-d36a-4140-a6d1-2dbcfa02e57c",
                 "Oracle Large 350",
-                "AlmachMakerStrategy",
+                "LatencyDataCollectingNoopStrategy",
                 "BTCUSDT",
                 Instant.parse("2026-08-04T11:00:00Z"),
                 190L,

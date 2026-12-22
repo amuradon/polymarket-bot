@@ -17,7 +17,6 @@ import org.jctools.queues.MpscUnboundedArrayQueue;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
@@ -26,13 +25,13 @@ import java.util.function.Supplier;
 /**
  * Resilient WebSocket client for Polymarket PolyBolt v2 ({@code wss://ws-live-v2.polymarket.com/ws}).
  * <p>
- * Maintains single-stream authenticated connections on {@link MarketWebSocketRuntime} ({@code CPU #1}) for
- * {@code price.crypto} (spot reference price with explicit {@code provider} pin) and optionally
- * {@code price.crypto.twap} (60-second Chainlink TWAP, opened only when {@code chainlink_api_key} is configured),
- * delivering raw frames continuously to the Data Collector ({@code CPU #0}) while optionally fanning out
- * to a dedicated lock-free Strategy {@link MpscUnboundedArrayQueue} ({@code CPU #2}) strictly when a
- * strategy consumer is attached. When the strategy consumer is detached ({@code OFF} mode), the strategy
- * queue is cleared and receives zero frames.
+ * Maintains optional single-stream authenticated Chainlink connections on {@link MarketWebSocketRuntime}
+ * ({@code CPU #1}) for {@code price.crypto} (Chainlink spot reference price) and {@code price.crypto.twap}
+ * (60-second Chainlink TWAP). Both streams are disabled by default ({@code polymarket.connector.polybolt.enabled=false})
+ * and require a non-blank {@code chainlink_api_key} when enabled. When active, raw frames are delivered continuously
+ * to the Data Collector ({@code CPU #0}) while optionally fanning out to a dedicated lock-free Strategy
+ * {@link MpscUnboundedArrayQueue} ({@code CPU #2}) strictly when a strategy consumer is attached. When the strategy
+ * consumer is detached ({@code OFF} mode), the strategy queue is cleared and receives zero frames.
  */
 @ApplicationScoped
 public class PolymarketPolyBoltClient {
@@ -48,8 +47,8 @@ public class PolymarketPolyBoltClient {
     private volatile String apiKey;
     private volatile String secret;
     private volatile String passphrase;
+    private final boolean enabled;
     private final String chainlinkApiKey;
-    private final String resolvedCryptoProvider;
     private final long reconnectDelayMs;
     private final long pingIntervalMs;
     private final long dataIdleTimeoutMs;
@@ -71,8 +70,8 @@ public class PolymarketPolyBoltClient {
      * @param apiKey           Polymarket CLOB API key required for gated PolyBolt channels
      * @param secret           Polymarket CLOB API secret required for gated PolyBolt channels
      * @param passphrase       Polymarket CLOB API passphrase required for gated PolyBolt channels
-     * @param chainlinkApiKey  optional Chainlink Data Streams username ({@code chainlink_api_key}) enabling Chainlink channels including {@code price.crypto.twap}
-     * @param cryptoProvider   PolyBolt {@code price.crypto} provider pin ({@code auto}, {@code pyth}, {@code binance}, or {@code chainlink})
+     * @param enabled           whether Chainlink PolyBolt streams ({@code price.crypto} and {@code price.crypto.twap}) are enabled (default {@code false})
+     * @param chainlinkApiKey   Chainlink Data Streams username ({@code chainlink_api_key}), required when {@code enabled} is {@code true}
      * @param reconnectDelayMs  delay in milliseconds before attempting reconnection
      * @param pingIntervalMs    interval in milliseconds for sending WebSocket ping frames
      * @param dataIdleTimeoutMs maximum allowed silence without non-heartbeat data frames in milliseconds ({@code 0} disables)
@@ -88,10 +87,10 @@ public class PolymarketPolyBoltClient {
             Optional<String> secret,
             @ConfigProperty(name = "polymarket.connector.passphrase")
             Optional<String> passphrase,
+            @ConfigProperty(name = "polymarket.connector.polybolt.enabled", defaultValue = "false")
+            boolean enabled,
             @ConfigProperty(name = "polymarket.connector.chainlink-api-key")
             Optional<String> chainlinkApiKey,
-            @ConfigProperty(name = "polymarket.connector.polybolt.crypto-provider", defaultValue = "auto")
-            String cryptoProvider,
             @ConfigProperty(name = "polymarket.connector.ws.reconnect-delay-ms", defaultValue = "3000")
             long reconnectDelayMs,
             @ConfigProperty(name = "polymarket.connector.ws.ping-interval-ms", defaultValue = "10000")
@@ -105,37 +104,20 @@ public class PolymarketPolyBoltClient {
             throw new IllegalArgumentException("dataIdleTimeoutMs must be non-negative");
         }
         String normalizedChainlinkKey = chainlinkApiKey != null ? chainlinkApiKey.map(String::trim).orElse("") : "";
-        String resolvedProvider = resolveCryptoProvider(cryptoProvider, normalizedChainlinkKey);
+        if (enabled && normalizedChainlinkKey.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "polymarket.connector.polybolt.enabled=true requires a non-empty polymarket.connector.chainlink-api-key");
+        }
         this.marketWsRuntime = marketWsRuntime;
         this.wsUrl = wsUrl;
         this.apiKey = apiKey != null ? apiKey.map(String::trim).orElse("") : "";
         this.secret = secret != null ? secret.map(String::trim).orElse("") : "";
         this.passphrase = passphrase != null ? passphrase.map(String::trim).orElse("") : "";
+        this.enabled = enabled;
         this.chainlinkApiKey = normalizedChainlinkKey;
-        this.resolvedCryptoProvider = resolvedProvider;
         this.reconnectDelayMs = reconnectDelayMs;
         this.pingIntervalMs = pingIntervalMs;
         this.dataIdleTimeoutMs = dataIdleTimeoutMs;
-    }
-
-    private static String resolveCryptoProvider(String configuredProvider, String chainlinkKey) {
-        String normalized = configuredProvider != null ? configuredProvider.trim().toLowerCase(Locale.ROOT) : "auto";
-        if (normalized.isEmpty() || "auto".equals(normalized)) {
-            return chainlinkKey.isEmpty() ? "pyth" : "chainlink";
-        }
-        if ("pyth".equals(normalized) || "binance".equals(normalized)) {
-            return normalized;
-        }
-        if ("chainlink".equals(normalized)) {
-            if (chainlinkKey.isEmpty()) {
-                throw new IllegalArgumentException(
-                        "polymarket.connector.polybolt.crypto-provider='chainlink' requires a non-empty polymarket.connector.chainlink-api-key");
-            }
-            return "chainlink";
-        }
-        throw new IllegalArgumentException(
-                "Unsupported polymarket.connector.polybolt.crypto-provider='" + configuredProvider
-                        + "' (supported: auto, pyth, binance, chainlink)");
     }
 
     @PreDestroy
@@ -174,45 +156,45 @@ public class PolymarketPolyBoltClient {
     }
 
     /**
-     * Starts authenticated PolyBolt collector stream(s) on {@code CPU #0}: always opens {@code price.crypto}
-     * with the resolved provider ({@code pyth}, {@code binance}, or {@code chainlink}), and opens
-     * {@code price.crypto.twap} only when {@link #isTwapEnabled()} is {@code true} (requires {@code chainlink_api_key}).
+     * Starts authenticated Chainlink PolyBolt collector streams ({@code price.crypto} and {@code price.crypto.twap})
+     * on {@code CPU #0} when {@link #isEnabled()} is {@code true}. When disabled (the default), stops any existing
+     * streams and returns without opening WebSocket connections.
      *
      * @param symbol              trading symbol (e.g. {@code BTCUSDT}), normalized to PolyBolt symbol (e.g. {@code btcusd})
      * @param cryptoPriceListener collector listener receiving {@code price.crypto} frames
-     * @param twapListener        collector listener receiving {@code price.crypto.twap} frames (unused when TWAP is disabled)
+     * @param twapListener        collector listener receiving {@code price.crypto.twap} frames
      */
     public synchronized void startCollectorStreams(
             String symbol,
             RawWebSocketListener cryptoPriceListener,
             RawWebSocketListener twapListener) {
         stopCollectorStreams();
+        if (!enabled) {
+            Log.info("PolyBolt Chainlink streams (price.crypto, price.crypto.twap) are disabled (polymarket.connector.polybolt.enabled=false)");
+            return;
+        }
         String polyBoltSymbol = PolymarketMarketInfo.normalizePolyBoltSymbol(symbol);
 
         ReconnectingWebSocketStream newCryptoStream = createAuthenticatedStream(
                 "POLYMARKET-POLYBOLT-CRYPTO-PRICE",
-                buildCryptoPriceSubscribeMessage(polyBoltSymbol, this.resolvedCryptoProvider),
+                buildCryptoPriceSubscribeMessage(polyBoltSymbol),
                 () -> this.cryptoPriceStream,
                 cryptoPriceListener
         );
         newCryptoStream.setDisconnectListener(this.disconnectListener);
-        this.cryptoPriceStream = newCryptoStream;
-        newCryptoStream.start();
 
-        if (isTwapEnabled()) {
-            ReconnectingWebSocketStream newTwapStream = createAuthenticatedStream(
-                    "POLYMARKET-POLYBOLT-TWAP",
-                    buildTwapSubscribeMessage(polyBoltSymbol),
-                    () -> this.twapStream,
-                    twapListener
-            );
-            newTwapStream.setDisconnectListener(this.disconnectListener);
-            this.twapStream = newTwapStream;
-            newTwapStream.start();
-        } else {
-            Log.infof("PolyBolt price.crypto.twap stream disabled (no chainlink_api_key configured); streaming price.crypto via provider='%s'",
-                    this.resolvedCryptoProvider);
-        }
+        ReconnectingWebSocketStream newTwapStream = createAuthenticatedStream(
+                "POLYMARKET-POLYBOLT-TWAP",
+                buildTwapSubscribeMessage(polyBoltSymbol),
+                () -> this.twapStream,
+                twapListener
+        );
+        newTwapStream.setDisconnectListener(this.disconnectListener);
+
+        this.cryptoPriceStream = newCryptoStream;
+        this.twapStream = newTwapStream;
+        newCryptoStream.start();
+        newTwapStream.start();
     }
 
     /**
@@ -408,13 +390,12 @@ public class PolymarketPolyBoltClient {
     }
 
     /**
-     * Returns whether the Chainlink-exclusive {@code price.crypto.twap} stream is enabled
-     * (requires a non-blank {@code chainlink_api_key}).
+     * Returns whether the Chainlink PolyBolt streams ({@code price.crypto} and {@code price.crypto.twap}) are enabled.
      *
-     * @return {@code true} when {@code chainlink_api_key} is configured
+     * @return {@code true} when {@code polymarket.connector.polybolt.enabled=true} (with a non-blank {@code chainlink_api_key})
      */
-    public boolean isTwapEnabled() {
-        return !chainlinkApiKey.isEmpty();
+    public boolean isEnabled() {
+        return enabled;
     }
 
     private void enqueueForStrategyIfAttached(TimestampedFrame frame) {
@@ -606,10 +587,10 @@ public class PolymarketPolyBoltClient {
                 + "]}";
     }
 
-    private static String buildCryptoPriceSubscribeMessage(String polyBoltSymbol, String provider) {
+    private static String buildCryptoPriceSubscribeMessage(String polyBoltSymbol) {
         return "{\"op\":\"subscribe\",\"rid\":\"s1\",\"subscriptions\":["
                 + "{\"channel\":\"price.crypto\",\"filter\":{\"symbol\":\"" + polyBoltSymbol
-                + "\",\"provider\":\"" + provider + "\"}}"
+                + "\",\"provider\":\"chainlink\"}}"
                 + "]}";
     }
 

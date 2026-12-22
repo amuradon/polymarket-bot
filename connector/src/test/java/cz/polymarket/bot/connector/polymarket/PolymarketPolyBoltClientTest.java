@@ -99,13 +99,13 @@ class PolymarketPolyBoltClientTest {
                 Optional.of("test-api-key"),
                 Optional.of("test-secret"),
                 Optional.of("test-passphrase"),
+                true,
                 Optional.of("test-chainlink-key"),
-                "auto",
                 200L,
                 5000L,
                 30_000L
         );
-        assertThat(client.isTwapEnabled()).isTrue();
+        assertThat(client.isEnabled()).isTrue();
 
         List<String> collectorTwap = new CopyOnWriteArrayList<>();
         List<String> collectorCrypto = new CopyOnWriteArrayList<>();
@@ -168,8 +168,8 @@ class PolymarketPolyBoltClientTest {
                 Optional.empty(),
                 Optional.empty(),
                 Optional.empty(),
-                Optional.empty(),
-                "auto",
+                true,
+                Optional.of("test-chainlink-key"),
                 200L,
                 5000L,
                 30_000L
@@ -218,8 +218,8 @@ class PolymarketPolyBoltClientTest {
                 Optional.of("test-api-key"),
                 Optional.of("test-secret"),
                 Optional.of("test-passphrase"),
+                true,
                 Optional.of("test-chainlink-key"),
-                "auto",
                 50L,
                 60L,
                 160L
@@ -246,102 +246,50 @@ class PolymarketPolyBoltClientTest {
     }
 
     @Test
-    void shouldUsePythAndDisableTwapStreamWhenChainlinkApiKeyIsMissing() throws Exception {
-        List<String> receivedAuthFrames = new CopyOnWriteArrayList<>();
-        List<String> receivedSubFrames = new CopyOnWriteArrayList<>();
-        List<String> collectorCrypto = new CopyOnWriteArrayList<>();
-        List<String> collectorTwap = new CopyOnWriteArrayList<>();
-
+    void shouldNotOpenAnyWebSocketStreamsWhenDisabled() throws Exception {
+        AtomicBoolean connected = new AtomicBoolean(false);
         server = vertx.createHttpServer()
-                .webSocketHandler(ws -> ws.textMessageHandler(msg -> {
-                    if (msg.contains("\"op\":\"auth\"")) {
-                        receivedAuthFrames.add(msg);
-                        ws.writeTextMessage("{\"op\":\"authed\",\"rid\":\"a1\"}");
-                    } else if (msg.contains("\"op\":\"subscribe\"")) {
-                        receivedSubFrames.add(msg);
-                        if (msg.contains("\"channel\":\"price.crypto\"") && msg.contains("\"provider\":\"pyth\"")) {
-                            ws.writeTextMessage("{\"op\":\"subscribed\",\"channel\":\"price.crypto\",\"rid\":\"s1\",\"provider\":\"pyth\"}");
-                            ws.writeTextMessage("""
-                                    {"v":1,"channel":"price.crypto","seq":1,"ts":1789041601000,"payload":{"symbol":"btcusd","value":78460.00,"timestamp":1789041601000,"source":"pyth"}}
-                                    """.strip());
-                        }
-                    } else if (msg.contains("\"op\":\"ping\"")) {
-                        ws.writeTextMessage("{\"op\":\"pong\"}");
-                    }
-                }));
+                .webSocketHandler(ws -> connected.set(true));
 
         int port = server.listen(0).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS).actualPort();
         PolymarketPolyBoltClient client = new PolymarketPolyBoltClient(
                 marketWsRuntime,
                 "ws://localhost:" + port + "/ws",
-                Optional.of("test-api-key"),
-                Optional.of("test-secret"),
-                Optional.of("test-passphrase"),
                 Optional.empty(),
-                "auto",
+                Optional.empty(),
+                Optional.empty(),
+                false,
+                Optional.empty(),
                 200L,
                 5000L,
                 30_000L
         );
 
-        assertThat(client.isTwapEnabled()).isFalse();
+        assertThat(client.isEnabled()).isFalse();
+        client.startCollectorStreams("BTCUSDT", (r, t) -> {}, (r, t) -> {});
 
-        client.startCollectorStreams(
-                "BTCUSDT",
-                (rawJson, recvTs) -> collectorCrypto.add(rawJson),
-                (rawJson, recvTs) -> collectorTwap.add(rawJson)
-        );
-
-        try {
-            Awaitility.await()
-                    .atMost(Duration.ofSeconds(5))
-                    .untilAsserted(() -> {
-                        assertThat(client.getCryptoPriceState()).isEqualTo(ConnectionState.CONNECTED);
-                        assertThat(client.getTwapState()).isEqualTo(ConnectionState.DISCONNECTED);
-                        assertThat(collectorCrypto).hasSize(1);
-                        assertThat(collectorTwap).isEmpty();
-                        assertThat(receivedAuthFrames).hasSize(1);
-                        assertThat(receivedAuthFrames.getFirst()).doesNotContain("chainlink_api_key");
-                        assertThat(receivedSubFrames).hasSize(1);
-                        assertThat(receivedSubFrames.getFirst())
-                                .contains("\"channel\":\"price.crypto\"")
-                                .contains("\"provider\":\"pyth\"")
-                                .doesNotContain("price.crypto.twap");
-                        assertThat(client.getStreamTelemetries()).hasSize(1);
-                    });
-        } finally {
-            client.stop();
-        }
+        assertThat(client.isStreamsActive()).isFalse();
+        assertThat(client.getCryptoPriceState()).isEqualTo(ConnectionState.DISCONNECTED);
+        assertThat(client.getTwapState()).isEqualTo(ConnectionState.DISCONNECTED);
+        assertThat(client.getStreamTelemetries()).isEmpty();
+        assertThat(connected.get()).isFalse();
+        client.stop();
     }
 
     @Test
-    void shouldFailFastOnExplicitChainlinkProviderWithoutKeyOrUnknownProvider() {
+    void shouldFailFastWhenEnabledWithoutChainlinkApiKey() {
         assertThatThrownBy(() -> new PolymarketPolyBoltClient(
                 marketWsRuntime,
                 "ws://localhost:9999/ws",
                 Optional.of("k"),
                 Optional.of("s"),
                 Optional.of("p"),
+                true,
                 Optional.empty(),
-                "chainlink",
                 200L,
                 5000L,
                 30_000L
         )).isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("chainlink-api-key");
-
-        assertThatThrownBy(() -> new PolymarketPolyBoltClient(
-                marketWsRuntime,
-                "ws://localhost:9999/ws",
-                Optional.of("k"),
-                Optional.of("s"),
-                Optional.of("p"),
-                Optional.empty(),
-                "invalid-vendor",
-                200L,
-                5000L,
-                30_000L
-        )).isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Unsupported");
     }
 }

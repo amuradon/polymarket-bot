@@ -14,6 +14,7 @@ import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireTransport;
 import cz.polymarket.bot.engine.clob.ClobWireProtocol.ClobWireUserTradeEvent;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicator;
 import cz.polymarket.bot.indicators.FastSpotMicroIndicatorConfig;
+import cz.polymarket.bot.indicators.FastSpotMicroListener;
 import cz.polymarket.bot.indicators.SpotFlowToxicityIndicator;
 import cz.polymarket.bot.indicators.SpotFlowToxicityIndicatorConfig;
 import cz.polymarket.bot.indicators.SpotTwapIndicator;
@@ -23,8 +24,6 @@ import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.OrderCommand;
 import cz.polymarket.bot.strategy.OrderType;
-import cz.polymarket.bot.strategy.ParameciumMakerStrategy;
-import cz.polymarket.bot.strategy.ParameciumMakerStrategyConfig;
 import cz.polymarket.bot.strategy.StrategyContext;
 import cz.polymarket.bot.strategy.TradeDirection;
 import cz.polymarket.bot.strategy.TradingStrategy;
@@ -55,21 +54,124 @@ class ClobClientProtocolCoordinatorTest {
     private record ScheduledEvent(long tsMs, long seq, Runnable action) {
     }
 
+    /**
+     * Deterministic synthetic 4-rung passive UP maker ladder enforcing a hard {@code maxNetImbalanceShares} cap
+     * and batch-cancelling on adverse fast-spot drops so Scenario A verifies {@link ClobClientProtocolCoordinator}
+     * ambiguous-DELETE / delayed-{@code /ws/user} race protection independently of any production strategy.
+     */
+    private static final class SyntheticCappedLadderStrategy implements TradingStrategy, FastSpotMicroListener {
+        private final int ladderLevels;
+        private final int lotShares;
+        private final int maxNetImbalanceShares;
+        private final String[] slotIds;
+        private final boolean[] cancelPending;
+        private StrategyContext context;
+        private double lastSpot = Double.NaN;
+        private long seq = 0L;
+
+        SyntheticCappedLadderStrategy(int ladderLevels, int lotShares, int maxNetImbalanceShares) {
+            this.ladderLevels = ladderLevels;
+            this.lotShares = lotShares;
+            this.maxNetImbalanceShares = maxNetImbalanceShares;
+            this.slotIds = new String[ladderLevels];
+            this.cancelPending = new boolean[ladderLevels];
+            java.util.Arrays.fill(this.slotIds, "");
+        }
+
+        @Override
+        public Timeframe getTimeframe() {
+            return Timeframe.FIVE_MINUTES;
+        }
+
+        @Override
+        public void init(StrategyContext context) {
+            this.context = context;
+        }
+
+        @Override
+        public void onFastSpotMicro(
+                long timestampMs, String symbol, double fastDirectUsd, double signedOfi1s, double syncMove500Usd) {
+            if (!Double.isNaN(lastSpot) && (lastSpot - fastDirectUsd) >= 10.0) {
+                List<String> toCancel = new ArrayList<>();
+                for (int s = 0; s < ladderLevels; s++) {
+                    if (!slotIds[s].isEmpty() && !cancelPending[s]) {
+                        cancelPending[s] = true;
+                        toCancel.add(slotIds[s]);
+                    }
+                }
+                if (!toCancel.isEmpty()) {
+                    context.getExecutionRouter().cancelOrders(toCancel);
+                }
+            }
+            lastSpot = fastDirectUsd;
+        }
+
+        @Override
+        public void onOrderBookQuote(OrderBookQuote quote) {
+            if (context == null || quote == null || quote.bestBidUp() <= 0.05) {
+                return;
+            }
+            double openUp = context.getOpenShares(TradeDirection.UP);
+            int activeSlotCount = 0;
+            for (int s = 0; s < ladderLevels; s++) {
+                if (!slotIds[s].isEmpty()) {
+                    activeSlotCount++;
+                }
+            }
+            int remainingCap = maxNetImbalanceShares - (int) Math.round(openUp) - (activeSlotCount * lotShares);
+            if (remainingCap < lotShares) {
+                return;
+            }
+            int topCent = Math.max(5, (int) Math.floor(quote.bestBidUp() * 100.0 + 1e-6));
+            List<OrderCommand> batch = new ArrayList<>();
+            for (int s = 0; s < ladderLevels && remainingCap >= lotShares; s++) {
+                if (!slotIds[s].isEmpty()) {
+                    continue;
+                }
+                int cent = Math.max(1, topCent - s);
+                String cid = "synth-up-" + (++seq);
+                slotIds[s] = cid;
+                cancelPending[s] = false;
+                remainingCap -= lotShares;
+                batch.add(new OrderCommand(
+                        cid, "pm-updown", "UP-TOK", Timeframe.FIVE_MINUTES, "BUY",
+                        BigDecimal.valueOf(cent, 2), BigDecimal.valueOf(lotShares), OrderType.GTC_POST_ONLY));
+            }
+            if (!batch.isEmpty()) {
+                context.getExecutionRouter().submitOrders(batch);
+            }
+        }
+
+        @Override
+        public void onExecutionReport(ExecutionReport report) {
+            if (report == null) {
+                return;
+            }
+            String st = report.status();
+            boolean terminal = "FILLED".equalsIgnoreCase(st)
+                    || "CANCELLED".equalsIgnoreCase(st)
+                    || "CANCELED".equalsIgnoreCase(st)
+                    || "REJECTED".equalsIgnoreCase(st)
+                    || "EXPIRED".equalsIgnoreCase(st);
+            if (!terminal) {
+                return;
+            }
+            for (int s = 0; s < ladderLevels; s++) {
+                if (slotIds[s].equals(report.clientOrderId())) {
+                    slotIds[s] = "";
+                    cancelPending[s] = false;
+                    return;
+                }
+            }
+        }
+    }
+
     @Test
     @DisplayName("Scenario A (btc-updown-5m-1796880300 reproduction): DELETE returning 'already matched' or '{}' before /ws/user TRADE never drops fills or exceeds maxNetImbalanceShares=40")
     void ambiguousDeleteBeforeUserWsTradeNeverOrphansFillsOrExceedsImbalanceCap() {
         PolymarketOrderBook book = new PolymarketOrderBook();
         book.setMarketTokenIds("UP-TOK", "DOWN-TOK");
-        ParameciumMakerStrategyConfig cfg = new ParameciumMakerStrategyConfig(
-                "5m", 5_000L, 298_000L, 5_000L, 200L,
-                0.02, 0.98, 0.012, 0.004, 0.030, 1.0, 0.0,
-                0.075, 0.030, 0.0, 6,
-                10, 4, 1, 40,
-                0.28, 40.0, 0.75, 0.65, 1.0, 0.0,
-                0.25, 0.060, 0.050,
-                false,
-                "pm-updown", "UP-TOK", "DOWN-TOK");
-        ParameciumMakerStrategy strategy = new ParameciumMakerStrategy(cfg);
+        TradingStrategy strategy = new SyntheticCappedLadderStrategy(4, 10, 40);
 
         FastSpotMicroIndicator fastMicro = new FastSpotMicroIndicator(FastSpotMicroIndicatorConfig.defaults());
         CoreTradingEngine engine = new CoreTradingEngine(

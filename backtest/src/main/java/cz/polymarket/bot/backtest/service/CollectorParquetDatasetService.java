@@ -788,8 +788,11 @@ public class CollectorParquetDatasetService {
     /**
      * Validates that all required backtest datasets exist and are non-empty for every UTC day in
      * {@code [startDate, endDate]} inclusive:
-     * Polymarket CLOB markets, Polymarket Gamma metadata, PolyBolt spot, PolyBolt 60s TWAP,
-     * and CEX spot prices (Binance, Coinbase, Kraken asset/USD, and Kraken USDT/USD).
+     * Polymarket CLOB markets, Polymarket Gamma metadata, and CEX spot prices
+     * (Binance, Coinbase, Kraken asset/USD, and Kraken USDT/USD).
+     * <p>
+     * PolyBolt archives ({@code price_crypto} and {@code price_crypto_twap_60s}) are optional because
+     * PolyBolt Chainlink streams are disabled by default and loaded opportunistically when present.
      *
      * @param symbol    trading symbol (e.g. {@code "BTCUSDT"})
      * @param timeframe target candle timeframe
@@ -817,7 +820,6 @@ public class CollectorParquetDatasetService {
 
         String baseAsset = extractBaseAsset(symbol);
         String assetLower = baseAsset.toLowerCase(Locale.ROOT);
-        String cryptoSym = assetLower + "usd";
         String binancePair = baseAsset + "USDT";
         String usdPair = baseAsset + "USD";
         String seriesPrefix = assetLower + "-updown-" + timeframe.getCode();
@@ -826,8 +828,6 @@ public class CollectorParquetDatasetService {
         Map<String, List<String>> missingByCategory = new LinkedHashMap<>();
         String catMarkets = "Polymarket CLOB markets (" + seriesPrefix + ")";
         String catMetadata = "Polymarket Gamma metadata (" + seriesPrefix + "_metadata)";
-        String catPbSpot = "PolyBolt spot (" + cryptoSym + "-price_crypto)";
-        String catPbTwap = "PolyBolt 60s TWAP (" + cryptoSym + "-price_crypto_twap_60s)";
         String catBinance = "Binance spot (" + binancePair + "-aggTrades)";
         String catCoinbase = "Coinbase spot (" + usdPair + "-trades)";
         String catKrakenAsset = "Kraken spot (" + usdPair + "-trades)";
@@ -840,12 +840,6 @@ public class CollectorParquetDatasetService {
             }
             if (!isNonEmptyRegularFile(getPolymarketMetadataFile(symbol, timeframe, dateStr))) {
                 missingByCategory.computeIfAbsent(catMetadata, k -> new ArrayList<>()).add(dateStr);
-            }
-            if (!isNonEmptyRegularFile(getPolymarketCryptoPriceFile(symbol, dateStr))) {
-                missingByCategory.computeIfAbsent(catPbSpot, k -> new ArrayList<>()).add(dateStr);
-            }
-            if (!isNonEmptyRegularFile(getPolymarketCryptoTwap60sFile(symbol, dateStr))) {
-                missingByCategory.computeIfAbsent(catPbTwap, k -> new ArrayList<>()).add(dateStr);
             }
             if (!isNonEmptyRegularFile(getBinanceSpotAggTradesFile(symbol, dateStr))) {
                 missingByCategory.computeIfAbsent(catBinance, k -> new ArrayList<>()).add(dateStr);

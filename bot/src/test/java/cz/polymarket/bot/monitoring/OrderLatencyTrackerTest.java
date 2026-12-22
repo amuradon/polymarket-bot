@@ -117,7 +117,7 @@ class OrderLatencyTrackerTest {
         long t1 = t0 + 1_500_000L;
         long t2 = t1 + 300_000_000L;
         tracker.registerInFlight("0x1111", OrderLatencyCategory.MAKER_PLACE, OrderLatencySource.LIVE_ORDER,
-                "almach-5m", "5m", 32_000L, 15L, t0, t1, true);
+                "latency-5m", "5m", 32_000L, 15L, t0, t1, true);
         tracker.onHttpCompleted("0x1111", OrderLatencyCategory.MAKER_PLACE, t2, true, "OK");
 
         // Before 2s grace expires, sample is not yet finalized
@@ -148,7 +148,7 @@ class OrderLatencyTrackerTest {
 
         OrderLatencyQueryDto liveOnly = tracker.query(baseMs, clock.millis(), "LIVE_ORDER", "ALL", "RAW", 0, true, 10, false, "");
         assertThat(liveOnly.points()).hasSize(1);
-        assertThat(liveOnly.points().getFirst().inst()).isEqualTo("almach-5m");
+        assertThat(liveOnly.points().getFirst().inst()).isEqualTo("latency-5m");
         assertThat(liveOnly.points().getFirst().wsMs()).isNull();
 
         // Advance past UTC midnight and verify pruning of previous UTC day
@@ -169,7 +169,7 @@ class OrderLatencyTrackerTest {
         // Register MAKER_CANCEL in flight, then send a TRADE event on same orderId -> must NOT match MAKER_CANCEL
         long ct0 = 10_000_000_000L;
         tracker.registerInFlight("0xcancel-only", OrderLatencyCategory.MAKER_CANCEL, OrderLatencySource.LIVE_ORDER,
-                "almach-5m", "5m", 40_000L, 10L, ct0, ct0, true);
+                "latency-5m", "5m", 40_000L, 10L, ct0, ct0, true);
         tracker.onHttpCompleted("0xcancel-only", OrderLatencyCategory.MAKER_CANCEL, ct0 + 120_000_000L, true, "OK");
         tracker.onUserWsEvent("0xcancel-only", "TRADE", ct0 + 130_000_000L);
         // Should still be waiting for CANCELLATION (not finalized by TRADE)

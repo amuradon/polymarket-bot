@@ -55,7 +55,7 @@ class BacktestJobManagerTest {
     void shouldSubmitJobAndComplete() {
         BacktestRunRequest request = new BacktestRunRequest(
                 "Utter Test",
-                "AlmachMakerStrategy",
+                "LatencyDataCollectingNoopStrategy",
                 "BTCUSDT",
                 "15m",
                 "2026-08-01",
@@ -88,12 +88,12 @@ class BacktestJobManagerTest {
             return new BacktestResult(
                     runId,
                     "Utter Test",
-                    "AlmachMakerStrategy",
+                    "LatencyDataCollectingNoopStrategy",
                     "BTCUSDT",
                     Instant.now(),
                     42L,
                     10,
-                    new BacktestRunConfig("AlmachMakerStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-05",
+                    new BacktestRunConfig("LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-05",
                             10000.0, 100L, 0L, 25L, 0L, "STATIC", "EMPIRICAL", Map.of(), 0.0, 106L, 14L, 53L,
                             "TRADE_CORRELATED_FIFO", 25L, Map.of(), Map.of(), Map.of()),
                     PerformanceMetrics.empty(10000.0),
@@ -132,7 +132,7 @@ class BacktestJobManagerTest {
     @DisplayName("Should mark job as FAILED when BacktestEngine throws exception")
     void shouldHandleJobFailure() {
         BacktestRunRequest request = new BacktestRunRequest(
-                null, "AlmachMakerStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-05",
+                null, "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-05",
                 false, 10000.0, null, null, null, null, null, null, null, null, null, null, null, null, false, false
         );
 
@@ -158,10 +158,10 @@ class BacktestJobManagerTest {
         CountDownLatch releaseFirst = new CountDownLatch(1);
 
         BacktestRunRequest req1 = new BacktestRunRequest(
-                "First", "AlmachMakerStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-01",
+                "First", "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-01",
                 false, 10000.0, null, null, null, null, null, null, null, null, null, null, null, null, false, false);
         BacktestRunRequest req2 = new BacktestRunRequest(
-                "Queued Second", "AlmachMakerStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-01",
+                "Queued Second", "LatencyDataCollectingNoopStrategy", "BTCUSDT", "15m", "2026-08-01", "2026-08-01",
                 false, 10000.0, null, null, null, null, null, null, null, null, null, null, null, null, false, false);
 
         when(backtestEngine.runBacktest(any(), eq(req1), any())).thenAnswer(inv -> {

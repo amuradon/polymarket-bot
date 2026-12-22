@@ -37,7 +37,7 @@ class DashboardResourceTest {
                 .then()
                 .statusCode(200)
                 .body("size()", greaterThanOrEqualTo(1))
-                .body("name", hasItem("AlmachMakerStrategy"));
+                .body("name", hasItem("LatencyDataCollectingNoopStrategy"));
 
         given()
                 .when().get("/")
@@ -54,14 +54,12 @@ class DashboardResourceTest {
                 .contentType(ContentType.JSON)
                 .body("""
                         {
-                          "label": "Almach-5m",
-                          "strategyName": "AlmachMakerStrategy",
+                          "label": "LatencyNoop-5m",
+                          "strategyName": "LatencyDataCollectingNoopStrategy",
                           "timeframe": "5m",
                           "mode": "PAPER",
                           "allocatedCapitalUsd": 500.0,
-                          "strategyParams": {
-                            "entryEdgeMargin": 0.025
-                          }
+                          "strategyParams": {}
                         }
                         """)
                 .when().post("/api/strategies")
@@ -70,15 +68,15 @@ class DashboardResourceTest {
                 .body("config.instanceId", notNullValue())
                 .body("config.timeframe", equalTo("5m"))
                 .body("config.mode", equalTo("PAPER"))
-                .body("appliedOverrides.entryEdgeMargin", equalTo(0.025f))
+                .body("appliedOverrides.timeframeCode", equalTo("5m"))
                 .extract().path("config.instanceId");
 
         String inst15mId = given()
                 .contentType(ContentType.JSON)
                 .body("""
                         {
-                          "label": "Almach-15m",
-                          "strategyName": "AlmachMakerStrategy",
+                          "label": "LatencyNoop-15m",
+                          "strategyName": "LatencyDataCollectingNoopStrategy",
                           "timeframe": "15m",
                           "mode": "PAPER",
                           "allocatedCapitalUsd": 1000.0,
@@ -100,6 +98,8 @@ class DashboardResourceTest {
                     .body("markets.'5m'", notNullValue())
                     .body("markets.'15m'", notNullValue())
                     .body("collector.lookaheadCount", equalTo(1))
+                    .body("collector.polymarketPolyBoltTwapState", equalTo("DISABLED"))
+                    .body("collector.polymarketPolyBoltCryptoPriceState", equalTo("DISABLED"))
                     .body("collector.binanceSpotBookTickerEnabled", equalTo(true))
                     .body("collector.binanceFuturesBookTickerEnabled", equalTo(true));
 
@@ -116,14 +116,12 @@ class DashboardResourceTest {
                     .contentType(ContentType.JSON)
                     .body("""
                             {
-                              "label": "Almach-5m-Updated",
-                              "strategyName": "AlmachMakerStrategy",
+                              "label": "LatencyNoop-5m-Updated",
+                              "strategyName": "LatencyDataCollectingNoopStrategy",
                               "timeframe": "5m",
                               "mode": "OFF",
                               "allocatedCapitalUsd": 600.0,
-                              "strategyParams": {
-                                "entryEdgeMargin": 0.03
-                              }
+                              "strategyParams": {}
                             }
                             """)
                     .when().put("/api/strategies/" + inst5mId)
@@ -156,7 +154,7 @@ class DashboardResourceTest {
                     .body("""
                             {
                               "label": "Invalid-Off-Create",
-                              "strategyName": "AlmachMakerStrategy",
+                              "strategyName": "LatencyDataCollectingNoopStrategy",
                               "timeframe": "5m",
                               "mode": "OFF",
                               "allocatedCapitalUsd": 500.0
@@ -170,8 +168,8 @@ class DashboardResourceTest {
                     .contentType(ContentType.JSON)
                     .body("""
                             {
-                              "label": "Almach-5m-Updated",
-                              "strategyName": "AlmachMakerStrategy",
+                              "label": "LatencyNoop-5m-Updated",
+                              "strategyName": "LatencyDataCollectingNoopStrategy",
                               "timeframe": "5m",
                               "mode": "LIVE",
                               "allocatedCapitalUsd": 600.0
@@ -186,8 +184,8 @@ class DashboardResourceTest {
                     .contentType(ContentType.JSON)
                     .body("""
                             {
-                              "label": "Almach-5m-Custom",
-                              "strategyName": "AlmachMakerStrategy",
+                              "label": "LatencyNoop-5m-Custom",
+                              "strategyName": "LatencyDataCollectingNoopStrategy",
                               "timeframe": "5m",
                               "mode": "OFF",
                               "allocatedCapitalUsd": 600.0,
@@ -196,9 +194,7 @@ class DashboardResourceTest {
                               "paperTakerClobLatencyMs": 140,
                               "paperMakerClobLatencyMs": 35,
                               "paperUserWsLatencyMs": 45,
-                              "strategyParams": {
-                                "entryEdgeMargin": 0.03
-                              }
+                              "strategyParams": {}
                             }
                             """)
                     .when().put("/api/strategies/" + inst5mId)
@@ -215,27 +211,25 @@ class DashboardResourceTest {
                     .contentType(ContentType.JSON)
                     .body("""
                             {
-                              "label": "Almach-5m-Updated",
-                              "strategyName": "AlmachMakerStrategy",
+                              "label": "LatencyNoop-5m-Updated",
+                              "strategyName": "LatencyDataCollectingNoopStrategy",
                               "timeframe": "5m",
                               "mode": "OFF",
                               "allocatedCapitalUsd": 600.0,
-                              "strategyParams": {
-                                "entryEdgeMargin": 0.03
-                              }
+                              "strategyParams": {}
                             }
                             """)
                     .when().put("/api/strategies/" + inst5mId)
                     .then()
                     .statusCode(200)
-                    .body("config.label", equalTo("Almach-5m-Updated"))
+                    .body("config.label", equalTo("LatencyNoop-5m-Updated"))
                     .body("config.executionMode", equalTo("PAPER"))
                     .body("config.makerFeeRate", equalTo(-0.005f))
                     .body("config.maxQuoteAgeMs", equalTo(0))
                     .body("config.paperTakerClobLatencyMs", equalTo(140))
                     .body("config.paperMakerClobLatencyMs", equalTo(35))
                     .body("config.paperUserWsLatencyMs", equalTo(45))
-                    .body("appliedOverrides.entryEdgeMargin", equalTo(0.03f));
+                    .body("appliedOverrides.timeframeCode", equalTo("5m"));
 
             given()
                     .contentType(ContentType.JSON)

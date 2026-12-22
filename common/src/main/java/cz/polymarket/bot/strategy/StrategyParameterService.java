@@ -33,20 +33,7 @@ public class StrategyParameterService {
     private static final long MAX_DOWNSCALED_OPEN_BUFFER_MS = 15_000L;
 
     private static final Map<String, Set<String>> KEY_PARAMS_BY_STRATEGY = Map.of(
-            "AlmachMakerStrategy", Set.of(
-                    "minTauMs", "maxTauMs", "pre60MaxUnpairedShares", "maxUnpairedSharesPerSide",
-                    "freshClipEquityFraction", "clipEquityFraction", "maxPre60EntryPrice",
-                    "entryEdgeMargin", "maxEscapePairCostSum", "minLockInEdge"
-            ),
-            "ParameciumMakerStrategy", Set.of(
-                    "minTauMs", "maxTauMs", "lotShares", "ladderLevels", "maxNetImbalanceShares",
-                    "baseEdgeMargin", "keepEdgeMargin", "gammaEdgeMargin", "bboGammaOffsetCents",
-                    "impulseStepSigmaMult", "overweightEdgeSkew", "underweightEdgeSkew",
-                    "inventoryBboSkewCents", "minSigma1sBps", "twapEffectiveLagSec",
-                    "sigmaFloorTwapUsd", "binanceQuoteLeadWeight", "binanceCancelLeadWeight",
-                    "toxicFlowEdgeSkew", "marketMidWeight", "maxOverMidMargin", "obiMicropriceScale",
-                    "cancelStrandedAbovePeerBid", "minQuotePrice", "maxQuotePrice"
-            )
+            "LatencyDataCollectingNoopStrategy", Set.of("timeframeCode")
     );
 
     private final StrategyRegistry strategyRegistry;

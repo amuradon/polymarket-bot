@@ -308,8 +308,6 @@ class CollectorParquetDatasetServiceTest {
             List<Map.Entry<Path, String>> requiredFiles = List.of(
                     Map.entry(pmFile, "Polymarket CLOB markets"),
                     Map.entry(service.getPolymarketMetadataFile("BTCUSDT", Timeframe.FIFTEEN_MINUTES, date), "Polymarket Gamma metadata"),
-                    Map.entry(service.getPolymarketCryptoPriceFile("BTCUSDT", date), "PolyBolt spot"),
-                    Map.entry(service.getPolymarketCryptoTwap60sFile("BTCUSDT", date), "PolyBolt 60s TWAP"),
                     Map.entry(service.getBinanceSpotAggTradesFile("BTCUSDT", date), "Binance spot"),
                     Map.entry(service.getCoinbaseSpotTradesFile("BTCUSDT", date), "Coinbase spot"),
                     Map.entry(service.getKrakenSpotTradesFile("BTCUSDT", date), "Kraken spot"),
@@ -331,6 +329,24 @@ class CollectorParquetDatasetServiceTest {
                 } finally {
                     Files.write(req.getKey(), backup);
                 }
+            }
+
+            // PolyBolt Chainlink spot & 60s TWAP files are optional (disabled by default since 2026-12-22)
+            Path polyBoltSpot = service.getPolymarketCryptoPriceFile("BTCUSDT", date);
+            Path polyBoltTwap = service.getPolymarketCryptoTwap60sFile("BTCUSDT", date);
+            byte[] spotBackup = Files.readAllBytes(polyBoltSpot);
+            byte[] twapBackup = Files.readAllBytes(polyBoltTwap);
+            Files.delete(polyBoltSpot);
+            Files.delete(polyBoltTwap);
+            try {
+                DatasetValidationResult withoutPolyBolt = service.validateDatasetCompleteness(
+                        "BTCUSDT", Timeframe.FIFTEEN_MINUTES, date, date);
+                assertThat(withoutPolyBolt.valid()).isTrue();
+                assertThat(withoutPolyBolt.missingItems()).isEmpty();
+                assertThat(withoutPolyBolt.errorMessage()).isEmpty();
+            } finally {
+                Files.write(polyBoltSpot, spotBackup);
+                Files.write(polyBoltTwap, twapBackup);
             }
         }
     }

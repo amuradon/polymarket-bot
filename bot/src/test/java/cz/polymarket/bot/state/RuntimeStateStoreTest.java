@@ -50,7 +50,7 @@ class RuntimeStateStoreTest {
         );
 
         StrategyInstanceConfig cfg5m = new StrategyInstanceConfig(
-                "inst-5m", "MM-5m-Paper", "AlmachMakerStrategy", Timeframe.FIVE_MINUTES,
+                "inst-5m", "MM-5m-Paper", "LatencyDataCollectingNoopStrategy", Timeframe.FIVE_MINUTES,
                 StrategyMode.PAPER, StrategyMode.PAPER, 1000.0, 0.0, 250L, 100L, 25L, 0L, Map.of("baseClipShares", 25)
         );
         StrategyInstanceStateSnapshot instState = new StrategyInstanceStateSnapshot(
@@ -138,7 +138,7 @@ class RuntimeStateStoreTest {
                       "config": {
                         "instanceId": "inst-5m",
                         "label": "inst-5m",
-                        "strategyName": "AlmachMakerStrategy",
+                        "strategyName": "LatencyDataCollectingNoopStrategy",
                         "timeframe": "5m",
                         "mode": "OFF",
                         "allocatedCapitalUsd": 500.0,

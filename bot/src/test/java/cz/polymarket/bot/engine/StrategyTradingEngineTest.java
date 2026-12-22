@@ -31,8 +31,8 @@ import cz.polymarket.bot.state.RuntimeStateStore;
 import cz.polymarket.bot.state.StrategyInstanceStateSnapshot;
 import cz.polymarket.bot.state.TimeframeStateSnapshot;
 import cz.polymarket.bot.storage.TradeHistoryRepository;
-import cz.polymarket.bot.strategy.AlmachMakerStrategy;
-import cz.polymarket.bot.strategy.AlmachMakerStrategyConfig;
+import cz.polymarket.bot.strategy.LatencyDataCollectingNoopStrategy;
+import cz.polymarket.bot.strategy.LatencyDataCollectingNoopStrategyConfig;
 import cz.polymarket.bot.strategy.OrderCommand;
 import cz.polymarket.bot.strategy.OrderType;
 import cz.polymarket.bot.strategy.StrategyParameterService;
@@ -356,8 +356,8 @@ class StrategyTradingEngineTest {
         assertThat(engine.evaluateStrategyHealth(new java.util.ArrayList<>())).isTrue();
 
         StrategyInstanceStatusDto created = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Almach-5m", "AlmachMakerStrategy", "5m", "PAPER", 500.0,
-                null, null, null, null, null, Map.of("entryEdgeMargin", 0.025)
+                null, "LatencyNoop-5m", "LatencyDataCollectingNoopStrategy", "5m", "PAPER", 500.0,
+                null, null, null, null, null, Map.of()
         ));
         assertThat(created.config().timeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
         assertThat(created.runtimeState()).isEqualTo(StrategyRuntimeState.RUNNING);
@@ -371,11 +371,11 @@ class StrategyTradingEngineTest {
         engine.syncAccountBalance(500.0);
 
         StrategyInstanceStatusDto live15m = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Live-15m", "AlmachMakerStrategy", "15m", "LIVE", 1000.0,
+                null, "Live-15m", "LatencyDataCollectingNoopStrategy", "15m", "LIVE", 1000.0,
                 null, null, null, null, null, Map.of()
         ));
         StrategyInstanceStatusDto paper5m = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Paper-5m", "AlmachMakerStrategy", "5m", "PAPER", 1000.0,
+                null, "Paper-5m", "LatencyDataCollectingNoopStrategy", "5m", "PAPER", 1000.0,
                 null, null, null, null, null, Map.of()
         ));
         String liveId = live15m.config().instanceId();
@@ -468,7 +468,7 @@ class StrategyTradingEngineTest {
         engine.syncAccountBalance(500.0);
 
         StrategyInstanceStatusDto live = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Race-Live", "AlmachMakerStrategy", "15m", "LIVE", 1000.0,
+                null, "Race-Live", "LatencyDataCollectingNoopStrategy", "15m", "LIVE", 1000.0,
                 null, null, null, null, null, Map.of()
         ));
         String liveId = live.config().instanceId();
@@ -517,7 +517,7 @@ class StrategyTradingEngineTest {
     void shouldCoordinateCooperativeRestartWaitingForRestartSnapshotAndCancelRestart() {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         StrategyInstanceStatusDto inst = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Almach-Restart", "AlmachMakerStrategy", "15m", "PAPER", 1000.0,
+                null, "Exposure-Restart", "ExposureAwareTestStrategy", "15m", "PAPER", 1000.0,
                 null, null, null, null, null, Map.of()
         ));
         String id = inst.config().instanceId();
@@ -532,7 +532,7 @@ class StrategyTradingEngineTest {
                 ]
                 """.formatted(TEST_TOKEN_UP_15M, tBook, TEST_TOKEN_DOWN_15M, tBook), tBook);
 
-        // Open a paper position so AlmachMakerStrategy has exposure (isSafeToRestart=false until candle ends)
+        // Open a paper position so LatencyDataCollectingNoopStrategy has exposure (isSafeToRestart=false until candle ends)
         CoreTradingEngine core = engine.getCoreEngine(id);
         core.submitOrder(new OrderCommand(
                 "pos-hold-1", "mkt-15m", "BTC-UP", Timeframe.FIFTEEN_MINUTES,
@@ -576,7 +576,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engineA = createEngine(false, 5_000L, 0L);
         engineA.initializeCredentialsAndSigner();
         StrategyInstanceStatusDto instA = engineA.createInstance(new StrategyInstanceRequestDto(
-                "live-reconcile", "Live-Reconcile", "AlmachMakerStrategy", "15m", "LIVE", 1000.0,
+                "live-reconcile", "Live-Reconcile", "LatencyDataCollectingNoopStrategy", "15m", "LIVE", 1000.0,
                 null, null, null, null, null, Map.of()
         ));
         engineA.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, cycleSec + 1L);
@@ -603,7 +603,7 @@ class StrategyTradingEngineTest {
                 0.70, 0.55, 0.15
         );
         StrategyInstanceConfig cfgB = new StrategyInstanceConfig(
-                "live-mismatch", "Live-Mismatch", "AlmachMakerStrategy", Timeframe.FIFTEEN_MINUTES,
+                "live-mismatch", "Live-Mismatch", "LatencyDataCollectingNoopStrategy", Timeframe.FIFTEEN_MINUTES,
                 StrategyMode.LIVE, StrategyMode.LIVE, 1000.0, 0.0, 5_000L, 0L, 0L, 0L, Map.of()
         );
         RuntimeStateSnapshot snap = new RuntimeStateSnapshot(
@@ -630,7 +630,7 @@ class StrategyTradingEngineTest {
     void shouldSimulatePaperMakerLastTradeFillsAndSpeedBumpInMultiStrategyEngine() throws Exception {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 120L);
         StrategyInstanceStatusDto inst = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Paper-Maker", "AlmachMakerStrategy", "15m", "PAPER", 1000.0,
+                null, "Paper-Maker", "LatencyDataCollectingNoopStrategy", "15m", "PAPER", 1000.0,
                 null, null, null, null, null, Map.of()
         ));
         String id = inst.config().instanceId();
@@ -702,7 +702,7 @@ class StrategyTradingEngineTest {
                 gammaClient,
                 clobClient,
                 new PolymarketPolyBoltClient(marketWsRuntime, "ws://localhost:" + port + "/ws/polybolt",
-                        Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), "auto", 1000L, 10000L, 30_000L),
+                        Optional.empty(), Optional.empty(), Optional.empty(), false, Optional.empty(), 1000L, 10000L, 30_000L),
                 binanceConnector, krakenConnector, coinbaseConnector,
                 new SpotHistoryBackfillClient(httpClient, objectMapper, baseHttpUrl, baseHttpUrl, baseHttpUrl),
                 new PolymarketLifecycleCoordinator(gammaClient, clobClient,
@@ -718,7 +718,7 @@ class StrategyTradingEngineTest {
         );
         createdEngines.add(unconfiguredEngine);
         assertThatThrownBy(() -> unconfiguredEngine.createInstance(new StrategyInstanceRequestDto(
-                null, "No-Creds-Live", "AlmachMakerStrategy", "15m", "LIVE", 1000.0,
+                null, "No-Creds-Live", "LatencyDataCollectingNoopStrategy", "15m", "LIVE", 1000.0,
                 null, null, null, null, null, Map.of()
         ))).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("credentials");
@@ -735,7 +735,7 @@ class StrategyTradingEngineTest {
 
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-restart-cap", "Paper-Restart-Cap", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                "paper-restart-cap", "Paper-Restart-Cap", "LatencyDataCollectingNoopStrategy", "15m", "PAPER", 1_000.0,
                 null, null, null, null, null, Map.of()
         ));
         CoreTradingEngine paperCore = engine.getCoreEngine("paper-restart-cap");
@@ -744,7 +744,7 @@ class StrategyTradingEngineTest {
 
         StrategyTradingEngine liveRestartEngine = createEngine(false, 5_000L, 0L);
         StrategyInstanceConfig liveCfg = new StrategyInstanceConfig(
-                "live-restart-cap", "Live-Restart-Cap", "AlmachMakerStrategy",
+                "live-restart-cap", "Live-Restart-Cap", "LatencyDataCollectingNoopStrategy",
                 Timeframe.FIFTEEN_MINUTES, StrategyMode.LIVE, StrategyMode.LIVE, 1_000.0,
                 0.0, 5_000L, 0L, 0L, 0L, Map.of()
         );
@@ -775,7 +775,7 @@ class StrategyTradingEngineTest {
         long nowSec = (System.currentTimeMillis() / 1_000L / 900L) * 900L;
         engine.startConfiguredInstances(nowSec);
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-dyn-bump", "Paper-Dyn-Bump", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                "paper-dyn-bump", "Paper-Dyn-Bump", "LatencyDataCollectingNoopStrategy", "15m", "PAPER", 1_000.0,
                 null, null, 50L, 10L, 0L, Map.of()
         ));
         engine.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, nowSec + 1L);
@@ -824,7 +824,7 @@ class StrategyTradingEngineTest {
 
         engine.startConfiguredInstances(t5mStartSec - 5L);
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-5m-target", "Paper-5m-Target", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
+                "paper-5m-target", "Paper-5m-Target", "LatencyDataCollectingNoopStrategy", "5m", "PAPER", 1_000.0,
                 null, null, 0L, 0L, 0L, Map.of()
         ));
         engine.discoverAndRotateMarket(Timeframe.FIVE_MINUTES, t5mStartSec);
@@ -877,7 +877,7 @@ class StrategyTradingEngineTest {
 
         // Mid-candle startup when PolyBolt boundary was missed: discoverAndRotateMarket + pollGammaPriceToBeat populate missing target
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-15m-mid", "Paper-15m-Mid", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                "paper-15m-mid", "Paper-15m-Mid", "LatencyDataCollectingNoopStrategy", "15m", "PAPER", 1_000.0,
                 null, null, 0L, 0L, 0L, Map.of()
         ));
         mockGammaPriceToBeatBySlug.put(slug15m, 42_070.656098189094);
@@ -915,7 +915,7 @@ class StrategyTradingEngineTest {
         assertThat(engine.captureStateSnapshot().timeframes().get("5m").twapOpenPrice()).isZero();
 
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-5m-clean-seed", "Paper-5m-CleanSeed", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
+                "paper-5m-clean-seed", "Paper-5m-CleanSeed", "LatencyDataCollectingNoopStrategy", "5m", "PAPER", 1_000.0,
                 null, null, 0L, 0L, 0L, Map.of()
         ));
         assertThat(engine.getCoreEngine("paper-5m-clean-seed").getTwapOpenPrice()).isZero();
@@ -940,7 +940,7 @@ class StrategyTradingEngineTest {
     void paperInstanceDelegatesCancelOrdersDirectlyToSimulatedClobExecutionEngine() {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-batch-cancel", "Paper-Batch", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
+                "paper-batch-cancel", "Paper-Batch", "LatencyDataCollectingNoopStrategy", "5m", "PAPER", 1_000.0,
                 null, null, 0L, 0L, 0L, Map.of()
         ));
         CoreTradingEngine core = engine.getCoreEngine("paper-batch-cancel");
@@ -967,7 +967,7 @@ class StrategyTradingEngineTest {
 
         // 1. Negative makerFeeRate (rebate) is accepted identically to BacktestEngine
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-parity", "Paper-Parity", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
+                "paper-parity", "Paper-Parity", "LatencyDataCollectingNoopStrategy", "5m", "PAPER", 1_000.0,
                 -0.005, 5_000L, 100L, 25L, 0L, Map.of()
         ));
         CoreTradingEngine paperCore = engine.getCoreEngine("paper-parity");
@@ -1034,7 +1034,7 @@ class StrategyTradingEngineTest {
                 cz.polymarket.bot.monitoring.OrderLatencySource.PROBE,
                 "", "", -1L, 0.0, 16.0, 16.0, null, -1L, true, "OK"));
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-clean-15m", "Paper-Clean-15m", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                "paper-clean-15m", "Paper-Clean-15m", "LatencyDataCollectingNoopStrategy", "15m", "PAPER", 1_000.0,
                 0.0, 5_000L, 100L, 25L, 0L, Map.of()
         ));
         CoreTradingEngine clean15m = engine.getCoreEngine("paper-clean-15m");
@@ -1108,7 +1108,7 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine staticEngine = createEngineWithLatencyConfig(
                 false, 5_000L, 100L, 0L, "STATIC", "EMPIRICAL", staticTracker);
         staticEngine.createInstance(new StrategyInstanceRequestDto(
-                "paper-static-5m", "Paper-Static-5m", "AlmachMakerStrategy", "5m", "PAPER", 1_000.0,
+                "paper-static-5m", "Paper-Static-5m", "LatencyDataCollectingNoopStrategy", "5m", "PAPER", 1_000.0,
                 0.0, 5_000L, 100L, 25L, 0L, Map.of()
         ));
         CoreTradingEngine staticCore = staticEngine.getCoreEngine("paper-static-5m");
@@ -1154,11 +1154,11 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.syncAccountBalance(5_000.0);
         engine.createInstance(new StrategyInstanceRequestDto(
-                "live-iso-15m", "Live-Iso", "AlmachMakerStrategy", "15m", "LIVE", 1_000.0,
+                "live-iso-15m", "Live-Iso", "LatencyDataCollectingNoopStrategy", "15m", "LIVE", 1_000.0,
                 null, null, null, null, null, Map.of()
         ));
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-iso-15m", "Paper-Iso", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                "paper-iso-15m", "Paper-Iso", "LatencyDataCollectingNoopStrategy", "15m", "PAPER", 1_000.0,
                 null, null, null, null, null, Map.of()
         ));
         long startSec = 1_795_867_200L;
@@ -1209,7 +1209,7 @@ class StrategyTradingEngineTest {
     void shouldReconcileTightCandleFlipAndMissedRolloverToExactCentInEngineAndRepository() {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-recon-15m", "Paper-Recon", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                "paper-recon-15m", "Paper-Recon", "LatencyDataCollectingNoopStrategy", "15m", "PAPER", 1_000.0,
                 null, null, null, null, null, Map.of()
         ));
         CoreTradingEngine paperCore = engine.getCoreEngine("paper-recon-15m");
@@ -1297,7 +1297,7 @@ class StrategyTradingEngineTest {
     void delayedMissedRolloverSettlementMustNotDestroyActivePaperMakerOrdersOnNewCandle() {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-missed-15m", "Paper-Missed-15m", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                "paper-missed-15m", "Paper-Missed-15m", "LatencyDataCollectingNoopStrategy", "15m", "PAPER", 1_000.0,
                 0.0, 5_000L, 0L, 0L, 0L, Map.of()
         ));
         CoreTradingEngine paperCore = engine.getCoreEngine("paper-missed-15m");
@@ -1356,7 +1356,7 @@ class StrategyTradingEngineTest {
     void globalTelemetryMustAggregateOnlyLiveInstancesAndResetMustWorkInOffMode() {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-only-15m", "Paper-Only", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                "paper-only-15m", "Paper-Only", "LatencyDataCollectingNoopStrategy", "15m", "PAPER", 1_000.0,
                 0.0, 5_000L, 0L, 0L, 0L, Map.of()
         ));
         CoreTradingEngine paperCore = engine.getCoreEngine("paper-only-15m");
@@ -1445,7 +1445,7 @@ class StrategyTradingEngineTest {
 
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         StrategyInstanceConfig paperCfg = new StrategyInstanceConfig(
-                "paper-queued-15m", "Paper-Queued", "AlmachMakerStrategy", Timeframe.FIFTEEN_MINUTES,
+                "paper-queued-15m", "Paper-Queued", "LatencyDataCollectingNoopStrategy", Timeframe.FIFTEEN_MINUTES,
                 StrategyMode.PAPER, StrategyMode.PAPER, 1_000.0,
                 0.0, 5_000L, 0L, 0L, 0L, Map.of()
         );
@@ -1478,11 +1478,11 @@ class StrategyTradingEngineTest {
     void cachedGammaOutcomeMustSettleLateMissedRolloverFillOnSiblingInstance() {
         StrategyTradingEngine engine = createEngine(false, 5_000L, 0L);
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-sib-a", "Sib-A", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                "paper-sib-a", "Sib-A", "LatencyDataCollectingNoopStrategy", "15m", "PAPER", 1_000.0,
                 0.0, 5_000L, 0L, 0L, 0L, Map.of()
         ));
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-sib-b", "Sib-B", "AlmachMakerStrategy", "15m", "PAPER", 1_000.0,
+                "paper-sib-b", "Sib-B", "LatencyDataCollectingNoopStrategy", "15m", "PAPER", 1_000.0,
                 0.0, 5_000L, 0L, 0L, 0L, Map.of()
         ));
         CoreTradingEngine coreB = engine.getCoreEngine("paper-sib-b");
@@ -1555,8 +1555,8 @@ class StrategyTradingEngineTest {
                         Optional.of("api-key-live"),
                         Optional.of("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="),
                         Optional.of("passphrase-live"),
+                        true,
                         Optional.of("test-chainlink-key"),
-                        "auto",
                         1000L, 10000L, 30_000L),
                 binanceConnector,
                 krakenConnector,
@@ -1598,13 +1598,13 @@ class StrategyTradingEngineTest {
         StrategyTradingEngine engine = createEngine(false, 0L, 100L);
         // 1. maxQuoteAgeMs = 0 is valid (disables engine staleness gate); < 0 fails fast
         StrategyInstanceStatusDto paper = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Paper-Zero-Age", "AlmachMakerStrategy", "5m", "PAPER",
+                null, "Paper-Zero-Age", "LatencyDataCollectingNoopStrategy", "5m", "PAPER",
                 1_000.0, -0.005, 0L, 130L, 40L, 20L, Map.of()));
         assertThat(paper.config().maxQuoteAgeMs()).isZero();
         assertThat(paper.config().makerFeeRate()).isEqualTo(-0.005);
 
         assertThatThrownBy(() -> engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Invalid-Neg-Age", "AlmachMakerStrategy", "5m", "PAPER",
+                null, "Invalid-Neg-Age", "LatencyDataCollectingNoopStrategy", "5m", "PAPER",
                 1_000.0, 0.0, -1L, null, null, null, Map.of())))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("maxQuoteAgeMs");
@@ -1614,7 +1614,7 @@ class StrategyTradingEngineTest {
         StrategyInstanceStatusDto updated = engine.updateInstance(
                 paper.config().instanceId(),
                 new StrategyInstanceRequestDto(
-                        null, "Paper-Renamed", "AlmachMakerStrategy", null, null,
+                        null, "Paper-Renamed", "LatencyDataCollectingNoopStrategy", null, null,
                         null, null, null, null, null, null, Map.of()));
         assertThat(updated.config().timeframe()).isEqualTo(Timeframe.FIVE_MINUTES);
         assertThat(updated.config().mode()).isEqualTo(StrategyMode.OFF);
@@ -1627,7 +1627,7 @@ class StrategyTradingEngineTest {
 
         // 3. Resetting a LIVE instance is strictly forbidden (409 Conflict at REST layer)
         StrategyInstanceStatusDto live = engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Live-No-Reset", "AlmachMakerStrategy", "5m", "LIVE",
+                null, "Live-No-Reset", "LatencyDataCollectingNoopStrategy", "5m", "LIVE",
                 500.0, 0.0, 0L, null, null, null, Map.of()));
         assertThatThrownBy(() -> engine.resetInstance(live.config().instanceId(), true))
                 .isInstanceOf(IllegalStateException.class)
@@ -1678,8 +1678,8 @@ class StrategyTradingEngineTest {
                         Optional.of("api-key-live"),
                         Optional.of("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="),
                         Optional.of("passphrase-live"),
+                        true,
                         Optional.of("test-chainlink-key"),
-                        "auto",
                         1000L, 10000L, 30_000L),
                 binanceConnector,
                 krakenConnector,
@@ -1715,7 +1715,7 @@ class StrategyTradingEngineTest {
         createdEngines.add(engine);
 
         engine.createInstance(new StrategyInstanceRequestDto(
-                null, "Paper-Watchdog-15m", "AlmachMakerStrategy", "15m", "PAPER",
+                null, "Paper-Watchdog-15m", "LatencyDataCollectingNoopStrategy", "15m", "PAPER",
                 1_000.0, 0.0, 5_000L, null, null, null, Map.of()));
 
         // Use a future candle window so the background 1s maintenance timer stays in start-grace and never races
@@ -1845,34 +1845,15 @@ class StrategyTradingEngineTest {
             }
         };
 
-        java.util.concurrent.atomic.AtomicReference<ConnectionState> cryptoState =
-                new java.util.concurrent.atomic.AtomicReference<>(ConnectionState.CONNECTED);
-        PolymarketPolyBoltClient noTwapPolyBolt = new PolymarketPolyBoltClient(
+        PolymarketPolyBoltClient disabledPolyBolt = new PolymarketPolyBoltClient(
                 marketWsRuntime, "ws://localhost:" + port + "/ws/polybolt",
                 Optional.of("api-key-live"),
                 Optional.of("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="),
                 Optional.of("passphrase-live"),
+                false,
                 Optional.empty(),
-                "auto",
-                1000L, 10000L, 30_000L) {
-            @Override
-            public synchronized void startCollectorStreams(
-                    String sym,
-                    cz.polymarket.bot.connector.ws.RawWebSocketListener cryptoListener,
-                    cz.polymarket.bot.connector.ws.RawWebSocketListener twapListener) {
-            }
-
-            @Override
-            public ConnectionState getCryptoPriceState() {
-                return cryptoState.get();
-            }
-
-            @Override
-            public ConnectionState getTwapState() {
-                return ConnectionState.DISCONNECTED;
-            }
-        };
-        assertThat(noTwapPolyBolt.isTwapEnabled()).isFalse();
+                1000L, 10000L, 30_000L);
+        assertThat(disabledPolyBolt.isEnabled()).isFalse();
 
         BinanceStreamConnector stubBinance = org.mockito.Mockito.mock(BinanceStreamConnector.class);
         org.mockito.Mockito.when(stubBinance.getSpotAggTradesState()).thenReturn(ConnectionState.CONNECTED);
@@ -1889,7 +1870,7 @@ class StrategyTradingEngineTest {
                 new PolymarketRelayerClient(baseHttpUrl, "", httpClient, objectMapper, secretsResolver, 20L, 2),
                 stubGamma,
                 stubClob,
-                noTwapPolyBolt,
+                disabledPolyBolt,
                 stubBinance,
                 stubKraken,
                 stubCoinbase,
@@ -1911,7 +1892,7 @@ class StrategyTradingEngineTest {
         createdEngines.add(engine);
 
         engine.createInstance(new StrategyInstanceRequestDto(
-                "paper-notwap-5m", "Paper-NoTwap-5m", "AlmachMakerStrategy", "5m", "PAPER",
+                "paper-notwap-5m", "Paper-NoTwap-5m", "LatencyDataCollectingNoopStrategy", "5m", "PAPER",
                 1_000.0, 0.0, 0L, null, null, null, Map.of()));
         CoreTradingEngine core = engine.getCoreEngine("paper-notwap-5m");
 
@@ -1920,28 +1901,97 @@ class StrategyTradingEngineTest {
         assertThat(core.getActiveCandleStartSec()).isEqualTo(c1Start);
         assertThat(core.getTwapOpenPrice()).isCloseTo(45_100.0, org.assertj.core.data.Offset.offset(1e-6));
 
-        // 2. Health check passes with TWAP DISABLED (DISCONNECTED) while cryptoPrice is CONNECTED
+        // 2. Health check passes with BOTH PolyBolt streams DISABLED (DISCONNECTED) and zero PolyBolt sockets opened
+        assertThat(disabledPolyBolt.isStreamsActive()).isFalse();
         List<String> issues = new ArrayList<>();
         assertThat(engine.evaluateStrategyHealth(issues)).isTrue();
         assertThat(issues).isEmpty();
 
-        // 3. Health check fails if cryptoPrice itself drops even with TWAP DISABLED
-        cryptoState.set(ConnectionState.RECONNECTING);
-        assertThat(engine.evaluateStrategyHealth(issues)).isFalse();
-        assertThat(issues).anyMatch(msg -> msg.contains("PolyBolt WebSocket streams are not CONNECTED"));
-        cryptoState.set(ConnectionState.CONNECTED);
-
-        // 4. Candle 2 rotates WITHOUT any PolyBolt TWAP tick -> rolls CoreTradingEngine candle forward and locks new Gamma priceToBeat ($45,300)!
+        // 3. Candle 2 rotates WITHOUT any PolyBolt tick -> rolls CoreTradingEngine candle forward and locks new Gamma priceToBeat ($45,300)!
         engine.discoverAndRotateMarket(Timeframe.FIVE_MINUTES, c2Start + 1L);
         assertThat(core.getActiveCandleStartSec()).isEqualTo(c2Start);
         assertThat(core.getTwapOpenPrice()).isCloseTo(45_300.0, org.assertj.core.data.Offset.offset(1e-6));
         assertThat(engine.captureStateSnapshot().instances().getFirst().activeCandleStartSec()).isEqualTo(c2Start);
     }
 
+    @Test
+    void shouldPublishProbeTargetsForBoth5mAnd15mWithLatencyDataCollectingNoopStrategyAndDisabledPolyBolt() {
+        StrategyTradingEngine engine = createEngine(true, 5_000L, 0L);
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "latency-5m", "Latency-5m", "LatencyDataCollectingNoopStrategy", "5m", "PAPER",
+                1_000.0, 0.0, 5_000L, null, null, null, Map.of()));
+        engine.createInstance(new StrategyInstanceRequestDto(
+                "latency-15m", "Latency-15m", "LatencyDataCollectingNoopStrategy", "15m", "PAPER",
+                1_000.0, 0.0, 5_000L, null, null, null, Map.of()));
+
+        long future5m = ((System.currentTimeMillis() / 1_000L / 300L) + 4L) * 300L;
+        long future15m = ((System.currentTimeMillis() / 1_000L / 900L) + 4L) * 900L;
+        engine.discoverAndRotateMarket(Timeframe.FIVE_MINUTES, future5m + 1L);
+        engine.discoverAndRotateMarket(Timeframe.FIFTEEN_MINUTES, future15m + 1L);
+
+        long nowMs = System.currentTimeMillis();
+        engine.onRawClobFrame(Timeframe.FIVE_MINUTES, """
+                [
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.48","size":"100"}],"asks":[{"price":"0.52","size":"100"}]},
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.48","size":"100"}],"asks":[{"price":"0.52","size":"100"}]}
+                ]
+                """.formatted(TEST_TOKEN_UP_5M, nowMs, TEST_TOKEN_DOWN_5M, nowMs), nowMs);
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                [
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.46","size":"100"}],"asks":[{"price":"0.54","size":"100"}]},
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.46","size":"100"}],"asks":[{"price":"0.54","size":"100"}]}
+                ]
+                """.formatted(TEST_TOKEN_UP_15M, nowMs, TEST_TOKEN_DOWN_15M, nowMs), nowMs);
+
+        List<StrategyTradingEngine.ProbeTargetSnapshot> targets = engine.getActiveProbeTargets();
+        assertThat(targets)
+                .extracting(StrategyTradingEngine.ProbeTargetSnapshot::timeframe)
+                .containsExactly("5m", "15m");
+        assertThat(engine.getCoreEngine("latency-5m").getOrdersSubmitted()).isZero();
+        assertThat(engine.getCoreEngine("latency-15m").getOrdersSubmitted()).isZero();
+    }
+
     private StrategyParameterService createParameterService() {
-        AlmachMakerStrategy almach = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        LatencyDataCollectingNoopStrategy noop =
+                new LatencyDataCollectingNoopStrategy(LatencyDataCollectingNoopStrategyConfig.defaults());
+        ExposureAwareTestStrategy exposureAware = new ExposureAwareTestStrategy();
         return new StrategyParameterService(new StrategyRegistry(Map.of(
-                almach.getName(), almach
+                noop.getName(), noop,
+                exposureAware.getName(), exposureAware
         )));
+    }
+
+    private static final class ExposureAwareTestStrategy implements cz.polymarket.bot.strategy.TradingStrategy {
+        private cz.polymarket.bot.strategy.StrategyContext context;
+
+        @Override
+        public String getName() {
+            return "ExposureAwareTestStrategy";
+        }
+
+        @Override
+        public cz.polymarket.bot.strategy.TradingStrategy createInstance() {
+            return new ExposureAwareTestStrategy();
+        }
+
+        @Override
+        public void init(cz.polymarket.bot.strategy.StrategyContext context) {
+            this.context = context;
+        }
+
+        @Override
+        public void onExecutionReport(cz.polymarket.bot.strategy.ExecutionReport report) {
+        }
+
+        @Override
+        public boolean isSafeToRestart() {
+            if (context == null) {
+                return true;
+            }
+            return context.getOpenOrderCount() == 0
+                    && context.getOpenShares(TradeDirection.UP) <= 1e-6
+                    && context.getOpenShares(TradeDirection.DOWN) <= 1e-6
+                    && context.getPendingSettlementUsd() <= 1e-6;
+        }
     }
 }

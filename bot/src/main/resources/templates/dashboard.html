@@ -860,7 +860,7 @@
             </div>
             <div class="pos-item">
                 <span class="pos-label">PolyBolt Crypto Price</span>
-                <span id="collectorCryptoPriceState" class="pos-val {#if status.collector.polymarketPolyBoltCryptoPriceState == 'CONNECTED'}text-green{#else}text-orange{/if}">
+                <span id="collectorCryptoPriceState" class="pos-val {#if status.collector.polymarketPolyBoltCryptoPriceState == 'CONNECTED'}text-green{#else if status.collector.polymarketPolyBoltCryptoPriceState == 'DISABLED'}text-muted{#else}text-orange{/if}">
                     {status.collector.polymarketPolyBoltCryptoPriceState}
                 </span>
             </div>
@@ -1657,8 +1657,9 @@
             }
             var priceEl = document.getElementById('collectorCryptoPriceState');
             if (priceEl) {
-                priceEl.className = 'pos-val ' + (col.polymarketPolyBoltCryptoPriceState === 'CONNECTED' ? 'text-green' : 'text-orange');
-                priceEl.textContent = col.polymarketPolyBoltCryptoPriceState || 'DISCONNECTED';
+                var priceState = col.polymarketPolyBoltCryptoPriceState || 'DISCONNECTED';
+                priceEl.className = 'pos-val ' + (priceState === 'CONNECTED' ? 'text-green' : (priceState === 'DISABLED' ? 'text-muted' : 'text-orange'));
+                priceEl.textContent = priceState;
             }
             var trackedEl = document.getElementById('collectorTrackedCount');
             if (trackedEl) trackedEl.textContent = String((col.trackedPolymarketSlugs || []).length);

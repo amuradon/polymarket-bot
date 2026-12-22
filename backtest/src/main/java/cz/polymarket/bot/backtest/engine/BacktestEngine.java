@@ -152,7 +152,7 @@ public class BacktestEngine {
             FastSpotMicroIndicatorConfig fastSpotMicroIndicatorConfig,
             SpotVolatilityIndicatorConfig spotVolatilityIndicatorConfig,
             SpotFlowToxicityIndicatorConfig spotFlowToxicityIndicatorConfig,
-            @ConfigProperty(name = "polymarket.backtest.strategy", defaultValue = "AlmachMakerStrategy")
+            @ConfigProperty(name = "polymarket.backtest.strategy", defaultValue = "LatencyDataCollectingNoopStrategy")
             String defaultStrategy,
             @ConfigProperty(name = "polymarket.backtest.from", defaultValue = "2026-10-12")
             String defaultStartDate,
@@ -239,7 +239,7 @@ public class BacktestEngine {
         this.spotFlowToxicityIndicatorConfig = SpotFlowToxicityIndicatorConfig.unwrap(spotFlowToxicityIndicatorConfig);
         this.defaultStrategy = (defaultStrategy != null && !defaultStrategy.isBlank())
                 ? defaultStrategy.trim()
-                : "AlmachMakerStrategy";
+                : "LatencyDataCollectingNoopStrategy";
         this.defaultStartDate = (defaultStartDate != null && !defaultStartDate.isBlank())
                 ? defaultStartDate.trim()
                 : "2026-10-12";

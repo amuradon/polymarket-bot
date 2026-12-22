@@ -31,8 +31,8 @@ import cz.polymarket.bot.orderbook.PolymarketOrderBook;
 import cz.polymarket.bot.strategy.ExecutionReport;
 import cz.polymarket.bot.strategy.OrderCommand;
 import cz.polymarket.bot.strategy.OrderType;
-import cz.polymarket.bot.strategy.AlmachMakerStrategy;
-import cz.polymarket.bot.strategy.AlmachMakerStrategyConfig;
+import cz.polymarket.bot.strategy.LatencyDataCollectingNoopStrategy;
+import cz.polymarket.bot.strategy.LatencyDataCollectingNoopStrategyConfig;
 import cz.polymarket.bot.strategy.StrategyContext;
 import cz.polymarket.bot.strategy.StrategyRegistry;
 import cz.polymarket.bot.strategy.TradeDirection;
@@ -219,11 +219,12 @@ class BacktestEngineTest {
         }
 
         TradingStrategy polymarketOnlyStrategy = new PolymarketOnlyBatchStrategy();
-        AlmachMakerStrategy almachStrategy = new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults());
+        LatencyDataCollectingNoopStrategy noopStrategy = new LatencyDataCollectingNoopStrategy(
+                LatencyDataCollectingNoopStrategyConfig.defaults());
 
         StrategyRegistry strategyRegistry = new StrategyRegistry(Map.of(
                 polymarketOnlyStrategy.getName(), polymarketOnlyStrategy,
-                almachStrategy.getName(), almachStrategy
+                noopStrategy.getName(), noopStrategy
         ));
 
         backtestEngine = new BacktestEngine(
@@ -235,7 +236,7 @@ class BacktestEngineTest {
                 FastSpotMicroIndicatorConfig.defaults(),
                 SpotVolatilityIndicatorConfig.defaults(),
                 SpotFlowToxicityIndicatorConfig.defaults(),
-                "AlmachMakerStrategy",
+                "LatencyDataCollectingNoopStrategy",
                 "2026-08-01",
                 10000.0,
                 100L,
@@ -924,7 +925,7 @@ class BacktestEngineTest {
     @DisplayName("Should throw IllegalArgumentException when required backtest data is missing for symbol")
     void shouldThrowWhenNoMarketRowsAvailable() {
         BacktestRunRequest req = new BacktestRunRequest(
-                null, "AlmachMakerStrategy", "UNKNOWN_SYMBOL", null, null, null, false, 10000.0, null, null, null, null, null, null, null, null, null, null, null, null, false, false);
+                null, "LatencyDataCollectingNoopStrategy", "UNKNOWN_SYMBOL", null, null, null, false, 10000.0, null, null, null, null, null, null, null, null, null, null, null, null, false, false);
         assertThatThrownBy(() -> backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Missing required backtest data");
@@ -935,17 +936,17 @@ class BacktestEngineTest {
     void shouldResolveDefaultParametersWhenOmitted() {
         BacktestRunRequest req = new BacktestRunRequest(
                 null, null, "BTCUSDT", null, null, null, true, null, null, null, null, null, null, null, null, null, null, null, null,
-                Map.of("minTauMs", 4000L), false, false);
+                Map.of("timeframeCode", "15m"), false, false);
         BacktestResult result = backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP);
 
         assertThat(result).isNotNull();
-        assertThat(result.strategyName()).isEqualTo("AlmachMakerStrategy");
+        assertThat(result.strategyName()).isEqualTo("LatencyDataCollectingNoopStrategy");
         assertThat(result.totalMarkets()).isEqualTo(3);
         assertThat(result.metrics().initialCapital()).isEqualTo(10000.0);
         assertThat(result.config().takerClobLatencyMs()).isEqualTo(100L);
         assertThat(result.config().makerClobLatencyMs()).isEqualTo(25L);
         assertThat(result.config().makerFeeRate()).isEqualTo(0.0);
-        assertThat(result.config().strategyOverrides()).containsEntry("minTauMs", 4000L);
+        assertThat(result.config().strategyParams()).containsEntry("timeframeCode", "15m");
         assertThat(result.marketPoints()).hasSize(3);
     }
 
@@ -953,7 +954,7 @@ class BacktestEngineTest {
     @DisplayName("Should throw IllegalArgumentException when startDate is after endDate")
     void shouldThrowWhenStartDateIsAfterEndDate() {
         BacktestRunRequest req = new BacktestRunRequest(
-                null, "AlmachMakerStrategy", "BTCUSDT", null, "2026-08-10", "2026-08-01",
+                null, "LatencyDataCollectingNoopStrategy", "BTCUSDT", null, "2026-08-10", "2026-08-01",
                 false, 10000.0, null, null, null, null, null, null, null, null, null, null, null, null, false, false);
         assertThatThrownBy(() -> backtestEngine.runBacktest(null, req, BacktestProgressListener.NOOP))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -991,77 +992,77 @@ class BacktestEngineTest {
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, null, fmCfg, svCfg, sftCfg,
-                "AlmachMakerStrategy", "2026-08-01", 10000.0, 100L, 0L,
+                "LatencyDataCollectingNoopStrategy", "2026-08-01", 10000.0, 100L, 0L,
                 25L, 0L, 0.0, 106L, 14L, 53L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("spotTwapIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, null, svCfg, sftCfg,
-                "AlmachMakerStrategy", "2026-08-01", 10000.0, 100L, 0L,
+                "LatencyDataCollectingNoopStrategy", "2026-08-01", 10000.0, 100L, 0L,
                 25L, 0L, 0.0, 106L, 14L, 53L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("fastSpotMicroIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, null, sftCfg,
-                "AlmachMakerStrategy", "2026-08-01", 10000.0, 100L, 0L,
+                "LatencyDataCollectingNoopStrategy", "2026-08-01", 10000.0, 100L, 0L,
                 25L, 0L, 0.0, 106L, 14L, 53L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("spotVolatilityIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, null,
-                "AlmachMakerStrategy", "2026-08-01", 10000.0, 100L, 0L,
+                "LatencyDataCollectingNoopStrategy", "2026-08-01", 10000.0, 100L, 0L,
                 25L, 0L, 0.0, 106L, 14L, 53L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("spotFlowToxicityIndicatorConfig");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "AlmachMakerStrategy", "2026-08-01", 10000.0, -1L, 0L,
+                "LatencyDataCollectingNoopStrategy", "2026-08-01", 10000.0, -1L, 0L,
                 25L, 0L, 0.0, 106L, 14L, 53L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultTakerClobLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "AlmachMakerStrategy", "2026-08-01", 10000.0, 100L, -1L,
+                "LatencyDataCollectingNoopStrategy", "2026-08-01", 10000.0, 100L, -1L,
                 25L, 0L, 0.0, 106L, 14L, 53L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultMaxTakerClobLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "AlmachMakerStrategy", "2026-08-01", 10000.0, 100L, 0L,
+                "LatencyDataCollectingNoopStrategy", "2026-08-01", 10000.0, 100L, 0L,
                 -1L, 0L, 0.0, 106L, 14L, 53L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultMakerClobLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "AlmachMakerStrategy", "2026-08-01", 10000.0, 100L, 0L,
+                "LatencyDataCollectingNoopStrategy", "2026-08-01", 10000.0, 100L, 0L,
                 25L, -1L, 0.0, 106L, 14L, 53L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("defaultUserWsLatencyMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "AlmachMakerStrategy", "2026-08-01", 10000.0, 100L, 0L,
+                "LatencyDataCollectingNoopStrategy", "2026-08-01", 10000.0, 100L, 0L,
                 25L, 0L, 0.0, -1L, 14L, 53L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("binanceDelayMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "AlmachMakerStrategy", "2026-08-01", 10000.0, 100L, 0L,
+                "LatencyDataCollectingNoopStrategy", "2026-08-01", 10000.0, 100L, 0L,
                 25L, 0L, 0.0, 106L, -1L, 53L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("krakenDelayMs");
 
         assertThatThrownBy(() -> new BacktestEngine(
                 localDataset, paramService, calc, historyRepository, stCfg, fmCfg, svCfg, sftCfg,
-                "AlmachMakerStrategy", "2026-08-01", 10000.0, 100L, 0L,
+                "LatencyDataCollectingNoopStrategy", "2026-08-01", 10000.0, 100L, 0L,
                 25L, 0L, 0.0, 106L, 14L, -1L, 0L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("coinbaseDelayMs");
@@ -1881,10 +1882,10 @@ class BacktestEngineTest {
                 assertThat(res.config().timeframe()).isEqualTo("5m");
                 assertThat(res.config().strategyParams().keySet()).noneMatch(k -> k.startsWith("_"));
 
-                // Also verify configurable 15m-default strategy auto-adapts maxTauMs to 285000 when requested with timeframe="5m"
+                // Also verify LatencyDataCollectingNoopStrategy adapts timeframeCode to "5m" when requested with timeframe="5m"
                 StrategyParameterService realParamService = new StrategyParameterService(new StrategyRegistry(Map.of(
-                        "AlmachMakerStrategy",
-                        new AlmachMakerStrategy(AlmachMakerStrategyConfig.defaults())
+                        "LatencyDataCollectingNoopStrategy",
+                        new LatencyDataCollectingNoopStrategy(LatencyDataCollectingNoopStrategyConfig.defaults())
                 )));
                 BacktestEngine real5mEngine = new BacktestEngine(
                         localDataset,
@@ -1895,7 +1896,7 @@ class BacktestEngineTest {
                         FastSpotMicroIndicatorConfig.defaults(),
                         SpotVolatilityIndicatorConfig.defaults(),
                         SpotFlowToxicityIndicatorConfig.defaults(),
-                        "AlmachMakerStrategy",
+                        "LatencyDataCollectingNoopStrategy",
                         curDate,
                         1_000.0,
                         0L,
@@ -1908,13 +1909,14 @@ class BacktestEngineTest {
                         0L,
                         0L);
                 BacktestResult adaptedRes = real5mEngine.runBacktest(null, new BacktestRunRequest(
-                        null, "AlmachMakerStrategy", "BTCUSDT", "5m", null, null,
+                        null, "LatencyDataCollectingNoopStrategy", "BTCUSDT", "5m", null, null,
                         true, 1_000.0, 0L, null, 0L, 0L, null, null, null, 0.0, 0L, 0L, 0L, null, true, false),
                         BacktestProgressListener.NOOP);
                 assertThat(adaptedRes.label()).contains("[5m]");
                 assertThat(adaptedRes.config().timeframe()).isEqualTo("5m");
                 assertThat(adaptedRes.config().strategyParams()).containsEntry("timeframeCode", "5m");
-                assertThat(adaptedRes.config().strategyParams()).containsEntry("maxTauMs", 285_000L);
+                assertThat(adaptedRes.config().strategyOverrides()).containsEntry("timeframeCode", "5m");
+                assertThat(adaptedRes.trades()).isEmpty();
             }
         }
     }

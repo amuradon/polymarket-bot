@@ -264,9 +264,9 @@ public class DataCollectorService {
             rawClobStates.forEach((slug, state) -> clobStates.put(slug, state.name()));
         }
 
-        boolean polyBoltTwapEnabled = polyBoltClient.isTwapEnabled();
-        ConnectionState polyBoltTwapState = polyBoltTwapEnabled ? polyBoltClient.getTwapState() : null;
-        ConnectionState polyBoltCryptoState = polyBoltClient.getCryptoPriceState();
+        boolean polyBoltEnabled = polyBoltClient.isEnabled();
+        ConnectionState polyBoltTwapState = polyBoltEnabled ? polyBoltClient.getTwapState() : null;
+        ConnectionState polyBoltCryptoState = polyBoltEnabled ? polyBoltClient.getCryptoPriceState() : null;
         List<String> trackedSlugs = polymarketCoordinator.getTrackedMarketSlugs();
 
         long binanceWritten = binanceStorage.getTotalRecordsWritten();
@@ -287,7 +287,7 @@ public class DataCollectorService {
         boolean healthy = evaluateHealthy(
                 enabledBinanceStreams,
                 rawBinanceStates,
-                polyBoltTwapEnabled,
+                polyBoltEnabled,
                 polyBoltTwapState,
                 polyBoltCryptoState,
                 trackedSlugs,
@@ -304,10 +304,12 @@ public class DataCollectorService {
                 binanceSpotBookTickerEnabled,
                 binanceFuturesBookTickerEnabled,
                 binanceStates,
-                !polyBoltTwapEnabled
+                !polyBoltEnabled
                         ? "DISABLED"
                         : (polyBoltTwapState != null ? polyBoltTwapState.name() : ConnectionState.DISCONNECTED.name()),
-                polyBoltCryptoState != null ? polyBoltCryptoState.name() : ConnectionState.DISCONNECTED.name(),
+                !polyBoltEnabled
+                        ? "DISABLED"
+                        : (polyBoltCryptoState != null ? polyBoltCryptoState.name() : ConnectionState.DISCONNECTED.name()),
                 clobStates,
                 trackedSlugs,
                 binanceWritten,
@@ -330,7 +332,7 @@ public class DataCollectorService {
     private boolean evaluateHealthy(
             Set<BinanceStreamType> enabledBinanceStreams,
             Map<BinanceStreamType, ConnectionState> binanceStates,
-            boolean polyBoltTwapEnabled,
+            boolean polyBoltEnabled,
             ConnectionState polyBoltTwapState,
             ConnectionState polyBoltCryptoState,
             List<String> trackedSlugs,
@@ -353,8 +355,9 @@ public class DataCollectorService {
                 }
             }
         }
-        if ((polyBoltTwapEnabled && polyBoltTwapState != ConnectionState.CONNECTED)
-                || polyBoltCryptoState != ConnectionState.CONNECTED) {
+        if (polyBoltEnabled
+                && (polyBoltTwapState != ConnectionState.CONNECTED
+                        || polyBoltCryptoState != ConnectionState.CONNECTED)) {
             return false;
         }
         if (trackedSlugs == null || trackedSlugs.isEmpty() || clobStates == null) {
