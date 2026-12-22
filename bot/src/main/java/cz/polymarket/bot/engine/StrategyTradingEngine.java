@@ -3409,7 +3409,7 @@ public class StrategyTradingEngine {
                 if (book.getLastUpdateTimeMs() <= 0L && book.getLastDepthUpdateTimeMs() <= 0L) {
                     continue;
                 }
-                boolean healthy = book.isHealthyForTrading(
+                boolean healthy = book.isStreamIntegrityHealthy(
                         nowMs,
                         CoreTradingEngine.DEFAULT_BOOK_HEALTH_MAX_DEPTH_AGE_MS,
                         CoreTradingEngine.DEFAULT_BOOK_HEALTH_MAX_SERVER_LAG_MS,

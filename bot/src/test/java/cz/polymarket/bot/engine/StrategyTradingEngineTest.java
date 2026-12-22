@@ -1735,8 +1735,36 @@ class StrategyTradingEngineTest {
         assertThat(forcedReconnects).isEmpty();
         assertThat(engine.getActiveProbeTargets()).isNotEmpty();
 
+        // Near-resolved healthy one-sided book (UP bid=0.99 / ba=1 empty ask, DOWN bb=0 empty bid / ask=0.01)
+        // with fresh L2 updates must NOT trigger false watchdog reconnects!
+        long tOneSided = t0 + 700L;
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                [
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.99","size":"500"}],"asks":[]},
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[],"asks":[{"price":"0.01","size":"500"}]}
+                ]
+                """.formatted(TEST_TOKEN_UP_15M, tOneSided, TEST_TOKEN_DOWN_15M, tOneSided), tOneSided);
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                {"event_type":"price_change","timestamp":"%d","price_changes":[
+                  {"asset_id":"%s","side":"BUY","price":"0.99","size":"500","best_bid":"0.99","best_ask":"1"},
+                  {"asset_id":"%s","side":"SELL","price":"0.01","size":"500","best_bid":"0","best_ask":"0.01"}
+                ]}
+                """.formatted(tOneSided + 10L, TEST_TOKEN_UP_15M, TEST_TOKEN_DOWN_15M), tOneSided + 10L);
+        engine.checkDegradedClobBookWatchdog(tOneSided + 20L);
+        engine.checkDegradedClobBookWatchdog(tOneSided + 4_000L);
+        assertThat(forcedReconnects).isEmpty();
+
+        // Restore two-sided book before simulating Dec 16 split-brain degradation
+        long tReset = tOneSided + 4_100L;
+        engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
+                [
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.33","size":"100"}],"asks":[{"price":"0.34","size":"100"}]},
+                  {"event_type":"book","asset_id":"%s","timestamp":"%d","bids":[{"price":"0.66","size":"100"}],"asks":[{"price":"0.67","size":"100"}]}
+                ]
+                """.formatted(TEST_TOKEN_UP_15M, tReset, TEST_TOKEN_DOWN_15M, tReset), tReset);
+
         // Dec 16 signature: frozen L2 depth + >$0.05 divergent exchange best_bid_ask hints
-        long tDeg = t0 + 1_000L;
+        long tDeg = tReset + 1_000L;
         engine.onRawClobFrame(Timeframe.FIFTEEN_MINUTES, """
                 {"event_type":"best_bid_ask","asset_id":"%s","best_bid":"0.007","best_ask":"0.008","timestamp":"%d"}
                 """.formatted(TEST_TOKEN_UP_15M, tDeg), tDeg);

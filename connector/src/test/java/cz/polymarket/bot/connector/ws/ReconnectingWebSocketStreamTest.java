@@ -1062,6 +1062,8 @@ class ReconnectingWebSocketStreamTest {
     void shouldForceReconnectWhenTriggeredByExternalDegradationWatchdog() throws Exception {
         AtomicInteger connectionCount = new AtomicInteger(0);
         List<String> receivedData = new CopyOnWriteArrayList<>();
+        List<WebSocketStreamTelemetry> unexpectedDisconnects = new CopyOnWriteArrayList<>();
+        List<WebSocketStreamTelemetry> normalCloses = new CopyOnWriteArrayList<>();
 
         server = vertx.createHttpServer()
                 .webSocketHandler(ws -> {
@@ -1079,6 +1081,8 @@ class ReconnectingWebSocketStreamTest {
                 60L,
                 0L
         );
+        stream.setDisconnectListener(unexpectedDisconnects::add);
+        stream.setNormalCloseListener(normalCloses::add);
         stream.start();
 
         Awaitility.await()
@@ -1096,6 +1100,10 @@ class ReconnectingWebSocketStreamTest {
                     assertThat(connectionCount.get()).isGreaterThanOrEqualTo(2);
                     assertThat(receivedData).contains("{\"attempt\":2}");
                 });
+
+        assertThat(unexpectedDisconnects).isEmpty();
+        assertThat(normalCloses).isEmpty();
+        assertThat(stream.getTelemetrySnapshot().reconnectCount()).isGreaterThanOrEqualTo(1L);
 
         stream.stop();
         assertThat(stream.forceReconnect("stopped")).isFalse();

@@ -447,6 +447,11 @@ public class PolymarketOrderBook {
      * Computes the maximum absolute tick divergence (in 1-bps ticks, where {@code 100 = $0.01}) between the
      * effective L2 orderbook BBO and fresh exchange {@code best_bid_ask} hints that are at least as recent
      * as {@link #getLastDepthUpdateTimeMs()}. Returns {@code 0} when no applicable hints exist.
+     * <p>
+     * Recognizes Polymarket's boundary empty-side wire sentinels ({@code best_bid = 0} for an empty bid side
+     * and {@code best_ask = 1.0} / {@link #MAX_TICK} for an empty ask side) so a legitimately one-sided
+     * near-resolved binary book matching the exchange sentinel reports {@code 0} divergence, while an empty
+     * local side disagreeing with an interior tradeable hint still reports {@link #MAX_TICK}.
      *
      * @param nowMs        current evaluation timestamp in ms UTC ({@code <= 0} skips age check)
      * @param maxHintAgeMs maximum acceptable hint age in ms
@@ -455,22 +460,32 @@ public class PolymarketOrderBook {
     public int getMaxBookHintDivergenceTicks(long nowMs, long maxHintAgeMs) {
         int maxDiv = 0;
         if (lastHintUpBidTick >= 0 && isHintFieldAuthoritative(lastHintUpBidTimeMs, nowMs, maxHintAgeMs)) {
-            int bookBid = getEffectiveBestBidTick(true);
-            maxDiv = Math.max(maxDiv, bookBid >= 0 ? Math.abs(bookBid - lastHintUpBidTick) : MAX_TICK);
+            maxDiv = Math.max(maxDiv, computeBidHintDivergence(getEffectiveBestBidTick(true), lastHintUpBidTick));
         }
         if (lastHintUpAskTick <= MAX_TICK && isHintFieldAuthoritative(lastHintUpAskTimeMs, nowMs, maxHintAgeMs)) {
-            int bookAsk = getEffectiveBestAskTick(true);
-            maxDiv = Math.max(maxDiv, bookAsk <= MAX_TICK ? Math.abs(bookAsk - lastHintUpAskTick) : MAX_TICK);
+            maxDiv = Math.max(maxDiv, computeAskHintDivergence(getEffectiveBestAskTick(true), lastHintUpAskTick));
         }
         if (lastHintDownBidTick >= 0 && isHintFieldAuthoritative(lastHintDownBidTimeMs, nowMs, maxHintAgeMs)) {
-            int bookBid = getEffectiveBestBidTick(false);
-            maxDiv = Math.max(maxDiv, bookBid >= 0 ? Math.abs(bookBid - lastHintDownBidTick) : MAX_TICK);
+            maxDiv = Math.max(maxDiv, computeBidHintDivergence(getEffectiveBestBidTick(false), lastHintDownBidTick));
         }
         if (lastHintDownAskTick <= MAX_TICK && isHintFieldAuthoritative(lastHintDownAskTimeMs, nowMs, maxHintAgeMs)) {
-            int bookAsk = getEffectiveBestAskTick(false);
-            maxDiv = Math.max(maxDiv, bookAsk <= MAX_TICK ? Math.abs(bookAsk - lastHintDownAskTick) : MAX_TICK);
+            maxDiv = Math.max(maxDiv, computeAskHintDivergence(getEffectiveBestAskTick(false), lastHintDownAskTick));
         }
         return maxDiv;
+    }
+
+    private static int computeBidHintDivergence(int bookBidTick, int hintBidTick) {
+        if (bookBidTick < 0) {
+            return hintBidTick == 0 ? 0 : MAX_TICK;
+        }
+        return Math.abs(bookBidTick - hintBidTick);
+    }
+
+    private static int computeAskHintDivergence(int bookAskTick, int hintAskTick) {
+        if (bookAskTick > MAX_TICK) {
+            return hintAskTick == MAX_TICK ? 0 : MAX_TICK;
+        }
+        return Math.abs(bookAskTick - hintAskTick);
     }
 
     /**
@@ -539,9 +554,44 @@ public class PolymarketOrderBook {
             long maxServerLagMs,
             int maxHintDivergenceTicks,
             long emptyBookPersistMs) {
-        if (!hasValidTwoSidedQuote()) {
-            return false;
-        }
+        return hasValidTwoSidedQuote() && hasHealthyBookIntegrity(
+                nowMs, maxDepthAgeMs, maxServerLagMs, maxHintDivergenceTicks, emptyBookPersistMs);
+    }
+
+    /**
+     * Zero-allocation stream-integrity check for WebSocket self-healing watchdogs.
+     * <p>
+     * Unlike {@link #isHealthyForTrading}, permits legitimately one-sided near-resolved binary markets
+     * (e.g. {@code UP bid = 0.99 / ask = empty}, {@code DOWN bid = empty / ask = 0.01}) as long as both
+     * token books still hold mirrored direct depth ({@link #hasDirectDepthOnBothSides()}), fresh L2 updates
+     * continue arriving within {@code maxDepthAgeMs} and {@code maxServerLagMs}, exchange hints agree with
+     * the local book, and no sustained empty-book snapshot anomaly is active. Still flags any broken shard
+     * that empties an entire token side, freezes depth, diverges from interior exchange hints, or sends
+     * zombie server timestamps.
+     *
+     * @param nowMs                  current evaluation timestamp in ms UTC
+     * @param maxDepthAgeMs          maximum allowed age since {@link #getLastDepthUpdateTimeMs()} ({@code <= 0} disables)
+     * @param maxServerLagMs         maximum allowed {@link #getLastDepthServerLagMs()} ({@code <= 0} disables)
+     * @param maxHintDivergenceTicks maximum allowed 1-bps tick divergence vs fresh exchange hints ({@code <= 0} disables)
+     * @param emptyBookPersistMs     persistence threshold in ms before a one-sided empty {@code book} anomaly trips health
+     * @return {@code true} when the underlying CLOB WebSocket feed is delivering consistent, fresh book state
+     */
+    public boolean isStreamIntegrityHealthy(
+            long nowMs,
+            long maxDepthAgeMs,
+            long maxServerLagMs,
+            int maxHintDivergenceTicks,
+            long emptyBookPersistMs) {
+        return hasDirectDepthOnBothSides() && hasHealthyBookIntegrity(
+                nowMs, maxDepthAgeMs, maxServerLagMs, maxHintDivergenceTicks, emptyBookPersistMs);
+    }
+
+    private boolean hasHealthyBookIntegrity(
+            long nowMs,
+            long maxDepthAgeMs,
+            long maxServerLagMs,
+            int maxHintDivergenceTicks,
+            long emptyBookPersistMs) {
         if (lastDepthUpdateTimeMs <= 0L) {
             if (lastUpdateTimeMs > 0L) {
                 return false;

@@ -122,6 +122,8 @@ public class ReconnectingWebSocketStream {
     private volatile Thread drainThread;
     private volatile Thread externalWorkerThread;
     private volatile WebSocket currentWebSocket;
+    private volatile WebSocket forcedReconnectSocket;
+    private volatile String forcedReconnectReason = "";
     private volatile long pingTimerId = -1L;
     private volatile long dataIdleTimeoutMs = 0L;
     private volatile WebSocketDisconnectListener disconnectListener;
@@ -796,12 +798,17 @@ public class ReconnectingWebSocketStream {
         }
         String label = (reason != null && !reason.isBlank()) ? reason : "forced_reconnect";
         recordFailedIp();
+        this.forcedReconnectReason = label;
+        this.forcedReconnectSocket = ws;
         lastCloseCode.set(-1);
         lastCloseReason.set(label);
         Log.warnf("[%s] Forcing WebSocket reconnect (remote=%s): %s",
                 streamName, lastRemoteAddress.get().isEmpty() ? "unknown" : lastRemoteAddress.get(), label);
         vertx.runOnContext(v -> {
             if (!running.get() || this.currentWebSocket != ws || ws.isClosed()) {
+                if (this.forcedReconnectSocket == ws) {
+                    this.forcedReconnectSocket = null;
+                }
                 return;
             }
             try {
@@ -1055,15 +1062,25 @@ public class ReconnectingWebSocketStream {
             if (!disconnectHandled.compareAndSet(false, true)) {
                 return;
             }
+            boolean forcedClose = (this.forcedReconnectSocket == ws);
+            if (forcedClose) {
+                this.forcedReconnectSocket = null;
+            }
             short closeCode = ws.closeStatusCode() != null ? ws.closeStatusCode() : -1;
             String closeReason = ws.closeReason() != null && !ws.closeReason().isEmpty() ? ws.closeReason() : "none";
-            lastCloseCode.set(closeCode);
-            lastCloseReason.set(closeReason);
+            if (forcedClose) {
+                String forcedLabel = this.forcedReconnectReason;
+                lastCloseCode.set(-1);
+                lastCloseReason.set(forcedLabel != null && !forcedLabel.isBlank() ? forcedLabel : "forced_reconnect");
+            } else {
+                lastCloseCode.set(closeCode);
+                lastCloseReason.set(closeReason);
+            }
 
             if (running.get()) {
                 String remoteLabel = lastRemoteAddress.get().isEmpty() ? "unknown" : lastRemoteAddress.get();
-                if (this.normalCloseListener != null && (closeCode == 1000 || !shouldReconnect())) {
-                    if (closeCode == 1000) {
+                if (this.normalCloseListener != null && ((!forcedClose && closeCode == 1000) || !shouldReconnect())) {
+                    if (!forcedClose && closeCode == 1000) {
                         Log.infof("[%s] WebSocket connection closed normally with code=1000 (remote=%s, reason=%s, totalFrames=%d); finalizing stream without reconnect",
                                 streamName, remoteLabel, closeReason, totalFramesReceived.get());
                     } else {
@@ -1075,16 +1092,22 @@ public class ReconnectingWebSocketStream {
                 }
                 long nextDelayMs = computeNextReconnectDelayMs(
                         consecutiveReconnectAttempts.get() + 1, reconnectDelayMs);
-                WebSocketStreamTelemetry eventSnapshot = buildTelemetrySnapshot(closeCode, closeReason);
-                Log.warnf("[%s] WebSocket connection closed (remote=%s, code=%d, reason=%s, queueDepth=%d, maxQueueDepth=%d, lastQueueLagMs=%d, maxQueueLagMs=%d, lastProcessTimeUs=%d, maxProcessTimeUs=%d, totalFrames=%d, coalescedFrames=%d, reconnectCount=%d); scheduling reconnect in %d ms",
-                        streamName, remoteLabel, closeCode, closeReason,
-                        eventSnapshot.queueDepth(), eventSnapshot.maxQueueDepth(),
-                        eventSnapshot.lastQueueLagMs(), eventSnapshot.maxQueueLagMs(),
-                        eventSnapshot.lastProcessTimeUs(), eventSnapshot.maxProcessTimeUs(),
-                        eventSnapshot.totalFramesReceived(), eventSnapshot.coalescedFramesCount(),
-                        eventSnapshot.reconnectCount(), nextDelayMs);
-                if (this.currentWebSocket == ws) {
-                    notifyDisconnectListener(eventSnapshot);
+                if (forcedClose) {
+                    Log.warnf("[%s] Forced WebSocket reconnect close completed (remote=%s, reason=%s, totalFrames=%d, reconnectCount=%d); scheduling reconnect in %d ms",
+                            streamName, remoteLabel, lastCloseReason.get(),
+                            totalFramesReceived.get(), reconnectCount.get(), nextDelayMs);
+                } else {
+                    WebSocketStreamTelemetry eventSnapshot = buildTelemetrySnapshot(closeCode, closeReason);
+                    Log.warnf("[%s] WebSocket connection closed (remote=%s, code=%d, reason=%s, queueDepth=%d, maxQueueDepth=%d, lastQueueLagMs=%d, maxQueueLagMs=%d, lastProcessTimeUs=%d, maxProcessTimeUs=%d, totalFrames=%d, coalescedFrames=%d, reconnectCount=%d); scheduling reconnect in %d ms",
+                            streamName, remoteLabel, closeCode, closeReason,
+                            eventSnapshot.queueDepth(), eventSnapshot.maxQueueDepth(),
+                            eventSnapshot.lastQueueLagMs(), eventSnapshot.maxQueueLagMs(),
+                            eventSnapshot.lastProcessTimeUs(), eventSnapshot.maxProcessTimeUs(),
+                            eventSnapshot.totalFramesReceived(), eventSnapshot.coalescedFramesCount(),
+                            eventSnapshot.reconnectCount(), nextDelayMs);
+                    if (this.currentWebSocket == ws) {
+                        notifyDisconnectListener(eventSnapshot);
+                    }
                 }
             } else if (Log.isDebugEnabled()) {
                 Log.debugf("[%s] WebSocket connection closed cleanly on stop (code=%d)", streamName, closeCode);

@@ -724,4 +724,51 @@ class PolymarketClobClientTest {
         client.closeCollectorMarketStream(slug);
         client.stopAll();
     }
+
+    @Test
+    void shouldStaggerBackupReconnectAndSuppressUnexpectedDisconnectOnForceReconnectMarketStream() throws Exception {
+        AtomicInteger connectionCount = new AtomicInteger(0);
+        List<Long> closeTimestampsMs = new CopyOnWriteArrayList<>();
+        List<WebSocketStreamTelemetry> unexpectedDisconnects = new CopyOnWriteArrayList<>();
+
+        server = vertx.createHttpServer()
+                .webSocketHandler(ws -> {
+                    connectionCount.incrementAndGet();
+                    ws.closeHandler(v -> closeTimestampsMs.add(System.currentTimeMillis()));
+                    ws.textMessageHandler(msg -> ws.writeTextMessage("{\"event_type\":\"book\"}"));
+                });
+
+        int port = server.listen(0).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS).actualPort();
+        PolymarketClobClient client = new PolymarketClobClient(
+                vertx,
+                marketWsRuntime,
+                "ws://127.0.0.1:" + port + "/ws/market",
+                60L,
+                0L
+        );
+        client.setDisconnectListener(unexpectedDisconnects::add);
+
+        String slug = "btc-updown-5m-stagger-test";
+        client.openMarketStreamBatch(slug, List.of("up_tok", "down_tok"), batch -> {}, null);
+
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> assertThat(connectionCount.get()).isEqualTo(2));
+
+        assertThat(client.forceReconnectMarketStream(slug, "degraded_clob_book")).isTrue();
+
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> {
+                    assertThat(closeTimestampsMs).hasSize(2);
+                    assertThat(connectionCount.get()).isGreaterThanOrEqualTo(4);
+                });
+
+        // BACKUP reconnect must be staggered after PRIMARY rather than dropping in the same millisecond
+        long staggerDeltaMs = closeTimestampsMs.get(1) - closeTimestampsMs.get(0);
+        assertThat(staggerDeltaMs).isGreaterThanOrEqualTo(150L);
+        assertThat(unexpectedDisconnects).isEmpty();
+
+        client.stopAll();
+    }
 }

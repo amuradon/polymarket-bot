@@ -59,6 +59,7 @@ public class PolymarketClobClient {
 
     private static final int COLLECTOR_QUEUE_CHUNK_SIZE = 1024;
     private static final int COLLECTOR_DRAIN_BATCH_LIMIT = 512;
+    private static final long STAGGERED_BACKUP_RECONNECT_DELAY_MS = 250L;
 
     private record CollectorQueueItem(
             SharedMarketSubscription subscription,
@@ -290,8 +291,10 @@ public class PolymarketClobClient {
     }
 
     /**
-     * Forces reconnection of both {@code PRIMARY} and {@code BACKUP} CLOB market WebSocket streams
-     * for {@code marketSlug} when upstream orderbook degradation is detected.
+     * Forces reconnection of the CLOB market WebSocket streams for {@code marketSlug} when upstream
+     * orderbook degradation is detected. Reconnects {@code PRIMARY} immediately and staggers
+     * {@code BACKUP} by {@value #STAGGERED_BACKUP_RECONNECT_DELAY_MS} ms so both legs never drop
+     * in the same millisecond.
      *
      * @param marketSlug active Polymarket market slug
      * @param reason     diagnostic reason for logging
@@ -308,9 +311,25 @@ public class PolymarketClobClient {
         boolean triggered = sub.primaryStream.forceReconnect(reason);
         ReconnectingWebSocketStream backup = sub.backupStream;
         if (backup != null) {
-            triggered |= backup.forceReconnect(reason);
+            if (triggered && sharedVertx != null) {
+                sharedVertx.setTimer(STAGGERED_BACKUP_RECONNECT_DELAY_MS, id ->
+                        forceReconnectBackupIfActive(marketSlug, sub, backup, reason));
+            } else {
+                triggered |= backup.forceReconnect(reason);
+            }
         }
         return triggered;
+    }
+
+    private synchronized void forceReconnectBackupIfActive(
+            String marketSlug,
+            SharedMarketSubscription expectedSub,
+            ReconnectingWebSocketStream expectedBackup,
+            String reason) {
+        SharedMarketSubscription current = marketSubscriptions.get(marketSlug);
+        if (current == expectedSub && current.backupStream == expectedBackup) {
+            expectedBackup.forceReconnect(reason);
+        }
     }
 
     /**

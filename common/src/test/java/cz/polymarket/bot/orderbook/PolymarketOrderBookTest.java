@@ -494,4 +494,37 @@ class PolymarketOrderBookTest {
         assertThat(book.getHintBestAskUp(t3, 10_000L)).isNaN();
         assertThat(book.isHealthyForTrading(t3, 10_000L, 5_000L, 500, 1_000L)).isTrue();
     }
+
+    @Test
+    void shouldTreatBoundaryEmptySideSentinelsAsHealthyStreamWhilePreservingBrokenShardDetection() {
+        PolymarketOrderBook book = new PolymarketOrderBook();
+        long t0 = 1_797_935_656_000L;
+        book.updateObservedLatency(t0, t0 - 3L);
+        // Near-resolved healthy binary market: UP bids up to 0.99 (no UP asks), DOWN asks down to 0.01 (no DOWN bids)
+        book.applyTickDelta(true, true, 9_900, 12_587.87, t0);
+        book.applyTickDelta(false, false, 100, 12_587.87, t0);
+        // Polymarket wire sentinels: UP bb=0.99, ba=1 (MAX_TICK = empty ask); DOWN bb=0 (empty bid), ba=0.01
+        book.applyBboHint(true, 9_900, PolymarketOrderBook.MAX_TICK, t0);
+        book.applyBboHint(false, 0, 100, t0);
+
+        assertThat(book.hasValidTwoSidedQuote()).isFalse();
+        assertThat(book.hasDirectDepthOnBothSides()).isTrue();
+        assertThat(book.getMaxBookHintDivergenceTicks(t0 + 100L, 10_000L)).isZero();
+        assertThat(book.isHealthyForTrading(t0 + 100L, 10_000L, 5_000L, 500, 1_000L)).isFalse();
+        assertThat(book.isStreamIntegrityHealthy(t0 + 100L, 10_000L, 5_000L, 500, 1_000L)).isTrue();
+
+        // Real interior ask hint (0.52) while local ask side is empty MUST still report MAX_TICK divergence!
+        long t1 = t0 + 200L;
+        book.applyBboHint(true, 9_900, 5_200, t1);
+        assertThat(book.getMaxBookHintDivergenceTicks(t1, 10_000L)).isEqualTo(PolymarketOrderBook.MAX_TICK);
+        assertThat(book.isStreamIntegrityHealthy(t1, 10_000L, 5_000L, 500, 1_000L)).isFalse();
+
+        // Dec 16 broken shard: entire UP side emptied while DOWN still has depth -> stream integrity MUST fail!
+        PolymarketOrderBook brokenShard = new PolymarketOrderBook();
+        brokenShard.updateObservedLatency(t0, t0 - 3L);
+        brokenShard.applyTickDelta(false, true, 4_900, 100.0, t0);
+        brokenShard.applyTickDelta(false, false, 5_100, 100.0, t0);
+        assertThat(brokenShard.hasDirectDepthOnBothSides()).isFalse();
+        assertThat(brokenShard.isStreamIntegrityHealthy(t0 + 100L, 10_000L, 5_000L, 500, 1_000L)).isFalse();
+    }
 }
