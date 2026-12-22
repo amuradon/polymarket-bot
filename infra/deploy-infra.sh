@@ -19,6 +19,9 @@ ZONE_ID=""
 BASE_STACK_NAME="polymarket-bot-base"
 EC2_STACK_NAME="polymarket-bot-ec2-green"
 CONVERTER_STACK_NAME="polymarket-bot-parquet-converter"
+CONVERTER_SPOT_INSTANCE_TYPE="c8g.4xlarge"
+CONVERTER_FALLBACK_SPOT_INSTANCE_TYPE="m8g.4xlarge"
+CONVERTER_SCHEDULE="cron(30 2 * * ? *)"
 VPC_ID=""
 SUBNET_ID=""
 ROUTE_TABLE_ID=""
@@ -359,6 +362,9 @@ if [ "$BASE_ONLY" != "true" ] && [ "$SKIP_CONVERTER" != "true" ]; then
         --capabilities CAPABILITY_NAMED_IAM \
         --parameter-overrides \
             "BaseStackName=${BASE_STACK_NAME}" \
+            "SpotInstanceType=${CONVERTER_SPOT_INSTANCE_TYPE}" \
+            "FallbackSpotInstanceType=${CONVERTER_FALLBACK_SPOT_INSTANCE_TYPE}" \
+            "ScheduleExpression=${CONVERTER_SCHEDULE}" \
             "SubnetId=${SUBNET_ID}" \
             "AlertEmail=${ALERT_EMAIL}"
 fi
