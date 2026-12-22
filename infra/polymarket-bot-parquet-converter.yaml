@@ -371,8 +371,19 @@ Resources:
                   StringEquals:
                     iam:AWSServiceName: spot.amazonaws.com
 
+  ParquetConverterLauncherLogGroup:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Explicit CloudWatch LogGroup for the Parquet converter launcher Lambda with bounded 14-day retention.
+        must: Enforce RetentionInDays of 14 so Lambda invocations never accumulate unbounded log storage.
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-launcher"
+      RetentionInDays: 14
+
   ParquetConverterLauncherFunction:
     Type: AWS::Lambda::Function
+    DependsOn: ParquetConverterLauncherLogGroup
     Metadata:
       com.aws.cloudformation.Context:
         why: Launches ephemeral Graviton4 Spot EC2 converter (c8g.4xlarge -> m8g.4xlarge Spot-only) with optional manual TargetDate backfill payload.
@@ -502,17 +513,17 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Metadata:
       com.aws.cloudformation.Context:
-        why: Alerts via SNS if nightly Parquet conversion fails or misses its daily 24-hour window.
-        must: TreatMissingData as breaching so silent launcher failures are caught immediately.
+        why: Alerts via SNS if nightly Parquet conversion fails or misses its rolling 25-hour window (24h cadence + 1h jitter buffer).
+        must: Use 1-hour Period with 25/25 EvaluationPeriods, Maximum statistic, and TreatMissingData breaching so manual retries heal ALARM -> OK within minutes at zero extra cost.
     Properties:
       AlarmName: !Sub "${AWS::StackName}-conversion-failed"
-      AlarmDescription: Nightly S3-to-S3 Parquet conversion failed or did not report success within 24 hours.
+      AlarmDescription: Nightly S3-to-S3 Parquet conversion did not report success within the rolling 25-hour window.
       Namespace: PolymarketBot/Converter
       MetricName: ParquetConversionSuccess
-      Statistic: Minimum
-      Period: 86400
-      EvaluationPeriods: 1
-      DatapointsToAlarm: 1
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 25
+      DatapointsToAlarm: 25
       Threshold: 1
       ComparisonOperator: LessThanThreshold
       TreatMissingData: breaching

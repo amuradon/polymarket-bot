@@ -141,7 +141,15 @@ class PolymarketBotInfraVerificationTest {
                 .doesNotContain("on-demand")
                 .contains("InstanceInitiatedShutdownBehavior: terminate")
                 .contains("AWS::Scheduler::Schedule")
+                .contains("ParquetConverterLauncherLogGroup:")
+                .contains("LogGroupName: !Sub \"/aws/lambda/${AWS::StackName}-launcher\"")
+                .contains("RetentionInDays: 14")
+                .contains("DependsOn: ParquetConverterLauncherLogGroup")
                 .contains("ParquetConversionFailureAlarm:")
+                .contains("Statistic: Maximum")
+                .contains("Period: 3600")
+                .contains("EvaluationPeriods: 25")
+                .contains("DatapointsToAlarm: 25")
                 .contains("Default: amuradon@gmail.com");
 
         assertThat(ec2Yaml)
