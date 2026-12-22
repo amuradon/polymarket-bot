@@ -197,10 +197,10 @@ get_stream_type() {
 get_typed_clob_select_query() {
     local raw_source_sql="$1"
     cat <<EOF
-WITH raw_numbered AS (
+WITH raw_numbered AS MATERIALIZED (
 $raw_source_sql
 ),
-tokens AS (
+tokens AS MATERIALIZED (
     SELECT
         COALESCE(
             NULLIF(CAST(NULLIF(payload->>'clobTokenIds', '') AS JSON)->>0, ''),
@@ -255,11 +255,22 @@ price_to_beat_rows AS (
         ORDER BY r.ts ASC
     ) = 1
 ),
-unwrapped_objects AS (
+unwrapped_arrays AS (
     SELECT
         r.ts,
         r.frame_id,
-        0 AS sub_idx,
+        UNNEST(range(1::BIGINT, CAST(json_array_length(r.payload) AS BIGINT) + 1))::INTEGER AS sub_idx,
+        UNNEST(CAST(r.payload AS JSON[])) AS obj
+    FROM raw_numbered r
+    WHERE r.event_type NOT IN ('market_discovered', 'price_to_beat_confirmed')
+      AND json_type(r.payload) = 'ARRAY'
+      AND json_array_length(r.payload) > 0
+),
+unwrapped_objects AS MATERIALIZED (
+    SELECT
+        r.ts,
+        r.frame_id,
+        0::INTEGER AS sub_idx,
         COALESCE(r.payload->>'event_type', r.event_type) AS obj_event_type,
         r.payload AS obj
     FROM raw_numbered r
@@ -267,116 +278,158 @@ unwrapped_objects AS (
       AND json_type(r.payload) = 'OBJECT'
     UNION ALL
     SELECT
-        r.ts,
-        r.frame_id,
-        u.ord::INTEGER AS sub_idx,
+        a.ts,
+        a.frame_id,
+        a.sub_idx,
         COALESCE(
-            u.obj->>'event_type',
-            CASE WHEN (u.obj->'bids') IS NOT NULL OR (u.obj->'asks') IS NOT NULL THEN 'book' ELSE '' END
+            a.obj->>'event_type',
+            CASE WHEN (a.obj->'bids') IS NOT NULL OR (a.obj->'asks') IS NOT NULL THEN 'book' ELSE '' END
         ) AS obj_event_type,
-        u.obj AS obj
-    FROM raw_numbered r, UNNEST(CAST(r.payload AS JSON[])) WITH ORDINALITY AS u(obj, ord)
-    WHERE r.event_type NOT IN ('market_discovered', 'price_to_beat_confirmed')
-      AND json_type(r.payload) = 'ARRAY'
-      AND json_array_length(r.payload) > 0
+        a.obj AS obj
+    FROM unwrapped_arrays a
 ),
 book_objects AS (
-    SELECT ts, frame_id, sub_idx, obj
+    SELECT
+        ts,
+        COALESCE(TRY_CAST(obj->>'timestamp' AS UBIGINT), 0::UBIGINT) AS server_ts,
+        (frame_id * 8 + sub_idx * 2)::UINTEGER AS out_frame_id,
+        obj->>'asset_id' AS asset_id,
+        obj->'bids' AS bids,
+        obj->'asks' AS asks
     FROM unwrapped_objects
     WHERE obj_event_type = 'book'
+),
+book_bids_flat AS (
+    SELECT
+        ts,
+        server_ts,
+        out_frame_id,
+        asset_id,
+        UNNEST(CAST(bids AS JSON[])) AS lvl
+    FROM book_objects
+    WHERE json_type(bids) = 'ARRAY'
+),
+book_asks_flat AS (
+    SELECT
+        ts,
+        server_ts,
+        out_frame_id,
+        asset_id,
+        UNNEST(CAST(asks AS JSON[])) AS lvl
+    FROM book_objects
+    WHERE json_type(asks) = 'ARRAY'
 ),
 book_rows AS (
     SELECT
         b.ts,
-        COALESCE(TRY_CAST(b.obj->>'timestamp' AS UBIGINT), 0::UBIGINT) AS server_ts,
-        (b.frame_id * 8 + b.sub_idx * 2)::UINTEGER AS frame_id,
+        b.server_ts,
+        b.out_frame_id AS frame_id,
         1::UTINYINT AS event_code,
-        (b.obj->>'asset_id' = t.up_tok) AS is_up,
+        (b.asset_id = t.up_tok) AS is_up,
         true AS is_bid,
-        CAST(LEAST(10000, GREATEST(0, ROUND(CAST(lvl->>'price' AS DOUBLE) * 10000.0))) AS USMALLINT) AS tick,
-        CAST(lvl->>'size' AS DOUBLE) AS size,
+        CAST(LEAST(10000, GREATEST(0, ROUND(CAST(b.lvl->>'price' AS DOUBLE) * 10000.0))) AS USMALLINT) AS tick,
+        CAST(b.lvl->>'size' AS DOUBLE) AS size,
         NULL::VARCHAR AS up_token_id,
         NULL::VARCHAR AS down_token_id
-    FROM book_objects b CROSS JOIN tokens t, UNNEST(CAST(b.obj->'bids' AS JSON[])) AS l(lvl)
-    WHERE TRY_CAST(lvl->>'size' AS DOUBLE) > 0.0
+    FROM book_bids_flat b CROSS JOIN tokens t
+    WHERE TRY_CAST(b.lvl->>'size' AS DOUBLE) > 0.0
     UNION ALL
     SELECT
         b.ts,
-        COALESCE(TRY_CAST(b.obj->>'timestamp' AS UBIGINT), 0::UBIGINT) AS server_ts,
-        (b.frame_id * 8 + b.sub_idx * 2)::UINTEGER AS frame_id,
+        b.server_ts,
+        b.out_frame_id AS frame_id,
         1::UTINYINT AS event_code,
-        (b.obj->>'asset_id' = t.up_tok) AS is_up,
+        (b.asset_id = t.up_tok) AS is_up,
         false AS is_bid,
-        CAST(LEAST(10000, GREATEST(0, ROUND(CAST(lvl->>'price' AS DOUBLE) * 10000.0))) AS USMALLINT) AS tick,
-        CAST(lvl->>'size' AS DOUBLE) AS size,
+        CAST(LEAST(10000, GREATEST(0, ROUND(CAST(b.lvl->>'price' AS DOUBLE) * 10000.0))) AS USMALLINT) AS tick,
+        CAST(b.lvl->>'size' AS DOUBLE) AS size,
         NULL::VARCHAR AS up_token_id,
         NULL::VARCHAR AS down_token_id
-    FROM book_objects b CROSS JOIN tokens t, UNNEST(CAST(b.obj->'asks' AS JSON[])) AS l(lvl)
-    WHERE TRY_CAST(lvl->>'size' AS DOUBLE) > 0.0
+    FROM book_asks_flat b CROSS JOIN tokens t
+    WHERE TRY_CAST(b.lvl->>'size' AS DOUBLE) > 0.0
     UNION ALL
     SELECT
         b.ts,
-        COALESCE(TRY_CAST(b.obj->>'timestamp' AS UBIGINT), 0::UBIGINT) AS server_ts,
-        (b.frame_id * 8 + b.sub_idx * 2)::UINTEGER AS frame_id,
+        b.server_ts,
+        b.out_frame_id AS frame_id,
         1::UTINYINT AS event_code,
-        (b.obj->>'asset_id' = t.up_tok) AS is_up,
+        (b.asset_id = t.up_tok) AS is_up,
         NULL::BOOLEAN AS is_bid,
         NULL::USMALLINT AS tick,
         0.0::DOUBLE AS size,
         NULL::VARCHAR AS up_token_id,
         NULL::VARCHAR AS down_token_id
     FROM book_objects b CROSS JOIN tokens t
-    WHERE COALESCE(json_array_length(b.obj->'bids'), 0) = 0
-      AND COALESCE(json_array_length(b.obj->'asks'), 0) = 0
+    WHERE COALESCE(json_array_length(b.bids), 0) = 0
+      AND COALESCE(json_array_length(b.asks), 0) = 0
 ),
-pc_objects AS (
-    SELECT ts, frame_id, sub_idx, obj
+pc_unnested AS (
+    SELECT
+        ts,
+        COALESCE(TRY_CAST(obj->>'timestamp' AS UBIGINT), 0::UBIGINT) AS server_ts,
+        (frame_id * 8 + sub_idx * 2)::UINTEGER AS base_frame_id,
+        obj->>'asset_id' AS parent_asset_id,
+        UNNEST(CAST(obj->'price_changes' AS JSON[])) AS pc
     FROM unwrapped_objects
     WHERE obj_event_type = 'price_change'
+      AND json_type(obj->'price_changes') = 'ARRAY'
+),
+pc_flat AS MATERIALIZED (
+    SELECT
+        p.ts,
+        p.server_ts,
+        p.base_frame_id,
+        (COALESCE(p.pc->>'asset_id', p.parent_asset_id) = t.up_tok) AS is_up,
+        (p.pc->>'side' IN ('BUY', 'buy', 'BID', 'bid')) AS is_bid,
+        TRY_CAST(p.pc->>'price' AS DOUBLE) AS price_d,
+        TRY_CAST(p.pc->>'size' AS DOUBLE) AS size_d,
+        TRY_CAST(p.pc->>'best_bid' AS DOUBLE) AS best_bid_d,
+        TRY_CAST(p.pc->>'best_ask' AS DOUBLE) AS best_ask_d
+    FROM pc_unnested p CROSS JOIN tokens t
 ),
 price_change_rows AS (
     SELECT
-        pco.ts,
-        COALESCE(TRY_CAST(pco.obj->>'timestamp' AS UBIGINT), 0::UBIGINT) AS server_ts,
-        (pco.frame_id * 8 + pco.sub_idx * 2)::UINTEGER AS frame_id,
+        ts,
+        server_ts,
+        base_frame_id AS frame_id,
         2::UTINYINT AS event_code,
-        (COALESCE(pc->>'asset_id', pco.obj->>'asset_id') = t.up_tok) AS is_up,
-        (pc->>'side' IN ('BUY', 'buy', 'BID', 'bid')) AS is_bid,
-        CAST(LEAST(10000, GREATEST(0, ROUND(CAST(pc->>'price' AS DOUBLE) * 10000.0))) AS USMALLINT) AS tick,
-        CAST(pc->>'size' AS DOUBLE) AS size,
+        is_up,
+        is_bid,
+        CAST(LEAST(10000, GREATEST(0, ROUND(price_d * 10000.0))) AS USMALLINT) AS tick,
+        size_d AS size,
         NULL::VARCHAR AS up_token_id,
         NULL::VARCHAR AS down_token_id
-    FROM pc_objects pco CROSS JOIN tokens t, UNNEST(CAST(pco.obj->'price_changes' AS JSON[])) AS p(pc)
-    WHERE TRY_CAST(pc->>'price' AS DOUBLE) > 0.0
+    FROM pc_flat
+    WHERE price_d > 0.0
 ),
 bbo_hint_rows AS (
     SELECT DISTINCT
-        pco.ts,
-        COALESCE(TRY_CAST(pco.obj->>'timestamp' AS UBIGINT), 0::UBIGINT) AS server_ts,
-        (pco.frame_id * 8 + pco.sub_idx * 2 + 1)::UINTEGER AS frame_id,
+        ts,
+        server_ts,
+        (base_frame_id + 1)::UINTEGER AS frame_id,
         4::UTINYINT AS event_code,
-        (COALESCE(pc->>'asset_id', pco.obj->>'asset_id') = t.up_tok) AS is_up,
+        is_up,
         true AS is_bid,
-        CAST(LEAST(10000, GREATEST(1, ROUND(CAST(pc->>'best_bid' AS DOUBLE) * 10000.0))) AS USMALLINT) AS tick,
+        CAST(LEAST(10000, GREATEST(1, ROUND(best_bid_d * 10000.0))) AS USMALLINT) AS tick,
         0.0::DOUBLE AS size,
         NULL::VARCHAR AS up_token_id,
         NULL::VARCHAR AS down_token_id
-    FROM pc_objects pco CROSS JOIN tokens t, UNNEST(CAST(pco.obj->'price_changes' AS JSON[])) AS p(pc)
-    WHERE TRY_CAST(pc->>'best_bid' AS DOUBLE) > 0.0 AND TRY_CAST(pc->>'best_bid' AS DOUBLE) <= 1.0
+    FROM pc_flat
+    WHERE best_bid_d > 0.0 AND best_bid_d <= 1.0
     UNION ALL
     SELECT DISTINCT
-        pco.ts,
-        COALESCE(TRY_CAST(pco.obj->>'timestamp' AS UBIGINT), 0::UBIGINT) AS server_ts,
-        (pco.frame_id * 8 + pco.sub_idx * 2 + 1)::UINTEGER AS frame_id,
+        ts,
+        server_ts,
+        (base_frame_id + 1)::UINTEGER AS frame_id,
         4::UTINYINT AS event_code,
-        (COALESCE(pc->>'asset_id', pco.obj->>'asset_id') = t.up_tok) AS is_up,
+        is_up,
         false AS is_bid,
-        CAST(LEAST(10000, GREATEST(1, ROUND(CAST(pc->>'best_ask' AS DOUBLE) * 10000.0))) AS USMALLINT) AS tick,
+        CAST(LEAST(10000, GREATEST(1, ROUND(best_ask_d * 10000.0))) AS USMALLINT) AS tick,
         0.0::DOUBLE AS size,
         NULL::VARCHAR AS up_token_id,
         NULL::VARCHAR AS down_token_id
-    FROM pc_objects pco CROSS JOIN tokens t, UNNEST(CAST(pco.obj->'price_changes' AS JSON[])) AS p(pc)
-    WHERE TRY_CAST(pc->>'best_ask' AS DOUBLE) > 0.0 AND TRY_CAST(pc->>'best_ask' AS DOUBLE) <= 1.0
+    FROM pc_flat
+    WHERE best_ask_d > 0.0 AND best_ask_d <= 1.0
     UNION ALL
     SELECT
         bba.ts,
@@ -574,7 +627,7 @@ EOF
             event_type,
             payload,
             LAG(ts) OVER (
-                PARTITION BY event_type, CAST(to_json(payload) AS VARCHAR)
+                PARTITION BY event_type, md5(CAST(payload AS VARCHAR))
                 ORDER BY ts ASC, orig_row_num ASC
             ) AS prev_dup_ts
         FROM (
