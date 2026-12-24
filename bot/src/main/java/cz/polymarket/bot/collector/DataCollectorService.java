@@ -4,8 +4,6 @@ import cz.polymarket.bot.collector.storage.DailyBinanceStorageManager;
 import cz.polymarket.bot.collector.storage.DailyPolyBoltStorageManager;
 import cz.polymarket.bot.collector.storage.PolymarketMarketStorageManager;
 import cz.polymarket.bot.connector.binance.BinanceStreamConnector;
-import cz.polymarket.bot.connector.binance.BinanceStreamListener;
-import cz.polymarket.bot.connector.binance.BinanceStreamType;
 import cz.polymarket.bot.connector.polymarket.PolymarketClobClient;
 import cz.polymarket.bot.connector.polymarket.PolymarketMarketInfo;
 import cz.polymarket.bot.connector.polymarket.PolymarketPolyBoltClient;
@@ -21,18 +19,16 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Orchestrates continuous Zstandard ({@code .jsonl.zst}) recording of Polymarket PolyBolt
  * ({@code price.crypto} and {@code price.crypto.twap}) and deduplicated per-market CLOB streams
- * ({@code current + lookahead-count}, default {@code lookahead-count = 1}), plus configurable
- * Binance Spot/Futures {@code bookTicker} streams (enabled by default in production).
+ * ({@code current + lookahead-count}, default {@code lookahead-count = 1}), plus the configurable
+ * Binance USD-M Futures {@code bookTicker} stream (enabled by default in production).
  * <p>
  * Runs exclusively on {@code CPU #0} off the strategy hot path and deduplicates shared active-market CLOB
  * frames independently on {@code CPU #0}, guaranteeing zero duplicate records in archives.
@@ -51,7 +47,6 @@ public class DataCollectorService {
     private final List<PolymarketLifecycleCoordinator.TimeframeSlot> timeframeSlots;
     private final List<String> timeframes;
     private final boolean streamsEnabled;
-    private final boolean binanceSpotBookTickerEnabled;
     private final boolean binanceFuturesBookTickerEnabled;
     private final long priceToBeatPollDelaySeconds;
 
@@ -60,8 +55,8 @@ public class DataCollectorService {
     /**
      * Constructs the Data Collector orchestrator service.
      *
-     * @param binanceConnector                Binance WebSocket connector (used for optional {@code bookTicker} streams)
-     * @param binanceStorage                  daily Zstd storage manager for Binance {@code bookTicker} streams
+     * @param binanceConnector                Binance WebSocket connector (used for optional Futures {@code bookTicker} stream)
+     * @param binanceStorage                  daily Zstd storage manager for Binance USD-M Futures {@code bookTicker}
      * @param polyBoltDailyStorage            daily Zstd storage manager for PolyBolt streams
      * @param polymarketCoordinator           lifecycle coordinator for Polymarket markets
      * @param polymarketStorage               per-market Zstd storage manager for Polymarket
@@ -70,7 +65,6 @@ public class DataCollectorService {
      * @param symbol                          configured trading symbol (default BTCUSDT)
      * @param timeframes                      configured Polymarket market timeframes (default {@code ["15m", "5m"]})
      * @param streamsEnabled                  whether collector streams are enabled (default true)
-     * @param binanceSpotBookTickerEnabled    whether to connect and persist Binance Spot {@code bookTicker} (default true)
      * @param binanceFuturesBookTickerEnabled whether to connect and persist Binance USD-M Futures {@code bookTicker} (default true)
      * @param priceToBeatPollDelaySeconds     minimum elapsed seconds after candle open before polling Gamma {@code priceToBeat} (default 15)
      */
@@ -89,8 +83,6 @@ public class DataCollectorService {
             List<String> timeframes,
             @ConfigProperty(name = "polymarket.collector.streams-enabled", defaultValue = "true")
             boolean streamsEnabled,
-            @ConfigProperty(name = "polymarket.collector.binance.spot-book-ticker-enabled", defaultValue = "true")
-            boolean binanceSpotBookTickerEnabled,
             @ConfigProperty(name = "polymarket.collector.binance.futures-book-ticker-enabled", defaultValue = "true")
             boolean binanceFuturesBookTickerEnabled,
             @ConfigProperty(name = "polymarket.trading.price-to-beat-poll-delay-seconds", defaultValue = "15")
@@ -108,7 +100,6 @@ public class DataCollectorService {
                 .map(PolymarketLifecycleCoordinator.TimeframeSlot::timeframe)
                 .toList();
         this.streamsEnabled = streamsEnabled;
-        this.binanceSpotBookTickerEnabled = binanceSpotBookTickerEnabled;
         this.binanceFuturesBookTickerEnabled = binanceFuturesBookTickerEnabled;
         this.priceToBeatPollDelaySeconds = Math.max(0L, priceToBeatPollDelaySeconds);
     }
@@ -122,9 +113,8 @@ public class DataCollectorService {
         if (!streamsEnabled || !running.compareAndSet(false, true)) {
             return;
         }
-        Set<BinanceStreamType> enabledBookTickers = enabledBinanceBookTickerStreams();
-        Log.infof("Starting Data Collector for symbol=%s, timeframes=%s, lookaheadCount=%d, binanceSpotBookTickerEnabled=%b, binanceFuturesBookTickerEnabled=%b...",
-                symbol, timeframes, polymarketCoordinator.getLookaheadCount(), binanceSpotBookTickerEnabled, binanceFuturesBookTickerEnabled);
+        Log.infof("Starting Data Collector for symbol=%s, timeframes=%s, lookaheadCount=%d, binanceFuturesBookTickerEnabled=%b...",
+                symbol, timeframes, polymarketCoordinator.getLookaheadCount(), binanceFuturesBookTickerEnabled);
 
         polyBoltClient.startCollectorStreams(
                 symbol,
@@ -156,16 +146,18 @@ public class DataCollectorService {
                 }
         );
 
-        if (!enabledBookTickers.isEmpty()) {
-            binanceConnector.startBookTickerStreams(symbol, enabledBookTickers, new BinanceStreamListener() {
+        if (binanceFuturesBookTickerEnabled) {
+            binanceConnector.startFuturesBookTickerStream(symbol, new RawWebSocketListener() {
                 @Override
-                public void onStreamMessage(BinanceStreamType streamType, String rawJson, long recvTimestampMs) {
-                    binanceStorage.record(streamType, rawJson, recvTimestampMs);
+                public void onMessage(String rawJson, long recvTs) {
+                    binanceStorage.record(rawJson, recvTs);
                 }
 
                 @Override
-                public void onStreamFrame(BinanceStreamType streamType, byte[] rawUtf8Bytes, long recvTimestampMs) {
-                    binanceStorage.recordBytes(streamType, rawUtf8Bytes, recvTimestampMs);
+                public void onMessageBytes(TimestampedFrame frame) {
+                    if (frame != null) {
+                        binanceStorage.recordBytes(frame.rawUtf8Bytes(), frame.recvTs());
+                    }
                 }
             });
         }
@@ -178,7 +170,7 @@ public class DataCollectorService {
      */
     public synchronized void stopAndCloseAll() {
         running.set(false);
-        binanceConnector.stopBookTickerStreams();
+        binanceConnector.stopFuturesBookTickerStream();
         polymarketCoordinator.stop();
         polyBoltClient.stopCollectorStreams();
         flushAll();
@@ -223,7 +215,7 @@ public class DataCollectorService {
     }
 
     /**
-     * Flushes all open Zstandard writers across PolyBolt, Polymarket CLOB, and Binance {@code bookTicker}.
+     * Flushes all open Zstandard writers across PolyBolt, Polymarket CLOB, and Binance Futures {@code bookTicker}.
      */
     public void flushAll() {
         binanceStorage.flushAll();
@@ -246,17 +238,9 @@ public class DataCollectorService {
      * @return current {@link CollectorStatusDto}
      */
     public CollectorStatusDto getStatus() {
-        Set<BinanceStreamType> enabledBinanceStreams = enabledBinanceBookTickerStreams();
-        Map<BinanceStreamType, ConnectionState> rawBinanceStates = enabledBinanceStreams.isEmpty()
-                ? Map.of()
-                : binanceConnector.getBookTickerConnectionStates();
-        Map<String, String> binanceStates = new LinkedHashMap<>();
-        if (rawBinanceStates != null) {
-            for (BinanceStreamType type : enabledBinanceStreams) {
-                ConnectionState state = rawBinanceStates.get(type);
-                binanceStates.put(type.name(), state != null ? state.name() : ConnectionState.DISCONNECTED.name());
-            }
-        }
+        ConnectionState futuresBookTickerState = binanceFuturesBookTickerEnabled
+                ? binanceConnector.getFuturesBookTickerState()
+                : null;
 
         Map<String, ConnectionState> rawClobStates = clobClient.getCollectorConnectionStates();
         Map<String, String> clobStates = new LinkedHashMap<>();
@@ -285,8 +269,7 @@ public class DataCollectorService {
         }
 
         boolean healthy = evaluateHealthy(
-                enabledBinanceStreams,
-                rawBinanceStates,
+                futuresBookTickerState,
                 polyBoltEnabled,
                 polyBoltTwapState,
                 polyBoltCryptoState,
@@ -301,9 +284,10 @@ public class DataCollectorService {
                 timeframes,
                 polymarketCoordinator.getLookaheadCount(),
                 healthy,
-                binanceSpotBookTickerEnabled,
                 binanceFuturesBookTickerEnabled,
-                binanceStates,
+                !binanceFuturesBookTickerEnabled
+                        ? "DISABLED"
+                        : (futuresBookTickerState != null ? futuresBookTickerState.name() : ConnectionState.DISCONNECTED.name()),
                 !polyBoltEnabled
                         ? "DISABLED"
                         : (polyBoltTwapState != null ? polyBoltTwapState.name() : ConnectionState.DISCONNECTED.name()),
@@ -318,20 +302,8 @@ public class DataCollectorService {
         );
     }
 
-    private Set<BinanceStreamType> enabledBinanceBookTickerStreams() {
-        EnumSet<BinanceStreamType> streams = EnumSet.noneOf(BinanceStreamType.class);
-        if (binanceSpotBookTickerEnabled) {
-            streams.add(BinanceStreamType.SPOT_BOOK_TICKER);
-        }
-        if (binanceFuturesBookTickerEnabled) {
-            streams.add(BinanceStreamType.FUTURES_BOOK_TICKER);
-        }
-        return streams;
-    }
-
     private boolean evaluateHealthy(
-            Set<BinanceStreamType> enabledBinanceStreams,
-            Map<BinanceStreamType, ConnectionState> binanceStates,
+            ConnectionState futuresBookTickerState,
             boolean polyBoltEnabled,
             ConnectionState polyBoltTwapState,
             ConnectionState polyBoltCryptoState,
@@ -345,15 +317,8 @@ public class DataCollectorService {
         if (totalWritten <= 0L) {
             return false;
         }
-        if (!enabledBinanceStreams.isEmpty()) {
-            if (binanceStates == null) {
-                return false;
-            }
-            for (BinanceStreamType type : enabledBinanceStreams) {
-                if (binanceStates.get(type) != ConnectionState.CONNECTED) {
-                    return false;
-                }
-            }
+        if (binanceFuturesBookTickerEnabled && futuresBookTickerState != ConnectionState.CONNECTED) {
+            return false;
         }
         if (polyBoltEnabled
                 && (polyBoltTwapState != ConnectionState.CONNECTED

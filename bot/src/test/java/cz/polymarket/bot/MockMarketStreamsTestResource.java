@@ -18,7 +18,6 @@ import java.util.stream.Stream;
 /**
  * Quarkus test resource starting an embedded Vert.x server that mocks external streams used by the Data Collector:
  * <ul>
- *   <li>Binance Spot WebSocket ({@code @bookTicker})</li>
  *   <li>Binance Futures WebSocket ({@code @bookTicker})</li>
  *   <li>Polymarket Gamma HTTP API ({@code /gamma/markets/slug/...})</li>
  *   <li>Polymarket PolyBolt v2 WebSocket ({@code /polybolt/ws}) with mandatory {@code auth} -&gt; {@code authed} -&gt; {@code subscribe} handshake</li>
@@ -93,9 +92,7 @@ public class MockMarketStreamsTestResource implements QuarkusTestResourceLifecyc
 
     private void handleWebSocket(ServerWebSocket ws) {
         String path = ws.path();
-        if (path.startsWith("/binance/spot/") && path.endsWith("@bookTicker")) {
-            ws.writeTextMessage("{\"u\":400900217,\"s\":\"BTCUSDT\",\"b\":\"78450.00\",\"B\":\"1.25\",\"a\":\"78450.10\",\"A\":\"0.80\"}");
-        } else if (path.startsWith("/binance/futures/") && path.endsWith("@bookTicker")) {
+        if (path.startsWith("/binance/futures/") && path.endsWith("@bookTicker")) {
             ws.writeTextMessage("{\"e\":\"bookTicker\",\"u\":400900218,\"s\":\"BTCUSDT\",\"b\":\"78450.50\",\"B\":\"2.50\",\"a\":\"78451.00\",\"A\":\"1.75\",\"T\":1789041600115,\"E\":1789041600116}");
         } else if (path.equals("/polybolt/ws")) {
             AtomicBoolean authed = new AtomicBoolean(false);

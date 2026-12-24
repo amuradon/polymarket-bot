@@ -2,6 +2,7 @@ package cz.polymarket.bot.connector.binance;
 
 import cz.polymarket.bot.connector.ws.ConnectionState;
 import cz.polymarket.bot.connector.ws.MarketWebSocketRuntime;
+import cz.polymarket.bot.connector.ws.RawWebSocketListener;
 import cz.polymarket.bot.connector.ws.StreamRedundancyStatus;
 import cz.polymarket.bot.connector.ws.TimestampedFrame;
 import cz.polymarket.bot.connector.ws.WebSocketStreamTelemetry;
@@ -16,19 +17,15 @@ import org.junit.jupiter.api.Test;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests for {@link BinanceStreamType} and {@link BinanceStreamConnector} verifying strict isolation
- * between single-leg collector {@code bookTicker} streams and dual Active-Active strategy
+ * between the single-leg collector {@code FUTURES_BOOK_TICKER} stream and dual Active-Active strategy
  * {@code SPOT_AGG_TRADES} streams, zero duplication, fast-forward filtering, and clean {@code OFF} mode stop.
  */
 class BinanceStreamConnectorTest {
@@ -63,14 +60,12 @@ class BinanceStreamConnectorTest {
 
         assertThat(BinanceStreamType.SPOT_AGG_TRADES.buildWsUrl(spotBase, futuresBase, "BTCUSDT"))
                 .isEqualTo("wss://stream.binance.com:9443/ws/btcusdt@aggTrade");
-        assertThat(BinanceStreamType.SPOT_BOOK_TICKER.buildWsUrl(spotBase, futuresBase, "BTCUSDT"))
-                .isEqualTo("wss://stream.binance.com:9443/ws/btcusdt@bookTicker");
         assertThat(BinanceStreamType.FUTURES_BOOK_TICKER.buildWsUrl(spotBase, futuresBase, "BTCUSDT"))
                 .isEqualTo("wss://fstream.binance.com/public/ws/btcusdt@bookTicker");
     }
 
     @Test
-    void shouldIsolateBookTickerCollectorStreamsFromDualSpotAggTradesStrategyStreamsWithoutDuplication() throws Exception {
+    void shouldIsolateFuturesBookTickerCollectorStreamFromDualSpotAggTradesStrategyStreamsWithoutDuplication() throws Exception {
         List<ServerWebSocket> aggTradeSockets = new CopyOnWriteArrayList<>();
 
         server = vertx.createHttpServer()
@@ -80,7 +75,7 @@ class BinanceStreamConnectorTest {
                         aggTradeSockets.add(ws);
                         ws.writeTextMessage("{\"e\":\"aggTrade\",\"a\":5001,\"p\":\"85000.00\",\"q\":\"0.10\"}");
                     } else if (path.endsWith("@bookTicker")) {
-                        ws.writeTextMessage("{\"u\":9001,\"s\":\"BTCUSDT\",\"b\":\"84999.00\",\"B\":\"1.0\",\"a\":\"85001.00\",\"A\":\"1.0\",\"path\":\"" + path + "\"}");
+                        ws.writeTextMessage("{\"e\":\"bookTicker\",\"u\":9001,\"s\":\"BTCUSDT\",\"b\":\"84999.00\",\"B\":\"1.0\",\"a\":\"85001.00\",\"A\":\"1.0\",\"T\":1789041600115,\"E\":1789041600116,\"path\":\"" + path + "\"}");
                     }
                 });
 
@@ -93,30 +88,21 @@ class BinanceStreamConnectorTest {
                 0L
         );
 
-        Map<BinanceStreamType, List<String>> collectorFrames = new ConcurrentHashMap<>();
+        List<String> collectorFrames = new CopyOnWriteArrayList<>();
         List<Long> strategyAggTradeIds = new CopyOnWriteArrayList<>();
 
-        // Reject non-bookTicker stream types in startBookTickerStreams
-        assertThatThrownBy(() -> connector.startBookTickerStreams(
+        // Start Futures bookTicker collector stream AND dual SPOT_AGG_TRADES strategy streams simultaneously
+        connector.startFuturesBookTickerStream(
                 "BTCUSDT",
-                EnumSet.of(BinanceStreamType.SPOT_AGG_TRADES),
-                (type, rawJson, ts) -> {}
-        )).isInstanceOf(IllegalArgumentException.class);
-
-        // Start both bookTicker collector streams AND dual SPOT_AGG_TRADES strategy streams simultaneously
-        connector.startBookTickerStreams(
-                "BTCUSDT",
-                EnumSet.of(BinanceStreamType.SPOT_BOOK_TICKER, BinanceStreamType.FUTURES_BOOK_TICKER),
-                new BinanceStreamListener() {
+                new RawWebSocketListener() {
                     @Override
-                    public void onStreamMessage(BinanceStreamType streamType, String rawJson, long recvTimestampMs) {
+                    public void onMessage(String rawJson, long recvTimestampMs) {
                         throw new AssertionError("Expected zero-decode byte[] callback");
                     }
 
                     @Override
-                    public void onStreamFrame(BinanceStreamType streamType, byte[] rawUtf8Bytes, long recvTimestampMs) {
-                        collectorFrames.computeIfAbsent(streamType, k -> new CopyOnWriteArrayList<>())
-                                .add(new String(rawUtf8Bytes, StandardCharsets.UTF_8));
+                    public void onMessageBytes(TimestampedFrame frame) {
+                        collectorFrames.add(new String(frame.rawUtf8Bytes(), StandardCharsets.UTF_8));
                     }
                 }
         );
@@ -135,22 +121,17 @@ class BinanceStreamConnectorTest {
                     assertThat(aggTradeSockets).hasSize(2);
                     connector.drainStreams(scratch);
                     assertThat(strategyAggTradeIds).containsExactly(5001L);
-                    assertThat(collectorFrames.get(BinanceStreamType.SPOT_BOOK_TICKER)).hasSize(1);
-                    assertThat(collectorFrames.get(BinanceStreamType.FUTURES_BOOK_TICKER)).hasSize(1);
-                    assertThat(collectorFrames).doesNotContainKey(BinanceStreamType.SPOT_AGG_TRADES);
-                    assertThat(connector.getBookTickerConnectionStates())
-                            .containsEntry(BinanceStreamType.SPOT_BOOK_TICKER, ConnectionState.CONNECTED)
-                            .containsEntry(BinanceStreamType.FUTURES_BOOK_TICKER, ConnectionState.CONNECTED);
+                    assertThat(collectorFrames).hasSize(1);
+                    assertThat(collectorFrames.getFirst()).contains("/futures/public/ws/btcusdt@bookTicker");
+                    assertThat(connector.getFuturesBookTickerState()).isEqualTo(ConnectionState.CONNECTED);
                     assertThat(connector.getSpotAggTradesState()).isEqualTo(ConnectionState.CONNECTED);
                 });
 
-        // Stop strategy streams (mode OFF) and verify bookTicker collector streams stay CONNECTED
+        // Stop strategy streams (mode OFF) and verify Futures bookTicker collector stream stays CONNECTED
         connector.stopSpotAggTrades();
         assertThat(connector.getSpotAggTradesState()).isEqualTo(ConnectionState.DISCONNECTED);
         assertThat(connector.hasQueuedFrames()).isFalse();
-        assertThat(connector.getBookTickerConnectionStates())
-                .containsEntry(BinanceStreamType.SPOT_BOOK_TICKER, ConnectionState.CONNECTED)
-                .containsEntry(BinanceStreamType.FUTURES_BOOK_TICKER, ConnectionState.CONNECTED);
+        assertThat(connector.getFuturesBookTickerState()).isEqualTo(ConnectionState.CONNECTED);
 
         connector.destroy();
     }

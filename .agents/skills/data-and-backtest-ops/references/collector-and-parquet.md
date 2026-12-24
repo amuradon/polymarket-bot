@@ -23,9 +23,6 @@ Resolves `DataBucketName` from `polymarket-bot-base` (default `eu-west-2`, or `-
 Uses DuckDB CLI (`v2.0.1`, default `MEMORY_LIMIT=16GB`, `THREADS=min(nproc, 8)`, `-j/--jobs` parallel workers, largest-first ordering, `ROW_GROUP_SIZE=100000` for CLOB/bookTicker, `ZSTD` compression) to merge multi-part Blue/Green `.i-<hex>.jsonl.zst` archives into sorted, deduplicated, typed `.parquet` files, verifies integrity via `read_parquet`, and deletes original `.jsonl.zst` files unless `-k` / `--keep-original` is specified. In production, the nightly pure-Spot `c8g.4xlarge` converter runs this script automatically at `02:30 UTC` with `--jobs 4 --threads 4 -m 6GB`.
 
 ### Output Parquet Schemas & Ordering
-- **Binance Spot `bookTicker`** (`binance/spot/<SYMBOL>/bookTicker/<SYMBOL>-bookTicker-<YYYY-MM-DD>.parquet`):
-  - Columns: `update_id`, `symbol`, `best_bid_price`, `best_bid_qty`, `best_ask_price`, `best_ask_qty`
-  - Deduplicated by `update_id`, ordered by `update_id ASC`.
 - **Binance Futures `bookTicker`** (`binance/futures/<SYMBOL>/bookTicker/<SYMBOL>-bookTicker-<YYYY-MM-DD>.parquet`):
   - Columns: `event_time`, `transaction_time`, `update_id`, `symbol`, `best_bid_price`, `best_bid_qty`, `best_ask_price`, `best_ask_qty`
   - Deduplicated by `update_id`, ordered by `event_time ASC, update_id ASC`.

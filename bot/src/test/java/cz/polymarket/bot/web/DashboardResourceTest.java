@@ -100,7 +100,6 @@ class DashboardResourceTest {
                     .body("collector.lookaheadCount", equalTo(1))
                     .body("collector.polymarketPolyBoltTwapState", equalTo("DISABLED"))
                     .body("collector.polymarketPolyBoltCryptoPriceState", equalTo("DISABLED"))
-                    .body("collector.binanceSpotBookTickerEnabled", equalTo(true))
                     .body("collector.binanceFuturesBookTickerEnabled", equalTo(true));
 
             given()

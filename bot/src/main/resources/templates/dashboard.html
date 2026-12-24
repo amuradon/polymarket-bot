@@ -877,9 +877,9 @@
                 <span id="collectorClobCount" class="pos-val">{status.collector.polymarketRecordsWritten}</span>
             </div>
             <div class="pos-item">
-                <span class="pos-label">Binance bookTicker</span>
+                <span class="pos-label">Binance Futures bookTicker</span>
                 <span class="pos-val" id="collectorBinanceBadge">
-                    {#if status.collector.binanceSpotBookTickerEnabled || status.collector.binanceFuturesBookTickerEnabled}
+                    {#if status.collector.binanceFuturesBookTickerEnabled}
                         <span class="badge badge-up">ACTIVE ({status.collector.binanceRecordsWritten})</span>
                     {#else}
                         <span class="badge badge-muted">INACTIVE</span>
@@ -1669,7 +1669,7 @@
             if (clobEl) clobEl.textContent = String(col.polymarketRecordsWritten || 0);
             var bnEl = document.getElementById('collectorBinanceBadge');
             if (bnEl) {
-                bnEl.innerHTML = (col.binanceSpotBookTickerEnabled || col.binanceFuturesBookTickerEnabled)
+                bnEl.innerHTML = col.binanceFuturesBookTickerEnabled
                     ? '<span class="badge badge-up">ACTIVE (' + escapeHtml(col.binanceRecordsWritten || 0) + ')</span>'
                     : '<span class="badge badge-muted">INACTIVE</span>';
             }

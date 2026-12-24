@@ -64,7 +64,7 @@ Use these measured Graviton4 benchmarks when evaluating new recorded streams or 
   - Raw stream rates -> compressed disk rates:
     - Polymarket CLOB (active + lookahead): `~200 KB/s` avg (`2.5 MB/s` peak) -> **`~22 KB/s` avg (`280 KB/s` peak)**, `~1.8–2.2 GB/day`.
     - Polymarket PolyBolt (`twap` + `crypto`): `~1 KB/s` avg -> **`< 0.2 KB/s`**, `~15 MB/day`.
-    - Optional Binance Spot + Futures `bookTicker`: `~180 KB/s` avg (`1.0 MB/s` peak) -> **`~30 KB/s` avg (`170 KB/s` peak)**, `~2.4–2.8 GB/day`.
+    - Binance Futures `bookTicker` (enabled by default; Spot `bookTicker` removed): historical combined Spot + Futures figure was `~180 KB/s` avg (`1.0 MB/s` peak) -> **`~30 KB/s` avg (`170 KB/s` peak)**, `~2.4–2.8 GB/day` (unmeasured standalone Futures split).
   - Total Zstd CPU cost on `CPU #0`: **`~0.08 %` avg, `< 1.5 %` peak**.
   - Native RAM per open `ZstdOutputStream`: `~1.5–2.5 MiB` `ZSTD_CCtx` + `64 KiB` buffer (`~20–25 MiB` total for ~10 open files).
   - Per-instance `50 GiB` `gp3` EBS (`3,000 IOPS`, `125 MB/s`) with 15-minute S3 sync + 24h local pruning: actual load with `64 KiB` buffer + `5s` flush is **`3–6 IOPS/s` (`~20 IOPS` on flush) and `0.05–0.45 MB/s` (`< 0.5 %` of disk bandwidth)**, keeping local disk utilization bounded under ~10–15%.

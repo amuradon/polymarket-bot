@@ -177,9 +177,7 @@ TARGET_DIR_RESOLVED=$(cd "$TARGET_DIR" && pwd)
 get_stream_type() {
     local path_lower
     path_lower=$(echo "$1" | tr '[:upper:]' '[:lower:]')
-    if [[ "$path_lower" =~ /binance/spot/.*/bookticker/ ]] || [[ "$path_lower" =~ spot.*bookticker ]]; then
-        echo "binance-spot-bookticker"
-    elif [[ "$path_lower" =~ /binance/futures/.*/bookticker/ ]] || [[ "$path_lower" =~ futures.*bookticker ]]; then
+    if [[ "$path_lower" =~ /binance/futures/.*/bookticker/ ]] || [[ "$path_lower" =~ futures.*bookticker ]]; then
         echo "binance-futures-bookticker"
     elif [[ "$path_lower" =~ price_crypto_twap ]]; then
         echo "polymarket-price-twap"
@@ -494,20 +492,6 @@ get_convert_query() {
     local input_expr="$2"
 
     case "$stream_type" in
-        "binance-spot-bookticker")
-            cat <<EOF
-SELECT
-    CAST(json->>'u' AS UBIGINT) AS update_id,
-    json->>'s' AS symbol,
-    CAST(json->>'b' AS DOUBLE) AS best_bid_price,
-    CAST(json->>'B' AS DOUBLE) AS best_bid_qty,
-    CAST(json->>'a' AS DOUBLE) AS best_ask_price,
-    CAST(json->>'A' AS DOUBLE) AS best_ask_qty
-FROM read_json_objects($input_expr, format='newline_delimited', maximum_object_size=67108864)
-QUALIFY row_number() OVER (PARTITION BY CAST(json->>'u' AS UBIGINT) ORDER BY CAST(json->>'u' AS UBIGINT) ASC) = 1
-ORDER BY update_id ASC
-EOF
-            ;;
         "binance-futures-bookticker")
             cat <<EOF
 SELECT
@@ -879,7 +863,7 @@ process_dataset() {
 
     local effective_threads="$THREADS"
     local effective_row_group_size=50000
-    if [ "$stream_type" = "polymarket-clob-market" ] || [ "$stream_type" = "binance-spot-bookticker" ] || [ "$stream_type" = "binance-futures-bookticker" ]; then
+    if [ "$stream_type" = "polymarket-clob-market" ] || [ "$stream_type" = "binance-futures-bookticker" ]; then
         effective_row_group_size=100000
     fi
 

@@ -18,7 +18,7 @@ Automated low-latency algorithmic trading platform for **Polymarket binary predi
 
 1. **`backtest` (`:8083`)**: Continuous chronological historical simulation powered by the shared `CoreTradingEngine`, `PolymarketOrderBook`, and `SimulatedClobExecutionEngine` in `common`, streaming raw CEX trades, full-accuracy PolyBolt oracle feeds, and typed Polymarket CLOB L2 + BBO hints directly from Parquet via DuckDB (`2.0.1`).
 2. **`bot` (`:8080` locally / `:443` in AWS prod)**: Unified production Quarkus application combining:
-   - **Continuous Data Collector (`DataCollectorService`)**: Always records Polymarket PolyBolt (`price.crypto`, `price.crypto.twap`) and deduplicated per-market CLOB streams (`current + lookahead-count`, default `lookahead-count = 1`) into `.jsonl.zst` archives on `CPU #0` (with optional Binance Spot/Futures `bookTicker` preserved and disabled by default).
+   - **Continuous Data Collector (`DataCollectorService`)**: Always records Polymarket PolyBolt (`price.crypto`, `price.crypto.twap`) and deduplicated per-market CLOB streams (`current + lookahead-count`, default `lookahead-count = 1`) into `.jsonl.zst` archives on `CPU #0`, plus Binance USD-M Futures `bookTicker` (enabled by default; Spot `bookTicker` removed).
    - **Unified Strategy Engine (`StrategyTradingEngine` + `CoreTradingEngine`)**: Switchable at startup (`polymarket.strategy.mode`) or at runtime (`POST /api/mode`) between:
      - **`LIVE`**: Real-money execution on Polymarket CLOB (EIP-712 order signing, `POST /order`, `/ws/user` balance stream, `GET /balance-allowance`).
      - **`PAPER`**: Identical live market feeds routed to shared `SimulatedClobExecutionEngine` (`polymarket.paper.order-latency-ms=220`, two-phase Polymarket speed bump + L2 liquidity depletion, `PaperTradeRepository` persistence to `trades.jsonl` + `metrics.json`).
@@ -40,7 +40,7 @@ Automated low-latency algorithmic trading platform for **Polymarket binary predi
   - `PolymarketGammaClient`: Market discovery via `GET /markets/slug/{slug}`.
   - `PolymarketPolyBoltClient`: Shared single-connection `price.crypto` and `price.crypto.twap` streams feeding Data Collector on `CPU #0` and lock-free `strategyQueue` on `CPU #2` when attached (`detachStrategyConsumer()` clears and bypasses `strategyQueue` in `OFF` mode).
   - `PolymarketClobClient` & `PolymarketStreamParser`: Zero-allocation L2/BBO parser writing through `ClobBookSink` (`POLYMARKET-CLOB-<slug>` + `-BACKUP` for the active strategy market, single-leg `POLYMARKET-CLOB-<slug>` for the `1` lookahead/resolving market -> max `3` CLOB market streams total) plus `POLYMARKET-CLOB-USER`.
-- **Spot Exchange Connectors**: Dual multi-path `BinanceStreamConnector` (`startSpotAggTradesBatch` for strategy; `startBookTickerStreams` preserved for optional collector recording), lock-free `KrakenStreamConnector` (`USDTUSD` + `<SYMBOL>`), and `CoinbaseStreamConnector` (`matches`).
+- **Spot Exchange Connectors**: Dual multi-path `BinanceStreamConnector` (`startSpotAggTradesBatch` for strategy; `startFuturesBookTickerStream` for collector recording), lock-free `KrakenStreamConnector` (`USDTUSD` + `<SYMBOL>`), and `CoinbaseStreamConnector` (`matches`).
 
 ### `bot` (Unified Production Quarkus App — `:8080`)
 - **4-Core Pipeline (`c8g.xlarge`)**:

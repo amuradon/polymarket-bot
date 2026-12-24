@@ -16,12 +16,7 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.EnumMap;
-import java.util.EnumSet;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 
 /**
  * Manages resilient WebSocket connections for Binance Spot and USD-M Futures data streams on
@@ -30,19 +25,13 @@ import java.util.Set;
  *   <li><b>Strategy {@code SPOT_AGG_TRADES} dual streams</b>: Two independent TCP/TLS connections pinned to
  *       distinct Tokyo edge IPv4 addresses ({@code slot 0} and {@code slot 1}) paired with a zero-allocation
  *       monotonic {@code aggTradeId} ({@code "a"}) fast-forward filter, drained lock-free on {@code CPU #2}.</li>
- *   <li><b>Collector {@code bookTicker} streams</b> ({@code SPOT_BOOK_TICKER}, {@code FUTURES_BOOK_TICKER}):
- *       Configurable single-leg archival streams drained on {@code CPU #0} (enabled by default in production), completely
- *       isolated from Strategy's dual {@code SPOT_AGG_TRADES} lifecycle so zero duplicate frames can ever
- *       enter the Data Collector.</li>
+ *   <li><b>Collector {@code FUTURES_BOOK_TICKER} stream</b>: Configurable single-leg archival stream drained
+ *       on {@code CPU #0} (enabled by default in production), completely isolated from Strategy's dual
+ *       {@code SPOT_AGG_TRADES} lifecycle so zero duplicate frames can ever enter the Data Collector.</li>
  * </ul>
  */
 @ApplicationScoped
 public class BinanceStreamConnector {
-
-    private static final Set<BinanceStreamType> SUPPORTED_BOOK_TICKER_TYPES = EnumSet.of(
-            BinanceStreamType.SPOT_BOOK_TICKER,
-            BinanceStreamType.FUTURES_BOOK_TICKER
-    );
 
     private final MarketWebSocketRuntime marketWsRuntime;
     private final String spotWsBaseUrl;
@@ -50,8 +39,7 @@ public class BinanceStreamConnector {
     private final long reconnectDelayMs;
     private final long pingIntervalMs;
 
-    private final Map<BinanceStreamType, ReconnectingWebSocketStream> bookTickerStreams =
-            new EnumMap<>(BinanceStreamType.class);
+    private volatile ReconnectingWebSocketStream futuresBookTickerStream;
     private volatile ReconnectingWebSocketStream primarySpotAggTradesStream;
     private volatile ReconnectingWebSocketStream backupSpotAggTradesStream;
     private volatile WebSocketDisconnectListener disconnectListener;
@@ -119,8 +107,9 @@ public class BinanceStreamConnector {
      */
     public synchronized void setDisconnectListener(WebSocketDisconnectListener disconnectListener) {
         this.disconnectListener = disconnectListener;
-        for (ReconnectingWebSocketStream stream : bookTickerStreams.values()) {
-            stream.setDisconnectListener(disconnectListener);
+        ReconnectingWebSocketStream futures = this.futuresBookTickerStream;
+        if (futures != null) {
+            futures.setDisconnectListener(disconnectListener);
         }
         ReconnectingWebSocketStream primary = this.primarySpotAggTradesStream;
         if (primary != null) {
@@ -133,89 +122,59 @@ public class BinanceStreamConnector {
     }
 
     /**
-     * Starts single-leg Data Collector {@code bookTicker} WebSocket streams ({@code SPOT_BOOK_TICKER} and/or
-     * {@code FUTURES_BOOK_TICKER}) on {@code CPU #0} without disturbing Strategy's {@code SPOT_AGG_TRADES} streams.
+     * Starts the single-leg Data Collector Binance USD-M Futures {@code bookTicker} WebSocket stream on
+     * {@code CPU #0} without disturbing Strategy's {@code SPOT_AGG_TRADES} streams.
      *
-     * @param symbol          trading pair symbol (e.g. {@code BTCUSDT})
-     * @param bookTickerTypes subset of {@code SPOT_BOOK_TICKER} / {@code FUTURES_BOOK_TICKER}
-     * @param listener        callback receiving stream type, payload, and local receipt timestamp
+     * @param symbol   trading pair symbol (e.g. {@code BTCUSDT})
+     * @param listener callback receiving raw payload and local receipt timestamp
      */
-    public synchronized void startBookTickerStreams(
-            String symbol,
-            Set<BinanceStreamType> bookTickerTypes,
-            BinanceStreamListener listener) {
-        stopBookTickerStreams();
-        if (bookTickerTypes == null || bookTickerTypes.isEmpty()) {
-            return;
-        }
-        for (BinanceStreamType type : bookTickerTypes) {
-            if (!SUPPORTED_BOOK_TICKER_TYPES.contains(type)) {
-                throw new IllegalArgumentException(
-                        "startBookTickerStreams only supports SPOT_BOOK_TICKER and FUTURES_BOOK_TICKER, got: " + type);
-            }
-        }
+    public synchronized void startFuturesBookTickerStream(String symbol, RawWebSocketListener listener) {
+        stopFuturesBookTickerStream();
         String normalizedSymbol = normalizeSymbol(symbol);
-        for (BinanceStreamType type : bookTickerTypes) {
-            String wsUrl = type.buildWsUrl(spotWsBaseUrl, futuresWsBaseUrl, normalizedSymbol);
-            String streamName = "COLLECTOR-BINANCE-" + type.name() + "-" + normalizedSymbol;
-            RawWebSocketListener rawListener = new RawWebSocketListener() {
-                @Override
-                public void onMessage(String rawJson, long recvTs) {
-                    if (listener != null && rawJson != null && !rawJson.isBlank()) {
-                        listener.onStreamMessage(type, rawJson, recvTs);
-                    }
-                }
-
-                @Override
-                public void onMessageBytes(TimestampedFrame frame) {
-                    if (listener != null && frame != null) {
-                        listener.onStreamFrame(type, frame.rawUtf8Bytes(), frame.recvTs());
-                    }
-                }
-            };
-            ReconnectingWebSocketStream stream = new ReconnectingWebSocketStream(
-                    marketWsRuntime.vertx(),
-                    streamName,
-                    wsUrl,
-                    List::of,
-                    rawListener,
-                    reconnectDelayMs,
-                    pingIntervalMs
-            );
-            stream.setDisconnectListener(this.disconnectListener);
-            bookTickerStreams.put(type, stream);
-            stream.start();
-        }
+        BinanceStreamType type = BinanceStreamType.FUTURES_BOOK_TICKER;
+        String wsUrl = type.buildWsUrl(spotWsBaseUrl, futuresWsBaseUrl, normalizedSymbol);
+        String streamName = "COLLECTOR-BINANCE-" + type.name() + "-" + normalizedSymbol;
+        ReconnectingWebSocketStream stream = new ReconnectingWebSocketStream(
+                marketWsRuntime.vertx(),
+                streamName,
+                wsUrl,
+                List::of,
+                listener,
+                reconnectDelayMs,
+                pingIntervalMs
+        );
+        stream.setDisconnectListener(this.disconnectListener);
+        this.futuresBookTickerStream = stream;
+        stream.start();
     }
 
     /**
-     * Stops only the Data Collector {@code bookTicker} streams without touching Strategy's {@code SPOT_AGG_TRADES}.
+     * Stops only the Data Collector Binance USD-M Futures {@code bookTicker} stream without touching
+     * Strategy's {@code SPOT_AGG_TRADES}.
      */
-    public synchronized void stopBookTickerStreams() {
-        for (ReconnectingWebSocketStream stream : bookTickerStreams.values()) {
+    public synchronized void stopFuturesBookTickerStream() {
+        ReconnectingWebSocketStream stream = this.futuresBookTickerStream;
+        this.futuresBookTickerStream = null;
+        if (stream != null) {
             stream.stop();
         }
-        bookTickerStreams.clear();
     }
 
     /**
-     * Returns an immutable snapshot of the connection states of enabled Data Collector {@code bookTicker} streams.
+     * Returns the current connection state of the Data Collector Binance USD-M Futures {@code bookTicker} stream.
      *
-     * @return map of {@code bookTicker} stream type to {@link ConnectionState}
+     * @return current {@link ConnectionState}, or {@link ConnectionState#DISCONNECTED} when not started
      */
-    public synchronized Map<BinanceStreamType, ConnectionState> getBookTickerConnectionStates() {
-        Map<BinanceStreamType, ConnectionState> result = new EnumMap<>(BinanceStreamType.class);
-        for (Map.Entry<BinanceStreamType, ReconnectingWebSocketStream> entry : bookTickerStreams.entrySet()) {
-            result.put(entry.getKey(), entry.getValue().getState());
-        }
-        return Collections.unmodifiableMap(result);
+    public ConnectionState getFuturesBookTickerState() {
+        ReconnectingWebSocketStream stream = this.futuresBookTickerStream;
+        return stream != null ? stream.getState() : ConnectionState.DISCONNECTED;
     }
 
     /**
      * Starts a dual Active-Active pair of Strategy Binance Spot {@code aggTrades}
      * ({@link BinanceStreamType#SPOT_AGG_TRADES}) WebSocket connections pinned to distinct Tokyo edge IPv4
      * addresses ({@code slot 0} and {@code slot 1}) with monotonic {@code aggTradeId} ({@code "a"}) fast-forward
-     * filtering, without touching Data Collector {@code bookTicker} streams.
+     * filtering, without touching the Data Collector {@code FUTURES_BOOK_TICKER} stream.
      *
      * @param symbol         trading pair symbol (e.g. {@code BTCUSDT})
      * @param batchListener  listener invoked with strictly forward-progressing {@code aggTrade} frame batches
@@ -291,7 +250,7 @@ public class BinanceStreamConnector {
 
     /**
      * Stops and clears Strategy's dual {@code SPOT_AGG_TRADES} streams (used when switching Strategy to {@code OFF})
-     * without disturbing Data Collector {@code bookTicker} streams.
+     * without disturbing the Data Collector {@code FUTURES_BOOK_TICKER} stream.
      */
     public synchronized void stopSpotAggTrades() {
         ReconnectingWebSocketStream primary = this.primarySpotAggTradesStream;
@@ -377,7 +336,7 @@ public class BinanceStreamConnector {
      */
     public synchronized void stop() {
         stopSpotAggTrades();
-        stopBookTickerStreams();
+        stopFuturesBookTickerStream();
     }
 
     /**
@@ -399,12 +358,13 @@ public class BinanceStreamConnector {
     }
 
     /**
-     * Returns telemetry snapshots for all active Strategy {@code SPOT_AGG_TRADES} and Collector {@code bookTicker} streams.
+     * Returns telemetry snapshots for all active Strategy {@code SPOT_AGG_TRADES} and Collector
+     * {@code FUTURES_BOOK_TICKER} streams.
      *
      * @return list of {@link WebSocketStreamTelemetry} snapshots
      */
     public synchronized List<WebSocketStreamTelemetry> getStreamTelemetries() {
-        List<WebSocketStreamTelemetry> result = new ArrayList<>(bookTickerStreams.size() + 2);
+        List<WebSocketStreamTelemetry> result = new ArrayList<>(3);
         ReconnectingWebSocketStream primary = this.primarySpotAggTradesStream;
         if (primary != null) {
             result.add(primary.getTelemetrySnapshot());
@@ -413,8 +373,9 @@ public class BinanceStreamConnector {
         if (backup != null) {
             result.add(backup.getTelemetrySnapshot());
         }
-        for (ReconnectingWebSocketStream stream : bookTickerStreams.values()) {
-            result.add(stream.getTelemetrySnapshot());
+        ReconnectingWebSocketStream futures = this.futuresBookTickerStream;
+        if (futures != null) {
+            result.add(futures.getTelemetrySnapshot());
         }
         return result;
     }

@@ -10,14 +10,13 @@ import java.util.Map;
  * @param timeframes                         configured Polymarket market timeframes (e.g. ["15m", "5m"])
  * @param lookaheadCount                     configured number of future Polymarket markets recorded ahead per timeframe (default 1)
  * @param healthy                            whether all enabled collector streams are connected and persisting data
- * @param binanceSpotBookTickerEnabled       whether the Binance Spot {@code bookTicker} stream is enabled
  * @param binanceFuturesBookTickerEnabled    whether the Binance USD-M Futures {@code bookTicker} stream is enabled
- * @param binanceStreams                     connection state of enabled Binance {@code bookTicker} WebSocket streams
+ * @param binanceFuturesBookTickerState      connection state of the Binance USD-M Futures {@code bookTicker} WebSocket
  * @param polymarketPolyBoltTwapState        connection state of the Polymarket PolyBolt {@code price.crypto.twap} WebSocket
  * @param polymarketPolyBoltCryptoPriceState connection state of the Polymarket PolyBolt {@code price.crypto} WebSocket
  * @param polymarketClobStreams              connection state of each active per-market collector CLOB WebSocket stream
  * @param trackedPolymarketSlugs             list of currently tracked Polymarket market slugs across all timeframes
- * @param binanceRecordsWritten              total Binance {@code bookTicker} events written to daily files since startup
+ * @param binanceRecordsWritten              total Binance USD-M Futures {@code bookTicker} events written to daily files since startup
  * @param polyBoltRecordsWritten             total PolyBolt events written to daily files since startup
  * @param polymarketRecordsWritten           total Polymarket market events written to per-market files since startup
  */
@@ -26,9 +25,8 @@ public record CollectorStatusDto(
         List<String> timeframes,
         int lookaheadCount,
         boolean healthy,
-        boolean binanceSpotBookTickerEnabled,
         boolean binanceFuturesBookTickerEnabled,
-        Map<String, String> binanceStreams,
+        String binanceFuturesBookTickerState,
         String polymarketPolyBoltTwapState,
         String polymarketPolyBoltCryptoPriceState,
         Map<String, String> polymarketClobStreams,

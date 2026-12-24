@@ -6,7 +6,6 @@ package cz.polymarket.bot.connector.binance;
 public enum BinanceStreamType {
 
     SPOT_AGG_TRADES("spot", "aggTrades", "", "@aggTrade", true),
-    SPOT_BOOK_TICKER("spot", "bookTicker", "", "@bookTicker", true),
     FUTURES_BOOK_TICKER("futures", "bookTicker", "/public/ws", "@bookTicker", false);
 
     private final String marketCategory;
