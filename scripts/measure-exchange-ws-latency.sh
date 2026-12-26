@@ -2,9 +2,10 @@
 #
 # measure-exchange-ws-latency.sh
 #
-# Measures one-way WebSocket network latency from Binance Spot, Coinbase Spot, Kraken Spot,
-# Bitstamp Spot, Gemini Spot, LMAX Digital, and Crypto.com to the active Blue/Green Polymarket Bot
-# AWS EC2 instance (default eu-west-2 London) via AWS Systems Manager (SSM) without SSH.
+# Measures one-way WebSocket network latency from Binance Spot, Binance Futures (bookTicker),
+# Coinbase Spot, Kraken Spot, Bitstamp Spot, Gemini Spot, LMAX Digital, Crypto.com, Deribit,
+# OKX Spot, and Bybit EU Spot to the active Blue/Green Polymarket Bot AWS EC2 instance
+# (default eu-west-2 London) via AWS Systems Manager (SSM) without SSH.
 #
 
 set -euo pipefail
@@ -45,8 +46,8 @@ Options:
   -c, --sample-count <num>      Target trade event samples per exchange (5-5000, Default: 100).
   -d, --duration <sec>          Maximum duration timeout in seconds (5-600, Default: 60).
   -e, --exchanges <list>        Comma-separated list of exchanges to benchmark.
-                                Options: binance, coinbase, kraken, bitstamp, gemini, lmax, cryptocom.
-                                (Default: all seven)
+                                Options: binance, binancefutures, coinbase, kraken, bitstamp, gemini, lmax, cryptocom, deribit, okx, bybiteu.
+                                (Default: all eleven)
   -l, --log-dir <path>          Output directory for benchmark logs.
                                 (Default: ./logs/latency)
       --clean-remote-env        Removes /var/tmp/ws_bench_env on EC2 after benchmark execution.
@@ -57,6 +58,7 @@ Examples:
   $(basename "$0") -c 200 -d 30
   $(basename "$0") -s ETH -e cryptocom,lmax
   $(basename "$0") -s SOL -c 50 -e binance,coinbase,kraken
+  $(basename "$0") -s BTC -e deribit,okx,bybiteu
 EOF
     exit "${1:-0}"
 }
@@ -69,7 +71,7 @@ AWS_REGION="eu-west-2"
 SYMBOL="BTC"
 SAMPLE_COUNT=100
 DURATION_SECONDS=60
-EXCHANGES_ARG="binance,coinbase,kraken,bitstamp,gemini,lmax,cryptocom"
+EXCHANGES_ARG="binance,binancefutures,coinbase,kraken,bitstamp,gemini,lmax,cryptocom,deribit,okx,bybiteu"
 LOG_DIR="./logs/latency"
 CLEAN_REMOTE_ENV=false
 
@@ -223,12 +225,19 @@ fi
 BASE_LOWER=$(echo "$BASE_SYMBOL" | tr '[:upper:]' '[:lower:]')
 
 SYM_BINANCE="${BASE_LOWER}usdt"
+SYM_BINANCE_FUTURES="${BASE_LOWER}usdt"
 SYM_COINBASE="${BASE_SYMBOL}-USD"
 SYM_KRAKEN="${BASE_SYMBOL}/USD"
 SYM_BITSTAMP="${BASE_LOWER}usd"
 SYM_GEMINI="${BASE_LOWER}usd"
 SYM_LMAX="${BASE_LOWER}-usd"
 SYM_CRYPTOCOM="${BASE_SYMBOL}_USDT"
+case "$BASE_SYMBOL" in
+    BTC|ETH) SYM_DERIBIT="${BASE_SYMBOL}-PERPETUAL" ;;
+    *)       SYM_DERIBIT="${BASE_SYMBOL}_USDC-PERPETUAL" ;;
+esac
+SYM_OKX="${BASE_SYMBOL}-USDT"
+SYM_BYBITEU="${BASE_SYMBOL}USDC"
 
 # Normalize exchanges
 declare -a NORMALIZED_EXCHANGES=()
@@ -237,15 +246,19 @@ for i in "${ADDR[@]}"; do
     cleaned=$(echo "$i" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
     if [ "$cleaned" = "crypto.com" ] || [ "$cleaned" = "cdc" ]; then
         cleaned="cryptocom"
+    elif [ "$cleaned" = "bybit" ] || [ "$cleaned" = "bybit-eu" ] || [ "$cleaned" = "bybit_eu" ] || [ "$cleaned" = "bybitue" ]; then
+        cleaned="bybiteu"
+    elif [ "$cleaned" = "binance-futures" ] || [ "$cleaned" = "binance_futures" ] || [ "$cleaned" = "binancefut" ] || [ "$cleaned" = "bfutures" ]; then
+        cleaned="binancefutures"
     fi
     case "$cleaned" in
-        binance|coinbase|kraken|bitstamp|gemini|lmax|cryptocom)
+        binance|binancefutures|coinbase|kraken|bitstamp|gemini|lmax|cryptocom|deribit|okx|bybiteu)
             NORMALIZED_EXCHANGES+=("$cleaned")
             ;;
         "")
             ;;
         *)
-            log_error "Invalid exchange '$cleaned'. Supported: binance, coinbase, kraken, bitstamp, gemini, lmax, cryptocom"
+            log_error "Invalid exchange '$cleaned'. Supported: binance, binancefutures, coinbase, kraken, bitstamp, gemini, lmax, cryptocom, deribit, okx, bybiteu"
             exit 1
             ;;
     esac
@@ -362,6 +375,23 @@ async def bench_binance(symbol, target, timeout):
     except Exception:
         pass
     return {'exchange': 'Binance Spot', 'symbol': symbol.upper(), 'stats': calc_stats(samples)}
+
+async def bench_binance_futures(symbol, target, timeout):
+    samples = []
+    uri = f'wss://fstream.binance.com/ws/{symbol}@bookTicker'
+    try:
+        async with websockets.connect(uri) as ws:
+            deadline = time.time() + timeout
+            while len(samples) < target and time.time() < deadline:
+                rem = max(0.1, deadline - time.time())
+                msg = await asyncio.wait_for(ws.recv(), timeout=rem)
+                t_recv = time.time() * 1000.0
+                data = json.loads(msg)
+                if 'E' in data:
+                    samples.append(t_recv - float(data['E']))
+    except Exception:
+        pass
+    return {'exchange': 'Binance Futures', 'symbol': symbol.upper(), 'stats': calc_stats(samples)}
 
 async def bench_coinbase(symbol, target, timeout):
     samples = []
@@ -505,11 +535,86 @@ async def bench_cryptocom(symbol, target, timeout):
         pass
     return {'exchange': 'Crypto.com', 'symbol': symbol.upper(), 'stats': calc_stats(samples)}
 
+async def bench_deribit(symbol, target, timeout):
+    samples = []
+    uri = 'wss://www.deribit.com/ws/api/v2'
+    channel = f'quote.{symbol}'
+    try:
+        async with websockets.connect(uri) as ws:
+            sub = {'jsonrpc': '2.0', 'id': 1, 'method': 'public/subscribe', 'params': {'channels': [channel]}}
+            await ws.send(json.dumps(sub))
+            deadline = time.time() + timeout
+            while len(samples) < target and time.time() < deadline:
+                rem = max(0.1, deadline - time.time())
+                msg = await asyncio.wait_for(ws.recv(), timeout=rem)
+                t_recv = time.time() * 1000.0
+                data = json.loads(msg)
+                if data.get('method') == 'heartbeat':
+                    if data.get('params', {}).get('type') == 'test_request':
+                        await ws.send(json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'public/test', 'params': {}}))
+                    continue
+                if data.get('method') == 'subscription':
+                    params = data.get('params', {})
+                    if params.get('channel') == channel:
+                        q_data = params.get('data', {})
+                        if isinstance(q_data, dict) and 'timestamp' in q_data:
+                            samples.append(t_recv - float(q_data['timestamp']))
+    except Exception:
+        pass
+    return {'exchange': 'Deribit', 'symbol': symbol, 'stats': calc_stats(samples)}
+
+async def bench_okx(symbol, target, timeout):
+    samples = []
+    uri = 'wss://ws.okx.com/ws/v5/public'
+    try:
+        async with websockets.connect(uri) as ws:
+            sub = {'op': 'subscribe', 'args': [{'channel': 'trades', 'instId': symbol}]}
+            await ws.send(json.dumps(sub))
+            deadline = time.time() + timeout
+            while len(samples) < target and time.time() < deadline:
+                rem = max(0.1, deadline - time.time())
+                msg = await asyncio.wait_for(ws.recv(), timeout=rem)
+                t_recv = time.time() * 1000.0
+                if msg == 'pong':
+                    continue
+                data = json.loads(msg)
+                if data.get('arg', {}).get('channel') == 'trades' and 'data' in data:
+                    for item in data['data']:
+                        if 'ts' in item:
+                            samples.append(t_recv - float(item['ts']))
+    except Exception:
+        pass
+    return {'exchange': 'OKX Spot', 'symbol': symbol, 'stats': calc_stats(samples)}
+
+async def bench_bybiteu(symbol, target, timeout):
+    samples = []
+    uri = 'wss://stream.bybit.eu/v5/public/spot'
+    topic = f'publicTrade.{symbol}'
+    try:
+        async with websockets.connect(uri) as ws:
+            sub = {'op': 'subscribe', 'args': [topic]}
+            await ws.send(json.dumps(sub))
+            deadline = time.time() + timeout
+            while len(samples) < target and time.time() < deadline:
+                rem = max(0.1, deadline - time.time())
+                msg = await asyncio.wait_for(ws.recv(), timeout=rem)
+                t_recv = time.time() * 1000.0
+                data = json.loads(msg)
+                if data.get('topic') == topic and 'data' in data:
+                    for item in data['data']:
+                        if 'T' in item:
+                            samples.append(t_recv - float(item['T']))
+    except Exception:
+        pass
+    return {'exchange': 'Bybit EU Spot', 'symbol': symbol, 'stats': calc_stats(samples)}
+
 async def main():
     tasks = []
     active_exchanges = $EXCHANGE_PYTHON_LIST
     if 'binance' in active_exchanges:
         tasks.append(bench_binance('$SYM_BINANCE', $SAMPLE_COUNT, $DURATION_SECONDS))
+    if 'binancefutures' in active_exchanges:
+        tasks.append(bench_binance_futures('$SYM_BINANCE_FUTURES', $SAMPLE_COUNT, $DURATION_SECONDS))
     if 'coinbase' in active_exchanges:
         tasks.append(bench_coinbase('$SYM_COINBASE', $SAMPLE_COUNT, $DURATION_SECONDS))
     if 'kraken' in active_exchanges:
@@ -522,6 +627,12 @@ async def main():
         tasks.append(bench_lmax('$SYM_LMAX', $SAMPLE_COUNT, $DURATION_SECONDS))
     if 'cryptocom' in active_exchanges:
         tasks.append(bench_cryptocom('$SYM_CRYPTOCOM', $SAMPLE_COUNT, $DURATION_SECONDS))
+    if 'deribit' in active_exchanges:
+        tasks.append(bench_deribit('$SYM_DERIBIT', $SAMPLE_COUNT, $DURATION_SECONDS))
+    if 'okx' in active_exchanges:
+        tasks.append(bench_okx('$SYM_OKX', $SAMPLE_COUNT, $DURATION_SECONDS))
+    if 'bybiteu' in active_exchanges:
+        tasks.append(bench_bybiteu('$SYM_BYBITEU', $SAMPLE_COUNT, $DURATION_SECONDS))
 
     results = await asyncio.gather(*tasks)
     print("---BENCHMARK_RESULT_START---")
@@ -595,8 +706,8 @@ import datetime, json, sys
 json_raw, instance_id, aws_region, base_symbol, sample_count, bench_duration, ref_id, rms_offset, log_txt, log_json = sys.argv[1:11]
 data = json.loads(json_raw)
 
-header = "+---------------+-----------+---------+---------+---------+---------+---------+---------+---------+---------+---------+"
-title  = "| Exchange      | Symbol    | Samples | Min(ms) | Med(ms) | Avg(ms) | P90(ms) | P95(ms) | P99(ms) | Max(ms) |  StdDev |"
+header = "+-----------------+---------------+---------+---------+---------+---------+---------+---------+---------+---------+---------+"
+title  = "| Exchange        | Symbol        | Samples | Min(ms) | Med(ms) | Avg(ms) | P90(ms) | P95(ms) | P99(ms) | Max(ms) |  StdDev |"
 lines = [header, title, header]
 
 def fmt(val):
@@ -609,9 +720,9 @@ for item in data:
     sym = item['symbol']
     st = item['stats']
     if st and st.get('count', 0) > 0:
-        line = f"| {exch:<13} | {sym:<9} | {st['count']:7d} | {fmt(st['min_ms'])} | {fmt(st['median_ms'])} | {fmt(st['mean_ms'])} | {fmt(st['p90_ms'])} | {fmt(st['p95_ms'])} | {fmt(st['p99_ms'])} | {fmt(st['max_ms'])} | {fmt(st['std_dev_ms'])} |"
+        line = f"| {exch:<15} | {sym:<13} | {st['count']:7d} | {fmt(st['min_ms'])} | {fmt(st['median_ms'])} | {fmt(st['mean_ms'])} | {fmt(st['p90_ms'])} | {fmt(st['p95_ms'])} | {fmt(st['p99_ms'])} | {fmt(st['max_ms'])} | {fmt(st['std_dev_ms'])} |"
     else:
-        line = f"| {exch:<13} | {sym:<9} |       0 |     N/A |     N/A |     N/A |     N/A |     N/A |     N/A |     N/A |     N/A |"
+        line = f"| {exch:<15} | {sym:<13} |       0 |     N/A |     N/A |     N/A |     N/A |     N/A |     N/A |     N/A |     N/A |"
     lines.append(line)
 
 lines.append(header)

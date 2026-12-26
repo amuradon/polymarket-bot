@@ -166,6 +166,8 @@ python download_coinbase_trades.py --symbol USDTUSD --from 2026-11-04 --to 2026-
 ```
 python download_binance_spot_aggtrades.py -Symbol BTCUSDT -From 2026-11-15 -To 2026-11-16
 python download_binance_futures_aggtrades.py -Symbol BTCUSDT -From 2026-11-15 -To 2026-11-16
+
+python download_deribit_trades.py --symbol BTC-PERPETUAL --from 2026-12-01 --to 2026-12-02
 ```
 
 ## 7. Stažení metadat Polymarket trhů
